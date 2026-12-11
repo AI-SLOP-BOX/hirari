@@ -156,6 +156,24 @@ pub(in crate::ameui) fn mixer_send_chip_local_x(slot: usize) -> (f64, f64) {
     }
 }
 
+/// Gain-link (LK) chip geometry shared by the channel paint here and
+/// the toggle hit-test in `mixer_pointer`, so the drawn chip and its
+/// target cannot diverge. The chip sits at the right edge of the pan
+/// label row (full y40 / dock y32, 13px tall): the M/S/R row is full
+/// and the fader/pan gestures own everything below, so this row is
+/// the only free band on the strip in both layouts. The pan label is
+/// centered and at most "L 100", ending before local x=47.
+pub(in crate::ameui) const MIXER_LINK_CHIP_LEFT: f64 = 47.0;
+pub(in crate::ameui) const MIXER_LINK_CHIP_RIGHT: f64 = 61.0;
+pub(in crate::ameui) const MIXER_LINK_CHIP_HEIGHT: f64 = 13.0;
+pub(in crate::ameui) fn mixer_link_chip_top(full: bool) -> f64 {
+    if full {
+        41.0
+    } else {
+        33.0
+    }
+}
+
 /// Full mixer layout (M/S/R buttons, send chips, insert chips) is
 /// available either on a wide strip scale or on a tall canvas. Height
 /// alone separates the two surfaces: the arrange dock's height clamp
@@ -195,6 +213,18 @@ pub(in crate::ameui) fn mixer_show_hidden_mirror() -> bool {
 pub(in crate::ameui) fn set_mixer_show_hidden_mirror(show_hidden: bool) {
     MIXER_SHOW_HIDDEN_MIRROR.store(show_hidden, Ordering::Relaxed);
 }
+
+/// Effective strip scale percent (user width % applied to the fit
+/// scale, see `mixer_effective_scale_percent` in cards/mixer_strips)
+/// is published per-app by `scrollable_mixer_view` into
+/// `mixer_effective_scale_percent` (a plain `Cell`, set during view
+/// build, read by the paint): the view knows the panel width,
+/// logical widths and full/dock surface the paint cannot recover
+/// from canvas bounds alone. The paint caps its stretch-to-fill
+/// scale at this percent so a narrower user width is not stretched
+/// back to the panel, and pointer hit-testing inherits the result
+/// through `mixer_canvas_scale_x`. `0` means unset (fall back to
+/// the historical stretch scale).
 
 /// Desk columns with the visibility filter applied: channels first,
 /// then returns, each in mirror order — the ordering the paint and
@@ -275,11 +305,30 @@ pub(in crate::ameui) const MIXER_SHOW_HIDDEN_RECT: (f64, f64, f64, f64) = (2.0, 
 pub(in crate::ameui) const MIXER_CENTER_SELECTED_RECT: (f64, f64, f64, f64) =
     (114.0, 2.0, 254.0, 18.0);
 pub(in crate::ameui) const MIXER_COUNT_RECT: (f64, f64, f64, f64) = (258.0, 2.0, 330.0, 18.0);
+/// Strip-width stepper chips after the count caption: minus, current
+/// percent label (display only), plus. Buttons rather than an
+/// edge-drag: strip right edges are the shared boundary between
+/// contiguous columns (pan rail reaches local 58, the R button 54,
+/// the EQ thumbnail 56), so an edge zone would be a few physical
+/// pixels at fit scales and would fight the fader/pan gesture
+/// captures in `mixer_pointer`.
+pub(in crate::ameui) const MIXER_STRIP_WIDTH_MINUS_RECT: (f64, f64, f64, f64) =
+    (336.0, 2.0, 362.0, 18.0);
+pub(in crate::ameui) const MIXER_STRIP_WIDTH_LABEL_RECT: (f64, f64, f64, f64) =
+    (366.0, 2.0, 432.0, 18.0);
+pub(in crate::ameui) const MIXER_STRIP_WIDTH_PLUS_RECT: (f64, f64, f64, f64) =
+    (436.0, 2.0, 462.0, 18.0);
+/// Right edge of the painted header band (canvas px).
+pub(in crate::ameui) const MIXER_HEADER_RIGHT: f64 = 462.0;
+/// Percent step of one strip-width button press.
+pub(in crate::ameui) const MIXER_STRIP_WIDTH_STEP_PERCENT: i32 = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::ameui) enum MixerHeaderAction {
     ToggleShowHidden,
     CenterSelected,
+    StripWidthMinus,
+    StripWidthPlus,
 }
 
 /// Header press hit-test in canvas-local coordinates.
@@ -290,6 +339,10 @@ pub(in crate::ameui) fn mixer_header_action(x: f64, y: f64) -> Option<MixerHeade
         Some(MixerHeaderAction::ToggleShowHidden)
     } else if inside(&MIXER_CENTER_SELECTED_RECT) {
         Some(MixerHeaderAction::CenterSelected)
+    } else if inside(&MIXER_STRIP_WIDTH_MINUS_RECT) {
+        Some(MixerHeaderAction::StripWidthMinus)
+    } else if inside(&MIXER_STRIP_WIDTH_PLUS_RECT) {
+        Some(MixerHeaderAction::StripWidthPlus)
     } else {
         None
     }
@@ -310,6 +363,33 @@ pub(in crate::ameui) fn toggle_mixer_show_hidden_persist_first(
         report.set(msg)
     }) {
         show_hidden.set(next);
+        true
+    } else {
+        false
+    }
+}
+
+/// Persist-first strip-width step, mirroring
+/// `toggle_mixer_show_hidden_persist_first`: the clamped next
+/// percent is stored first and the cell moves only on store
+/// success. Pressing past a bound stores the bound value itself
+/// (idempotent), so the status line can report it. Returns
+/// whether the cell moved (stored).
+pub(in crate::ameui) fn adjust_mixer_strip_width_persist_first(
+    cell: &State<u32>,
+    status: &State<String>,
+    delta_percent: i32,
+    store: impl FnOnce(u32) -> bool,
+) -> bool {
+    let requested = i64::from(cell.get()) + i64::from(delta_percent);
+    let next = crate::ui_shared::preferences::clamp_mixer_strip_width_percent(Some(
+        requested.max(0) as u64,
+    ));
+    let report = status.clone();
+    if engine_checked(store(next), "Store mixer strip width", move |msg| {
+        report.set(msg)
+    }) {
+        cell.set(next);
         true
     } else {
         false
@@ -598,8 +678,24 @@ impl HirariAmeApp {
         let text = theme.text;
         let secondary = theme.secondary_text;
         let columns = tracks.len() + aux_tracks.len();
-        let scale_x =
+        let stretch_x =
             ((width - 4.0) / (columns as f64 * MIXER_COLUMN_STRIDE + 144.0)).clamp(0.001, 2.2);
+        // Cap the stretch-to-fill scale at the effective percent the
+        // view published (fit scale x user strip width): at 100% the
+        // cap equals the historical scale, below 100% strips stop at
+        // the narrower width instead of stretching back to the
+        // panel, and above 100% the canvas content is already wider
+        // so the cap and the stretch coincide. Pointer hit-testing
+        // and CENTER SELECTED read this published scale, so they
+        // follow the custom width with no mapping changes.
+        let effective_percent = self.mixer_effective_scale_percent.get();
+        let scale_x = if effective_percent > 0 {
+            stretch_x
+                .min(f64::from(effective_percent) / 100.0)
+                .max(0.001)
+        } else {
+            stretch_x
+        };
         self.mixer_canvas_scale_x = scale_x as f32;
         // CENTER SELECTED scroll (AmeUI #121): the framework
         // HorizontalScrollView owns the real pan now —
@@ -871,6 +967,56 @@ impl HirariAmeApp {
                 14.0,
                 9.2,
                 secondary,
+            );
+            // Gain-link chip at the pan label row's right edge: lit
+            // while the track is in the link set, so a fader drag on
+            // any linked strip moves every linked strip by the delta.
+            let link_top = y0 + mixer_link_chip_top(full_mixer);
+            let link_left = x + MIXER_LINK_CHIP_LEFT * scale_x;
+            let link_chip = RoundedRect::new(
+                link_left,
+                link_top,
+                x + MIXER_LINK_CHIP_RIGHT * scale_x,
+                link_top + MIXER_LINK_CHIP_HEIGHT,
+                3.0,
+            );
+            let link_color = Color::from_rgb8(110, 195, 245);
+            let is_linked = self
+                .mixer_linked_tracks
+                .with(|linked| linked.contains(&track.id));
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                if is_linked {
+                    Color::from_rgba8(110, 195, 245, 132)
+                } else {
+                    Color::from_rgb8(30, 27, 43)
+                },
+                None,
+                &link_chip,
+            );
+            scene.stroke(
+                &Stroke::new(0.7),
+                Affine::IDENTITY,
+                if is_linked {
+                    link_color
+                } else {
+                    Color::from_rgba8(96, 90, 119, 110)
+                },
+                None,
+                &link_chip,
+            );
+            draw_centered_text_in_rect(
+                context,
+                scene,
+                &bounds,
+                "LK",
+                link_left,
+                link_top,
+                (MIXER_LINK_CHIP_RIGHT - MIXER_LINK_CHIP_LEFT) * scale_x,
+                MIXER_LINK_CHIP_HEIGHT,
+                7.5,
+                if is_linked { text } else { secondary },
             );
             let pan = track.pan.clamp(-1.0, 1.0) as f64;
             let pan_y = y0 + if full_mixer { 57.0 } else { 49.0 };
@@ -1803,7 +1949,7 @@ impl HirariAmeApp {
         // hit-test in on_strip_eq_pointer shares. The master strip is
         // not a track and is never counted or filtered here.
         {
-            let header_right = (x0 + 330.0).min(x0 + width);
+            let header_right = (x0 + MIXER_HEADER_RIGHT).min(x0 + width);
             let header_bg = RoundedRect::new(x0, y0, header_right, y0 + MIXER_HEADER_H, 0.0);
             scene.fill(
                 Fill::NonZero,
@@ -1863,6 +2009,25 @@ impl HirariAmeApp {
                 };
             chip(&MIXER_SHOW_HIDDEN_RECT, "SHOW HIDDEN", show_hidden, scene);
             chip(&MIXER_CENTER_SELECTED_RECT, "CENTER SELECTED", false, scene);
+            chip(&MIXER_STRIP_WIDTH_MINUS_RECT, "−", false, scene);
+            chip(&MIXER_STRIP_WIDTH_PLUS_RECT, "+", false, scene);
+            draw_centered_text_in_rect(
+                context,
+                scene,
+                &bounds,
+                &format!(
+                    "WIDTH {}%",
+                    crate::ui_shared::preferences::clamp_mixer_strip_width_percent(Some(
+                        u64::from(self.mixer_strip_width_percent.get())
+                    ))
+                ),
+                x0 + MIXER_STRIP_WIDTH_LABEL_RECT.0,
+                y0 + MIXER_STRIP_WIDTH_LABEL_RECT.1,
+                MIXER_STRIP_WIDTH_LABEL_RECT.2 - MIXER_STRIP_WIDTH_LABEL_RECT.0,
+                MIXER_STRIP_WIDTH_LABEL_RECT.3 - MIXER_STRIP_WIDTH_LABEL_RECT.1,
+                9.5,
+                secondary,
+            );
             let visible = tracks.len() + aux_tracks.len();
             let count_label = format!("{visible}/{}", all_tracks.len());
             draw_centered_text_in_rect(
@@ -1892,9 +2057,9 @@ impl HirariAmeApp {
                     scene,
                     &bounds,
                     "SELECTED HIDDEN",
-                    x0 + 336.0,
+                    x0 + MIXER_HEADER_RIGHT + 8.0,
                     y0 + 2.0,
-                    (width - 344.0).max(0.0),
+                    (width - MIXER_HEADER_RIGHT - 16.0).max(0.0),
                     16.0,
                     9.5,
                     Color::from_rgb8(248, 206, 113),
@@ -2245,6 +2410,19 @@ impl HirariAmeApp {
     /// offset for the selected track's strip, reporting through the
     /// status line — including when the selection is hidden-filtered,
     /// which never silently unhides it.
+    /// Strip-width stepper press: persist-first store of the clamped
+    /// next percent, then report the stored width on the status line.
+    fn adjust_mixer_strip_width_by(&mut self, delta_percent: i32) {
+        let cell = self.mixer_strip_width_percent.clone();
+        let status = self.status.clone();
+        if adjust_mixer_strip_width_persist_first(&cell, &status, delta_percent, |next| {
+            crate::ui_shared::preferences::store_mixer_strip_width_percent(next).is_ok()
+        }) {
+            self.status
+                .set(format!("MIXER STRIP WIDTH {}%", cell.get()));
+        }
+    }
+
     pub(in crate::ameui) fn on_mixer_header_action(&mut self, action: MixerHeaderAction) {
         // Keep the column mirror authoritative even if a press lands
         // before the next paint republishes it.
@@ -2292,6 +2470,11 @@ impl HirariAmeApp {
                         .set("SELECTED TRACK IS HIDDEN — TURN ON SHOW HIDDEN".to_owned());
                     return;
                 };
+                // `mixer_canvas_scale_x` is the paint-published
+                // effective scale (fit x user strip width), so the
+                // logical viewport/content math below — and the
+                // pixel conversion in `scrollable_mixer_view` —
+                // stay correct at any custom width.
                 let scale_x = f64::from(self.mixer_canvas_scale_x).clamp(0.001, 2.2);
                 let viewport_logical = f64::from(self.viewport_width.get()).max(1.0) / scale_x;
                 let content_logical = columns.len() as f64 * MIXER_COLUMN_STRIDE + 144.0;
@@ -2328,6 +2511,12 @@ impl HirariAmeApp {
                 } else {
                     format!("CENTERED SELECTED STRIP — {}", selected.name.to_uppercase())
                 });
+            }
+            MixerHeaderAction::StripWidthMinus => {
+                self.adjust_mixer_strip_width_by(-MIXER_STRIP_WIDTH_STEP_PERCENT);
+            }
+            MixerHeaderAction::StripWidthPlus => {
+                self.adjust_mixer_strip_width_by(MIXER_STRIP_WIDTH_STEP_PERCENT);
             }
         }
     }
@@ -2764,6 +2953,17 @@ mod mixer_visibility_scroll_tests {
         assert_eq!(mixer_header_action(290.0, 10.0), None);
         assert_eq!(mixer_header_action(55.0, 30.0), None);
         assert_eq!(mixer_header_action(55.0, 100.0), None);
+        // Strip-width stepper chips; the percent label between them
+        // is display-only.
+        assert_eq!(
+            mixer_header_action(349.0, 10.0),
+            Some(MixerHeaderAction::StripWidthMinus)
+        );
+        assert_eq!(
+            mixer_header_action(449.0, 10.0),
+            Some(MixerHeaderAction::StripWidthPlus)
+        );
+        assert_eq!(mixer_header_action(399.0, 10.0), None);
     }
 
     #[test]
@@ -2804,6 +3004,71 @@ mod mixer_visibility_scroll_tests {
     }
 
     #[test]
+    fn strip_width_step_persists_before_mirroring_and_clamps() {
+        let context = StateContext::default();
+        let cell: State<u32> = context.state(100);
+        let status: State<String> = context.state("keep".to_owned());
+
+        // Refused store: mirror stays at 100, failure is reported.
+        let attempted = std::rc::Rc::new(std::cell::Cell::new(None));
+        let seen = attempted.clone();
+        let cell_seen = cell.clone();
+        assert!(!adjust_mixer_strip_width_persist_first(
+            &cell,
+            &status,
+            MIXER_STRIP_WIDTH_STEP_PERCENT,
+            move |next| {
+                assert_eq!(
+                    cell_seen.get(),
+                    100,
+                    "mirror must not move before the store"
+                );
+                seen.set(Some(next));
+                false
+            }
+        ));
+        assert_eq!(attempted.get(), Some(110));
+        assert_eq!(cell.get(), 100);
+        assert_eq!(status.get(), "Store mixer strip width FAILED");
+
+        // Accepted store: mirror moves to the stepped value.
+        assert!(adjust_mixer_strip_width_persist_first(
+            &cell,
+            &status,
+            MIXER_STRIP_WIDTH_STEP_PERCENT,
+            |next| {
+                assert_eq!(next, 110);
+                true
+            }
+        ));
+        assert_eq!(cell.get(), 110);
+
+        // Steps clamp into 60..=180 instead of overshooting.
+        cell.set(175);
+        assert!(adjust_mixer_strip_width_persist_first(
+            &cell,
+            &status,
+            MIXER_STRIP_WIDTH_STEP_PERCENT,
+            |next| {
+                assert_eq!(next, 180);
+                true
+            }
+        ));
+        assert_eq!(cell.get(), 180);
+        cell.set(65);
+        assert!(adjust_mixer_strip_width_persist_first(
+            &cell,
+            &status,
+            -MIXER_STRIP_WIDTH_STEP_PERCENT,
+            |next| {
+                assert_eq!(next, 60);
+                true
+            }
+        ));
+        assert_eq!(cell.get(), 60);
+    }
+
+    #[test]
     fn desk_excludes_hidden_tracks_until_show_hidden_toggled_on() {
         use ame_ui::view::{ViewKind, ViewNode};
 
@@ -2828,6 +3093,7 @@ mod mixer_visibility_scroll_tests {
         app.workspace_screen.set("MIXER".to_owned());
         // Explicit starting state regardless of any persisted prefs.
         app.mixer_show_hidden.set(false);
+        app.mixer_strip_width_percent.set(100);
         set_mixer_show_hidden_mirror(false);
         app.refresh_arrange_state(&core);
         let mirrored_hidden = app
@@ -2915,6 +3181,7 @@ mod mixer_visibility_scroll_tests {
         app.show_native_mixer_controls.set(false);
         app.workspace_screen.set("MIXER".to_owned());
         app.mixer_show_hidden.set(false);
+        app.mixer_strip_width_percent.set(100);
         set_mixer_show_hidden_mirror(false);
         app.refresh_arrange_state(&core);
         app.piano_track.set(ids[selected]);
@@ -3047,6 +3314,194 @@ mod mixer_visibility_scroll_tests {
                 Default::default(),
             )
             .unwrap());
+    }
+
+    #[test]
+    fn strip_width_plus_changes_layout_hits_and_center_lands_at_custom_width() {
+        // Real-handler width press (canvas dispatch -> header ->
+        // persist-first store) on the 30-track overflow desk: at
+        // the default 100% the desk sits on the 78% fit floor; one
+        // WIDTH + press (110%) must widen the effective scale to
+        // ~86%, move the fader hit rects with it, and CENTER
+        // SELECTED must still land strip 20 under the framework
+        // offset converted at the *custom* scale. Captured values
+        // are asserted after restoring the persisted width to 100%.
+        let (mut harness, ids) = overflow_desk(20);
+        let _ = harness.capture_snapshot().unwrap();
+        let scale_before = f64::from(harness.app().mixer_canvas_scale_x);
+
+        let plus_x = (MIXER_STRIP_WIDTH_PLUS_RECT.0 + MIXER_STRIP_WIDTH_PLUS_RECT.2) / 2.0;
+        let plus_y = (MIXER_STRIP_WIDTH_PLUS_RECT.1 + MIXER_STRIP_WIDTH_PLUS_RECT.3) / 2.0;
+        let plus_handled = harness
+            .canvas_pointer(
+                "mixer_dock",
+                CanvasPointerPhase::Down,
+                plus_x,
+                plus_y,
+                Default::default(),
+            )
+            .unwrap();
+        let width_after_plus = harness.app().mixer_strip_width_percent.get();
+        let status_after_plus = harness.app().status.get();
+        let _ = harness.capture_snapshot().unwrap();
+        let scale_after = f64::from(harness.app().mixer_canvas_scale_x);
+
+        // Discriminating hit: strip 2's fader at the custom scale.
+        // Mapped back at the old 78% scale this x is local 44 of
+        // strip 2 — outside the 17..=39 fader hit band — so only
+        // the custom-width mapping can edit strip 2 here.
+        let fader2_x = 2.0 + (2.0 * MIXER_COLUMN_STRIDE + 28.0) * scale_after;
+        let fader2_handled = harness
+            .canvas_pointer(
+                "mixer_dock",
+                CanvasPointerPhase::Down,
+                fader2_x,
+                80.0,
+                Default::default(),
+            )
+            .unwrap();
+        let volume = |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>, index: usize| {
+            harness
+                .app()
+                .tracks
+                .with(|tracks| tracks.iter().find(|t| t.id == ids[index]).map(|t| t.volume))
+        };
+        let vol2 = volume(&harness, 2);
+        let vol1 = volume(&harness, 1);
+        let fader2_up = harness
+            .canvas_pointer(
+                "mixer_dock",
+                CanvasPointerPhase::Up,
+                fader2_x,
+                80.0,
+                Default::default(),
+            )
+            .unwrap();
+
+        // CENTER SELECTED at the custom width.
+        harness
+            .app_mut()
+            .on_mixer_header_action(MixerHeaderAction::CenterSelected);
+        let scroll_offset = harness.app().mixer_scroll_offset.get();
+        let status_centered = harness.app().status.get();
+        let viewport_logical = f64::from(harness.app().viewport_width.get()) / scale_after;
+        let content_logical = 30.0 * MIXER_COLUMN_STRIDE + 144.0;
+        let expected = mixer_centered_offset(0.0, Some(20), viewport_logical, content_logical);
+        let _ = harness.capture_snapshot().unwrap();
+        let framework_offset = framework_mixer_offset(&harness);
+        let fader20_x = 2.0 + (20.0 * MIXER_COLUMN_STRIDE + 28.0) * scale_after;
+        let centered_handled = harness
+            .canvas_pointer(
+                "mixer_dock",
+                CanvasPointerPhase::Down,
+                fader20_x,
+                80.0,
+                Default::default(),
+            )
+            .unwrap();
+        let vol20 = volume(&harness, 20);
+        let vol10 = volume(&harness, 10);
+        let centered_up = harness
+            .canvas_pointer(
+                "mixer_dock",
+                CanvasPointerPhase::Up,
+                fader20_x,
+                80.0,
+                Default::default(),
+            )
+            .unwrap();
+
+        // Restore the persisted default before asserting.
+        harness
+            .app_mut()
+            .on_mixer_header_action(MixerHeaderAction::StripWidthMinus);
+        let width_restored = harness.app().mixer_strip_width_percent.get();
+        let _ = harness.capture_snapshot().unwrap();
+        let scale_restored = f64::from(harness.app().mixer_canvas_scale_x);
+
+        assert!(plus_handled, "WIDTH + press must be handled by the header");
+        assert_eq!(width_after_plus, 110);
+        assert_eq!(status_after_plus, "MIXER STRIP WIDTH 110%");
+        assert!(
+            (scale_before - 0.78).abs() < 0.02,
+            "default width must keep the 78% fit floor, scale {scale_before}"
+        );
+        assert!(
+            (scale_after - 0.86).abs() < 0.02,
+            "110% width must scale the floor to ~86%, scale {scale_after}"
+        );
+        assert!(fader2_handled && fader2_up);
+        assert!(
+            vol2.unwrap() > 1.7,
+            "strip 2 fader at custom width: {vol2:?}"
+        );
+        assert_eq!(vol1, Some(1.0), "strip 1 must not be edited");
+        assert!(
+            (scroll_offset - expected).abs() < 0.01,
+            "centered offset {scroll_offset} must match {expected}"
+        );
+        assert!(
+            status_centered.starts_with("CENTERED SELECTED STRIP"),
+            "status: {status_centered}"
+        );
+        assert!(
+            (framework_offset - expected * scale_after).abs() < 3.0,
+            "framework offset {framework_offset} must match {}px at custom scale",
+            expected * scale_after
+        );
+        assert!(centered_handled && centered_up);
+        assert!(
+            vol20.unwrap() > 1.7,
+            "centered strip 20 must be edited: {vol20:?}"
+        );
+        assert_eq!(
+            vol10,
+            Some(1.0),
+            "viewport-space strip 10 must not be edited"
+        );
+        assert_eq!(width_restored, 100);
+        assert!(
+            (scale_restored - 0.78).abs() < 0.02,
+            "restored width must return to the 78% floor, scale {scale_restored}"
+        );
+    }
+
+    /// Env-gated PNG: MIXER page at a custom 140% strip width, for
+    /// visual confirmation of the WIDTH stepper and wider strips.
+    #[test]
+    fn strip_width_mixer_shot() {
+        let Ok(output) = std::env::var("HIRARI_MIXER_WIDTH_SHOT") else {
+            return;
+        };
+        let context = StateContext::default();
+        let app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        let mut first = 0;
+        for _ in 0..6 {
+            let track_id = core.add_audio_track();
+            assert_ne!(track_id, 0);
+            if first == 0 {
+                first = track_id;
+            }
+        }
+        app.show_genesis.set(false);
+        app.workspace_screen.set("MIXER".to_owned());
+        app.mixer_strip_width_percent.set(140);
+        app.piano_track.set(first);
+        app.refresh_arrange_state(&core);
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1240,
+                height: 900,
+            },
+        )
+        .unwrap();
+        let _ = harness.capture_snapshot().unwrap();
+        assert_eq!(harness.app().mixer_strip_width_percent.get(), 140);
+        harness
+            .render_frame_png(std::path::Path::new(&output))
+            .unwrap();
     }
 
     #[test]

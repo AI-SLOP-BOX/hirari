@@ -34,6 +34,45 @@ pub(crate) fn mixer_scale_percent(panel_width: u32, logical: u32, full: bool) ->
     }
 }
 
+/// Effective strip scale percent for a panel, incorporating the user's
+/// preferred strip width (`strip_width_percent`, clamped to 60..=180).
+///
+/// Interaction with the dynamic fit (declared): the user's percent
+/// multiplies the scale the historical fit system would have chosen
+/// for this panel. That historical scale is the draw scale produced
+/// by the old canvas sizing — `max(panel, logical_all * fit%)` wide
+/// canvas over the *filtered* logical width, capped at the paint's
+/// 220% clamp — so at 100% this returns exactly that historical
+/// scale (fit-clamped content on narrow windows, stretch-to-fill on
+/// wide ones). On narrow windows the fit percent still shrinks to
+/// the surface floor (78 full / 58 dock) before the user's percent
+/// is applied; beyond the floor the desk scrolls as before, just at
+/// `floor * width%`. The result is clamped to 30..=220 so it always
+/// matches the paint's scale clamp.
+pub(crate) fn mixer_effective_scale_percent(
+    panel_width: u32,
+    logical_all: u32,
+    logical_filtered: u32,
+    full: bool,
+    strip_width_percent: u32,
+) -> u32 {
+    let fit_percent = mixer_scale_percent(panel_width, logical_all, full);
+    let historical_content = logical_all
+        .saturating_mul(fit_percent)
+        .div_ceil(100)
+        .saturating_add(4);
+    let historical_canvas = panel_width.max(historical_content).min(32_768);
+    let historical_draw_percent = (f64::from(historical_canvas.saturating_sub(4)) * 100.0
+        / f64::from(logical_filtered.max(1)))
+    .clamp(0.0, 220.0);
+    let user_percent = crate::ui_shared::preferences::clamp_mixer_strip_width_percent(Some(
+        u64::from(strip_width_percent),
+    ));
+    (historical_draw_percent * f64::from(user_percent) / 100.0)
+        .round()
+        .clamp(30.0, 220.0) as u32
+}
+
 impl HirariAmeApp {
     pub(crate) fn eq_dock_view(&self, card_width: u32, card_height: u32) -> View {
         let tracks = self.tracks.get();
@@ -216,19 +255,41 @@ impl HirariAmeApp {
 
     fn scrollable_mixer_view(&self, width: u32, height: u32, full: bool) -> View {
         let channels = self.tracks.with(Vec::len);
-        let logical = channels as u32 * 63 + 144;
-        let min_scale_percent = mixer_scale_percent(width, logical, full);
-        let content_width = (logical * min_scale_percent).div_ceil(100) + 4;
+        let stride = crate::ameui::shell::draw_mixer::MIXER_COLUMN_STRIDE as u32;
+        let logical_all = channels as u32 * stride + 144;
+        let show_hidden = self.mixer_show_hidden.get();
+        let filtered_columns = self.tracks.with(|tracks| {
+            crate::ameui::shell::draw_mixer::mixer_columns_filtered(tracks, show_hidden).len()
+        });
+        let logical_filtered = filtered_columns as u32 * stride + 144;
+        // User strip width percent applied to the historical fit
+        // scale (see `mixer_effective_scale_percent`). The effective
+        // percent sizes the canvas content over the *filtered*
+        // logical width (what the paint and pointer enumerate),
+        // converts CENTER SELECTED's logical offset to pixels, and
+        // is published to the paint as a scale cap — at the default
+        // 100% all three reproduce the historical fit exactly.
+        let effective_scale_percent = mixer_effective_scale_percent(
+            width,
+            logical_all,
+            logical_filtered,
+            full,
+            self.mixer_strip_width_percent.get(),
+        );
+        self.mixer_effective_scale_percent
+            .set(effective_scale_percent);
+        let content_width = (logical_filtered * effective_scale_percent).div_ceil(100) + 4;
         let scroll_height = height + if full && content_width > width { 9 } else { 0 };
         // CENTER SELECTED (AmeUI #121): the requested logical offset
         // (63 units per column) becomes the framework's pixel command
-        // at the same scale percent that sized the canvas content
-        // above. The framework applies it on value change only
-        // (last_command keying, no getter), clamped to its own
+        // at the same effective scale percent that sized the canvas
+        // content above. The framework applies it on value change
+        // only (last_command keying, no getter), clamped to its own
         // [0, max_offset]; repeated CENTER presses nudge the stored
         // offset by ~1px in draw_mixer so the command re-fires.
         let scroll_to = Some(
-            (self.mixer_scroll_offset.get() * f64::from(min_scale_percent) / 100.0).round() as i64,
+            (self.mixer_scroll_offset.get() * f64::from(effective_scale_percent) / 100.0).round()
+                as i64,
         );
         View::HorizontalScrollView {
             width,
@@ -846,7 +907,7 @@ mod eq_dock_tests {
 
 #[cfg(test)]
 mod mixer_scale_percent_tests {
-    use super::mixer_scale_percent;
+    use super::{mixer_effective_scale_percent, mixer_scale_percent};
 
     /// Logical width of the 13-channel dock overflow reported at 900px
     /// (13 strips * 63px stride + 144px master strip).
@@ -884,6 +945,71 @@ mod mixer_scale_percent_tests {
         assert_eq!(mixer_scale_percent(963 + 4, LOGICAL_13, true), 100);
         // And the dock passes the same intermediate fit through too.
         assert_eq!(mixer_scale_percent(800, LOGICAL_13, false), 78);
+    }
+
+    #[test]
+    fn effective_scale_at_100_percent_is_the_historical_draw_scale() {
+        // Narrow/mid fit: 13 tracks at 900px fit at 93%.
+        assert_eq!(
+            mixer_effective_scale_percent(900, LOGICAL_13, LOGICAL_13, true, 100),
+            93
+        );
+        // Wide panel: historical paint stretched to fill, 1596/963.
+        assert_eq!(
+            mixer_effective_scale_percent(1600, LOGICAL_13, LOGICAL_13, true, 100),
+            166
+        );
+        // Overflow desk sits on the 78% floor (30 tracks at 1024px).
+        assert_eq!(
+            mixer_effective_scale_percent(1024, 2034, 2034, true, 100),
+            78
+        );
+        // Dock fit at 604px.
+        assert_eq!(
+            mixer_effective_scale_percent(604, LOGICAL_13, LOGICAL_13, false, 100),
+            62
+        );
+        // Hidden-filtered desk: canvas sized over all 18 tracks
+        // (1001px) stretched over the 15 visible columns.
+        assert_eq!(
+            mixer_effective_scale_percent(900, 1278, 1089, true, 100),
+            92
+        );
+    }
+
+    #[test]
+    fn effective_scale_multiplies_the_fit_scale_by_the_user_percent() {
+        // Fit still shrinks first: at 900px/13 tracks the historical
+        // scale is 93%, so 170% width lands at 93 * 1.7.
+        assert_eq!(
+            mixer_effective_scale_percent(900, LOGICAL_13, LOGICAL_13, true, 170),
+            158
+        );
+        // On the overflow floor the 78% floor is scaled too: 110%
+        // width turns the 78% floor into 86% (content scrolls more),
+        // 60% width narrows below the floor to 47%.
+        assert_eq!(
+            mixer_effective_scale_percent(1024, 2034, 2034, true, 110),
+            86
+        );
+        assert_eq!(
+            mixer_effective_scale_percent(1024, 2034, 2034, true, 60),
+            47
+        );
+        // Out-of-range user percents clamp to 60..=180 before applying.
+        assert_eq!(
+            mixer_effective_scale_percent(900, LOGICAL_13, LOGICAL_13, true, 999),
+            167
+        );
+        assert_eq!(
+            mixer_effective_scale_percent(900, LOGICAL_13, LOGICAL_13, true, 0),
+            56
+        );
+        // Hard cap matches the paint's 220% scale clamp.
+        assert_eq!(
+            mixer_effective_scale_percent(10_000, LOGICAL_13, LOGICAL_13, true, 180),
+            220
+        );
     }
 }
 

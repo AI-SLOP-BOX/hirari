@@ -3,7 +3,8 @@
 //! than fragile positions in a changing track list.
 use crate::ameui::shell::draw_mixer::{
     aux_send_dest_ids, compute_strip_sends, fader_gain, is_mixer_return, mixer_columns,
-    mixer_fader_extent, mixer_full_layout, mixer_send_chip_local_x, MIXER_SEND_CHIP_BOTTOM,
+    mixer_fader_extent, mixer_full_layout, mixer_link_chip_top, mixer_send_chip_local_x,
+    MIXER_LINK_CHIP_HEIGHT, MIXER_LINK_CHIP_LEFT, MIXER_LINK_CHIP_RIGHT, MIXER_SEND_CHIP_BOTTOM,
     MIXER_SEND_CHIP_TOP, MIXER_SEND_WELL_BOTTOM, MIXER_SEND_WELL_TOP,
 };
 use crate::ameui::*;
@@ -58,6 +59,45 @@ impl HirariAmeApp {
         });
     }
 
+    /// Linked partners for a fader drag on `primary`: every other id
+    /// in the session link set that still exists, with the drag value
+    /// it held on press. Empty when the primary itself is unlinked —
+    /// an unlinked fader moves alone even if other tracks are linked
+    /// among themselves — and when no core is attached.
+    fn mixer_linked_partners(&self, primary: u32) -> Vec<(u32, f32)> {
+        let Some(core) = &self.core else {
+            return Vec::new();
+        };
+        let linked = self.mixer_linked_tracks.get();
+        if !linked.contains(&primary) {
+            return Vec::new();
+        }
+        let tracks = self.tracks.get();
+        linked
+            .iter()
+            .copied()
+            .filter(|id| *id != primary)
+            .filter(|id| tracks.iter().any(|track| track.id == *id))
+            .filter_map(|id| {
+                core.mixer_drag_value(MixerDragTarget::TrackFader(id))
+                    .map(|initial| (id, initial))
+            })
+            .collect()
+    }
+
+    /// Preview the linked partners at their press values plus the
+    /// primary's delta so far, clamped to the fader's 0..=2 range
+    /// (the range `track_fader_values` admits core-side).
+    fn preview_linked_fader(&self, initial_gain: f32, value: f32, linked: &[(u32, f32)]) {
+        let delta = value - initial_gain;
+        for (id, initial) in linked {
+            self.preview_mixer_value(
+                MixerDragTarget::TrackFader(*id),
+                (initial + delta).clamp(0.0, 2.0),
+            );
+        }
+    }
+
     fn update_mixer_drag(
         &self,
         phase: CanvasPointerPhase,
@@ -98,10 +138,70 @@ impl HirariAmeApp {
                     bottom,
                     initial_gain,
                 } => {
+                    // Partners captured on press live on the app
+                    // (the gesture enum stays `Copy`); empty for the
+                    // master fader and unlinked primaries.
+                    let linked = self.mixer_active_linked.clone();
                     let target =
                         track_id.map_or(MixerDragTarget::MasterFader, MixerDragTarget::TrackFader);
                     let position = 1.0 - (event.y - top) / (bottom - top).max(1.0);
-                    self.update_mixer_drag(event.phase, target, initial_gain, fader_gain(position));
+                    let value = fader_gain(position);
+                    if linked.is_empty() {
+                        self.update_mixer_drag(event.phase, target, initial_gain, value);
+                    } else {
+                        match event.phase {
+                            CanvasPointerPhase::Moved => {
+                                self.preview_mixer_value(target, value);
+                                self.preview_linked_fader(initial_gain, value, &linked);
+                            }
+                            CanvasPointerPhase::Up => {
+                                // One undo transaction for the whole
+                                // linked gesture: the primary and every
+                                // partner finish inside it, so a single
+                                // undo restores all of them. A failed
+                                // partner finish has already restored
+                                // itself; the abort rolls back the rest.
+                                if let Some(core) = &self.core {
+                                    let report = self.transport_feedback.clone();
+                                    core.begin_undo_transaction("Linked Fader Move");
+                                    let delta = value - initial_gain;
+                                    let mut committed =
+                                        core.finish_mixer_drag(target, initial_gain, value);
+                                    for (id, initial) in &linked {
+                                        let partner = (*initial + delta).clamp(0.0, 2.0);
+                                        committed = core.finish_mixer_drag(
+                                            MixerDragTarget::TrackFader(*id),
+                                            *initial,
+                                            partner,
+                                        ) && committed;
+                                    }
+                                    self.master_gain.set(core.master_gain());
+                                    if committed {
+                                        end_undo_checked(core, "Linked fader move", move |msg| {
+                                            report.set(Some(msg))
+                                        });
+                                    } else {
+                                        abort_undo_checked(core, "Linked fader move", move |msg| {
+                                            report.set(Some(msg))
+                                        });
+                                    }
+                                }
+                            }
+                            CanvasPointerPhase::Cancelled => {
+                                if let Some(core) = &self.core {
+                                    core.cancel_mixer_drag(target, initial_gain);
+                                    for (id, initial) in &linked {
+                                        core.cancel_mixer_drag(
+                                            MixerDragTarget::TrackFader(*id),
+                                            *initial,
+                                        );
+                                    }
+                                    self.master_gain.set(core.master_gain());
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                 }
                 MixerGesture::Pan {
                     track_id,
@@ -162,6 +262,7 @@ impl HirariAmeApp {
                 CanvasPointerPhase::Up | CanvasPointerPhase::Cancelled
             ) {
                 self.mixer_gesture = None;
+                self.mixer_active_linked.clear();
                 if let Some(core) = &self.core {
                     self.refresh_arrange_state(core);
                 }
@@ -312,6 +413,36 @@ impl HirariAmeApp {
             }
         }
 
+        // Gain-link chip at the pan label row's right edge: toggles
+        // this channel strip's membership in the session link set.
+        // Tested before the pan rail (whose band overlaps the chip's
+        // lower corner in the dock layout) and never on returns or
+        // the master strip. Membership alone moves nothing; it takes
+        // effect on the next fader drag on any linked strip.
+        if column < master_column
+            && !is_mixer_return(columns[column].1)
+            && (MIXER_LINK_CHIP_LEFT..=MIXER_LINK_CHIP_RIGHT).contains(&local_x)
+            && (mixer_link_chip_top(full)..=mixer_link_chip_top(full) + MIXER_LINK_CHIP_HEIGHT)
+                .contains(&event.y)
+        {
+            let track = columns[column].1;
+            let mut linked = self.mixer_linked_tracks.get();
+            let now_linked = if let Some(position) = linked.iter().position(|id| *id == track.id) {
+                linked.remove(position);
+                false
+            } else {
+                linked.push(track.id);
+                true
+            };
+            self.mixer_linked_tracks.set(linked);
+            self.status.set(format!(
+                "{} — {}",
+                if now_linked { "LINKED" } else { "UNLINKED" },
+                track.name.to_uppercase()
+            ));
+            return true;
+        }
+
         // Pan rail and thumb share the same mapping, including auxiliary
         // returns. Track identity remains fixed for the length of the drag.
         let pan_y = if full { 57.0 } else { 49.0 };
@@ -360,6 +491,11 @@ impl HirariAmeApp {
                 else {
                     return false;
                 };
+                // Partners are captured on press (ids + press drag
+                // values), so toggling links mid-drag cannot change
+                // this gesture's reach.
+                let linked = track_id.map_or_else(Vec::new, |id| self.mixer_linked_partners(id));
+                self.mixer_active_linked = linked.clone();
                 self.mixer_gesture = Some(MixerGesture::Fader {
                     track_id,
                     top,
@@ -368,6 +504,7 @@ impl HirariAmeApp {
                 });
                 let gain = fader_gain(1.0 - (event.y - top) / (bottom - top).max(1.0));
                 self.preview_mixer_value(target, gain);
+                self.preview_linked_fader(initial_gain, gain, &linked);
                 return true;
             }
         }
@@ -517,6 +654,132 @@ mod tests {
             core.redo();
             assert_eq!(core.mixer_drag_value(target), after);
         }
+    }
+
+    #[test]
+    fn linked_fader_drag_moves_only_linked_by_the_same_delta_and_undoes_once() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().unwrap();
+        let mut ids = Vec::new();
+        for volume in [0.5, 0.8, 0.3] {
+            let id = core.add_audio_track();
+            assert_ne!(id, 0);
+            assert!(core.set_volume(id, volume));
+            ids.push(id);
+        }
+        app.refresh_arrange_state(&core);
+        let tracks_snapshot = app.tracks.get();
+        let columns = mixer_columns(&tracks_snapshot);
+        let ids: Vec<u32> = ids
+            .iter()
+            .map(|id| {
+                columns
+                    .iter()
+                    .find(|(_, track)| *id == track.id)
+                    .map(|(_, track)| track.id)
+                    .expect("added track is a mixer column")
+            })
+            .collect();
+        let column_of = |app: &HirariAmeApp, id: u32| {
+            mixer_columns(&app.tracks.get())
+                .iter()
+                .position(|(_, track)| track.id == id)
+                .expect("track has a column")
+        };
+        let scale = 1.6_f64;
+        app.mixer_canvas_scale_x = scale as f32;
+        app.mixer_canvas_height = 700.0;
+        let link_chip = |app: &HirariAmeApp, id: u32| {
+            let column = column_of(app, id) as f64;
+            (
+                2.0 + (column * 63.0 + (MIXER_LINK_CHIP_LEFT + MIXER_LINK_CHIP_RIGHT) / 2.0)
+                    * scale,
+                mixer_link_chip_top(true) + MIXER_LINK_CHIP_HEIGHT / 2.0,
+            )
+        };
+        let fader_x =
+            |app: &HirariAmeApp, id: u32| 2.0 + (column_of(app, id) as f64 * 63.0 + 28.0) * scale;
+        let gain = |id: u32| {
+            core.mixer_drag_value(MixerDragTarget::TrackFader(id))
+                .unwrap()
+        };
+        let (a, b, c) = (ids[0], ids[1], ids[2]);
+        assert_eq!([gain(a), gain(b), gain(c)], [0.5, 0.8, 0.3]);
+
+        // Link A and B through their real LK chips; C stays unlinked.
+        for id in [a, b] {
+            let (x, y) = link_chip(&app, id);
+            assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Down, x, y)));
+        }
+        assert_eq!(app.mixer_linked_tracks.get(), vec![a, b]);
+        assert_eq!([gain(a), gain(b), gain(c)], [0.5, 0.8, 0.3]);
+
+        // Drag A's fader: B follows by the same delta, C never moves,
+        // and the whole gesture is exactly one undo entry.
+        let before = [gain(a), gain(b), gain(c)];
+        let depth = core.undo_depth();
+        let x = fader_x(&app, a);
+        assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Down, x, 300.0)));
+        assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Moved, x, 350.0)));
+        assert_eq!(core.undo_depth(), depth);
+        assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Up, x, 380.0)));
+        let after = [gain(a), gain(b), gain(c)];
+        let delta_a = after[0] - before[0];
+        assert!(delta_a.abs() > 0.05, "the drag must actually move A");
+        assert!(
+            ((after[1] - before[1]) - delta_a).abs() < 0.0001,
+            "linked B must follow A's delta: {:?} -> {:?}",
+            before,
+            after
+        );
+        assert_eq!(after[2], before[2], "unlinked C must be untouched");
+        assert_eq!(core.undo_depth(), depth + 1);
+        core.undo();
+        assert_eq!(
+            [gain(a), gain(b), gain(c)],
+            before,
+            "one undo restores the primary and the linked partner together"
+        );
+        core.redo();
+        assert_eq!([gain(a), gain(b), gain(c)], after);
+
+        // Unlink B: the next A drag leaves B alone.
+        let (x_chip, y_chip) = link_chip(&app, b);
+        assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Down, x_chip, y_chip)));
+        assert_eq!(app.mixer_linked_tracks.get(), vec![a]);
+        let before = [gain(a), gain(b), gain(c)];
+        let depth = core.undo_depth();
+        let x = fader_x(&app, a);
+        assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Down, x, 300.0)));
+        // Release at a different height than the first drag ended at,
+        // so A's net change is nonzero (a no-net-change release
+        // records no undo entry by design).
+        assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Up, x, 450.0)));
+        assert_ne!(gain(a), before[0]);
+        assert_eq!(gain(b), before[1], "unlinked B must stop following A");
+        assert_eq!(gain(c), before[2]);
+        assert_eq!(core.undo_depth(), depth + 1);
+        core.undo();
+        assert_eq!(gain(a), before[0]);
+
+        // Re-link B and cancel a drag mid-flight: both previews roll
+        // back and no history entry is recorded.
+        let (x_chip, y_chip) = link_chip(&app, b);
+        assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Down, x_chip, y_chip)));
+        let before = [gain(a), gain(b), gain(c)];
+        let depth = core.undo_depth();
+        let x = fader_x(&app, a);
+        assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Down, x, 300.0)));
+        assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Moved, x, 350.0)));
+        assert_ne!(gain(b), before[1], "the linked preview must be live");
+        assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Cancelled, x, 350.0)));
+        assert_eq!(
+            [gain(a), gain(b), gain(c)],
+            before,
+            "cancel restores the primary and the linked partner"
+        );
+        assert_eq!(core.undo_depth(), depth);
     }
 
     #[test]

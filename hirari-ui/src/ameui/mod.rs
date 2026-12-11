@@ -1473,6 +1473,16 @@ pub struct HirariAmeApp {
     down_y: f64,
     down_clip: Option<(u32, i32)>,
     down_mode: LaneDrag,
+    /// Owner of the live arrange-canvas gesture (round-28 P3-5):
+    /// `None` when no pointer owns one, `Some(Some(id))` for the
+    /// tracked touch/stylus `pointer_id` that armed it, and
+    /// `Some(None)` for a legacy mouse arm (`pointer_id: None` is
+    /// always treated as the owner, single-pointer path). Claimed on
+    /// the Down that enters the arrange handler; released by the
+    /// owner's Up/Cancelled, or when no gesture state remains armed
+    /// (instantaneous tool clicks, Escape-cancel). Other canvases are
+    /// out of scope for this guard.
+    arrange_active_pointer_id: Option<Option<u64>>,
     /// Clip being dragged, with its original start and snapped delta for
     /// the live preview; committed to the engine on release.
     move_clip: Option<(u32, i32)>,
@@ -2041,6 +2051,7 @@ pub fn create_app(
         down_y: 0.0,
         down_clip: None,
         down_mode: LaneDrag::Seek,
+        arrange_active_pointer_id: None,
         move_clip: None,
         move_copy: false,
         move_start_beat: 0.0,
