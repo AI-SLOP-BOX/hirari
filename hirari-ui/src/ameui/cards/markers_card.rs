@@ -1,9 +1,99 @@
 //! View cards for the AmeUI shell.
 use crate::ameui::*;
+
+thread_local! {
+    /// In-progress marker label text keyed by (marker id, committed
+    /// label it was typed against) — the clip inspector's track-name
+    /// side table, mirrored so a row field (rebuilt on every poll)
+    /// keeps typed text between the last keystroke and Enter/SET.
+    /// Keying by the committed label discards the edit automatically
+    /// whenever the committed label moves; a successful commit clears
+    /// the entry.
+    static MARKER_LABEL_TEXT: std::cell::RefCell<
+        std::collections::HashMap<(u32, String), String>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// The row field's current text: the in-progress edit typed against
+/// `committed_label`, else the committed label itself.
+fn marker_label_field_text(marker_id: u32, committed_label: &str) -> String {
+    MARKER_LABEL_TEXT.with(|cell| {
+        cell.borrow()
+            .get(&(marker_id, committed_label.to_owned()))
+            .cloned()
+            .unwrap_or_else(|| committed_label.to_owned())
+    })
+}
+
+fn set_marker_label_field_text(marker_id: u32, committed_label: &str, text: String) {
+    MARKER_LABEL_TEXT.with(|cell| {
+        cell.borrow_mut()
+            .insert((marker_id, committed_label.to_owned()), text);
+    });
+}
+
+fn clear_marker_label_field_text(marker_id: u32, committed_label: &str) {
+    MARKER_LABEL_TEXT.with(|cell| {
+        cell.borrow_mut()
+            .remove(&(marker_id, committed_label.to_owned()));
+    });
+}
+
+/// Commits a marker rename from the row label field (the inspector
+/// track-name pattern: Enter submits, the SET button applies the same
+/// buffer). The label is trimmed; empty, overlong (>128 bytes) or
+/// NUL-bearing labels are refused with feedback mirroring
+/// `MarkerContract::validate`, and the mirror is left untouched. A
+/// valid label goes through the core `rename_marker`, which applies
+/// it to the stored row (beat, end and color preserved) as one
+/// marker-history entry — one undo restores the previous label.
+/// Duplicate labels are allowed (validation has no uniqueness rule).
+/// The mirror refreshes only on success.
+fn commit_marker_rename(
+    core: &Option<std::rc::Rc<HirariCore>>,
+    markers: &State<Vec<ArrangeMarker>>,
+    feedback: &State<Option<String>>,
+    marker_id: u32,
+    raw_label: &str,
+) -> bool {
+    let label = raw_label.trim();
+    if label.is_empty() {
+        feedback.set(Some("Marker label rejected: label is empty".to_owned()));
+        return false;
+    }
+    if label.len() > 128 {
+        feedback.set(Some(
+            "Marker label rejected: label exceeds 128 bytes".to_owned(),
+        ));
+        return false;
+    }
+    if label.contains('\0') {
+        feedback.set(Some(
+            "Marker label rejected: label contains invalid characters".to_owned(),
+        ));
+        return false;
+    }
+    let Some(core) = core.as_ref() else {
+        feedback.set(Some("Rename marker FAILED".to_owned()));
+        return false;
+    };
+    let report = feedback.clone();
+    if !engine_checked(
+        core.rename_marker(marker_id, label),
+        "Rename marker",
+        move |msg| report.set(Some(msg)),
+    ) {
+        return false;
+    }
+    markers.set(parse_markers(&core.markers_json()));
+    feedback.set(Some(format!("MARKER RENAMED: {label}")));
+    true
+}
+
 impl HirariAmeApp {
     pub(crate) fn markers_card_view(&self) -> View {
         // MARKERS card (global tracks parity): add marker at playhead,
-        // list beat/label/delete for each persisted marker.
+        // list beat/editable-label/delete for each persisted marker.
         let sorted_for_card = {
             let markers = self.markers.get();
             let mut sorted = markers.clone();
@@ -120,9 +210,69 @@ impl HirariAmeApp {
                 Some(end_beat) => format!("BEAT {:.2} → {:.2}", beat, end_beat),
                 None => format!("BEAT {:.2}", beat),
             };
+            // Label field prefilled with the committed label and an
+            // explicit SET button: both submit the same buffered text
+            // through `commit_marker_rename`, mirroring the inspector
+            // track-name field (Enter to apply). The placeholder names
+            // the marker id so harness field lookups stay unambiguous
+            // when several marker rows paint.
+            let rename_core = self.core.clone();
+            let rename_markers = self.markers.clone();
+            let rename_feedback = self.transport_feedback.clone();
+            let rename_id = id;
+            let rename_committed = label.clone();
+            let rename_initial = marker_label_field_text(rename_id, &rename_committed);
+            let change_id = id;
+            let change_committed = rename_committed.clone();
+            let submit_id = id;
+            let submit_committed = rename_committed.clone();
+            let label_field = TextFieldView::new(
+                rename_initial,
+                format!("marker {id} label (Enter to apply)"),
+            )
+            .change_action_id(format!("markers.rename.{id}"))
+            .submit_action_id(format!("markers.rename.{id}"))
+            .disabled(self.core.is_none())
+            .on_change(move |value| {
+                set_marker_label_field_text(change_id, &change_committed, value)
+            })
+            .on_submit(move || {
+                let text = marker_label_field_text(submit_id, &submit_committed);
+                if commit_marker_rename(
+                    &rename_core,
+                    &rename_markers,
+                    &rename_feedback,
+                    submit_id,
+                    &text,
+                ) {
+                    clear_marker_label_field_text(submit_id, &submit_committed);
+                }
+            });
+            let apply_core = self.core.clone();
+            let apply_markers = self.markers.clone();
+            let apply_feedback = self.transport_feedback.clone();
+            let apply_id = id;
+            let apply_committed = rename_committed;
+            let rename_button = ButtonView::new("SET")
+                .action_id(format!("markers.rename.{id}"))
+                .tooltip("Apply this marker label (Enter in the label field applies too)")
+                .secondary()
+                .on_press(move |_| {
+                    let text = marker_label_field_text(apply_id, &apply_committed);
+                    if commit_marker_rename(
+                        &apply_core,
+                        &apply_markers,
+                        &apply_feedback,
+                        apply_id,
+                        &text,
+                    ) {
+                        clear_marker_label_field_text(apply_id, &apply_committed);
+                    }
+                });
             let mut row_views: Vec<View> = vec![
                 View::Caption(beat_caption),
-                View::Caption(label),
+                View::from(label_field).frame(Some(150), Some(28)),
+                rename_button.into(),
                 View::Spacer,
             ];
             if end_beat.is_some() {
@@ -390,6 +540,253 @@ mod tests {
                 assert_eq!(
                     harness.app().transport_feedback.get().as_deref(),
                     Some("Delete marker FAILED")
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn rename_helper_refuses_invalid_and_commits_valid_labels() {
+        let context = ame_ui::app::StateContext::default();
+        let app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.upsert_marker_with_end_beat(777, "Original", 8.0, "#123456", Some(16.0)));
+        assert!(core.upsert_marker(778, "Neighbour", 20.0, "#abcdef"));
+        app.markers.set(parse_markers(&core.markers_json()));
+        let before = core.markers_json();
+        let mirror_label = |id: u32| {
+            app.markers
+                .get()
+                .iter()
+                .find(|marker| marker.id == id)
+                .map(|marker| marker.label.clone())
+                .expect("seeded marker in mirror")
+        };
+
+        // Whitespace-only: refused with feedback, core and mirror
+        // both keep the committed label.
+        assert!(!commit_marker_rename(
+            &app.core,
+            &app.markers,
+            &app.transport_feedback,
+            777,
+            "   ",
+        ));
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Marker label rejected: label is empty")
+        );
+        assert_eq!(core.markers_json(), before);
+        assert_eq!(mirror_label(777), "Original");
+
+        // Overlong and NUL-bearing labels refuse the same way
+        // (mirroring `MarkerContract::validate`).
+        assert!(!commit_marker_rename(
+            &app.core,
+            &app.markers,
+            &app.transport_feedback,
+            777,
+            &"x".repeat(129),
+        ));
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Marker label rejected: label exceeds 128 bytes")
+        );
+        assert!(!commit_marker_rename(
+            &app.core,
+            &app.markers,
+            &app.transport_feedback,
+            777,
+            "Bad\0Name",
+        ));
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Marker label rejected: label contains invalid characters")
+        );
+        assert_eq!(core.markers_json(), before);
+
+        // Unknown id and missing core refuse through the checked path.
+        assert!(!commit_marker_rename(
+            &app.core,
+            &app.markers,
+            &app.transport_feedback,
+            999,
+            "Valid",
+        ));
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Rename marker FAILED")
+        );
+        let no_core: Option<std::rc::Rc<HirariCore>> = None;
+        assert!(!commit_marker_rename(
+            &no_core,
+            &app.markers,
+            &app.transport_feedback,
+            777,
+            "Valid",
+        ));
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Rename marker FAILED")
+        );
+        assert_eq!(core.markers_json(), before);
+
+        // Valid label: trimmed, committed to the stored row with
+        // beat/end/color preserved, and mirrored.
+        assert!(commit_marker_rename(
+            &app.core,
+            &app.markers,
+            &app.transport_feedback,
+            777,
+            "  Chorus  ",
+        ));
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("MARKER RENAMED: Chorus")
+        );
+        assert_eq!(mirror_label(777), "Chorus");
+        assert!(
+            core.markers_json().contains("\"#123456\""),
+            "stored color must survive the rename: {}",
+            core.markers_json()
+        );
+        let stored = parse_markers(&core.markers_json())
+            .into_iter()
+            .find(|marker| marker.id == 777)
+            .expect("renamed marker in core");
+        assert_eq!(stored.label, "Chorus");
+        assert_eq!(stored.beat, 8.0);
+        assert_eq!(stored.end_beat, Some(16.0));
+        assert_eq!(stored.color, [0x12, 0x34, 0x56]);
+
+        // Duplicate labels are allowed: validation has no uniqueness
+        // rule (the template starter seeds two "Chorus" markers).
+        assert!(commit_marker_rename(
+            &app.core,
+            &app.markers,
+            &app.transport_feedback,
+            778,
+            "Chorus",
+        ));
+        assert_eq!(mirror_label(777), "Chorus");
+        assert_eq!(mirror_label(778), "Chorus");
+    }
+
+    #[test]
+    fn marker_label_field_paints_and_enter_renames() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                app.workspace_screen.set("PROJECT".to_owned());
+                app.show_genesis.set(false);
+                assert!(core.upsert_marker_with_end_beat(
+                    777,
+                    "Original",
+                    8.0,
+                    "#123456",
+                    Some(16.0)
+                ));
+                for _ in 0..12 {
+                    app.poll_engine();
+                }
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1240,
+                        height: 1400,
+                    },
+                )
+                .unwrap();
+                assert!(
+                    harness
+                        .find_text_field("marker 777 label (Enter to apply)")
+                        .is_some(),
+                    "marker label field must paint on the seeded row"
+                );
+                assert!(harness
+                    .type_text_in_field("marker 777 label (Enter to apply)", "X")
+                    .unwrap());
+                harness.press_enter().unwrap();
+                let renamed = harness
+                    .app()
+                    .markers
+                    .get()
+                    .iter()
+                    .find(|marker| marker.id == 777)
+                    .map(|marker| marker.label.clone())
+                    .expect("seeded marker still in mirror");
+                assert_ne!(renamed, "Original");
+                assert!(
+                    renamed.contains('X'),
+                    "typed text reached the field: {renamed}"
+                );
+                let stored = parse_markers(&core.markers_json())
+                    .into_iter()
+                    .find(|marker| marker.id == 777)
+                    .expect("renamed marker in core");
+                assert_eq!(stored.label, renamed);
+                assert_eq!(stored.beat, 8.0);
+                assert_eq!(stored.end_beat, Some(16.0));
+                assert_eq!(
+                    harness.app().transport_feedback.get().as_deref(),
+                    Some(format!("MARKER RENAMED: {renamed}").as_str())
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn marker_set_button_applies_label_field_text() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                app.workspace_screen.set("PROJECT".to_owned());
+                app.show_genesis.set(false);
+                assert!(core.upsert_marker(777, "Original", 8.0, "#646496"));
+                for _ in 0..12 {
+                    app.poll_engine();
+                }
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1240,
+                        height: 1400,
+                    },
+                )
+                .unwrap();
+                assert!(harness
+                    .type_text_in_field("marker 777 label (Enter to apply)", "Q")
+                    .unwrap());
+                let set_button = harness
+                    .find_button_by_action("markers.rename.777")
+                    .expect("SET button must paint on the seeded row");
+                assert!(harness.click_button(set_button).unwrap());
+                let renamed = harness
+                    .app()
+                    .markers
+                    .get()
+                    .iter()
+                    .find(|marker| marker.id == 777)
+                    .map(|marker| marker.label.clone())
+                    .expect("seeded marker still in mirror");
+                assert_ne!(renamed, "Original");
+                assert!(
+                    renamed.contains('Q'),
+                    "typed text reached the field: {renamed}"
+                );
+                assert_eq!(
+                    harness.app().transport_feedback.get().as_deref(),
+                    Some(format!("MARKER RENAMED: {renamed}").as_str())
                 );
             })
             .unwrap()
