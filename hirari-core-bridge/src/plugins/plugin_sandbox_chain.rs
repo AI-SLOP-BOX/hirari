@@ -587,6 +587,12 @@ impl SandboxNode {
         self.host.set_ara_editor_parent_handle(handle)
     }
 
+    /// The host-cached native parent handle for editor attach
+    /// (0 = no offer). Snapshotted by the editor-close rollback.
+    pub fn ara_editor_parent_handle(&self) -> u64 {
+        self.host.ara_editor_parent_handle()
+    }
+
     /// Whether the worker attached its native editor view.
     pub fn ara_editor_view_attached(&self) -> bool {
         self.host.ara_editor_view_attached()

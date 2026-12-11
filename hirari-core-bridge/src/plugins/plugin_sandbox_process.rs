@@ -853,6 +853,15 @@ impl SandboxHost {
         true
     }
 
+    /// The host-cached parent handle (see the setter): 0 = no offer.
+    /// Read by the editor-close transaction to snapshot the offer
+    /// before clearing it, so a close whose detach restart fails can
+    /// restore the exact previous handle instead of stranding the
+    /// slot with a cleared offer it never asked to drop.
+    pub(in crate::plugin_sandbox_host) fn ara_editor_parent_handle(&self) -> u64 {
+        lock_control(&self.ara_session).editor_parent_handle
+    }
+
     /// Whether the worker attached its native editor view.
     pub(in crate::plugin_sandbox_host) fn ara_editor_view_attached(&self) -> bool {
         let Some(access) = self.acquire_shared_access() else {

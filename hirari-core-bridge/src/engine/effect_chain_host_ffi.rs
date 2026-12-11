@@ -822,6 +822,36 @@ pub unsafe extern "C" fn hirari_effect_chain_sandbox_set_ara_editor_parent(
     sandbox.set_ara_editor_parent_handle(parent_handle)
 }
 
+/// Reads the host-cached parent handle for one slot's editor-view
+/// attach into `out_parent_handle` (0 = no offer). Returns false
+/// when the chain/slot has no sandbox node or the out-pointer is
+/// null. The editor-close transaction snapshots the offer through
+/// here before clearing it, so a failed detach restart can restore
+/// the previous handle exactly.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_effect_chain_sandbox_ara_editor_parent(
+    state: *mut c_void,
+    slot: usize,
+    out_parent_handle: *mut u64,
+) -> bool {
+    let Some(host) = (unsafe { host(state) }) else {
+        return false;
+    };
+    let Some(node) = sandbox_slot(host, slot) else {
+        return false;
+    };
+    let Some(sandbox) = node.sandbox_node() else {
+        return false;
+    };
+    if out_parent_handle.is_null() {
+        return false;
+    }
+    unsafe {
+        *out_parent_handle = sandbox.ara_editor_parent_handle();
+    }
+    true
+}
+
 /// Publishes the host window content scale (DPI factor) for one
 /// slot's editor view. Mirrors the parent-handle setter: cached
 /// host-side and re-seeded into every fresh worker mapping, and

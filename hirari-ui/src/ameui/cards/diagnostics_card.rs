@@ -30,9 +30,32 @@ fn json_result_ok(result: &str) -> bool {
 /// editor restarted away) may claim DETACHED; a slot that was never
 /// attached says so (distinguishing a cleared saved open intent
 /// from an already-closed slot), and any `ok: false` is a failure.
+/// Round-31 P2-2: a failure whose close was rolled back
+/// (`close_preserved: true` — stash identity and parent offer
+/// restored after a failed detach restart) says the editor is kept
+/// open instead of leaving the user to guess from raw JSON; a
+/// restart failure that could not fully roll back
+/// (`ara2_editor_close_restart_failed` without preservation) says
+/// the rollback was incomplete while the stash intent was kept.
 fn ara_editor_close_status(result: &str) -> String {
     let value: serde_json::Value = serde_json::from_str(result).unwrap_or_default();
     if value.get("ok").and_then(|value| value.as_bool()) != Some(true) {
+        if value
+            .get("close_preserved")
+            .and_then(|value| value.as_bool())
+            == Some(true)
+        {
+            return format!(
+                "ARA EDITOR CLOSE FAILED · CLOSE PREVENTED · EDITOR KEPT OPEN · {result}"
+            );
+        }
+        if value.get("code").and_then(|value| value.as_str())
+            == Some("ara2_editor_close_restart_failed")
+        {
+            return format!(
+                "ARA EDITOR CLOSE FAILED · RESTART FAILED · ROLLBACK INCOMPLETE · OPEN INTENT KEPT · {result}"
+            );
+        }
         return format!("ARA EDITOR CLOSE FAILED · {result}");
     }
     if value.get("detached").and_then(|value| value.as_bool()) == Some(true) {
@@ -1000,6 +1023,33 @@ mod tests {
                 "failed close must read FAILED for {failed:?}: {status}"
             );
         }
+        // Round-31 P2-2: a restart failure rolled back in full kept
+        // the editor open (close prevented) — the status must say
+        // so, not just dump FAILED + raw JSON.
+        let prevented = ara_editor_close_status(
+            r#"{"ok":false,"code":"ara2_editor_close_restart_failed","detached":false,"close_preserved":true,"parent_restored":true,"stash_restored":true}"#,
+        );
+        assert!(
+            prevented.contains("CLOSE PREVENTED · EDITOR KEPT OPEN"),
+            "preserved close status: {prevented}"
+        );
+        assert!(
+            !prevented.contains("DETACHED"),
+            "a prevented close must never claim detached: {prevented}"
+        );
+        // Restart failed and the parent rollback was incomplete:
+        // intent kept, but the failure is named, not hidden.
+        let partial = ara_editor_close_status(
+            r#"{"ok":false,"code":"ara2_editor_close_restart_failed","detached":false,"close_preserved":false,"parent_restored":false}"#,
+        );
+        assert!(
+            partial.contains("RESTART FAILED · ROLLBACK INCOMPLETE"),
+            "partial rollback status: {partial}"
+        );
+        assert!(
+            !partial.contains("CLOSE PREVENTED"),
+            "an incomplete rollback must not claim prevented: {partial}"
+        );
     }
 
     #[test]

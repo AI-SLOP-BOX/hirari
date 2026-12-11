@@ -299,6 +299,37 @@ impl HirariCore {
         true
     }
 
+    /// Renames the marker `id` to `label`, preserving its beat, range
+    /// end and color exactly as stored, as one marker-history entry
+    /// (one undo step, mirroring `move_marker`). Returns false —
+    /// without touching the table or history — for an unknown id or a
+    /// label `MarkerContract::validate` rejects; renaming to the
+    /// current label is a true no-op that records nothing. The label
+    /// is stored as passed (callers trim); duplicate labels are
+    /// allowed, validation has no uniqueness rule.
+    pub fn rename_marker(&self, id: u32, label: &str) -> bool {
+        let Ok(mut markers) = self.markers.lock() else {
+            return false;
+        };
+        let before = markers.clone();
+        let Some(existing) = markers.iter_mut().find(|item| item.id == id) else {
+            return false;
+        };
+        let mut candidate = existing.clone();
+        candidate.label = label.to_owned();
+        if candidate.validate().is_err() {
+            return false;
+        }
+        *existing = candidate;
+        let after = markers.clone();
+        drop(markers);
+        self.record_marker_snapshot(before, after);
+        self.publish_production_event(crate::production_events::ProductionEvent::MarkerChanged {
+            marker_id: id,
+        });
+        true
+    }
+
     fn record_marker_snapshot(
         &self,
         before: Vec<MarkerContract>,

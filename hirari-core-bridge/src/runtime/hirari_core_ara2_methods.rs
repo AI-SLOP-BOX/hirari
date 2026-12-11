@@ -126,6 +126,107 @@ fn ara2_probe_json_reports_ara_factory(probe_json: &str) -> bool {
         .is_some_and(|factory_id| !factory_id.trim().is_empty())
 }
 
+/// Snapshot of every piece of state `ara2_close_editor_json`
+/// mutates, taken BEFORE the clear so a detach-restart failure can
+/// roll the close back instead of half-applying it (round-31
+/// P2-2): the host parent offer, the active editor-open stash
+/// identity, and the pending-stash membership. `parent_handle` is
+/// `Some(previous)` only when the offer was readable at snapshot
+/// time (engine/track/slot resolved through the chain FFI); `None`
+/// means the rollback cannot claim the offer was restored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AraEditorCloseSnapshot {
+    parent_handle: Option<u64>,
+    stash_identity: Option<crate::project_contracts::PluginEditorOpenIdentity>,
+    pending: bool,
+}
+
+/// Whether an editor close must restart the worker to detach it.
+/// The decision uses ONLY the attached state re-read AFTER the
+/// parent offer was cleared: a worker that finishes attaching
+/// between the entry snapshot and the clear (its bind was already
+/// in flight) must take the restart path, or the close would
+/// report not-attached while a live-attached editor survives and
+/// the save-time live-attached union would resurrect the open
+/// intent the user just closed. Symmetrically, a worker that
+/// detached on its own in the window needs no restart churn. The
+/// entry snapshot is kept only for the setter-failure report,
+/// where nothing has been mutated yet.
+fn ara_editor_close_restart_needed(attached_after_clear: bool) -> bool {
+    attached_after_clear
+}
+
+/// Restores the editor-open stash entries a failed editor close
+/// removed (the rollback half of the close transaction). Inserts
+/// only what the snapshot held, with `entry().or_insert` semantics:
+/// a concurrent save-time union that re-seeded the slot during the
+/// close window keeps its (equivalent, same-plug-in) identity
+/// instead of being overwritten, and a slot that was never stashed
+/// stays absent — rollback never invents open intent. Infallible:
+/// the stash locks use poison-tolerant guards, so a restored
+/// identity always lands.
+fn restore_ara_editor_close_stash(
+    stash: &mut std::collections::HashMap<
+        (u32, u32),
+        crate::project_contracts::PluginEditorOpenIdentity,
+    >,
+    pending: &mut std::collections::HashSet<(u32, u32)>,
+    slot: (u32, u32),
+    snapshot: &AraEditorCloseSnapshot,
+) {
+    if let Some(identity) = &snapshot.stash_identity {
+        stash.entry(slot).or_insert_with(|| identity.clone());
+    }
+    if snapshot.pending {
+        pending.insert(slot);
+    }
+}
+
+/// The honest outcome fields of one editor-close attempt (the pure
+/// half of the close transaction; `ara2_close_editor_json` feeds
+/// it the re-read attach state, the restart result, the stash
+/// removal result, and the rollback result). On a failed detach
+/// restart the stash has been rolled back, so `stash_removed`
+/// reports the post-rollback truth (`false`) and `close_preserved`
+/// is exactly the parent-offer rollback result (the stash restore
+/// is infallible): `true` means the close was fully prevented —
+/// the slot still stamps open at save and the publish loop still
+/// lists it. A partial rollback (parent offer unrestorable) still
+/// restores the stash intent but reports `close_preserved: false`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AraEditorCloseVerdict {
+    ok: bool,
+    detached: bool,
+    restarted: bool,
+    stash_removed: bool,
+    close_preserved: bool,
+}
+
+fn ara_editor_close_verdict(
+    attached_after_clear: bool,
+    restarted: bool,
+    stash_removed: bool,
+    parent_restored: bool,
+) -> AraEditorCloseVerdict {
+    if ara_editor_close_restart_needed(attached_after_clear) && !restarted {
+        AraEditorCloseVerdict {
+            ok: false,
+            detached: false,
+            restarted: false,
+            stash_removed: false,
+            close_preserved: parent_restored,
+        }
+    } else {
+        AraEditorCloseVerdict {
+            ok: true,
+            detached: attached_after_clear && restarted,
+            restarted,
+            stash_removed,
+            close_preserved: false,
+        }
+    }
+}
+
 /// Host-side ARA capability probe used by automatic binding. Built-in
 /// protocol plug-ins have no sandboxed VST3 ARA adapter and never
 /// probe; every other path runs the packaged worker's one-shot
@@ -1151,6 +1252,109 @@ impl HirariCore {
         .to_string()
     }
 
+    /// Whether the slot's plug-in editor view is live-attached
+    /// right now (the mailbox attached bit behind
+    /// `ara2_editor_view_state_json`). Unreadable state
+    /// (engine/track/slot unavailable) reads as not attached.
+    fn ara2_editor_view_attached(&self, track_id: u32, plugin_index: u32) -> bool {
+        let state: serde_json::Value = serde_json::from_str(
+            &self.ara2_editor_view_state_json(track_id, plugin_index),
+        )
+        .unwrap_or_default();
+        state.get("attached").and_then(|value| value.as_bool()) == Some(true)
+    }
+
+    /// The host-cached parent offer for one slot (`Some(0)` = no
+    /// offer), or `None` when engine/track/slot cannot be resolved.
+    fn ara2_editor_parent_offer(&self, track_id: u32, plugin_index: u32) -> Option<u64> {
+        let engine = self.engine_opt()?;
+        let session = crate::track_session::TrackSession::open(
+            crate::audio_engine_delegate_ext::host(engine),
+            track_id,
+        )?;
+        let chain = session.chain();
+        use crate::effect_chain_host::{
+            hirari_effect_chain_sandbox_ara_editor_parent, hirari_effect_chain_sandbox_slot_count,
+            hirari_effect_chain_sandbox_slot_index,
+        };
+        for slot in 0..unsafe { hirari_effect_chain_sandbox_slot_count(chain) } {
+            if unsafe { hirari_effect_chain_sandbox_slot_index(chain, slot) } == plugin_index {
+                let mut handle = 0u64;
+                return unsafe {
+                    hirari_effect_chain_sandbox_ara_editor_parent(chain, slot, &mut handle)
+                }
+                .then_some(handle);
+            }
+        }
+        None
+    }
+
+    /// Restores a snapshotted parent offer during editor-close
+    /// rollback, through the direct chain setter (host cache + live
+    /// mailbox). Deliberately NOT `ara2_set_editor_parent_json`:
+    /// that entry point restarts the worker on a nonzero handle,
+    /// and rollback must not hammer a just-failed restart path —
+    /// the publish loop owns the re-attach retry for the restored
+    /// stash slot. Returns false when engine/track/slot resolution
+    /// or the setter itself fails.
+    fn ara2_restore_editor_parent_offer(
+        &self,
+        track_id: u32,
+        plugin_index: u32,
+        parent_handle: u64,
+    ) -> bool {
+        let Some(engine) = self.engine_opt() else {
+            return false;
+        };
+        let Some(session) = crate::track_session::TrackSession::open(
+            crate::audio_engine_delegate_ext::host(engine),
+            track_id,
+        ) else {
+            return false;
+        };
+        let chain = session.chain();
+        use crate::effect_chain_host::{
+            hirari_effect_chain_sandbox_set_ara_editor_parent,
+            hirari_effect_chain_sandbox_slot_count, hirari_effect_chain_sandbox_slot_index,
+        };
+        for slot in 0..unsafe { hirari_effect_chain_sandbox_slot_count(chain) } {
+            if unsafe { hirari_effect_chain_sandbox_slot_index(chain, slot) } == plugin_index {
+                return unsafe {
+                    hirari_effect_chain_sandbox_set_ara_editor_parent(
+                        chain,
+                        slot,
+                        parent_handle,
+                    )
+                };
+            }
+        }
+        false
+    }
+
+    /// Snapshots the mutable state an editor close is about to
+    /// clear (see `AraEditorCloseSnapshot`): the parent offer, the
+    /// active stash identity, and pending membership.
+    fn ara2_editor_close_snapshot(
+        &self,
+        track_id: u32,
+        plugin_index: u32,
+    ) -> AraEditorCloseSnapshot {
+        AraEditorCloseSnapshot {
+            parent_handle: self.ara2_editor_parent_offer(track_id, plugin_index),
+            stash_identity: self
+                .plugin_editor_open_stash
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&(track_id, plugin_index))
+                .cloned(),
+            pending: self
+                .plugin_editor_open_stash_pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains(&(track_id, plugin_index)),
+        }
+    }
+
     /// Closes the plug-in editor for one sandbox slot: the explicit
     /// counterpart to `ara2_set_editor_parent_json`. It clears the
     /// host parent offer for the slot (`parent_handle = 0`, cached
@@ -1170,20 +1374,49 @@ impl HirariCore {
     /// claim a detach that did not happen. Reopening stays the
     /// existing ARA PARENT press: a nonzero parent publish reattaches,
     /// and the live-attached union re-seeds the stash at the next
-    /// save. A failed parent clear or restart reports `ok: false`
-    /// with the underlying code and leaves `detached: false`.
+    /// save.
+    ///
+    /// Transactional semantics (round-31 P2-2): the close is
+    /// all-or-nothing. Before clearing anything it snapshots the
+    /// parent offer, the stash identity, and pending membership;
+    /// the restart decision re-reads the attached bit AFTER the
+    /// parent clear, so a worker finishing its attach in that
+    /// window still takes the restart path instead of being
+    /// reported not-attached while live. If the detach restart
+    /// fails, the snapshot rolls back — stash identity/pending
+    /// restored and the previous parent offer re-published through
+    /// the direct setter (no second restart attempt) — and the
+    /// result reports `ok: false` /
+    /// `code: ara2_editor_close_restart_failed` with
+    /// `close_preserved: true` when the rollback completed (the
+    /// close was prevented: the slot still stamps open at save and
+    /// the publish loop still lists it), or `close_preserved:
+    /// false` with `parent_restored: false` when the offer itself
+    /// could not be restored (the stash intent is still restored
+    /// in that case, so the save stamp stays open and the publish
+    /// loop re-offers the parent on its next pass). A failed
+    /// parent clear mutates nothing and likewise reports
+    /// `close_preserved: true`. Residual race: an attach
+    /// completing after the post-clear re-read slips the restart
+    /// decision (the window is the re-read itself; an attach that
+    /// read the pre-clear handle in it still stamps open at save
+    /// via the live-attached union).
     pub fn ara2_close_editor_json(&self, track_id: u32, plugin_index: u32) -> String {
         if track_id == 0 {
             return serde_json::json!({"ok": false, "code": "invalid_ara2_audio_request"})
                 .to_string();
         }
-        let was_attached = {
-            let state: serde_json::Value = serde_json::from_str(
-                &self.ara2_editor_view_state_json(track_id, plugin_index),
-            )
-            .unwrap_or_default();
-            state.get("attached").and_then(|value| value.as_bool()) == Some(true)
-        };
+        // Transaction phase 1 — snapshot everything the close is
+        // about to mutate, plus the entry attach state (used only
+        // for the setter-failure report below, where nothing has
+        // been mutated yet). A failed snapshot read (unreadable
+        // parent offer) only downgrades the rollback claim; the
+        // setter below remains the authority on slot validity.
+        let attached_at_entry = self.ara2_editor_view_attached(track_id, plugin_index);
+        let snapshot = self.ara2_editor_close_snapshot(track_id, plugin_index);
+        // Transaction phase 2 — clear the parent offer. The setter
+        // resolves engine/track/slot before applying anything, so
+        // a failure here leaves the stash and the offer untouched.
         let parent_result = self.ara2_set_editor_parent_json(track_id, plugin_index, 0);
         let parent_value: serde_json::Value =
             serde_json::from_str(&parent_result).unwrap_or_default();
@@ -1199,13 +1432,22 @@ impl HirariCore {
                 "track_id": track_id,
                 "plugin_index": plugin_index,
                 "parent_handle": 0,
-                "was_attached": was_attached,
+                "was_attached": attached_at_entry,
                 "detached": false,
                 "restarted": false,
                 "stash_removed": false,
+                "close_preserved": true,
             })
             .to_string();
         }
+        // Re-read the attached bit AFTER the clear (round-31 P2-2
+        // race): a worker that finished attaching between the entry
+        // snapshot and the clear must take the restart path below
+        // instead of reporting a detached close that never
+        // happened. The clear only writes the mailbox offer; a
+        // live-attached view stays attached until the restart, so
+        // this read still sees it.
+        let was_attached = self.ara2_editor_view_attached(track_id, plugin_index);
         // Remove the open intent before the restart so neither the
         // publish loop nor a concurrent save can resurrect the slot
         // while the worker reloads without a parent.
@@ -1222,34 +1464,75 @@ impl HirariCore {
             .remove(&(track_id, plugin_index));
         let stash_removed = stash_removed || pending_removed;
         let mut restarted = false;
-        if was_attached {
+        if ara_editor_close_restart_needed(was_attached) {
             restarted = self.ara2_restart_worker_for_session(track_id, plugin_index);
             if !restarted {
+                // Transaction rollback: the detach did not happen,
+                // so the close must not half-apply. Restore the
+                // stash snapshot (identity + pending) and the
+                // previous parent offer; without this the cleared
+                // stash/offer stranded a still-live (or dying)
+                // worker whose save-time union silently resurrected
+                // the open intent the user tried to close.
+                {
+                    let mut stash = self
+                        .plugin_editor_open_stash
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let mut pending = self
+                        .plugin_editor_open_stash_pending
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    restore_ara_editor_close_stash(
+                        &mut stash,
+                        &mut pending,
+                        (track_id, plugin_index),
+                        &snapshot,
+                    );
+                }
+                let parent_restored = match snapshot.parent_handle {
+                    Some(0) => true,
+                    Some(previous) => {
+                        self.ara2_restore_editor_parent_offer(track_id, plugin_index, previous)
+                    }
+                    None => false,
+                };
+                let verdict = ara_editor_close_verdict(
+                    was_attached,
+                    false,
+                    stash_removed,
+                    parent_restored,
+                );
                 return serde_json::json!({
-                    "ok": false,
+                    "ok": verdict.ok,
                     "code": "ara2_editor_close_restart_failed",
                     "operation": "ara2_close_editor",
                     "track_id": track_id,
                     "plugin_index": plugin_index,
-                    "parent_handle": 0,
+                    "parent_handle": snapshot.parent_handle.unwrap_or(0),
                     "was_attached": was_attached,
-                    "detached": false,
-                    "restarted": false,
-                    "stash_removed": stash_removed,
+                    "detached": verdict.detached,
+                    "restarted": verdict.restarted,
+                    "stash_removed": verdict.stash_removed,
+                    "stash_restored": true,
+                    "parent_restored": parent_restored,
+                    "close_preserved": verdict.close_preserved,
                 })
                 .to_string();
             }
         }
+        let verdict = ara_editor_close_verdict(was_attached, restarted, stash_removed, false);
         serde_json::json!({
-            "ok": true,
+            "ok": verdict.ok,
             "operation": "ara2_close_editor",
             "track_id": track_id,
             "plugin_index": plugin_index,
             "parent_handle": 0,
             "was_attached": was_attached,
-            "detached": was_attached && restarted,
-            "restarted": restarted,
-            "stash_removed": stash_removed,
+            "detached": verdict.detached,
+            "restarted": verdict.restarted,
+            "stash_removed": verdict.stash_removed,
+            "close_preserved": verdict.close_preserved,
         })
         .to_string()
     }
@@ -1745,5 +2028,208 @@ impl HirariCore {
             Ok(endpoint) => serde_json::json!({"ok": true, "document": endpoint.snapshot()}).to_string(),
             Err(_) => serde_json::json!({"ok": false, "code": "ara2_state_unavailable"}).to_string(),
         }
+    }
+}
+
+#[cfg(test)]
+mod ara_editor_close_tests {
+    use super::*;
+
+    use crate::project_contracts::{PluginEditorOpenIdentity, PluginInstanceContract};
+
+    fn identity(plugin_id: &str, binary_hash: &str) -> PluginEditorOpenIdentity {
+        PluginEditorOpenIdentity {
+            plugin_id: plugin_id.to_owned(),
+            binary_hash: binary_hash.to_owned(),
+        }
+    }
+
+    fn snapshot(
+        parent_handle: Option<u64>,
+        stash_identity: Option<PluginEditorOpenIdentity>,
+        pending: bool,
+    ) -> AraEditorCloseSnapshot {
+        AraEditorCloseSnapshot {
+            parent_handle,
+            stash_identity,
+            pending,
+        }
+    }
+
+    // Round-31 P2-2 race: the restart decision must use the
+    // attached state re-read AFTER the parent clear, never the
+    // entry snapshot. An attach completing in the window
+    // (false -> true) takes the restart path; a detach in the
+    // window (true -> false) takes no restart churn.
+    #[test]
+    fn editor_close_restart_decision_uses_post_clear_reread() {
+        for (attached_at_entry, attached_after_clear, expected) in [
+            (false, true, true),
+            (true, false, false),
+            (true, true, true),
+            (false, false, false),
+        ] {
+            let _ = attached_at_entry;
+            assert_eq!(
+                ara_editor_close_restart_needed(attached_after_clear),
+                expected,
+                "entry={attached_at_entry} after_clear={attached_after_clear}"
+            );
+        }
+    }
+
+    // The pure outcome table of the close transaction. Restart
+    // failure (attached, not restarted) is the rollback row:
+    // stash_removed reports the post-rollback truth and
+    // close_preserved tracks the parent-offer restore exactly.
+    #[test]
+    fn editor_close_verdict_table() {
+        let verdict = |attached: bool, restarted: bool, stash: bool, restored: bool| {
+            ara_editor_close_verdict(attached, restarted, stash, restored)
+        };
+        // Attached + restarted away: the only DETACHED row.
+        assert_eq!(
+            verdict(true, true, true, false),
+            AraEditorCloseVerdict {
+                ok: true,
+                detached: true,
+                restarted: true,
+                stash_removed: true,
+                close_preserved: false,
+            }
+        );
+        assert_eq!(
+            verdict(true, true, false, false),
+            AraEditorCloseVerdict {
+                ok: true,
+                detached: true,
+                restarted: true,
+                stash_removed: false,
+                close_preserved: false,
+            }
+        );
+        // Never attached: intent cleared, or already closed.
+        assert_eq!(
+            verdict(false, false, true, false),
+            AraEditorCloseVerdict {
+                ok: true,
+                detached: false,
+                restarted: false,
+                stash_removed: true,
+                close_preserved: false,
+            }
+        );
+        assert_eq!(
+            verdict(false, false, false, false),
+            AraEditorCloseVerdict {
+                ok: true,
+                detached: false,
+                restarted: false,
+                stash_removed: false,
+                close_preserved: false,
+            }
+        );
+        // Restart failed + full rollback: close prevented, stash
+        // back in place (stash_removed false is the post-state).
+        for stash in [true, false] {
+            assert_eq!(
+                verdict(true, false, stash, true),
+                AraEditorCloseVerdict {
+                    ok: false,
+                    detached: false,
+                    restarted: false,
+                    stash_removed: false,
+                    close_preserved: true,
+                },
+                "full rollback, stash_removed_in_call={stash}"
+            );
+        }
+        // Restart failed + parent unrestorable: stash intent is
+        // still restored, but the close is NOT fully preserved.
+        assert_eq!(
+            verdict(true, false, true, false),
+            AraEditorCloseVerdict {
+                ok: false,
+                detached: false,
+                restarted: false,
+                stash_removed: false,
+                close_preserved: false,
+            }
+        );
+    }
+
+    // Rollback restores exactly the snapshot: identity and pending
+    // membership come back, a never-stashed slot stays absent, and
+    // a concurrent re-seed during the close window is not
+    // overwritten.
+    #[test]
+    fn editor_close_stash_rollback_restores_snapshot_only() {
+        let slot = (3, 1);
+        let snap = snapshot(Some(42), Some(identity("FooSynth", "aa")), true);
+        let mut stash = std::collections::HashMap::from([(slot, identity("FooSynth", "aa"))]);
+        let mut pending = std::collections::HashSet::from([slot]);
+        // The close removal the rollback must undo.
+        stash.remove(&slot);
+        pending.remove(&slot);
+        restore_ara_editor_close_stash(&mut stash, &mut pending, slot, &snap);
+        assert_eq!(
+            stash.get(&slot),
+            Some(&identity("FooSynth", "aa")),
+            "active identity must come back byte-identical"
+        );
+        assert!(pending.contains(&slot), "pending membership restored");
+
+        // Nothing snapshotted: rollback invents no intent and
+        // leaves a concurrently seeded entry untouched.
+        let empty = snapshot(Some(0), None, false);
+        let mut stash = std::collections::HashMap::from([(slot, identity("BarSynth", "bb"))]);
+        let mut pending = std::collections::HashSet::new();
+        restore_ara_editor_close_stash(&mut stash, &mut pending, slot, &empty);
+        assert_eq!(stash.get(&slot), Some(&identity("BarSynth", "bb")));
+        assert!(pending.is_empty());
+
+        // A re-seed landing during the close window wins over the
+        // snapshot (or_insert), so rollback never clobbers the
+        // save-time union's equivalent identity.
+        let mut stash = std::collections::HashMap::from([(slot, identity("BarSynth", "bb"))]);
+        let mut pending = std::collections::HashSet::new();
+        restore_ara_editor_close_stash(&mut stash, &mut pending, slot, &snap);
+        assert_eq!(
+            stash.get(&slot),
+            Some(&identity("BarSynth", "bb")),
+            "concurrent re-seed must not be overwritten by rollback"
+        );
+        assert!(pending.contains(&slot), "pending still restored");
+    }
+
+    // Composition with the save stamp: after a rolled-back close
+    // the restored active identity stamps the slot OPEN (intent
+    // preserved), exactly like a loaded editor-open slot.
+    #[test]
+    fn rolled_back_close_stamps_open_at_save() {
+        let slot = (1, 0);
+        let snap = snapshot(Some(42), Some(identity("FooSynth", "aa")), false);
+        let mut stash = std::collections::HashMap::from([(slot, identity("FooSynth", "aa"))]);
+        let mut pending = std::collections::HashSet::new();
+        // Close removes, restart fails, rollback restores.
+        stash.remove(&slot);
+        restore_ara_editor_close_stash(&mut stash, &mut pending, slot, &snap);
+        let mut plugin: PluginInstanceContract = serde_json::from_str(
+            r#"{"instance_id":"track:1:slot:0","track_id":1,"slot_index":0,"format":"Vst3","bundle_path":"/tmp/FooSynth.vst3","plugin_id":"FooSynth","binary_hash":"aa","editor_open":false}"#,
+        )
+        .expect("instance parses");
+        crate::project_contracts::stamp_plugin_editor_open(
+            std::slice::from_mut(&mut plugin),
+            &mut stash,
+        );
+        assert!(
+            plugin.editor_open,
+            "a rolled-back close must stamp the slot open at save"
+        );
+        assert_eq!(
+            stash.get(&slot),
+            Some(&identity("FooSynth", "aa")),
+            "the stamp must keep the restored identity"
+        );
     }
 }

@@ -4835,6 +4835,121 @@ fn marker_range_upsert_and_set_semantics() {
     assert!(cleared.get("end_beat").is_none(), "point upsert must clear the range: {cleared:?}");
 }
 
+#[test]
+fn marker_move_retimes_and_resizes_in_one_undo_step() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core must initialize");
+    assert!(core.upsert_marker_with_end_beat(7, "Chorus", 4.0, "#646496", Some(12.0)));
+    let before = core.markers_json();
+
+    // Unknown ids and invalid candidates refuse without touching the
+    // table (an end at or before the start fails validation).
+    assert!(!core.move_marker(999, 8.0, Some(16.0)));
+    assert!(!core.move_marker(7, 8.0, Some(8.0)));
+    assert!(!core.move_marker(7, -1.0, None));
+    assert_eq!(core.markers_json(), before);
+
+    // A no-op move records no history: the first undo below must reach
+    // the real move, not a phantom entry.
+    assert!(core.move_marker(7, 4.0, Some(12.0)));
+
+    // Move preserves label/color and shifts an explicit end the caller
+    // passes; one undo restores the pre-move table exactly, redo
+    // reapplies it.
+    assert!(core.move_marker(7, 8.0, Some(16.0)));
+    let moved: Vec<serde_json::Value> = serde_json::from_str(&core.markers_json()).unwrap();
+    let marker = moved
+        .iter()
+        .find(|marker| marker["id"].as_u64() == Some(7))
+        .expect("marker 7 must survive the move");
+    assert_eq!(marker["label"], "Chorus");
+    assert_eq!(marker["beat"].as_f64(), Some(8.0));
+    assert_eq!(marker["end_beat"].as_f64(), Some(16.0));
+    core.undo();
+    assert_eq!(
+        core.markers_json(),
+        before,
+        "one undo must restore the pre-move marker table"
+    );
+    core.redo();
+    let redone: Vec<serde_json::Value> = serde_json::from_str(&core.markers_json()).unwrap();
+    assert_eq!(
+        redone
+            .iter()
+            .find(|marker| marker["id"].as_u64() == Some(7))
+            .and_then(|marker| marker["beat"].as_f64()),
+        Some(8.0),
+        "redo must reapply the move"
+    );
+
+    // Resize-only: same start, new end, also exactly one undo step.
+    assert!(core.move_marker(7, 8.0, Some(20.0)));
+    core.undo();
+    let restored: Vec<serde_json::Value> = serde_json::from_str(&core.markers_json()).unwrap();
+    assert_eq!(
+        restored
+            .iter()
+            .find(|marker| marker["id"].as_u64() == Some(7))
+            .and_then(|marker| marker["end_beat"].as_f64()),
+        Some(16.0),
+        "one undo must restore the pre-resize end"
+    );
+}
+
+#[test]
+fn marker_rename_preserves_row_and_undoes_in_one_step() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core must initialize");
+    assert!(core.upsert_marker_with_end_beat(7, "Chorus", 4.0, "#123456", Some(12.0)));
+    assert!(core.upsert_marker(8, "Verse", 20.0, "#abcdef"));
+    let before = core.markers_json();
+    let marker_json = |core: &crate::HirariCore, id: u64| {
+        let markers: Vec<serde_json::Value> = serde_json::from_str(&core.markers_json()).unwrap();
+        markers
+            .into_iter()
+            .find(|marker| marker["id"].as_u64() == Some(id))
+            .expect("seeded marker must exist")
+    };
+
+    // Unknown ids and invalid labels refuse without touching the table.
+    assert!(!core.rename_marker(999, "Nope"));
+    assert!(!core.rename_marker(7, "   "));
+    assert!(!core.rename_marker(7, &"x".repeat(129)));
+    assert!(!core.rename_marker(7, "Bad\0Name"));
+    assert_eq!(core.markers_json(), before);
+
+    // Rename preserves beat, end and color exactly as stored; the
+    // neighbouring marker is untouched.
+    assert!(core.rename_marker(7, "Refrain"));
+    let renamed = marker_json(&core, 7);
+    assert_eq!(renamed["label"], "Refrain");
+    assert_eq!(renamed["beat"].as_f64(), Some(4.0));
+    assert_eq!(renamed["end_beat"].as_f64(), Some(12.0));
+    assert_eq!(renamed["color"], "#123456");
+    assert_eq!(marker_json(&core, 8)["label"], "Verse");
+
+    // One undo step restores the pre-rename table; redo reapplies.
+    core.undo();
+    assert_eq!(
+        core.markers_json(),
+        before,
+        "one undo must restore the pre-rename marker table"
+    );
+    core.redo();
+    assert_eq!(marker_json(&core, 7)["label"], "Refrain");
+
+    // A same-label rename records no phantom entry: the next undo
+    // still reaches the pre-rename table.
+    assert!(core.rename_marker(7, "Refrain"));
+    core.undo();
+    assert_eq!(core.markers_json(), before);
+
+    // Duplicate labels are allowed (validation has no uniqueness rule).
+    assert!(core.rename_marker(8, "Chorus"));
+    assert_eq!(marker_json(&core, 7)["label"], "Chorus");
+    assert_eq!(marker_json(&core, 8)["label"], "Chorus");
+}
+
 fn groove_contract(id: u32) -> crate::project_contracts::GrooveMapContract {
     crate::project_contracts::GrooveMapContract {
         id,
