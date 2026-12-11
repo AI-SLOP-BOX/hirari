@@ -570,11 +570,23 @@ pub struct ExternalSyncFollower {
     /// crate's own `MidiClockMaster` with `always_send_start`. The
     /// SPP itself already seeks `clock.beat`; this flag only stops
     /// the following Start's beat reset from discarding that seek.
-    /// Consumed by Start/Continue/MMC Play, cleared by Stop/MMC
-    /// Stop/timeout/reconfiguration, and never set by an SPP that
-    /// arrives while running (a mid-stream jump, which applies
-    /// immediately and must not resurrect at the next plain Start).
+    /// Consumed by Start (starts at the seeked beat)/Continue/MMC
+    /// Play, cleared by Stop/MMC Stop/MMC Locate/timeout/
+    /// reconfiguration, and never set by an SPP that arrives while
+    /// running (a mid-stream jump, which applies immediately and
+    /// must not resurrect at the next plain Start). An accepted MMC
+    /// Locate disarms it: the Locate is the latest reposition
+    /// command and supersedes the stale SPP arm, so in MIDI Clock
+    /// mode (where Locate never seeks the beat) the next Start
+    /// begins at beat 0 as it would without the SPP.
     spp_arms_next_start: bool,
+    /// Feed timestamp of the SPP that armed `spp_arms_next_start`
+    /// (`Some` exactly while armed). The clock follower's own
+    /// timeout cannot expire an armed follower — arming only
+    /// happens stopped, with timing reset, so `last_pulse_us` is
+    /// `None` — therefore `ExternalSyncFollower::poll_timeout`
+    /// expires the arm by this timestamp instead (see there).
+    spp_armed_at_us: Option<u64>,
 }
 
 fn external_sync_lock_engine(
@@ -664,6 +676,7 @@ impl ExternalSyncFollower {
             last_timecode_us: None,
             mmc_device_id: MMC_BROADCAST_DEVICE_ID,
             spp_arms_next_start: false,
+            spp_armed_at_us: None,
         }
     }
 
@@ -728,7 +741,7 @@ impl ExternalSyncFollower {
         self.ticks = 0;
         self.last_timecode = None;
         self.last_timecode_us = None;
-        self.spp_arms_next_start = false;
+        self.disarm_spp_next_start();
     }
 
     /// [`Self::configure_with_mmc_device_id`] plus replacement of the
@@ -749,6 +762,16 @@ impl ExternalSyncFollower {
     ) {
         self.timecode_lock = external_sync_lock_engine(preferences);
         self.configure_with_mmc_device_id(source, protocol, enabled, mmc_device_id);
+    }
+
+    fn arm_spp_next_start(&mut self, timestamp_us: u64) {
+        self.spp_arms_next_start = true;
+        self.spp_armed_at_us = Some(timestamp_us);
+    }
+
+    fn disarm_spp_next_start(&mut self) {
+        self.spp_arms_next_start = false;
+        self.spp_armed_at_us = None;
     }
 
     fn is_locked(&self) -> bool {
@@ -829,17 +852,33 @@ impl ExternalSyncFollower {
 
     /// Clock-gap / MTC-dropout handling for host polls. Returns true when
     /// the timeout dropped a running follower (engine playing should stop).
+    /// In MIDI Clock mode an SPP arm older than the same 2 s window
+    /// also expires here, silently: the follower was stopped, so that
+    /// alone does not report a running-timeout drop.
     pub fn poll_timeout(&mut self, now_us: u64) -> bool {
         match self.controller.protocol {
             SyncProtocol::MidiClock => {
+                // An armed SPP implies `last_pulse_us == None` (the arm
+                // is only set while stopped, and every transition to
+                // stopped resets clock timing), so the clock timeout
+                // below cannot fire while armed; expire by arm age.
+                if self.spp_arms_next_start
+                    && self
+                        .spp_armed_at_us
+                        .is_some_and(|armed_at| now_us.saturating_sub(armed_at) > 2_000_000)
+                {
+                    self.disarm_spp_next_start();
+                }
                 let timed_out = self.clock.poll_timeout(now_us);
                 if timed_out {
                     self.controller.running = false;
-                    self.spp_arms_next_start = false;
+                    self.disarm_spp_next_start();
                 }
                 timed_out
             }
             SyncProtocol::Mtc | SyncProtocol::Ltc => {
+                // No arm expiry needed here: SPP never arms outside
+                // MIDI Clock mode, and reconfiguration clears it.
                 if !self.controller.running {
                     return false;
                 }
@@ -1033,7 +1072,7 @@ impl ExternalSyncFollower {
                     // following 0xFA starts at this beat instead of
                     // resetting to 0 (see `spp_arms_next_start`).
                     if !self.controller.running {
-                        self.spp_arms_next_start = true;
+                        self.arm_spp_next_start(timestamp_us);
                     }
                     events.push(ExternalSyncFeedEvent::SongPosition);
                 }
@@ -1062,7 +1101,7 @@ impl ExternalSyncFollower {
                 // (24 pulses to relock; position gated meanwhile) —
                 // the same shape as the Continue a master sends after
                 // SPP when it does not use Start.
-                self.spp_arms_next_start = false;
+                self.disarm_spp_next_start();
                 self.clock.continue_playback();
             } else {
                 self.clock.start();
@@ -1078,7 +1117,7 @@ impl ExternalSyncFollower {
         if self.controller.protocol == SyncProtocol::MidiClock {
             // Continue already preserves the SPP-seeked beat; consume
             // the arm so a later plain Start still restarts at 0.
-            self.spp_arms_next_start = false;
+            self.disarm_spp_next_start();
             self.clock.continue_playback();
             self.controller.beat = self.clock.beat;
         }
@@ -1089,7 +1128,7 @@ impl ExternalSyncFollower {
     fn on_stop(&mut self, events: &mut Vec<ExternalSyncFeedEvent>) {
         // Stop disarms a pending SPP locate: a Start after this Stop
         // restarts at beat 0 unless a new SPP arrives after the Stop.
-        self.spp_arms_next_start = false;
+        self.disarm_spp_next_start();
         self.clock.stop();
         self.controller.running = false;
         events.push(ExternalSyncFeedEvent::Stopped);
@@ -1136,9 +1175,16 @@ impl ExternalSyncFollower {
         } else if let Some((device_id, timecode, _subframes)) = decode_mmc_locate(bytes) {
             if self.mmc_device_accepted(device_id) {
                 // Locate moves the assembled timecode (and, in timecode
-                // modes, restarts lock acquisition at the new position). In
+                // modes, restarts lock acquisition at the new position, so
+                // position comes from the locate timecode there). In
                 // MIDI Clock mode no tempo is known here, so beat is left
-                // to Song Position / clock ticks.
+                // to Song Position / clock ticks. Either way an accepted
+                // Locate is the latest reposition command: it disarms a
+                // stale SPP arm, so a following Start in clock mode begins
+                // at beat 0 (Locate ignored for beat, as before) instead
+                // of resurrecting the superseded SPP beat. In timecode
+                // modes the arm is never set, so this is a no-op there.
+                self.disarm_spp_next_start();
                 self.record_timecode(timecode, timestamp_us);
                 events.push(ExternalSyncFeedEvent::MmcLocate(timecode));
             }
@@ -1150,9 +1196,10 @@ impl ExternalSyncFollower {
 
     fn apply_mmc(&mut self, command: MmcCommand, events: &mut Vec<ExternalSyncFeedEvent>) {
         // Every MMC transport command consumes/disarms a pending SPP
-        // locate: Play continues from the seeked beat, Stop drops it,
-        // and FastForward/Rewind seek ±4 beats over it.
-        self.spp_arms_next_start = false;
+        // locate (MMC Locate, handled in `on_sysex`, disarms too):
+        // Play continues from the seeked beat, Stop drops it, and
+        // FastForward/Rewind seek ±4 beats over it.
+        self.disarm_spp_next_start();
         // Mirrors `ExternalSyncController::apply_mmc` on the clock follower.
         match command {
             MmcCommand::Stop | MmcCommand::RecordPunchOut => {
@@ -1620,6 +1667,116 @@ mod external_sync_feed_tests {
         follower.feed(&[0xfc], 54 * 20_833);
         follower.feed(&[0xfa], 55 * 20_833);
         assert_eq!(follower.snapshot().beat, 0.0);
+    }
+
+    #[test]
+    fn mmc_locate_disarms_spp_arm_in_clock_mode() {
+        let mut follower = clock_follower();
+        follower.configure_with_mmc_device_id(
+            SyncSource::MidiPort(1),
+            SyncProtocol::MidiClock,
+            true,
+            7,
+        );
+        // Stopped -> SPP to beat 8 arms the next Start.
+        follower.feed(&[0xfc], 0);
+        assert_eq!(
+            follower.feed(&[0xf2, 32, 0], 1_000),
+            vec![ExternalSyncFeedEvent::SongPosition]
+        );
+        assert_eq!(follower.snapshot().beat, 8.0);
+        let tc = Timecode {
+            hours: 1,
+            minutes: 2,
+            seconds: 3,
+            frames: 12,
+            fps: 30,
+        };
+        // A Locate for another device is ignored entirely: no event,
+        // no timecode, and no disarm (only accepted commands apply).
+        let wrong_locate = encode_mmc_locate(8, tc, 0).unwrap();
+        assert!(follower.feed(&wrong_locate, 2_000).is_empty());
+        assert_eq!(follower.snapshot().timecode, None);
+        // The accepted Locate records its timecode but, in clock mode,
+        // does not seek the beat; as the latest reposition command it
+        // disarms the stale SPP arm.
+        let locate = encode_mmc_locate(7, tc, 0).unwrap();
+        assert_eq!(
+            follower.feed(&locate, 3_000),
+            vec![ExternalSyncFeedEvent::MmcLocate(tc)]
+        );
+        let located = follower.snapshot();
+        assert_eq!(located.timecode, Some(tc));
+        assert_eq!(located.beat, 8.0, "clock-mode locate does not move beat");
+        assert!(!located.running);
+        // Start now begins at beat 0, not at the superseded SPP beat.
+        assert_eq!(
+            follower.feed(&[0xfa], 4_000),
+            vec![ExternalSyncFeedEvent::Started]
+        );
+        let started = follower.snapshot();
+        assert_eq!(started.beat, 0.0);
+        assert_eq!(started.clock_ticks, 0);
+        assert!(started.running && !started.locked);
+        // A fresh SPP after the Locate re-arms normally.
+        follower.feed(&[0xfc], 5_000);
+        follower.feed(&[0xf2, 32, 0], 6_000);
+        follower.feed(&[0xfa], 7_000);
+        assert_eq!(follower.snapshot().beat, 8.0);
+    }
+
+    #[test]
+    fn spp_arm_expires_after_two_second_poll_timeout_in_clock_mode() {
+        // Within the window (exactly 2 s is not > 2 s) the arm survives
+        // a poll: Start still begins at the SPP beat.
+        let mut fresh = clock_follower();
+        fresh.feed(&[0xf2, 32, 0], 0);
+        assert!(!fresh.poll_timeout(2_000_000));
+        fresh.feed(&[0xfa], 2_000_001);
+        assert_eq!(fresh.snapshot().beat, 8.0);
+        // Past the window the arm expires. Expiry alone reports false
+        // (the follower was stopped, so nothing running was dropped);
+        // the seeked beat remains in the snapshot, but the pending
+        // locate is gone, so Start restarts at beat 0.
+        let mut stale = clock_follower();
+        stale.feed(&[0xf2, 32, 0], 0);
+        assert!(!stale.poll_timeout(2_000_001));
+        let expired = stale.snapshot();
+        assert_eq!(expired.beat, 8.0);
+        assert!(!expired.running && !expired.locked);
+        stale.feed(&[0xfa], 2_000_002);
+        assert_eq!(stale.snapshot().beat, 0.0);
+    }
+
+    #[test]
+    fn mmc_locate_sets_position_in_mtc_mode() {
+        // Unchanged by the clock-mode disarm: in MTC mode the locate
+        // timecode drives the assembled/locked position.
+        let mut follower =
+            ExternalSyncFollower::from_settings(&mtc_settings(30, 1)).unwrap();
+        let tc = Timecode {
+            hours: 1,
+            minutes: 2,
+            seconds: 3,
+            frames: 12,
+            fps: 30,
+        };
+        let locate = encode_mmc_locate(0x7f, tc, 0).unwrap();
+        assert_eq!(
+            follower.feed(&locate, 0),
+            vec![ExternalSyncFeedEvent::MmcLocate(tc)]
+        );
+        let snapshot = follower.snapshot();
+        assert_eq!(snapshot.timecode, Some(tc));
+        assert_eq!(snapshot.beat, 0.0);
+        assert!(snapshot.running && snapshot.locked, "{snapshot:?}");
+        let position = follower.transport_position(48_000.0, 120.0).unwrap();
+        assert_eq!(position.timecode, Some(tc));
+        assert_eq!(
+            position.samples,
+            (tc.frame_index() as f64 * 48_000.0 / 30.0).round() as u64
+        );
+        assert_eq!(position.beat, None);
     }
 
     #[test]
