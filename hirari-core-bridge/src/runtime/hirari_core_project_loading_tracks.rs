@@ -509,6 +509,27 @@ impl HirariCore {
                         }
                     }
                 }
+                // Editor-open intent rides the same pending
+                // transaction, seeded HERE with the native track id
+                // (the GUI stash above keys native too) — collecting
+                // persisted ids pre-hydration would attach the wrong
+                // slots after id remapping (round-25 P1-1). Seeded
+                // for restored and placeholder slots alike (a relink
+                // later in the session inherits the intent); built-in
+                // instances have no attachable editor and are dropped
+                // by the format check, mirroring the seed helper.
+                if let Some(instance) = document.plugin_instances.iter().find(|plugin| {
+                    plugin.track_id == track.id
+                        && plugin.slot_index == plugin_index as u32
+                }) {
+                    if instance.editor_open
+                        && instance.format != crate::project_contracts::PluginFormat::BuiltIn
+                    {
+                        if let Ok(mut pending) = self.plugin_editor_open_stash_pending.lock() {
+                            pending.insert((native_id, plugin_index as u32));
+                        }
+                    }
+                }
             }
             for (parameter_id, points) in [
                 (0u32, &track.volume_automation),
