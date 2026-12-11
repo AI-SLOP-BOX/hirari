@@ -25,6 +25,25 @@ fn json_result_ok(result: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Renders the honest status line for an ARA CLOSE press from the
+/// Core result JSON. Only a `detached: true` result (a live-attached
+/// editor restarted away) may claim DETACHED; a slot that was never
+/// attached says so (distinguishing a cleared saved open intent
+/// from an already-closed slot), and any `ok: false` is a failure.
+fn ara_editor_close_status(result: &str) -> String {
+    let value: serde_json::Value = serde_json::from_str(result).unwrap_or_default();
+    if value.get("ok").and_then(|value| value.as_bool()) != Some(true) {
+        return format!("ARA EDITOR CLOSE FAILED · {result}");
+    }
+    if value.get("detached").and_then(|value| value.as_bool()) == Some(true) {
+        format!("ARA EDITOR CLOSED · DETACHED · {result}")
+    } else if value.get("stash_removed").and_then(|value| value.as_bool()) == Some(true) {
+        format!("ARA EDITOR CLOSED · NOT ATTACHED · OPEN INTENT CLEARED · {result}")
+    } else {
+        format!("ARA EDITOR ALREADY CLOSED (NOT ATTACHED) · {result}")
+    }
+}
+
 /// Parses `plugin_editor_open_slots_json` (`slots: [[track, slot],
 /// …]`, the slots whose saved instance flags the editor open).
 /// Malformed entries are skipped, never guessed.
@@ -61,6 +80,181 @@ thread_local! {
         String,
         std::collections::HashSet<(u32, u32)>,
     )> = std::cell::RefCell::new((0, 0, String::new(), std::collections::HashSet::new()));
+}
+
+/// Poll-counted retry window for a failed editor-parent publish
+/// (round-28 P3-3): the attempt poll itself counts as the first poll
+/// of the window, so a slot stamped at poll P is skipped on polls
+/// P+1..=P+28 and retried at P+29 — the 30th publish call counting
+/// the attempt (≈1s at the ~30 Hz poll). Without this, a slot whose
+/// parent-set always fails consumed both failed attempts every poll
+/// forever and starved every later pending slot.
+const ARA_EDITOR_PARENT_FAILURE_BACKOFF_POLLS: u64 = 30;
+
+/// True while `poll` is inside a failed slot's backoff window (see
+/// `ARA_EDITOR_PARENT_FAILURE_BACKOFF_POLLS` for the exact counting:
+/// stamped at poll P, in backoff through P+28, retried at P+29).
+fn ara_editor_failure_in_backoff(last_fail_poll: u64, poll: u64) -> bool {
+    // +1: the attempt poll is poll #1 of the 30-poll window. The
+    // saturating subtraction keeps a (never-reset) counter edge in
+    // backoff rather than retrying immediately.
+    poll.saturating_sub(last_fail_poll).saturating_add(1) < ARA_EDITOR_PARENT_FAILURE_BACKOFF_POLLS
+}
+
+/// Whether an `ara2_set_editor_parent_json` result counts as a
+/// successful publish for the publish loop. Core semantics
+/// (`hirari_core_ara2_methods::ara2_set_editor_parent_json`):
+/// `ok: true` means the handle was cached host-side and written to
+/// the live mailbox (`set_ara_editor_parent_handle` always applies);
+/// `restarted` is the subsequent `sandbox_restart(force: true)`
+/// result. The attach itself happens when the worker binds at
+/// load/next restart, so a running worker whose restart was refused
+/// or failed (`restarted: false` — unhealthy worker, deferred
+/// release, spawn/state-replay failure) does NOT rebind under the
+/// new parent. Only `restarted: true` (the rebind was kicked off;
+/// attach completes asynchronously) or an already-attached view
+/// counts as published; `ok: true` + `restarted: false` +
+/// unattached is a failure for backoff purposes, so the slot is
+/// retried after the backoff instead of being marked published and
+/// never re-attached. (`restarted` is always present on the Core
+/// `ok: true` path; a missing/non-true field reads as not restarted.)
+fn ara_editor_parent_result_published(result: &str, attached: bool) -> bool {
+    let value: serde_json::Value = serde_json::from_str(result).unwrap_or_default();
+    if value.get("ok").and_then(|value| value.as_bool()) != Some(true) {
+        return false;
+    }
+    value.get("restarted").and_then(|value| value.as_bool()) == Some(true) || attached
+}
+
+/// Failure stamps + monotonic poll counter for the editor-parent
+/// publish loop (round-28 P3-3 negative cache): slot → poll of its
+/// last failed parent-set attempt, plus the per-call poll counter
+/// (incremented once per `publish_ara_editor_parent` call). Keyed
+/// by core + project generation like the published set (a load
+/// clears the stamps); stamps deliberately survive envelope-only
+/// changes (they expire within the backoff window anyway) and are
+/// cleared per-slot on success or an attached-skip.
+struct AraEditorPublishFailures {
+    core_key: usize,
+    generation: u64,
+    poll: u64,
+    last_fail_poll: std::collections::HashMap<(u32, u32), u64>,
+}
+
+thread_local! {
+    static ARA_EDITOR_PARENT_FAILURES: std::cell::RefCell<AraEditorPublishFailures> =
+        std::cell::RefCell::new(AraEditorPublishFailures {
+            core_key: 0,
+            generation: 0,
+            poll: 0,
+            last_fail_poll: std::collections::HashMap::new(),
+        });
+}
+
+/// Advances the publish poll counter and returns the new value.
+/// Called once per `publish_ara_editor_parent` call; monotonic for
+/// the session (never reset with the stamp map, whose entries are
+/// cleared on generation change instead).
+fn ara_editor_next_publish_poll() -> u64 {
+    ARA_EDITOR_PARENT_FAILURES.with(|failures| {
+        let mut failures = failures.borrow_mut();
+        failures.poll = failures.poll.wrapping_add(1);
+        failures.poll
+    })
+}
+
+/// Resets the failure stamps when the core or project generation
+/// changed (a load recreates the workers, so a pre-load failure
+/// must not back off the reloaded slot). The poll counter itself
+/// is monotonic and survives the reset.
+fn ara_editor_sync_publish_failures(core_key: usize, generation: u64) {
+    ARA_EDITOR_PARENT_FAILURES.with(|failures| {
+        let mut failures = failures.borrow_mut();
+        if failures.core_key != core_key || failures.generation != generation {
+            failures.core_key = core_key;
+            failures.generation = generation;
+            failures.last_fail_poll.clear();
+        }
+    });
+}
+
+fn ara_editor_slot_in_backoff(slot: (u32, u32), poll: u64) -> bool {
+    ARA_EDITOR_PARENT_FAILURES.with(|failures| {
+        failures
+            .borrow()
+            .last_fail_poll
+            .get(&slot)
+            .is_some_and(|last_fail_poll| ara_editor_failure_in_backoff(*last_fail_poll, poll))
+    })
+}
+
+fn ara_editor_stamp_failure(slot: (u32, u32), poll: u64) {
+    ARA_EDITOR_PARENT_FAILURES.with(|failures| {
+        failures.borrow_mut().last_fail_poll.insert(slot, poll);
+    });
+}
+
+fn ara_editor_clear_failure(slot: (u32, u32)) {
+    ARA_EDITOR_PARENT_FAILURES.with(|failures| {
+        failures.borrow_mut().last_fail_poll.remove(&slot);
+    });
+}
+
+/// One poll's editor-open publish pass over `pending` (round-28
+/// P3-3): the loop shell kept pure of Core calls so the budget /
+/// backoff / attached-skip ordering is unit-testable with synthetic
+/// attached/attempt outcomes. Budget: at most one successful
+/// (restarting) attempt and at most two failed attempts per poll,
+/// counting only ATTEMPTED slots — the legacy first-slot skip and
+/// already-attached skips never consume budget, and neither do
+/// backoff skips (that is what lets later slots be reached in the
+/// same poll while earlier failures sit out their backoff).
+/// `attempt_publish` returns whether the slot counts as published
+/// (`ara_editor_parent_result_published`); attached slots are
+/// checked before the backoff gate so a slot that attached on its
+/// own during backoff is marked published (and unstamped) at once.
+fn run_ara_editor_open_publish_loop<A, T, M>(
+    pending: &[(u32, u32)],
+    poll: u64,
+    first_slot_published: Option<(u32, u32)>,
+    failures: &mut std::collections::HashMap<(u32, u32), u64>,
+    mut is_attached: A,
+    mut attempt_publish: T,
+    mut mark_published: M,
+) where
+    A: FnMut((u32, u32)) -> bool,
+    T: FnMut((u32, u32)) -> bool,
+    M: FnMut((u32, u32)),
+{
+    let mut failed_attempts = 0u32;
+    for &slot in pending {
+        if first_slot_published == Some(slot) {
+            failures.remove(&slot);
+            mark_published(slot);
+            continue;
+        }
+        if is_attached(slot) {
+            failures.remove(&slot);
+            mark_published(slot);
+            continue;
+        }
+        if failures
+            .get(&slot)
+            .is_some_and(|last_fail_poll| ara_editor_failure_in_backoff(*last_fail_poll, poll))
+        {
+            continue;
+        }
+        if attempt_publish(slot) {
+            failures.remove(&slot);
+            mark_published(slot);
+            break;
+        }
+        failures.insert(slot, poll);
+        failed_attempts += 1;
+        if failed_attempts >= 2 {
+            break;
+        }
+    }
 }
 
 /// Resolves the host native parent window handle through AmeUI's
@@ -106,23 +300,54 @@ impl HirariAmeApp {
     /// editor-open stash) gets the same publish once per distinct
     /// slot set, so a reloaded project re-attaches the editors it
     /// was saved with — beyond the first slot — without a manual
-    /// ARA PARENT press per slot.
+    /// ARA PARENT press per slot. A failed publish (including
+    /// `ok: true` with `restarted: false` on an unattached view)
+    /// stamps the slot (round-28 P3-3): it is skipped for the
+    /// backoff window instead of consuming the per-poll failure
+    /// budget every poll, so later slots keep being reached.
     pub(crate) fn publish_ara_editor_parent(&mut self, core: &hirari_core_bridge::HirariCore) {
+        // Every call advances the backoff clock (round-28 P3-3),
+        // including calls that bail on a missing native handle below.
+        let poll = ara_editor_next_publish_poll();
         let handle = self.ara_editor_parent.get();
         if handle == 0 {
             return;
         }
+        let core_key = core as *const hirari_core_bridge::HirariCore as usize;
+        let generation = core.project_generation();
+        ara_editor_sync_publish_failures(core_key, generation);
         let mut first_slot_published: Option<(u32, u32)> = None;
         if !self.ara_editor_parent_published {
             if let Some(snapshot) = core.sandbox_snapshots().into_iter().next() {
-                let result = core.ara2_set_editor_parent_json(
-                    snapshot.track_id,
-                    snapshot.plugin_index,
-                    handle,
-                );
-                if json_result_ok(&result) {
-                    self.ara_editor_parent_published = true;
-                    first_slot_published = Some((snapshot.track_id, snapshot.plugin_index));
+                let slot = (snapshot.track_id, snapshot.plugin_index);
+                // A slot in failure backoff is not re-attempted (and
+                // not double-attempted by the open-slot loop below,
+                // which gates on the same stamp).
+                if !ara_editor_slot_in_backoff(slot, poll) {
+                    let result = core.ara2_set_editor_parent_json(slot.0, slot.1, handle);
+                    if ara_editor_parent_result_published(&result, false) {
+                        self.ara_editor_parent_published = true;
+                        first_slot_published = Some(slot);
+                        ara_editor_clear_failure(slot);
+                    } else if json_result_ok(&result) {
+                        // ok:true but not restarted: published only
+                        // if the view is attached under the cached
+                        // parent already (see the helper's doc).
+                        let view_state: serde_json::Value =
+                            serde_json::from_str(&core.ara2_editor_view_state_json(slot.0, slot.1))
+                                .unwrap_or_default();
+                        let attached = view_state.get("attached").and_then(|value| value.as_bool())
+                            == Some(true);
+                        if ara_editor_parent_result_published(&result, attached) {
+                            self.ara_editor_parent_published = true;
+                            first_slot_published = Some(slot);
+                            ara_editor_clear_failure(slot);
+                        } else {
+                            ara_editor_stamp_failure(slot, poll);
+                        }
+                    } else {
+                        ara_editor_stamp_failure(slot, poll);
+                    }
                 }
             }
         }
@@ -131,8 +356,6 @@ impl HirariAmeApp {
         if slots.is_empty() {
             return;
         }
-        let core_key = core as *const hirari_core_bridge::HirariCore as usize;
-        let generation = core.project_generation();
         let pending: Vec<(u32, u32)> = ARA_EDITOR_OPEN_PUBLISHED.with(|published| {
             let mut published = published.borrow_mut();
             if published.0 != core_key || published.1 != generation || published.2 != slots_json {
@@ -147,51 +370,74 @@ impl HirariAmeApp {
                 .filter(|slot| !published.3.contains(slot))
                 .collect()
         });
-        // Bounded restart storm (round-25 P2-4/D3/D4/D5): at most one
-        // successful (restarting) publish per poll, and at most two
-        // failed attempts — a stale/dead slot must not head-of-line
-        // block later slots forever, and N open editors must not
-        // freeze the UI thread in N sequential restarts.
-        // Already-attached slots (and the legacy first-slot publish
-        // above, whose attach completes asynchronously) are marked
-        // published without another restart and do not consume the
-        // success budget.
-        let mut failed_attempts = 0u32;
-        for (track_id, plugin_index) in pending {
-            if first_slot_published == Some((track_id, plugin_index)) {
-                ARA_EDITOR_OPEN_PUBLISHED.with(|published| {
-                    published.borrow_mut().3.insert((track_id, plugin_index));
-                });
-                continue;
-            }
+        if pending.is_empty() {
+            return;
+        }
+        // Bounded restart storm (round-25 P2-4/D3/D4/D5, round-28
+        // P3-3): at most one successful (restarting) publish per
+        // poll, and at most two failed attempts per poll — counting
+        // only ATTEMPTED slots. A slot whose parent-set always fails
+        // is stamped and skipped for the backoff window (without
+        // consuming budget), so later slots are reached in the same
+        // poll instead of starving behind the first two failures
+        // forever. Already-attached slots (and the legacy first-slot
+        // publish above, whose attach completes asynchronously) are
+        // marked published without another restart and do not
+        // consume the success budget. The loop shell itself is
+        // `run_ara_editor_open_publish_loop`.
+        let is_attached = |slot: (u32, u32)| {
             let view_state: serde_json::Value =
-                serde_json::from_str(&core.ara2_editor_view_state_json(track_id, plugin_index))
+                serde_json::from_str(&core.ara2_editor_view_state_json(slot.0, slot.1))
                     .unwrap_or_default();
-            if view_state.get("attached").and_then(|value| value.as_bool()) == Some(true) {
-                ARA_EDITOR_OPEN_PUBLISHED.with(|published| {
-                    published.borrow_mut().3.insert((track_id, plugin_index));
-                });
-                continue;
-            }
+            view_state.get("attached").and_then(|value| value.as_bool()) == Some(true)
+        };
+        let attempt_publish = |slot: (u32, u32)| {
             // Scale before parent, mirroring the ARA PARENT button:
             // the parent setter restarts the worker, and the fresh
             // mapping seeds the cached scale for the rebind attach.
             let scale = native_editor_content_scale();
             if scale.is_finite() && scale > 0.0 {
-                let _ = core.ara2_set_editor_content_scale_json(track_id, plugin_index, scale);
+                let _ = core.ara2_set_editor_content_scale_json(slot.0, slot.1, scale);
             }
-            let result = core.ara2_set_editor_parent_json(track_id, plugin_index, handle);
-            if json_result_ok(&result) {
-                ARA_EDITOR_OPEN_PUBLISHED.with(|published| {
-                    published.borrow_mut().3.insert((track_id, plugin_index));
-                });
-                break;
+            let result = core.ara2_set_editor_parent_json(slot.0, slot.1, handle);
+            if ara_editor_parent_result_published(&result, false) {
+                return true;
             }
-            failed_attempts += 1;
-            if failed_attempts >= 2 {
-                break;
+            if !json_result_ok(&result) {
+                return false;
             }
-        }
+            // ok:true but restarted:false (restart refused/failed):
+            // published only if the view attached under the cached
+            // parent in the meantime; otherwise the caller stamps
+            // the failure and backs this slot off.
+            let view_state: serde_json::Value =
+                serde_json::from_str(&core.ara2_editor_view_state_json(slot.0, slot.1))
+                    .unwrap_or_default();
+            let attached =
+                view_state.get("attached").and_then(|value| value.as_bool()) == Some(true);
+            ara_editor_parent_result_published(&result, attached)
+        };
+        let mark_published = |slot: (u32, u32)| {
+            ARA_EDITOR_OPEN_PUBLISHED.with(|published| {
+                published.borrow_mut().3.insert(slot);
+            });
+        };
+        ARA_EDITOR_PARENT_FAILURES.with(|failures| {
+            // Holding the failures borrow across the pass is safe:
+            // neither closure touches this thread-local (stamps are
+            // written by the loop shell itself), and Core calls
+            // never re-enter the publish loop.
+            let mut failures = failures.borrow_mut();
+            run_ara_editor_open_publish_loop(
+                &pending,
+                poll,
+                first_slot_published,
+                &mut failures.last_fail_poll,
+                is_attached,
+                attempt_publish,
+                mark_published,
+            );
+        });
     }
 
     /// Publishes the current window content scale to the first
@@ -378,6 +624,24 @@ impl HirariAmeApp {
             // clears the dirty flag in the worker mailbox and keeps
             // the requested size as last-known; observing the row
             // never acks implicitly.
+            // ARA CLOSE: the explicit counterpart to ARA PARENT.
+            // Clears the slot's cached parent offer, detaches a
+            // live-attached editor, and removes the slot from the
+            // Core editor-open stash so the next save stamps it
+            // closed and the publish loop does not immediately
+            // re-attach it. Reopening is the ARA PARENT press.
+            let close_core = self.core.clone();
+            let close_status = self.status.clone();
+            let close_button = ButtonView::new("ARA CLOSE")
+                .tooltip("Close plug-in editor and clear its saved open state")
+                .action_id("diagnostics.ara_close_editor")
+                .secondary()
+                .on_press(move |_| {
+                    if let Some(core) = &close_core {
+                        let result = core.ara2_close_editor_json(editor_track, editor_plugin);
+                        close_status.set(ara_editor_close_status(&result));
+                    }
+                });
             let mut editor_row = vec![icon("audio"), View::Caption(editor_label)];
             if editor_flag("resize_requested") {
                 let ack_core = self.core.clone();
@@ -398,6 +662,7 @@ impl HirariAmeApp {
                     });
                 editor_row.push(ack_button.into());
             }
+            editor_row.push(close_button.into());
             editor_row.push(parent_button.into());
             rows.push(View::HStack(editor_row));
             if health.audio_silent_fallback
@@ -447,6 +712,220 @@ mod tests {
     }
 
     #[test]
+    fn ara_editor_parent_result_published_requires_restarted_or_attached() {
+        // Core `ok: true` shape (ara2_methods parent setter): the
+        // handle is cached either way; `restarted` is the restart
+        // outcome for a running worker.
+        let restarted = r#"{"ok":true,"operation":"ara2_set_editor_parent","track_id":3,"plugin_index":0,"parent_handle":1234,"restarted":true}"#;
+        let not_restarted = r#"{"ok":true,"operation":"ara2_set_editor_parent","track_id":3,"plugin_index":0,"parent_handle":1234,"restarted":false}"#;
+        // A kicked-off restart counts as published (attach is async).
+        assert!(ara_editor_parent_result_published(restarted, false));
+        assert!(ara_editor_parent_result_published(restarted, true));
+        // Restart refused/failed + unattached: NOT published — the
+        // running worker never rebinds under the cached parent.
+        assert!(!ara_editor_parent_result_published(not_restarted, false));
+        // ...unless the view is attached under the cached parent.
+        assert!(ara_editor_parent_result_published(not_restarted, true));
+        // Missing `restarted` reads as not restarted (conservative).
+        assert!(!ara_editor_parent_result_published(r#"{"ok":true}"#, false));
+        assert!(ara_editor_parent_result_published(r#"{"ok":true}"#, true));
+        // Failures never count as published, attached or not.
+        for failed in [
+            r#"{"ok":false,"code":"ara2_editor_parent_failed","restarted":false}"#,
+            r#"{"ok":false,"code":"ara2_sandbox_slot_unavailable"}"#,
+            "not json",
+            "",
+        ] {
+            assert!(!ara_editor_parent_result_published(failed, false));
+            assert!(!ara_editor_parent_result_published(failed, true));
+        }
+    }
+
+    #[test]
+    fn ara_editor_failure_backoff_window_counts_attempt_poll() {
+        // Stamped at poll 1 (attempt poll = poll #1 of the 30-poll
+        // window): in backoff on the same poll and polls 2..=29,
+        // retried at poll 30.
+        assert!(ara_editor_failure_in_backoff(1, 1));
+        for poll in 2..=29 {
+            assert!(ara_editor_failure_in_backoff(1, poll), "poll {poll}");
+        }
+        assert!(!ara_editor_failure_in_backoff(1, 30));
+        assert!(!ara_editor_failure_in_backoff(1, 31));
+        // Same window at a later stamp.
+        assert!(ara_editor_failure_in_backoff(100, 128));
+        assert!(!ara_editor_failure_in_backoff(100, 129));
+    }
+
+    #[test]
+    fn ara_editor_open_publish_loop_backs_off_failing_slot_until_retry_poll() {
+        let bad = (3, 0);
+        let mut failures = std::collections::HashMap::new();
+        let mut attempt_polls = Vec::new();
+        for poll in 1..=30u64 {
+            let attempts = std::cell::RefCell::new(Vec::new());
+            let marks = std::cell::RefCell::new(Vec::new());
+            run_ara_editor_open_publish_loop(
+                &[bad],
+                poll,
+                None,
+                &mut failures,
+                |_| false,
+                |slot| {
+                    attempts.borrow_mut().push(slot);
+                    false
+                },
+                |slot| marks.borrow_mut().push(slot),
+            );
+            let attempts = attempts.into_inner();
+            let marks = marks.into_inner();
+            assert!(marks.is_empty(), "failing slot must never publish");
+            if !attempts.is_empty() {
+                assert_eq!(attempts, vec![bad]);
+                attempt_polls.push(poll);
+            }
+            if (2..=29).contains(&poll) {
+                assert!(attempts.is_empty(), "poll {poll} must be backed off");
+            }
+        }
+        // Attempted at poll 1, skipped polls 2..29, retried poll 30.
+        assert_eq!(attempt_polls, vec![1, 30]);
+        assert_eq!(failures.get(&bad), Some(&30));
+    }
+
+    #[test]
+    fn ara_editor_open_publish_loop_reaches_later_slots_after_failures() {
+        let bad1 = (3, 0);
+        let bad2 = (4, 0);
+        let later = (5, 0);
+        let mut failures = std::collections::HashMap::new();
+
+        // Poll 1: both failures are attempted (budget of 2), the
+        // later slot is not reached this poll.
+        let attempts = std::cell::RefCell::new(Vec::new());
+        let marks = std::cell::RefCell::new(Vec::new());
+        run_ara_editor_open_publish_loop(
+            &[bad1, bad2, later],
+            1,
+            None,
+            &mut failures,
+            |_| false,
+            |slot| {
+                attempts.borrow_mut().push(slot);
+                false
+            },
+            |slot| marks.borrow_mut().push(slot),
+        );
+        assert_eq!(attempts.into_inner(), vec![bad1, bad2]);
+        assert!(marks.into_inner().is_empty());
+
+        // Poll 2: bad1/bad2 sit in backoff and consume no budget, so
+        // the later slot is attempted (and publishes) in the SAME
+        // poll instead of starving behind the two failures forever.
+        let attempts = std::cell::RefCell::new(Vec::new());
+        let marks = std::cell::RefCell::new(Vec::new());
+        run_ara_editor_open_publish_loop(
+            &[bad1, bad2, later],
+            2,
+            None,
+            &mut failures,
+            |_| false,
+            |slot| {
+                attempts.borrow_mut().push(slot);
+                slot == later
+            },
+            |slot| marks.borrow_mut().push(slot),
+        );
+        assert_eq!(attempts.into_inner(), vec![later]);
+        assert_eq!(marks.into_inner(), vec![later]);
+        assert_eq!(failures.get(&bad1), Some(&1));
+        assert_eq!(failures.get(&bad2), Some(&1));
+        assert!(!failures.contains_key(&later));
+
+        // Same-poll reach after a single failure: one failed attempt
+        // does not stop the pass — the next slot is attempted at once.
+        let mut failures = std::collections::HashMap::new();
+        let attempts = std::cell::RefCell::new(Vec::new());
+        let marks = std::cell::RefCell::new(Vec::new());
+        run_ara_editor_open_publish_loop(
+            &[bad1, later],
+            7,
+            None,
+            &mut failures,
+            |_| false,
+            |slot| {
+                attempts.borrow_mut().push(slot);
+                slot == later
+            },
+            |slot| marks.borrow_mut().push(slot),
+        );
+        assert_eq!(attempts.into_inner(), vec![bad1, later]);
+        assert_eq!(marks.into_inner(), vec![later]);
+        assert_eq!(failures.get(&bad1), Some(&7));
+    }
+
+    #[test]
+    fn ara_editor_open_publish_loop_attached_and_first_slot_skips_cost_no_budget() {
+        // Attached slot: marked published without any parent-set
+        // attempt, its failure stamp cleared, and no budget spent —
+        // the two failures after it still both get attempted.
+        let attached = (3, 0);
+        let bad1 = (4, 0);
+        let bad2 = (5, 0);
+        let bad3 = (6, 0);
+        let mut failures = std::collections::HashMap::from([(attached, 9)]);
+        let attempts = std::cell::RefCell::new(Vec::new());
+        let marks = std::cell::RefCell::new(Vec::new());
+        run_ara_editor_open_publish_loop(
+            &[attached, bad1, bad2, bad3],
+            10,
+            None,
+            &mut failures,
+            |slot| slot == attached,
+            |slot| {
+                attempts.borrow_mut().push(slot);
+                false
+            },
+            |slot| marks.borrow_mut().push(slot),
+        );
+        assert_eq!(attempts.into_inner(), vec![bad1, bad2]);
+        assert_eq!(marks.into_inner(), vec![attached]);
+        assert!(!failures.contains_key(&attached));
+        assert_eq!(failures.get(&bad1), Some(&10));
+        assert_eq!(failures.get(&bad2), Some(&10));
+        assert!(!failures.contains_key(&bad3));
+
+        // Legacy first-slot token: marked published without an
+        // attached check or attempt, stamp cleared, pass continues
+        // to the next slot in the same poll.
+        let first = (7, 0);
+        let other = (8, 0);
+        let mut failures = std::collections::HashMap::from([(first, 20)]);
+        let attached_checks = std::cell::RefCell::new(Vec::new());
+        let attempts = std::cell::RefCell::new(Vec::new());
+        let marks = std::cell::RefCell::new(Vec::new());
+        run_ara_editor_open_publish_loop(
+            &[first, other],
+            20,
+            Some(first),
+            &mut failures,
+            |slot| {
+                attached_checks.borrow_mut().push(slot);
+                false
+            },
+            |slot| {
+                attempts.borrow_mut().push(slot);
+                true
+            },
+            |slot| marks.borrow_mut().push(slot),
+        );
+        assert_eq!(attached_checks.into_inner(), vec![other]);
+        assert_eq!(attempts.into_inner(), vec![other]);
+        assert_eq!(marks.into_inner(), vec![first, other]);
+        assert!(failures.is_empty());
+    }
+
+    #[test]
     fn dsp_cpu_percent_matches_core_load_semantics() {
         // 1.0 is a full audio budget (the health Fault threshold), so
         // it must read 100% — the old x25 scaling showed overload as 25%.
@@ -478,6 +957,52 @@ mod tests {
     }
 
     #[test]
+    fn ara_editor_close_status_distinguishes_detached_not_attached_and_failed() {
+        // Live-attached editor restarted away: the only outcome
+        // allowed to claim DETACHED.
+        let detached = ara_editor_close_status(
+            r#"{"ok":true,"detached":true,"was_attached":true,"stash_removed":true}"#,
+        );
+        assert!(
+            detached.contains("ARA EDITOR CLOSED · DETACHED"),
+            "detached close status: {detached}"
+        );
+        // Slot never attached but its saved open intent was cleared.
+        let intent_cleared = ara_editor_close_status(
+            r#"{"ok":true,"detached":false,"was_attached":false,"stash_removed":true}"#,
+        );
+        assert!(
+            intent_cleared.contains("NOT ATTACHED · OPEN INTENT CLEARED"),
+            "not-attached close status: {intent_cleared}"
+        );
+        assert!(
+            !intent_cleared.contains("DETACHED"),
+            "a non-attach must never claim detached: {intent_cleared}"
+        );
+        // Already closed: nothing attached, nothing stashed.
+        let already = ara_editor_close_status(
+            r#"{"ok":true,"detached":false,"was_attached":false,"stash_removed":false}"#,
+        );
+        assert!(
+            already.contains("ARA EDITOR ALREADY CLOSED (NOT ATTACHED)"),
+            "already-closed status: {already}"
+        );
+        // Failures never read as a successful close.
+        for failed in [
+            r#"{"ok":false,"code":"ara2_sandbox_slot_unavailable"}"#,
+            r#"{"ok":false,"code":"ara2_editor_close_restart_failed","detached":false}"#,
+            "not json",
+            "",
+        ] {
+            let status = ara_editor_close_status(failed);
+            assert!(
+                status.contains("ARA EDITOR CLOSE FAILED"),
+                "failed close must read FAILED for {failed:?}: {status}"
+            );
+        }
+    }
+
+    #[test]
     fn diagnostics_card_shows_ara_editor_parent_row() {
         let context = ame_ui::app::StateContext::default();
         let mut app = crate::ameui::create_app(&context, None, None);
@@ -500,6 +1025,10 @@ mod tests {
         assert!(
             texts.iter().any(|text| text == "ARA PARENT"),
             "editor parent button missing from diagnostics card: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "ARA CLOSE"),
+            "editor close button missing from diagnostics card: {texts:?}"
         );
         // The editor row surfaces the resize-dirty flag, and the ACK
         // affordance stays hidden while no resize request is

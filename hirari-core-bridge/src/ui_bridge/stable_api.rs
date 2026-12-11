@@ -217,6 +217,10 @@ impl CoreApiV1 {
             .ara2_set_editor_parent_json(track_id, plugin_index, parent_handle)
     }
 
+    pub fn ara2_close_editor_json(&self, track_id: u32, plugin_index: u32) -> String {
+        self.core.ara2_close_editor_json(track_id, plugin_index)
+    }
+
     pub fn ara2_set_editor_content_scale_json(
         &self,
         track_id: u32,

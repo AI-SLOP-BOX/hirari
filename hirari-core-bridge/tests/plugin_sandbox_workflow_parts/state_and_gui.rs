@@ -540,6 +540,80 @@ fn vst3_gui_fixture_editor_attach_preferred_size_and_clean_close() {
     );
     assert!(!status.is_quarantined());
 
+    // Close: the explicit counterpart to the parent publish. The
+    // editor is live-attached, so the close must report a real
+    // detach (parent offer cleared + restart), the fresh worker
+    // must bind with no parent and stay detached, audio blocks
+    // keep flowing, and a document snapshot stamps the slot closed
+    // (stash entry removed, nothing live-attached to re-union).
+    let stamped_editor_open = |core: &HirariCore| -> bool {
+        let document = core
+            .project_document_snapshot_v2("candidate", core.get_tempo())
+            .expect("project snapshot must succeed");
+        let value =
+            serde_json::to_value(&document).expect("project document must serialize");
+        value["plugin_instances"]
+            .as_array()
+            .expect("plugin instances must serialize as an array")
+            .iter()
+            .find(|instance| instance["slot_index"] == 0)
+            .is_some_and(|instance| instance["editor_open"] == true)
+    };
+    let close: serde_json::Value =
+        serde_json::from_str(&core.ara2_close_editor_json(track_id, 0)).unwrap();
+    eprintln!("gui editor close: {close}");
+    assert_eq!(close["ok"], true, "editor close: {close}");
+    assert_eq!(close["was_attached"], true, "editor close: {close}");
+    assert_eq!(close["detached"], true, "editor close: {close}");
+    assert_eq!(close["restarted"], true, "editor close: {close}");
+    assert_eq!(close["parent_handle"], 0, "editor close: {close}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        state = editor_state(&core);
+        if state["attached"] == false {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "editor did not detach after close; last state: {state}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    eprintln!("gui editor state after close: {state}");
+    process_block(&core);
+    assert!(
+        !stamped_editor_open(&core),
+        "closed editor must stamp closed in the saved document"
+    );
+
+    // Reopen through the existing parent publish (the ARA PARENT
+    // press): the worker re-attaches, and the next snapshot's
+    // live-attached union stamps the slot open again.
+    let reopen: serde_json::Value =
+        serde_json::from_str(&core.ara2_set_editor_parent_json(track_id, 0, parent.window))
+            .unwrap();
+    eprintln!("gui editor reopen parent publish: {reopen}");
+    assert_eq!(reopen["ok"], true, "editor reopen: {reopen}");
+    assert_eq!(reopen["restarted"], true, "editor reopen: {reopen}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        state = editor_state(&core);
+        if state["attached"] == true && state["preferred_width"] == want_width {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "editor did not re-attach after reopen; last state: {state}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    eprintln!("gui editor state after reopen: {state}");
+    process_block(&core);
+    assert!(
+        stamped_editor_open(&core),
+        "reopened editor must stamp open via the live-attached union"
+    );
+
     // Clean shutdown: dropping the core stops the worker (removing
     // the native view); the X11 parent is destroyed afterwards.
     drop(core);
