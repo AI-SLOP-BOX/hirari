@@ -14,9 +14,9 @@ pub(in crate::ameui) const PIANO_VELOCITY_LANE: f32 = 40.0;
 /// given height, canvas-local (y grows downward from the canvas top).
 /// `top` is the lane divider the paint draws and the pointer gate
 /// tests against; the value span `[span_top, span_bottom]` sits inside
-/// it with 4px of padding at both ends, so the maximum value's cap
-/// (`span_top`) always paints strictly below the divider — reachable
-/// by a press — at every canvas height.
+/// it, so the maximum value's cap (`span_top`) always paints strictly
+/// below the divider — reachable by a press — at every canvas height
+/// where a lane exists at all.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(in crate::ameui) struct PianoLaneRect {
     /// Lane strip height: `min(40, 0.4 * canvas_height)` (never negative).
@@ -25,11 +25,13 @@ pub(in crate::ameui) struct PianoLaneRect {
     pub(in crate::ameui) top: f32,
     /// Canvas bottom y (the lane's lower edge).
     pub(in crate::ameui) bottom: f32,
-    /// Y of the maximum value (127 / +8191): `top + 4px` padding.
+    /// Y of the maximum value (127 / +8191): `top` plus the lane
+    /// padding (4px, shrinking on tiny lanes — see [`piano_lane_rect`]).
     pub(in crate::ameui) span_top: f32,
     /// Y of the minimum value (0 / -8192): `span_top + travel`.
     pub(in crate::ameui) span_bottom: f32,
-    /// Pixel travel between the minimum and maximum values.
+    /// Pixel travel between the minimum and maximum values. Zero only
+    /// for a collapsed (zero-height) lane.
     pub(in crate::ameui) travel: f32,
 }
 
@@ -39,18 +41,45 @@ pub(in crate::ameui) struct PianoLaneRect {
 /// drag clamps in `piano_pointer` (which ride the mapping inverses).
 /// At canvas heights >= 100px this yields the historical 40px lane
 /// (span `H-36 ..= H-4`, 32px of travel) unchanged.
+///
+/// Degenerate heights: the span padding is `min(4, lane_height / 4)`,
+/// so on lanes shorter than 16px (canvas below ~40px) the padding
+/// shrinks proportionally instead of eating the whole lane. Travel is
+/// then `lane_height / 2` (always positive for a positive lane) and
+/// the span stays inside the canvas at every height — e.g. H=8 gives
+/// span 5.6..=7.2, H=10 gives 7..=9, H=12 gives 8.4..=10.8 — where a
+/// fixed 4px pad with a 1px minimum travel pushed `span_top` and
+/// `span_bottom` off-canvas below H≈12.5 (velocity 127 painted
+/// off-canvas, every in-lane press clamped to 127, and the pitch-bend
+/// centre landed below the canvas). The result is clamped so
+/// `span_bottom <= bottom` holds exactly. A zero lane (canvas height
+/// 0, negative, or non-finite — sanitized to 0) collapses the span to
+/// a single point at the canvas bottom with zero travel; the mapping
+/// inverses saturate there instead of dividing by zero (see
+/// [`velocity_at_lane_y`] / [`pitch_bend_at_lane_y`]).
 pub(in crate::ameui) fn piano_lane_rect(canvas_height: f32) -> PianoLaneRect {
     const PAD: f32 = 4.0;
+    let canvas_height = if canvas_height.is_finite() {
+        canvas_height.max(0.0)
+    } else {
+        0.0
+    };
     let lane_height = PIANO_VELOCITY_LANE.min(canvas_height * 0.4).max(0.0);
     let top = canvas_height - lane_height;
-    let span_top = top + PAD;
-    let travel = (lane_height - 2.0 * PAD).max(1.0);
+    let pad = PAD.min(lane_height / 4.0);
+    let span_top = top + pad;
+    let mut travel = (lane_height - 2.0 * pad).max(0.0);
+    let mut span_bottom = span_top + travel;
+    if span_bottom > canvas_height {
+        span_bottom = canvas_height;
+        travel = (span_bottom - span_top).max(0.0);
+    }
     PianoLaneRect {
         lane_height,
         top,
         bottom: canvas_height,
         span_top,
-        span_bottom: span_top + travel,
+        span_bottom,
         travel,
     }
 }
@@ -101,6 +130,12 @@ pub(in crate::ameui) fn velocity_bar_x(geometry: &PianoRollGeometry, note: &Pian
 /// `v` sits at `top + (1 - v/127) * travel`.
 pub(in crate::ameui) fn velocity_at_lane_y(canvas_height: f32, y: f32) -> u8 {
     let rect = piano_lane_rect(canvas_height);
+    if !(rect.travel > 0.0) {
+        // Collapsed lane (zero travel): no interpolation exists, so
+        // saturate to the maximum at/above the single span point and
+        // the minimum below it rather than dividing by zero.
+        return if y <= rect.span_top { 127 } else { 0 };
+    }
     let value = ((rect.span_bottom - y) / rect.travel * 127.0).round();
     value.clamp(0.0, 127.0) as u8
 }
@@ -145,11 +180,17 @@ pub(in crate::ameui) const PIANO_SPLIT_MIN_BEATS: f32 = 0.015625;
 /// Outcome of [`split_notes_at_beat_detailed`]: the split list plus
 /// the pre-split indexes that actually split (one inserted note
 /// each), so the caller can tell consumed selections from carried
-/// ones.
+/// ones, plus every half the cut minted (`split_produced_notes`, two
+/// per split index, in split order) so retention can keep those new
+/// halves out of the locate-by-value claim pool — a retained note
+/// that starts exactly at the cut with the split note's pitch,
+/// velocity and articulation is otherwise indistinguishable from the
+/// second half by value and can be claimed by it first.
 #[derive(Debug, Clone, PartialEq)]
 pub(in crate::ameui) struct PianoSplitOutcome {
     pub notes: Vec<PianoNote>,
     pub split_indexes: Vec<usize>,
+    pub split_produced_notes: Vec<PianoNote>,
 }
 
 /// Splits every selected note on `track_id` that strictly spans
@@ -187,6 +228,7 @@ pub(in crate::ameui) fn split_notes_at_beat_detailed(
         return None;
     }
     let mut split_indexes: Vec<usize> = Vec::new();
+    let mut split_produced_notes: Vec<PianoNote> = Vec::new();
     let mut out: Vec<PianoNote> = Vec::with_capacity(notes.len() + selected.len());
     for (index, note) in notes.iter().enumerate() {
         let end = note.start_beat + note.length_beats;
@@ -200,6 +242,8 @@ pub(in crate::ameui) fn split_notes_at_beat_detailed(
             let mut second = note.clone();
             second.start_beat = split_beat;
             second.length_beats = end - split_beat;
+            split_produced_notes.push(first.clone());
+            split_produced_notes.push(second.clone());
             out.push(first);
             out.push(second);
             split_indexes.push(index);
@@ -213,6 +257,7 @@ pub(in crate::ameui) fn split_notes_at_beat_detailed(
         Some(PianoSplitOutcome {
             notes: out,
             split_indexes,
+            split_produced_notes,
         })
     }
 }
@@ -240,6 +285,36 @@ pub(in crate::ameui) fn selected_other_track_indexes(
     skipped
 }
 
+/// The locator identity shared by [`locate_notes_by_value`] and the
+/// split-produced reservation below: track, pitch, velocity and
+/// articulation exactly, start and length within the 0.01-beat
+/// tolerance the engine round-trip quantizes to.
+fn note_matches_by_value(candidate: &PianoNote, expected: &PianoNote) -> bool {
+    candidate.track_id == expected.track_id
+        && candidate.pitch == expected.pitch
+        && candidate.velocity == expected.velocity
+        && candidate.articulation == expected.articulation
+        && (candidate.start_beat - expected.start_beat).abs() < 0.01
+        && (candidate.length_beats - expected.length_beats).abs() < 0.01
+}
+
+/// Stricter reservation identity for a split-produced half: the
+/// locator identity plus every other field equal (lyric, region,
+/// curves, … all carried into the half by the split), with only
+/// start/length allowed their 0.01-beat round-trip tolerance. Used
+/// first when reserving produced halves so a retained twin that
+/// merely shares the locator identity (a different lyric, say) is
+/// not the occurrence reserved while the real half stays claimable.
+fn produced_note_matches(candidate: &PianoNote, produced: &PianoNote) -> bool {
+    if !note_matches_by_value(candidate, produced) {
+        return false;
+    }
+    let mut exact = produced.clone();
+    exact.start_beat = candidate.start_beat;
+    exact.length_beats = candidate.length_beats;
+    *candidate == exact
+}
+
 /// Locates each `expected` note in `republished` by value, claiming
 /// matches so duplicates stay distinct (the paste/duplicate
 /// relocation precedent in view.rs): the republish sorts by
@@ -250,18 +325,61 @@ pub(in crate::ameui) fn locate_notes_by_value(
     republished: &[PianoNote],
     expected: &[PianoNote],
 ) -> Vec<Option<usize>> {
+    locate_notes_by_value_excluding_split_produced(republished, expected, &[])
+}
+
+/// [`locate_notes_by_value`] for split retention, additionally
+/// reserving one republished occurrence per note in
+/// `split_produced` (the halves [`split_notes_at_beat_detailed`]
+/// minted, threaded through
+/// [`PianoSplitOutcome::split_produced_notes`]) so a produced half
+/// can never be claimed in place of a retained note. Without this a
+/// retained note starting exactly at the cut with the split note's
+/// pitch/velocity/articulation — and the second half's length —
+/// matches the half by value and, appearing earlier in scan order,
+/// steals the claim, landing the retained selection on the half.
+///
+/// Reservation is a multiset exclusion, not a blanket ban on the
+/// halves' identity: exactly one occurrence per produced half is
+/// reserved, so a retained note value-identical to a half still
+/// claims the *other* identical occurrence. Reservation prefers an
+/// exact produced match ([`produced_note_matches`]) and falls back
+/// to the locator identity ([`note_matches_by_value`]) for halves
+/// whose other fields the round-trip altered. Identical-duplicate
+/// claiming semantics are otherwise unchanged from
+/// [`locate_notes_by_value`].
+pub(in crate::ameui) fn locate_notes_by_value_excluding_split_produced(
+    republished: &[PianoNote],
+    expected: &[PianoNote],
+    split_produced: &[PianoNote],
+) -> Vec<Option<usize>> {
     let mut claimed = vec![false; republished.len()];
+    let mut reserved = vec![false; republished.len()];
+    let mut produced_reserved = vec![false; split_produced.len()];
+    for exact_pass in [true, false] {
+        for (produced_index, produced) in split_produced.iter().enumerate() {
+            if produced_reserved[produced_index] {
+                continue;
+            }
+            let hit = republished.iter().enumerate().find(|(index, note)| {
+                !reserved[*index]
+                    && if exact_pass {
+                        produced_note_matches(note, produced)
+                    } else {
+                        note_matches_by_value(note, produced)
+                    }
+            });
+            if let Some((index, _)) = hit {
+                reserved[index] = true;
+                produced_reserved[produced_index] = true;
+            }
+        }
+    }
     expected
         .iter()
         .map(|expected| {
             let hit = republished.iter().enumerate().find(|(index, note)| {
-                !claimed[*index]
-                    && note.track_id == expected.track_id
-                    && note.pitch == expected.pitch
-                    && note.velocity == expected.velocity
-                    && note.articulation == expected.articulation
-                    && (note.start_beat - expected.start_beat).abs() < 0.01
-                    && (note.length_beats - expected.length_beats).abs() < 0.01
+                !claimed[*index] && !reserved[*index] && note_matches_by_value(note, expected)
             });
             hit.map(|(index, _)| {
                 claimed[index] = true;
@@ -462,6 +580,12 @@ pub(in crate::ameui) fn lane_y_for_pitch_bend(canvas_height: f32, value: i32) ->
 /// `lane_y_for_pitch_bend`).
 pub(in crate::ameui) fn pitch_bend_at_lane_y(canvas_height: f32, y: f32) -> i32 {
     let rect = piano_lane_rect(canvas_height);
+    if !(rect.travel > 0.0) {
+        // Collapsed lane (zero travel): saturate like
+        // `velocity_at_lane_y` — +8191 at/above the span point,
+        // -8192 below it; centre zero is unreachable with no travel.
+        return if y <= rect.span_top { 8191 } else { -8192 };
+    }
     let normalized = (1.0 - (y - rect.span_top) / rect.travel).clamp(0.0, 1.0);
     ((normalized * 2.0 - 1.0) * 8192.0)
         .round()
@@ -1638,6 +1762,105 @@ mod tests {
     }
 
     #[test]
+    fn lane_rect_degenerate_heights_keep_span_inside_canvas_and_reachable() {
+        // Below H≈12.5 a fixed 4px pad with a 1px minimum travel
+        // pushed span_top (H<10) and span_bottom (H<12.5) off-canvas.
+        // The shrinking pad keeps the whole span inside, strictly
+        // below the divider, at H=8/10/12.
+        let table = [
+            (8.0f32, 5.6f32, 7.2f32),
+            (10.0, 7.0, 9.0),
+            (12.0, 8.4, 10.8),
+        ];
+        for (height, span_top, span_bottom) in table {
+            let rect = piano_lane_rect(height);
+            assert_eq!(rect.bottom, height, "canvas bottom at H={height}");
+            assert!(
+                (rect.lane_height - height * 0.4).abs() < 1e-4,
+                "lane still scales to 40% at H={height}: {rect:?}"
+            );
+            assert!(
+                (rect.span_top - span_top).abs() < 1e-4,
+                "span_top at H={height}: {rect:?}"
+            );
+            assert!(
+                (rect.span_bottom - span_bottom).abs() < 1e-4,
+                "span_bottom at H={height}: {rect:?}"
+            );
+            assert!(rect.span_top > rect.top, "cap below divider at H={height}");
+            assert!(
+                rect.span_bottom <= rect.bottom,
+                "span inside canvas at H={height}"
+            );
+            assert!(rect.travel > 0.0, "positive travel at H={height}");
+            // Symmetric shrinking padding at both ends of the lane.
+            assert!(
+                ((rect.bottom - rect.span_bottom) - (rect.span_top - rect.top)).abs() < 1e-4,
+                "symmetric pad at H={height}: {rect:?}"
+            );
+            // Velocity 127 paints on-canvas at span_top and a press
+            // there (past the `y > lane_top` Down gate) reads 127.
+            assert_eq!(lane_y_for_velocity(height, 127), rect.span_top);
+            assert_eq!(velocity_at_lane_y(height, rect.span_top), 127);
+            assert_eq!(lane_y_for_velocity(height, 0), rect.span_bottom);
+            assert_eq!(velocity_at_lane_y(height, rect.span_bottom), 0);
+            for value in 0u8..=127 {
+                let y = lane_y_for_velocity(height, value);
+                assert!(
+                    y > rect.top && y <= rect.bottom,
+                    "velocity {value} paints inside canvas at H={height}: y={y}"
+                );
+                assert_eq!(
+                    velocity_at_lane_y(height, y),
+                    value,
+                    "velocity {value} must round-trip at H={height}"
+                );
+            }
+            // Pitch-bend centre zero paints mid-span, on-canvas.
+            let centre = lane_y_for_pitch_bend(height, 0);
+            assert!(
+                (centre - (rect.span_top + rect.travel / 2.0)).abs() < 1e-4,
+                "bend centre at H={height}: y={centre}"
+            );
+            assert!(
+                centre > rect.top && centre < rect.bottom,
+                "bend centre inside canvas at H={height}: y={centre}"
+            );
+            for value in [-8192, -4096, -1, 0, 1, 4096, 8191] {
+                let y = lane_y_for_pitch_bend(height, value);
+                assert_eq!(
+                    pitch_bend_at_lane_y(height, y),
+                    value,
+                    "bend {value} must round-trip at H={height}"
+                );
+            }
+        }
+        // Collapsed lane: zero travel, span a point at the canvas
+        // bottom, and the inverses saturate instead of dividing by
+        // zero. Negative and non-finite heights collapse the same way.
+        let collapsed = piano_lane_rect(0.0);
+        assert_eq!(
+            collapsed,
+            PianoLaneRect {
+                lane_height: 0.0,
+                top: 0.0,
+                bottom: 0.0,
+                span_top: 0.0,
+                span_bottom: 0.0,
+                travel: 0.0,
+            }
+        );
+        assert_eq!(piano_lane_rect(-5.0), collapsed);
+        assert_eq!(piano_lane_rect(f32::NAN), collapsed);
+        assert_eq!(lane_y_for_velocity(0.0, 127), 0.0);
+        assert_eq!(lane_y_for_velocity(0.0, 0), 0.0);
+        assert_eq!(velocity_at_lane_y(0.0, 0.0), 127);
+        assert_eq!(velocity_at_lane_y(0.0, 1.0), 0);
+        assert_eq!(pitch_bend_at_lane_y(0.0, 0.0), 8191);
+        assert_eq!(pitch_bend_at_lane_y(0.0, 1.0), -8192);
+    }
+
+    #[test]
     fn controller_lane_kinds_and_selector_cycle_cover_all_lanes() {
         use hirari_core_bridge::project_contracts::ClipControllerKind;
         assert_eq!(PianoControllerLane::Velocity.kind(), None);
@@ -1879,6 +2102,11 @@ mod tests {
         assert_eq!(outcome.notes[2], notes[1]);
         assert_eq!(outcome.notes[3], notes[2]);
         assert_eq!(outcome.notes[4], notes[3]);
+        // Both minted halves are reported for retention exclusion.
+        assert_eq!(
+            outcome.split_produced_notes,
+            vec![outcome.notes[0].clone(), outcome.notes[1].clone()]
+        );
         // The plain helper is the detailed result without indexes.
         assert_eq!(
             split_notes_at_beat(&notes, 1, &selected, 1.0).expect("plain split"),
@@ -1936,5 +2164,84 @@ mod tests {
             vec![None]
         );
         assert!(locate_notes_by_value(&republished, &[]).is_empty());
+    }
+
+    #[test]
+    fn locate_after_split_never_claims_a_produced_half_for_a_retained_twin() {
+        // The split source spans the beat-1 cut. A retained note
+        // starts exactly at the cut with the source's pitch/velocity
+        // and the second half's length; another retained note
+        // coincides with the first half. Both match a half by the
+        // locator identity (only the lyric differs), so plain
+        // scan-order locating lands on whichever half comes first.
+        let mut split_source = piano_note(1, 60);
+        split_source.start_beat = 0.0;
+        split_source.length_beats = 2.0;
+        split_source.velocity = 77;
+        split_source.lyric = "split".to_owned();
+        let mut retained_at_cut = piano_note(1, 60);
+        retained_at_cut.start_beat = 1.0;
+        retained_at_cut.length_beats = 1.0;
+        retained_at_cut.velocity = 77;
+        retained_at_cut.lyric = "retained".to_owned();
+        let mut retained_at_start = piano_note(1, 60);
+        retained_at_start.start_beat = 0.0;
+        retained_at_start.length_beats = 1.0;
+        retained_at_start.velocity = 77;
+        retained_at_start.lyric = "first retained".to_owned();
+        let notes = vec![
+            split_source,
+            retained_at_cut.clone(),
+            retained_at_start.clone(),
+        ];
+
+        let outcome =
+            split_notes_at_beat_detailed(&notes, 1, &[0, 1, 2], 1.0).expect("source splits");
+        assert_eq!(outcome.split_indexes, vec![0]);
+        let first_half = outcome.split_produced_notes[0].clone();
+        let second_half = outcome.split_produced_notes[1].clone();
+        assert_eq!((first_half.start_beat, first_half.length_beats), (0.0, 1.0));
+        assert_eq!(
+            (second_half.start_beat, second_half.length_beats),
+            (1.0, 1.0)
+        );
+
+        // Adversarial republished order: each produced half scans
+        // before the retained twin it impersonates.
+        let republished = vec![
+            second_half.clone(),
+            retained_at_cut.clone(),
+            first_half.clone(),
+            retained_at_start.clone(),
+        ];
+        let retained = [retained_at_cut.clone(), retained_at_start.clone()];
+        // The bug being fixed: plain locating claims both halves.
+        assert_eq!(
+            locate_notes_by_value(&republished, &retained),
+            vec![Some(0), Some(2)]
+        );
+        // With the produced halves reserved, each retained note
+        // claims its own occurrence.
+        assert_eq!(
+            locate_notes_by_value_excluding_split_produced(
+                &republished,
+                &retained,
+                &outcome.split_produced_notes,
+            ),
+            vec![Some(1), Some(3)]
+        );
+
+        // Reservation is a per-half count, not a blanket ban on the
+        // identity: a retained note value-identical in *every* field
+        // to a half still claims the other identical occurrence.
+        let identical = vec![second_half.clone(), second_half.clone()];
+        assert_eq!(
+            locate_notes_by_value_excluding_split_produced(
+                &identical,
+                &[second_half.clone()],
+                &[second_half],
+            ),
+            vec![Some(1)]
+        );
     }
 }

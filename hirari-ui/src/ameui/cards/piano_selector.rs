@@ -800,10 +800,15 @@ impl HirariAmeApp {
                     return;
                 }
                 let republished = split_notes.get();
-                let located = crate::ameui::shell::draw_piano::locate_notes_by_value(
-                    &republished,
-                    &retained_expected,
-                );
+                // Exclude the halves this cut minted from the claim
+                // pool: a retained note at the cut can match a second
+                // half by value and must not be claimed by it.
+                let located =
+                    crate::ameui::shell::draw_piano::locate_notes_by_value_excluding_split_produced(
+                        &republished,
+                        &retained_expected,
+                        &outcome.split_produced_notes,
+                    );
                 let new_primary = primary_before.and_then(|primary| {
                     retained_indexes
                         .iter()
