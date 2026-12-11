@@ -89,22 +89,52 @@ fn parse_plugin_editor_open_slots(json: &str) -> Vec<(u32, u32)> {
         .collect()
 }
 
+/// Parses the Core `load_generation` counter out of a
+/// `plugin_editor_open_slots_json` envelope (round-34 P3-1). The
+/// counter lives `pub(crate)` core-side and bumps only at project
+/// commit points (load finalize, legacy load, backup restore, new
+/// project, completed rollbacks) — never on in-project layout
+/// edits — so it scopes the publish stamps/set to one loaded
+/// project. This is the same read-only envelope precedent as the
+/// mixer link scoping (`mixer_link_load_generation` in
+/// `shell/mixer_pointer.rs`); the envelope is read fresh on every
+/// `publish_ara_editor_parent` call, so the parse is never stale
+/// across a load. `None` on a malformed/missing field: callers
+/// then keep their previous stamps/set instead of guessing.
+fn ara_editor_load_generation(slots_json: &str) -> Option<u64> {
+    serde_json::from_str::<serde_json::Value>(slots_json)
+        .ok()?
+        .get("load_generation")?
+        .as_u64()
+}
+
 /// Stored-open editor slots already re-attached this session,
-/// keyed by core address + project generation + the raw slots
-/// envelope: a load bumps the project generation (and recreates
-/// the workers), so the set resets even when the envelope text is
-/// identical — otherwise reloading the same project in one
-/// session would never re-attach (round-25 P1-2). Thread-local in
-/// the plugin-strip idiom (the app struct stays untouched here).
+/// keyed by core address + load generation + the raw slots
+/// envelope: a load bumps the load generation (embedded in the
+/// envelope, and recreates the workers), so the set resets even
+/// when the slot list is identical — otherwise reloading the same
+/// project in one session would never re-attach (round-25 P1-2).
+/// Round-34 P3-1: the generation key is the envelope's
+/// `load_generation`, NOT `project_generation()` (a layout hash —
+/// any ordinary layout edit changed it and instantly cleared the
+/// set, and with it the failure backoff). Ordinary edits now
+/// leave the set (and the stamps) untouched; a load/rollback
+/// commit clears both at once. Thread-local in the plugin-strip
+/// idiom (the app struct stays untouched here).
 /// A partial editor-close rollback (`parent_restored: false`, see
 /// `ara_editor_apply_close_partial_rollback`) drops its slot from
 /// the set so the next publish pass re-offers the parent (round-32
 /// P2-1 residual).
-type AraEditorOpenPublished = (usize, u64, String, std::collections::HashSet<(u32, u32)>);
+type AraEditorOpenPublished = (
+    usize,
+    Option<u64>,
+    String,
+    std::collections::HashSet<(u32, u32)>,
+);
 
 thread_local! {
     static ARA_EDITOR_OPEN_PUBLISHED: std::cell::RefCell<AraEditorOpenPublished> =
-        std::cell::RefCell::new((0, 0, String::new(), std::collections::HashSet::new()));
+        std::cell::RefCell::new((0, None, String::new(), std::collections::HashSet::new()));
 }
 
 /// The slot a partial editor-close rollback must re-offer its
@@ -176,13 +206,17 @@ fn ara_editor_invalidate_published_after_close(result: &str) -> Option<(u32, u32
     })
 }
 
-/// Syncs the published-set keys (core, generation, envelope —
-/// clearing the set on any change) and derives one poll's
+/// Syncs the published-set keys (core, load generation, envelope
+/// — clearing the set on any change) and derives one poll's
 /// pending slots: the envelope's slots not yet marked published.
+/// An ordinary layout edit changes none of the keys (same core,
+/// same load generation, byte-identical envelope), so published
+/// slots stay published across edits (round-34 P3-1); a load bump
+/// changes the generation (and the envelope text), clearing all.
 fn ara_editor_pending_open_slots(
     published: &mut AraEditorOpenPublished,
     core_key: usize,
-    generation: u64,
+    generation: Option<u64>,
     slots_json: &str,
     slots: &[(u32, u32)],
 ) -> Vec<(u32, u32)> {
@@ -230,11 +264,16 @@ fn ara_editor_failure_in_backoff(last_fail_poll: u64, poll: u64) -> bool {
 /// release, spawn/state-replay failure) does NOT rebind under the
 /// new parent. Only `restarted: true` (the rebind was kicked off;
 /// attach completes asynchronously) or an already-attached view
-/// counts as published; `ok: true` + `restarted: false` +
+/// counts as published-class; `ok: true` + `restarted: false` +
 /// unattached is a failure for backoff purposes, so the slot is
 /// retried after the backoff instead of being marked published and
 /// never re-attached. (`restarted` is always present on the Core
 /// `ok: true` path; a missing/non-true field reads as not restarted.)
+/// Round-34 P3-2: the publish loop consumes the finer
+/// `ara_editor_parent_outcome` split instead — `restarted: true`
+/// alone is tracked as restarted-but-unverified and only becomes
+/// published once a later poll confirms the attachment (or a
+/// stamped failure when the verification window expires).
 fn ara_editor_parent_result_published(result: &str, attached: bool) -> bool {
     let value: serde_json::Value = serde_json::from_str(result).unwrap_or_default();
     if value.get("ok").and_then(|value| value.as_bool()) != Some(true) {
@@ -243,28 +282,88 @@ fn ara_editor_parent_result_published(result: &str, attached: bool) -> bool {
     value.get("restarted").and_then(|value| value.as_bool()) == Some(true) || attached
 }
 
+/// Three-way verdict for one parent-set attempt (round-34 P3-2).
+/// `ara_editor_parent_result_published` conflates "the restart was
+/// kicked off" with "the editor is attached": attach completes
+/// asynchronously after the restart, and if editor creation then
+/// fails in the worker the slot was nevertheless marked published
+/// for the whole envelope and never retried. The publish loop now
+/// splits the middle case out: a restarted-but-not-yet-attached
+/// slot is tracked as unverified (see
+/// `AraEditorPublishFailures::unverified_restart_poll`) and only
+/// marked published once a later poll's attached read confirms
+/// it, or converted to a stamped failure when the verification
+/// window expires unattached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AraEditorParentOutcome {
+    /// `ok: true` and the view is attached — verified published.
+    Published,
+    /// `ok: true`, restart kicked off, not (yet) attached.
+    RestartedUnverified,
+    /// Anything else: `ok: false`, or `ok: true` with neither a
+    /// restart nor an attachment (the running worker never
+    /// rebinds under the cached parent).
+    Failed,
+}
+
+/// Classifies one parent-set result. `Published` requires the
+/// attached read; a restart alone is only `RestartedUnverified`.
+/// Built on `ara_editor_parent_result_published` so the two
+/// helpers share one `ok`/`restarted` reading.
+fn ara_editor_parent_outcome(result: &str, attached: bool) -> AraEditorParentOutcome {
+    if !ara_editor_parent_result_published(result, attached) {
+        AraEditorParentOutcome::Failed
+    } else if attached {
+        AraEditorParentOutcome::Published
+    } else {
+        // Published-classified without attachment can only be the
+        // `restarted: true` arm of the helper above.
+        AraEditorParentOutcome::RestartedUnverified
+    }
+}
+
 /// Failure stamps + monotonic poll counter for the editor-parent
 /// publish loop (round-28 P3-3 negative cache): slot → poll of its
 /// last failed parent-set attempt, plus the per-call poll counter
 /// (incremented once per `publish_ara_editor_parent` call). Keyed
-/// by core + project generation like the published set (a load
-/// clears the stamps); stamps deliberately survive envelope-only
-/// changes (they expire within the backoff window anyway) and are
-/// cleared per-slot on success or an attached-skip.
+/// by core + load generation (parsed from the slots envelope,
+/// round-34 P3-1) like the published set: a load/rollback commit
+/// clears the stamps at once, while ordinary layout edits (which
+/// used to change the layout-hash `project_generation()` key and
+/// wipe every stamp, defeating the backoff) leave them untouched.
+/// Stamps deliberately survive envelope-only changes (they expire
+/// within the backoff window anyway) and are cleared per-slot on
+/// success or an attached-skip.
+///
+/// Round-34 P3-2: `unverified_restart_poll` tracks slots whose
+/// parent-set restarted the worker (`ok: true`, `restarted: true`)
+/// but whose editor view had not attached when the attempt
+/// returned — slot → poll of that restart. Such slots are NOT
+/// marked published; later polls re-check the attached read (the
+/// existing attached-skip, before any re-attempt, so a completed
+/// attach publishes with no double restart), and a slot still
+/// unattached when the verification window (the same 30-poll
+/// backoff window) expires is converted to a stamped failure at
+/// the expiry poll, so the normal backoff then gates its retry.
+/// Entries for slots that leave the envelope linger until the
+/// next load-generation sync clears the whole map (bounded by the
+/// slot count, consulted only for pending slots).
 struct AraEditorPublishFailures {
     core_key: usize,
-    generation: u64,
+    generation: Option<u64>,
     poll: u64,
     last_fail_poll: std::collections::HashMap<(u32, u32), u64>,
+    unverified_restart_poll: std::collections::HashMap<(u32, u32), u64>,
 }
 
 thread_local! {
     static ARA_EDITOR_PARENT_FAILURES: std::cell::RefCell<AraEditorPublishFailures> =
         std::cell::RefCell::new(AraEditorPublishFailures {
             core_key: 0,
-            generation: 0,
+            generation: None,
             poll: 0,
             last_fail_poll: std::collections::HashMap::new(),
+            unverified_restart_poll: std::collections::HashMap::new(),
         });
 }
 
@@ -280,18 +379,38 @@ fn ara_editor_next_publish_poll() -> u64 {
     })
 }
 
-/// Resets the failure stamps when the core or project generation
-/// changed (a load recreates the workers, so a pre-load failure
-/// must not back off the reloaded slot). The poll counter itself
-/// is monotonic and survives the reset.
-fn ara_editor_sync_publish_failures(core_key: usize, generation: u64) {
+/// Resets the failure stamps (+ unverified restarts) when the
+/// core or load generation changed (a load recreates the
+/// workers, so a pre-load failure must not back off the reloaded
+/// slot; round-34 P3-1 also makes a rollback reload — same layout
+/// bytes, bumped load generation — clear at once instead of
+/// riding out the ≤29-poll stamp remainder). The poll counter
+/// itself is monotonic and survives the reset. A `None`
+/// generation (unparseable envelope) syncs nothing: stamps keep
+/// their existing identity rather than being cleared on a guess.
+/// Ordinary layout edits never reach here with a changed
+/// generation, so stamps and their attempt schedule survive them
+/// (the old layout-hash key cleared every stamp on any edit).
+fn ara_editor_sync_failure_stamps(
+    failures: &mut AraEditorPublishFailures,
+    core_key: usize,
+    generation: Option<u64>,
+) {
+    let Some(generation) = generation else {
+        return;
+    };
+    if failures.core_key != core_key || failures.generation != Some(generation) {
+        failures.core_key = core_key;
+        failures.generation = Some(generation);
+        failures.last_fail_poll.clear();
+        failures.unverified_restart_poll.clear();
+    }
+}
+
+/// Thread-local side of `ara_editor_sync_failure_stamps`.
+fn ara_editor_sync_publish_failures(core_key: usize, generation: Option<u64>) {
     ARA_EDITOR_PARENT_FAILURES.with(|failures| {
-        let mut failures = failures.borrow_mut();
-        if failures.core_key != core_key || failures.generation != generation {
-            failures.core_key = core_key;
-            failures.generation = generation;
-            failures.last_fail_poll.clear();
-        }
+        ara_editor_sync_failure_stamps(&mut failures.borrow_mut(), core_key, generation);
     });
 }
 
@@ -317,6 +436,24 @@ fn ara_editor_clear_failure(slot: (u32, u32)) {
     });
 }
 
+/// Records a restarted-but-unverified slot at `poll` (round-34
+/// P3-2; the legacy first-slot path's side of the tracking — the
+/// publish loop writes its own map entries in the loop shell).
+fn ara_editor_record_unverified(slot: (u32, u32), poll: u64) {
+    ARA_EDITOR_PARENT_FAILURES.with(|failures| {
+        failures
+            .borrow_mut()
+            .unverified_restart_poll
+            .insert(slot, poll);
+    });
+}
+
+fn ara_editor_clear_unverified(slot: (u32, u32)) {
+    ARA_EDITOR_PARENT_FAILURES.with(|failures| {
+        failures.borrow_mut().unverified_restart_poll.remove(&slot);
+    });
+}
+
 /// One poll's editor-open publish pass over `pending` (round-28
 /// P3-3): the loop shell kept pure of Core calls so the budget /
 /// backoff / attached-skip ordering is unit-testable with synthetic
@@ -326,33 +463,69 @@ fn ara_editor_clear_failure(slot: (u32, u32)) {
 /// already-attached skips never consume budget, and neither do
 /// backoff skips (that is what lets later slots be reached in the
 /// same poll while earlier failures sit out their backoff).
-/// `attempt_publish` returns whether the slot counts as published
-/// (`ara_editor_parent_result_published`); attached slots are
-/// checked before the backoff gate so a slot that attached on its
-/// own during backoff is marked published (and unstamped) at once.
+/// Attached slots are checked before the backoff gate so a slot
+/// that attached on its own during backoff is marked published
+/// (and unstamped) at once.
+///
+/// Round-34 P3-2: `attempt_publish` returns the three-way
+/// `AraEditorParentOutcome`. A `Published` verdict (attached)
+/// marks the slot and ends the poll's restart budget, as before.
+/// A `RestartedUnverified` verdict (restart kicked off, attach
+/// still pending) records the slot in `unverified_restart_poll`
+/// at this poll and is NOT marked published — it likewise ends
+/// the restart budget for this poll. On later polls the slot
+/// stays pending, so the attached check above verifies it with
+/// no second restart; while still unattached and inside the
+/// verification window (the same 30-poll counting as the failure
+/// backoff) the slot is skipped without budget; at expiry it is
+/// converted here to a stamped failure (`failures[slot] = poll`,
+/// unverified entry dropped, no attempt this poll), after which
+/// the ordinary backoff gates its retry. `first_slot_verified`
+/// is only ever `Some` for a legacy publish that was verified
+/// attached — an unverified legacy restart passes `None`, so the
+/// token can never suppress this loop's verification/retry for
+/// the first slot.
 fn run_ara_editor_open_publish_loop<A, T, M>(
     pending: &[(u32, u32)],
     poll: u64,
-    first_slot_published: Option<(u32, u32)>,
+    first_slot_verified: Option<(u32, u32)>,
     failures: &mut std::collections::HashMap<(u32, u32), u64>,
+    unverified_restart_poll: &mut std::collections::HashMap<(u32, u32), u64>,
     mut is_attached: A,
     mut attempt_publish: T,
     mut mark_published: M,
 ) where
     A: FnMut((u32, u32)) -> bool,
-    T: FnMut((u32, u32)) -> bool,
+    T: FnMut((u32, u32)) -> AraEditorParentOutcome,
     M: FnMut((u32, u32)),
 {
     let mut failed_attempts = 0u32;
     for &slot in pending {
-        if first_slot_published == Some(slot) {
+        if first_slot_verified == Some(slot) {
             failures.remove(&slot);
+            unverified_restart_poll.remove(&slot);
             mark_published(slot);
             continue;
         }
         if is_attached(slot) {
             failures.remove(&slot);
+            unverified_restart_poll.remove(&slot);
             mark_published(slot);
+            continue;
+        }
+        if let Some(restart_poll) = unverified_restart_poll.get(&slot).copied() {
+            if ara_editor_failure_in_backoff(restart_poll, poll) {
+                // Verification window running: wait for the
+                // async attach, spend no budget, no re-restart.
+                continue;
+            }
+            // Window expired still unattached: the kicked-off
+            // restart never produced an editor. Treat as a
+            // failure — stamp at this poll so the ordinary
+            // backoff gates the retry attempt — and do not
+            // attempt again this poll.
+            unverified_restart_poll.remove(&slot);
+            failures.insert(slot, poll);
             continue;
         }
         if failures
@@ -361,15 +534,25 @@ fn run_ara_editor_open_publish_loop<A, T, M>(
         {
             continue;
         }
-        if attempt_publish(slot) {
-            failures.remove(&slot);
-            mark_published(slot);
-            break;
-        }
-        failures.insert(slot, poll);
-        failed_attempts += 1;
-        if failed_attempts >= 2 {
-            break;
+        match attempt_publish(slot) {
+            AraEditorParentOutcome::Published => {
+                failures.remove(&slot);
+                unverified_restart_poll.remove(&slot);
+                mark_published(slot);
+                break;
+            }
+            AraEditorParentOutcome::RestartedUnverified => {
+                failures.remove(&slot);
+                unverified_restart_poll.insert(slot, poll);
+                break;
+            }
+            AraEditorParentOutcome::Failed => {
+                failures.insert(slot, poll);
+                failed_attempts += 1;
+                if failed_attempts >= 2 {
+                    break;
+                }
+            }
         }
     }
 }
@@ -422,6 +605,15 @@ impl HirariAmeApp {
     /// stamps the slot (round-28 P3-3): it is skipped for the
     /// backoff window instead of consuming the per-poll failure
     /// budget every poll, so later slots keep being reached.
+    /// Round-34 P3-2: a restarted-but-unattached publish is not
+    /// marked published for either the legacy first slot or the
+    /// loop slots — it is tracked as unverified and verified by
+    /// later polls' attached reads (expiry converts it to a
+    /// stamped failure), so an async editor-creation failure no
+    /// longer strands the slot for the whole envelope. The
+    /// once-per-session legacy offer (`ara_editor_parent_published`)
+    /// is still set on a kicked-off restart; the loop path owns
+    /// the verification/retry from there.
     pub(crate) fn publish_ara_editor_parent(&mut self, core: &hirari_core_bridge::HirariCore) {
         // Every call advances the backoff clock (round-28 P3-3),
         // including calls that bail on a missing native handle below.
@@ -431,9 +623,20 @@ impl HirariAmeApp {
             return;
         }
         let core_key = core as *const hirari_core_bridge::HirariCore as usize;
-        let generation = core.project_generation();
+        // Round-34 P3-1: the slots envelope is read fresh on every
+        // publish call (before the legacy attempt below, whose
+        // parent-set cannot change the editor-open stash) and its
+        // embedded `load_generation` keys both the failure stamps
+        // and the published set — replacing the layout-hash
+        // `project_generation()`, which an ordinary layout edit
+        // changed (wiping stamps/backoff) while a byte-identical
+        // rollback reload left it unchanged (stamps lingering up
+        // to 29 polls). Load/rollback commits bump the counter
+        // and clear at once; in-project edits never bump it.
+        let slots_json = core.plugin_editor_open_slots_json();
+        let generation = ara_editor_load_generation(&slots_json);
         ara_editor_sync_publish_failures(core_key, generation);
-        let mut first_slot_published: Option<(u32, u32)> = None;
+        let mut first_slot_verified: Option<(u32, u32)> = None;
         if !self.ara_editor_parent_published {
             if let Some(snapshot) = core.sandbox_snapshots().into_iter().next() {
                 let slot = (snapshot.track_id, snapshot.plugin_index);
@@ -442,33 +645,59 @@ impl HirariAmeApp {
                 // which gates on the same stamp).
                 if !ara_editor_slot_in_backoff(slot, poll) {
                     let result = core.ara2_set_editor_parent_json(slot.0, slot.1, handle);
-                    if ara_editor_parent_result_published(&result, false) {
-                        self.ara_editor_parent_published = true;
-                        first_slot_published = Some(slot);
-                        ara_editor_clear_failure(slot);
-                    } else if json_result_ok(&result) {
-                        // ok:true but not restarted: published only
-                        // if the view is attached under the cached
-                        // parent already (see the helper's doc).
-                        let view_state: serde_json::Value =
-                            serde_json::from_str(&core.ara2_editor_view_state_json(slot.0, slot.1))
-                                .unwrap_or_default();
-                        let attached = view_state.get("attached").and_then(|value| value.as_bool())
-                            == Some(true);
-                        if ara_editor_parent_result_published(&result, attached) {
+                    match ara_editor_parent_outcome(&result, false) {
+                        AraEditorParentOutcome::RestartedUnverified => {
+                            // Restart kicked off, attach pending
+                            // (round-34 P3-2): the once-per-session
+                            // legacy offer is spent, but the slot is
+                            // NOT handed to the loop as published —
+                            // record it unverified so the loop
+                            // verifies/retries it instead of
+                            // stranding it for the envelope.
                             self.ara_editor_parent_published = true;
-                            first_slot_published = Some(slot);
                             ara_editor_clear_failure(slot);
-                        } else {
-                            ara_editor_stamp_failure(slot, poll);
+                            ara_editor_record_unverified(slot, poll);
                         }
-                    } else {
-                        ara_editor_stamp_failure(slot, poll);
+                        AraEditorParentOutcome::Published => {
+                            // Unreachable with `attached: false`
+                            // (Published requires the attached read);
+                            // kept exhaustive rather than assumed.
+                            self.ara_editor_parent_published = true;
+                            first_slot_verified = Some(slot);
+                            ara_editor_clear_failure(slot);
+                            ara_editor_clear_unverified(slot);
+                        }
+                        AraEditorParentOutcome::Failed => {
+                            if json_result_ok(&result) {
+                                // ok:true but not restarted: published
+                                // only if the view is attached under
+                                // the cached parent already (see the
+                                // helper's doc).
+                                let view_state: serde_json::Value = serde_json::from_str(
+                                    &core.ara2_editor_view_state_json(slot.0, slot.1),
+                                )
+                                .unwrap_or_default();
+                                let attached =
+                                    view_state.get("attached").and_then(|value| value.as_bool())
+                                        == Some(true);
+                                if ara_editor_parent_outcome(&result, attached)
+                                    == AraEditorParentOutcome::Published
+                                {
+                                    self.ara_editor_parent_published = true;
+                                    first_slot_verified = Some(slot);
+                                    ara_editor_clear_failure(slot);
+                                    ara_editor_clear_unverified(slot);
+                                } else {
+                                    ara_editor_stamp_failure(slot, poll);
+                                }
+                            } else {
+                                ara_editor_stamp_failure(slot, poll);
+                            }
+                        }
                     }
                 }
             }
         }
-        let slots_json = core.plugin_editor_open_slots_json();
         let slots = parse_plugin_editor_open_slots(&slots_json);
         if slots.is_empty() {
             return;
@@ -492,10 +721,12 @@ impl HirariAmeApp {
         // is stamped and skipped for the backoff window (without
         // consuming budget), so later slots are reached in the same
         // poll instead of starving behind the first two failures
-        // forever. Already-attached slots (and the legacy first-slot
-        // publish above, whose attach completes asynchronously) are
-        // marked published without another restart and do not
-        // consume the success budget. The loop shell itself is
+        // forever. Already-attached slots (and a verified legacy
+        // first-slot publish above) are marked published without
+        // another restart and do not consume the success budget;
+        // a restarted-but-unverified slot is likewise not
+        // re-restarted while its verification window runs
+        // (round-34 P3-2). The loop shell itself is
         // `run_ara_editor_open_publish_loop`.
         let is_attached = |slot: (u32, u32)| {
             let view_state: serde_json::Value =
@@ -512,11 +743,15 @@ impl HirariAmeApp {
                 let _ = core.ara2_set_editor_content_scale_json(slot.0, slot.1, scale);
             }
             let result = core.ara2_set_editor_parent_json(slot.0, slot.1, handle);
-            if ara_editor_parent_result_published(&result, false) {
-                return true;
+            let outcome = ara_editor_parent_outcome(&result, false);
+            if outcome != AraEditorParentOutcome::Failed {
+                // RestartedUnverified (Published is unreachable with
+                // `attached: false`): the caller tracks/verifies it
+                // instead of marking the slot published (P3-2).
+                return outcome;
             }
             if !json_result_ok(&result) {
-                return false;
+                return AraEditorParentOutcome::Failed;
             }
             // ok:true but restarted:false (restart refused/failed):
             // published only if the view attached under the cached
@@ -527,7 +762,7 @@ impl HirariAmeApp {
                     .unwrap_or_default();
             let attached =
                 view_state.get("attached").and_then(|value| value.as_bool()) == Some(true);
-            ara_editor_parent_result_published(&result, attached)
+            ara_editor_parent_outcome(&result, attached)
         };
         let mark_published = |slot: (u32, u32)| {
             ARA_EDITOR_OPEN_PUBLISHED.with(|published| {
@@ -539,12 +774,16 @@ impl HirariAmeApp {
             // neither closure touches this thread-local (stamps are
             // written by the loop shell itself), and Core calls
             // never re-enter the publish loop.
-            let mut failures = failures.borrow_mut();
+            // Reborrow through `&mut` so the two map fields can be
+            // borrowed disjointly for the pass (field borrows
+            // through the `RefMut` deref cannot split).
+            let failures = &mut *failures.borrow_mut();
             run_ara_editor_open_publish_loop(
                 &pending,
                 poll,
-                first_slot_published,
+                first_slot_verified,
                 &mut failures.last_fail_poll,
+                &mut failures.unverified_restart_poll,
                 is_attached,
                 attempt_publish,
                 mark_published,
@@ -839,7 +1078,8 @@ mod tests {
         // outcome for a running worker.
         let restarted = r#"{"ok":true,"operation":"ara2_set_editor_parent","track_id":3,"plugin_index":0,"parent_handle":1234,"restarted":true}"#;
         let not_restarted = r#"{"ok":true,"operation":"ara2_set_editor_parent","track_id":3,"plugin_index":0,"parent_handle":1234,"restarted":false}"#;
-        // A kicked-off restart counts as published (attach is async).
+        // A kicked-off restart counts as published-class (attach is
+        // async; the loop's unverified tracking verifies it later).
         assert!(ara_editor_parent_result_published(restarted, false));
         assert!(ara_editor_parent_result_published(restarted, true));
         // Restart refused/failed + unattached: NOT published — the
@@ -882,6 +1122,7 @@ mod tests {
     fn ara_editor_open_publish_loop_backs_off_failing_slot_until_retry_poll() {
         let bad = (3, 0);
         let mut failures = std::collections::HashMap::new();
+        let mut unverified = std::collections::HashMap::new();
         let mut attempt_polls = Vec::new();
         for poll in 1..=30u64 {
             let attempts = std::cell::RefCell::new(Vec::new());
@@ -891,10 +1132,11 @@ mod tests {
                 poll,
                 None,
                 &mut failures,
+                &mut unverified,
                 |_| false,
                 |slot| {
                     attempts.borrow_mut().push(slot);
-                    false
+                    AraEditorParentOutcome::Failed
                 },
                 |slot| marks.borrow_mut().push(slot),
             );
@@ -912,6 +1154,7 @@ mod tests {
         // Attempted at poll 1, skipped polls 2..29, retried poll 30.
         assert_eq!(attempt_polls, vec![1, 30]);
         assert_eq!(failures.get(&bad), Some(&30));
+        assert!(unverified.is_empty(), "plain failures never unverified");
     }
 
     #[test]
@@ -920,6 +1163,7 @@ mod tests {
         let bad2 = (4, 0);
         let later = (5, 0);
         let mut failures = std::collections::HashMap::new();
+        let mut unverified = std::collections::HashMap::new();
 
         // Poll 1: both failures are attempted (budget of 2), the
         // later slot is not reached this poll.
@@ -930,10 +1174,11 @@ mod tests {
             1,
             None,
             &mut failures,
+            &mut unverified,
             |_| false,
             |slot| {
                 attempts.borrow_mut().push(slot);
-                false
+                AraEditorParentOutcome::Failed
             },
             |slot| marks.borrow_mut().push(slot),
         );
@@ -950,10 +1195,15 @@ mod tests {
             2,
             None,
             &mut failures,
+            &mut unverified,
             |_| false,
             |slot| {
                 attempts.borrow_mut().push(slot);
-                slot == later
+                if slot == later {
+                    AraEditorParentOutcome::Published
+                } else {
+                    AraEditorParentOutcome::Failed
+                }
             },
             |slot| marks.borrow_mut().push(slot),
         );
@@ -966,6 +1216,7 @@ mod tests {
         // Same-poll reach after a single failure: one failed attempt
         // does not stop the pass — the next slot is attempted at once.
         let mut failures = std::collections::HashMap::new();
+        let mut unverified = std::collections::HashMap::new();
         let attempts = std::cell::RefCell::new(Vec::new());
         let marks = std::cell::RefCell::new(Vec::new());
         run_ara_editor_open_publish_loop(
@@ -973,10 +1224,15 @@ mod tests {
             7,
             None,
             &mut failures,
+            &mut unverified,
             |_| false,
             |slot| {
                 attempts.borrow_mut().push(slot);
-                slot == later
+                if slot == later {
+                    AraEditorParentOutcome::Published
+                } else {
+                    AraEditorParentOutcome::Failed
+                }
             },
             |slot| marks.borrow_mut().push(slot),
         );
@@ -995,6 +1251,7 @@ mod tests {
         let bad2 = (5, 0);
         let bad3 = (6, 0);
         let mut failures = std::collections::HashMap::from([(attached, 9)]);
+        let mut unverified = std::collections::HashMap::new();
         let attempts = std::cell::RefCell::new(Vec::new());
         let marks = std::cell::RefCell::new(Vec::new());
         run_ara_editor_open_publish_loop(
@@ -1002,10 +1259,11 @@ mod tests {
             10,
             None,
             &mut failures,
+            &mut unverified,
             |slot| slot == attached,
             |slot| {
                 attempts.borrow_mut().push(slot);
-                false
+                AraEditorParentOutcome::Failed
             },
             |slot| marks.borrow_mut().push(slot),
         );
@@ -1016,12 +1274,15 @@ mod tests {
         assert_eq!(failures.get(&bad2), Some(&10));
         assert!(!failures.contains_key(&bad3));
 
-        // Legacy first-slot token: marked published without an
-        // attached check or attempt, stamp cleared, pass continues
-        // to the next slot in the same poll.
+        // Verified legacy first-slot token: marked published
+        // without an attached check or attempt, stamp cleared,
+        // pass continues to the next slot in the same poll. (An
+        // unverified legacy restart passes no token — see the
+        // P3-2 tests below.)
         let first = (7, 0);
         let other = (8, 0);
         let mut failures = std::collections::HashMap::from([(first, 20)]);
+        let mut unverified = std::collections::HashMap::from([(first, 19)]);
         let attached_checks = std::cell::RefCell::new(Vec::new());
         let attempts = std::cell::RefCell::new(Vec::new());
         let marks = std::cell::RefCell::new(Vec::new());
@@ -1030,13 +1291,14 @@ mod tests {
             20,
             Some(first),
             &mut failures,
+            &mut unverified,
             |slot| {
                 attached_checks.borrow_mut().push(slot);
                 false
             },
             |slot| {
                 attempts.borrow_mut().push(slot);
-                true
+                AraEditorParentOutcome::Published
             },
             |slot| marks.borrow_mut().push(slot),
         );
@@ -1044,6 +1306,370 @@ mod tests {
         assert_eq!(attempts.into_inner(), vec![other]);
         assert_eq!(marks.into_inner(), vec![first, other]);
         assert!(failures.is_empty());
+        assert!(unverified.is_empty(), "verified token clears unverified");
+    }
+
+    #[test]
+    fn ara_editor_parent_outcome_splits_restarted_unverified_from_published() {
+        let restarted = r#"{"ok":true,"restarted":true}"#;
+        let not_restarted = r#"{"ok":true,"restarted":false}"#;
+        // Restart kicked off but not yet attached: unverified, not
+        // published (round-34 P3-2) — the loop tracks and verifies.
+        assert_eq!(
+            ara_editor_parent_outcome(restarted, false),
+            AraEditorParentOutcome::RestartedUnverified
+        );
+        assert_eq!(
+            ara_editor_parent_outcome(restarted, true),
+            AraEditorParentOutcome::Published
+        );
+        assert_eq!(
+            ara_editor_parent_outcome(not_restarted, true),
+            AraEditorParentOutcome::Published
+        );
+        assert_eq!(
+            ara_editor_parent_outcome(not_restarted, false),
+            AraEditorParentOutcome::Failed
+        );
+        assert_eq!(
+            ara_editor_parent_outcome(r#"{"ok":true}"#, false),
+            AraEditorParentOutcome::Failed
+        );
+        for failed in [r#"{"ok":false,"restarted":true}"#, "not json", ""] {
+            assert_eq!(
+                ara_editor_parent_outcome(failed, true),
+                AraEditorParentOutcome::Failed,
+                "failures never publish: {failed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ara_editor_load_generation_parses_envelope_and_sync_survives_layout_edits() {
+        // Envelope parse (the mixer-link precedent, round-34 P3-1).
+        assert_eq!(
+            ara_editor_load_generation(r#"{"ok":true,"slots":[[3,0]],"load_generation":7}"#),
+            Some(7)
+        );
+        assert_eq!(ara_editor_load_generation(r#"{"ok":true}"#), None);
+        assert_eq!(ara_editor_load_generation("not json"), None);
+        assert_eq!(
+            ara_editor_load_generation(r#"{"load_generation":"7"}"#),
+            None
+        );
+
+        let slot = (3, 0);
+        let mut failures = AraEditorPublishFailures {
+            core_key: 42,
+            generation: Some(7),
+            poll: 30,
+            last_fail_poll: std::collections::HashMap::from([(slot, 1)]),
+            unverified_restart_poll: std::collections::HashMap::from([(slot, 1)]),
+        };
+        // Ordinary layout edits between polls: only the layout
+        // hash changed (no longer consulted), the load generation
+        // stays 7 — stamps and unverified entries survive, so the
+        // attempt schedule (backed off through poll 29, retry at
+        // poll 30 for a poll-1 stamp) is unchanged.
+        for _ in 0..5 {
+            ara_editor_sync_failure_stamps(&mut failures, 42, Some(7));
+            assert_eq!(failures.last_fail_poll.get(&slot), Some(&1));
+            assert_eq!(failures.unverified_restart_poll.get(&slot), Some(&1));
+        }
+        assert!(ara_editor_failure_in_backoff(1, 29));
+        assert!(!ara_editor_failure_in_backoff(1, 30));
+        // An unparseable envelope (None) syncs nothing.
+        ara_editor_sync_failure_stamps(&mut failures, 42, None);
+        assert_eq!(failures.last_fail_poll.get(&slot), Some(&1));
+        // A load bump clears both maps at once (the monotonic
+        // poll counter survives); a core change clears too.
+        ara_editor_sync_failure_stamps(&mut failures, 42, Some(8));
+        assert!(failures.last_fail_poll.is_empty());
+        assert!(failures.unverified_restart_poll.is_empty());
+        assert_eq!(failures.generation, Some(8));
+        assert_eq!(failures.poll, 30);
+        failures.last_fail_poll.insert(slot, 40);
+        ara_editor_sync_failure_stamps(&mut failures, 43, Some(8));
+        assert!(failures.last_fail_poll.is_empty());
+        assert_eq!(failures.core_key, 43);
+    }
+
+    #[test]
+    fn ara_editor_stamps_and_published_survive_layout_edit_clear_on_load_bump() {
+        let slot = (3, 0);
+        let healthy = (5, 0);
+        let slots = vec![slot, healthy];
+        let envelope7 = r#"{"ok":true,"operation":"plugin_editor_open_slots","slots":[[3,0],[5,0]],"load_generation":7}"#;
+        let envelope8 = r#"{"ok":true,"operation":"plugin_editor_open_slots","slots":[[3,0],[5,0]],"load_generation":8}"#;
+        let generation7 = ara_editor_load_generation(envelope7);
+        let generation8 = ara_editor_load_generation(envelope8);
+        assert_eq!(generation7, Some(7));
+        assert_eq!(generation8, Some(8));
+
+        // Poll 1 attempt failed and stamped the slot; the healthy
+        // slot is already published under envelope 7.
+        let mut published: AraEditorOpenPublished = (
+            42,
+            generation7,
+            envelope7.to_owned(),
+            std::collections::HashSet::from([healthy]),
+        );
+        let mut failures = AraEditorPublishFailures {
+            core_key: 42,
+            generation: generation7,
+            poll: 1,
+            last_fail_poll: std::collections::HashMap::from([(slot, 1)]),
+            unverified_restart_poll: std::collections::HashMap::new(),
+        };
+        // Layout edits on polls 2..=29 (load generation unchanged,
+        // envelope byte-identical): neither the stamp nor the
+        // published set clears, and the slot is never attempted.
+        for poll in 2..=29u64 {
+            ara_editor_sync_failure_stamps(&mut failures, 42, generation7);
+            let pending =
+                ara_editor_pending_open_slots(&mut published, 42, generation7, envelope7, &slots);
+            assert_eq!(pending, vec![slot], "poll {poll}: only the slot pends");
+            let attempts = std::cell::RefCell::new(Vec::new());
+            run_ara_editor_open_publish_loop(
+                &pending,
+                poll,
+                None,
+                &mut failures.last_fail_poll,
+                &mut failures.unverified_restart_poll,
+                |_| false,
+                |attempted| {
+                    attempts.borrow_mut().push(attempted);
+                    AraEditorParentOutcome::Failed
+                },
+                |marked| {
+                    published.3.insert(marked);
+                },
+            );
+            assert!(
+                attempts.into_inner().is_empty(),
+                "poll {poll}: layout edit must not clear the backoff"
+            );
+        }
+        assert_eq!(failures.last_fail_poll.get(&slot), Some(&1));
+        assert_eq!(published.3, std::collections::HashSet::from([healthy]));
+
+        // Poll 30: the unchanged schedule retries the slot.
+        ara_editor_sync_failure_stamps(&mut failures, 42, generation7);
+        let pending =
+            ara_editor_pending_open_slots(&mut published, 42, generation7, envelope7, &slots);
+        let attempts = std::cell::RefCell::new(Vec::new());
+        run_ara_editor_open_publish_loop(
+            &pending,
+            30,
+            None,
+            &mut failures.last_fail_poll,
+            &mut failures.unverified_restart_poll,
+            |_| false,
+            |attempted| {
+                attempts.borrow_mut().push(attempted);
+                AraEditorParentOutcome::Failed
+            },
+            |marked| {
+                published.3.insert(marked);
+            },
+        );
+        assert_eq!(
+            attempts.into_inner(),
+            vec![slot],
+            "poll 30 retry on schedule"
+        );
+        assert_eq!(failures.last_fail_poll.get(&slot), Some(&30));
+
+        // Poll 31: a load bump (same slot list, load_generation 8)
+        // clears the stamps AND the published set at once — the
+        // slot is attempted immediately (not backed off to poll
+        // 59) and the healthy slot pends again.
+        ara_editor_sync_failure_stamps(&mut failures, 42, generation8);
+        assert!(failures.last_fail_poll.is_empty(), "load clears stamps");
+        let pending =
+            ara_editor_pending_open_slots(&mut published, 42, generation8, envelope8, &slots);
+        assert_eq!(pending, vec![slot, healthy], "load clears published set");
+        let attempts = std::cell::RefCell::new(Vec::new());
+        run_ara_editor_open_publish_loop(
+            &pending,
+            31,
+            None,
+            &mut failures.last_fail_poll,
+            &mut failures.unverified_restart_poll,
+            |_| false,
+            |attempted| {
+                attempts.borrow_mut().push(attempted);
+                AraEditorParentOutcome::Published
+            },
+            |marked| {
+                published.3.insert(marked);
+            },
+        );
+        assert_eq!(attempts.into_inner(), vec![slot]);
+        assert_eq!(published.3, std::collections::HashSet::from([slot]));
+        let pending =
+            ara_editor_pending_open_slots(&mut published, 42, generation8, envelope8, &slots);
+        assert_eq!(pending, vec![healthy]);
+    }
+
+    #[test]
+    fn ara_editor_restarted_never_attached_slot_retries_after_verification_window() {
+        // Round-34 P3-2: restart at poll 1, never attaches.
+        // Verification window polls 1..=29 (no attempt, no mark);
+        // poll 30 converts to a stamped failure (still no attempt
+        // that poll); backoff gates polls 31..=58; the retry
+        // attempt lands at poll 59. The slot is never marked
+        // published in between.
+        let slot = (3, 0);
+        let mut failures = std::collections::HashMap::new();
+        let mut unverified = std::collections::HashMap::new();
+        let mut attempt_polls = Vec::new();
+        for poll in 1..=59u64 {
+            let attempts = std::cell::RefCell::new(Vec::new());
+            let marks = std::cell::RefCell::new(Vec::new());
+            run_ara_editor_open_publish_loop(
+                &[slot],
+                poll,
+                None,
+                &mut failures,
+                &mut unverified,
+                |_| false,
+                |attempted| {
+                    attempts.borrow_mut().push(attempted);
+                    AraEditorParentOutcome::RestartedUnverified
+                },
+                |marked| marks.borrow_mut().push(marked),
+            );
+            assert!(
+                marks.into_inner().is_empty(),
+                "poll {poll}: never-attached slot must never publish"
+            );
+            if !attempts.into_inner().is_empty() {
+                attempt_polls.push(poll);
+            }
+            match poll {
+                1 => assert_eq!(unverified.get(&slot), Some(&1)),
+                29 => assert_eq!(unverified.get(&slot), Some(&1)),
+                30 => {
+                    assert!(unverified.is_empty(), "poll 30: window expired");
+                    assert_eq!(failures.get(&slot), Some(&30), "poll 30: stamped");
+                }
+                58 => assert_eq!(failures.get(&slot), Some(&30)),
+                _ => {}
+            }
+        }
+        assert_eq!(attempt_polls, vec![1, 59]);
+        assert_eq!(unverified.get(&slot), Some(&59));
+        assert!(failures.is_empty(), "second kickoff clears the stamp");
+    }
+
+    #[test]
+    fn ara_editor_restarted_slot_attached_later_publishes_once_without_double_restart() {
+        let slot = (3, 0);
+        let mut failures = std::collections::HashMap::new();
+        let mut unverified = std::collections::HashMap::new();
+        let mut published = std::collections::HashSet::new();
+        let mut attempt_polls = Vec::new();
+
+        // Poll 1: restart kicked off, not attached — unverified.
+        run_ara_editor_open_publish_loop(
+            &[slot],
+            1,
+            None,
+            &mut failures,
+            &mut unverified,
+            |_| false,
+            |attempted| {
+                assert_eq!(attempted, slot);
+                attempt_polls.push(1);
+                AraEditorParentOutcome::RestartedUnverified
+            },
+            |marked| {
+                published.insert(marked);
+            },
+        );
+        assert!(published.is_empty(), "unverified restart must not publish");
+        assert_eq!(unverified.get(&slot), Some(&1));
+
+        // Poll 2: the async attach completed — the attached read
+        // publishes the slot with NO second parent-set attempt.
+        run_ara_editor_open_publish_loop(
+            &[slot],
+            2,
+            None,
+            &mut failures,
+            &mut unverified,
+            |_| true,
+            |_| {
+                attempt_polls.push(2);
+                AraEditorParentOutcome::Published
+            },
+            |marked| {
+                published.insert(marked);
+            },
+        );
+        assert_eq!(published, std::collections::HashSet::from([slot]));
+        assert!(unverified.is_empty());
+        assert!(failures.is_empty());
+        assert_eq!(attempt_polls, vec![1], "exactly one restart, no double");
+    }
+
+    #[test]
+    fn ara_editor_unverified_legacy_first_slot_verifies_in_loop_without_token() {
+        // Round-34 P3-2: the legacy first-slot restart at poll 1
+        // was restarted-but-unverified, so no verified token is
+        // handed over (token: None). The loop must not suppress
+        // the slot: same poll it waits out the verification
+        // window (no attempt/mark for the first slot) while still
+        // reaching the next slot; once attached, a later poll
+        // publishes it with no re-restart.
+        let first = (7, 0);
+        let other = (8, 0);
+        let mut failures = std::collections::HashMap::new();
+        let mut unverified = std::collections::HashMap::from([(first, 1u64)]);
+        let attempts = std::cell::RefCell::new(Vec::new());
+        let marks = std::cell::RefCell::new(Vec::new());
+        run_ara_editor_open_publish_loop(
+            &[first, other],
+            1,
+            None,
+            &mut failures,
+            &mut unverified,
+            |_| false,
+            |slot| {
+                attempts.borrow_mut().push(slot);
+                AraEditorParentOutcome::Published
+            },
+            |slot| marks.borrow_mut().push(slot),
+        );
+        assert_eq!(
+            attempts.into_inner(),
+            vec![other],
+            "first slot waits for verification, next slot still reached"
+        );
+        assert_eq!(marks.into_inner(), vec![other]);
+        assert_eq!(unverified.get(&first), Some(&1));
+
+        // Poll 2: the legacy slot's editor attached — verified by
+        // the loop's attached read, no second restart.
+        let attempts = std::cell::RefCell::new(Vec::new());
+        let marks = std::cell::RefCell::new(Vec::new());
+        run_ara_editor_open_publish_loop(
+            &[first],
+            2,
+            None,
+            &mut failures,
+            &mut unverified,
+            |slot| slot == first,
+            |slot| {
+                attempts.borrow_mut().push(slot);
+                AraEditorParentOutcome::Published
+            },
+            |slot| marks.borrow_mut().push(slot),
+        );
+        assert!(attempts.into_inner().is_empty(), "no double restart");
+        assert_eq!(marks.into_inner(), vec![first]);
+        assert!(unverified.is_empty());
     }
 
     #[test]
@@ -1169,12 +1795,12 @@ mod tests {
         // would never pend again.
         let mut published: AraEditorOpenPublished = (
             42,
-            7,
+            Some(7),
             envelope.to_owned(),
             std::collections::HashSet::from([slot, healthy]),
         );
         assert!(
-            ara_editor_pending_open_slots(&mut published, 42, 7, envelope, &slots).is_empty(),
+            ara_editor_pending_open_slots(&mut published, 42, Some(7), envelope, &slots).is_empty(),
             "both slots start published under the pre-close envelope"
         );
         assert_eq!(
@@ -1192,19 +1818,21 @@ mod tests {
         // Next publish pass: exactly the rolled-back slot pends, and
         // one successful re-offer attempt marks it published again —
         // no second attempt, no attempt for the healthy slot.
-        let pending = ara_editor_pending_open_slots(&mut published, 42, 7, envelope, &slots);
+        let pending = ara_editor_pending_open_slots(&mut published, 42, Some(7), envelope, &slots);
         assert_eq!(pending, vec![slot]);
         let mut failures = std::collections::HashMap::new();
+        let mut unverified = std::collections::HashMap::new();
         let attempts = std::cell::RefCell::new(Vec::new());
         run_ara_editor_open_publish_loop(
             &pending,
             10,
             None,
             &mut failures,
+            &mut unverified,
             |_| false,
             |attempted| {
                 attempts.borrow_mut().push(attempted);
-                true
+                AraEditorParentOutcome::Published
             },
             |marked| {
                 published.3.insert(marked);
@@ -1213,7 +1841,7 @@ mod tests {
         assert_eq!(attempts.into_inner(), vec![slot], "exactly one re-offer");
         assert!(failures.is_empty(), "successful re-offer stamps nothing");
         assert!(
-            ara_editor_pending_open_slots(&mut published, 42, 7, envelope, &slots).is_empty(),
+            ara_editor_pending_open_slots(&mut published, 42, Some(7), envelope, &slots).is_empty(),
             "re-offered slot is published again under the same envelope"
         );
     }
@@ -1227,7 +1855,7 @@ mod tests {
         let partial = r#"{"ok":false,"code":"ara2_editor_close_restart_failed","operation":"ara2_close_editor","track_id":3,"plugin_index":0,"parent_handle":0,"was_attached":true,"detached":false,"restarted":false,"stash_removed":false,"stash_restored":true,"parent_restored":false,"close_preserved":false}"#;
         let mut published: AraEditorOpenPublished = (
             42,
-            7,
+            Some(7),
             envelope.to_owned(),
             std::collections::HashSet::from([slot, healthy]),
         );
@@ -1240,11 +1868,13 @@ mod tests {
         // invalidation — drops from the published set never clear
         // stamps, so the re-offer is still backoff-gated.
         let mut failures = std::collections::HashMap::from([(slot, 1u64)]);
+        let mut unverified = std::collections::HashMap::new();
         let mut attempt_polls = Vec::new();
         for poll in 5..=59u64 {
             // Each poll re-derives pendency from the (unchanged)
             // envelope, exactly like `publish_ara_editor_parent`.
-            let pending = ara_editor_pending_open_slots(&mut published, 42, 7, envelope, &slots);
+            let pending =
+                ara_editor_pending_open_slots(&mut published, 42, Some(7), envelope, &slots);
             assert_eq!(pending, vec![slot], "poll {poll}: only the slot pends");
             let attempts = std::cell::RefCell::new(Vec::new());
             run_ara_editor_open_publish_loop(
@@ -1252,10 +1882,11 @@ mod tests {
                 poll,
                 None,
                 &mut failures,
+                &mut unverified,
                 |_| false,
                 |attempted| {
                     attempts.borrow_mut().push(attempted);
-                    false
+                    AraEditorParentOutcome::Failed
                 },
                 |marked| {
                     published.3.insert(marked);
@@ -1308,7 +1939,7 @@ mod tests {
         for result in untouched {
             let mut published: AraEditorOpenPublished = (
                 42,
-                7,
+                Some(7),
                 envelope.to_owned(),
                 std::collections::HashSet::from([slot, healthy]),
             );
@@ -1323,7 +1954,8 @@ mod tests {
                 "published set untouched: {result}"
             );
             assert!(
-                ara_editor_pending_open_slots(&mut published, 42, 7, envelope, &slots).is_empty(),
+                ara_editor_pending_open_slots(&mut published, 42, Some(7), envelope, &slots)
+                    .is_empty(),
                 "nothing pends after a non-partial verdict: {result}"
             );
         }
@@ -1341,7 +1973,7 @@ mod tests {
         ARA_EDITOR_OPEN_PUBLISHED.with(|published| {
             *published.borrow_mut() = (
                 42,
-                7,
+                Some(7),
                 "envelope".to_owned(),
                 std::collections::HashSet::from([slot, healthy]),
             );
@@ -1366,7 +1998,7 @@ mod tests {
             );
             // Reset so this thread's set cannot leak into a later
             // test that reuses the thread.
-            *published.borrow_mut() = (0, 0, String::new(), std::collections::HashSet::new());
+            *published.borrow_mut() = (0, None, String::new(), std::collections::HashSet::new());
         });
     }
 
