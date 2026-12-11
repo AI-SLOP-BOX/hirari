@@ -42,19 +42,22 @@
 //! Sidechain staging: a target whose insert chain reads sidechain
 //! detectors would otherwise capture whatever tap the last live block
 //! published (stale, or silence if the gate was reset). `render_block`
-//! therefore stages every sidechain source feeding the target —
-//! transitively, deepest inbound sources first — over the chunk's window
+//! therefore stages the whole closure feeding the target — detector
+//! sources transitively, plus every track routed or sent into a source
+//! (routing gains snapshotted at render build) — over the chunk's window
 //! before the target processes, publishing through the same
 //! `hirari_sidechain_engine_publish_source` the live graph walk uses (see
-//! `FreezePlayback::stage_sidechain_sources`). Sources render exactly as
-//! the live walk renders them (mute, deactivation and a frozen source's
-//! snapshot honoured; the target's own mute bypass is unchanged), from
-//! their own regions/MIDI/inserts: audio routed or sent *into* a source
-//! by other tracks is not accumulated, the same capture model freeze
-//! already applies to the target's own routed-in audio. Sources restart
-//! their offline state at the render start and again at its end, so the
-//! capture is deterministic from playhead zero and no offline tail leaks
-//! into subsequent live playback.
+//! `FreezePlayback::stage_sidechain_sources` for the accumulation model:
+//! one bounded walk per chunk in sub-chunk cadence, contributors and
+//! detector sources rendering before the nodes they feed, route/send
+//! fanout summed statelessly into later participants, cycle back-edges
+//! contributing nothing). Participants render exactly as the live walk
+//! renders them (mute, deactivation and a frozen snapshot honoured; the
+//! target's own mute bypass is unchanged). The target's own routed-in
+//! audio stays outside the capture, as before. Every participant
+//! restarts its offline state at the render start and again at its end,
+//! so the capture is deterministic from playhead zero and no offline
+//! tail leaks into subsequent live playback.
 
 use std::ffi::{c_void, OsStr};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};

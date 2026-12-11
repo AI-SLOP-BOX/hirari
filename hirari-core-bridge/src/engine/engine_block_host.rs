@@ -532,11 +532,13 @@ impl MidiStage<'_> {
 /// renders each source over the current chunk through its work buffer —
 /// the same tap publication the live graph walk performs in
 /// `walk_graph` — so insert chains that read sidechain detectors capture
-/// this window's signal instead of the last live block's stale tap. A
-/// source renders from its own regions, MIDI and inserts only (freeze's
-/// existing capture model for the target): audio routed or sent *into* the
-/// source by other tracks is not accumulated, exactly as the target's own
-/// routed-in audio is not captured by a freeze.
+/// this window's signal instead of the last live block's stale tap.
+///
+/// Routed-in accumulation: audio routed or sent *into* a source by other
+/// tracks is accumulated exactly as the live walk accumulates it (see
+/// `stage_sidechain_sources` for the model). The target's own routed-in
+/// audio remains outside the capture, freeze's existing model for the
+/// target itself: the target never renders as its own contributor.
 pub(crate) struct FreezePlayback<'a> {
     state: &'a EngineBlockState,
     host: *mut c_void,
@@ -544,9 +546,76 @@ pub(crate) struct FreezePlayback<'a> {
     track_id: u32,
     sample_rate: f64,
     notes: crate::midi_note_edit::PinnedMidiSnapshot<'a>,
-    /// Sidechain source tracks feeding the freeze target, in per-chunk
-    /// render order (a source renders after every source feeding it).
+    /// Sidechain detector sources inside the staged closure, published
+    /// per chunk (in participant walk order).
     sidechain_sources: Vec<u32>,
+    /// Every track rendered by the staged walk, in dependency order: a
+    /// routed contributor or detector source renders before the node it
+    /// feeds. Includes the sidechain sources.
+    participants: Vec<u32>,
+    /// Snapshotted routed/sent edges out of each participant, applied as
+    /// fanout after that participant processes a sub-chunk.
+    outbound: std::collections::HashMap<u32, Vec<FreezeRoutedEdge>>,
+}
+
+/// One routed or sent edge into a staged participant, snapshotted when the
+/// freeze playback is built (the freeze pin excludes graph edits while it
+/// renders). `send_pre_fader: None` is a normal route (the contributor's
+/// post-fader work tap); `Some(pre)` is a send (the contributor's pre- or
+/// post-fader send tap).
+#[derive(Clone, Copy)]
+struct FreezeRoutedEdge {
+    destination: u32,
+    gain: f32,
+    send_pre_fader: Option<bool>,
+}
+
+/// The six chunk-sized tap planes published for one sidechain source.
+struct ChunkTaps {
+    pre_left: Vec<f32>,
+    pre_right: Vec<f32>,
+    post_left: Vec<f32>,
+    post_right: Vec<f32>,
+    fader_left: Vec<f32>,
+    fader_right: Vec<f32>,
+}
+
+impl ChunkTaps {
+    fn new(frames: usize) -> Self {
+        Self {
+            pre_left: vec![0.0; frames],
+            pre_right: vec![0.0; frames],
+            post_left: vec![0.0; frames],
+            post_right: vec![0.0; frames],
+            fader_left: vec![0.0; frames],
+            fader_right: vec![0.0; frames],
+        }
+    }
+}
+
+/// One sub-chunk of a processed participant's fanout planes (its work tap
+/// and both send taps), copied before its session drops so the fanout can
+/// sum them into destinations opened one session at a time.
+struct NodePlanes {
+    work_left: Vec<f32>,
+    work_right: Vec<f32>,
+    send_pre_left: Vec<f32>,
+    send_pre_right: Vec<f32>,
+    send_post_left: Vec<f32>,
+    send_post_right: Vec<f32>,
+}
+
+impl NodePlanes {
+    fn zero(frames: usize) -> Self {
+        Self {
+            work_left: vec![0.0; frames],
+            work_right: vec![0.0; frames],
+            send_pre_left: vec![0.0; frames],
+            send_pre_right: vec![0.0; frames],
+            send_post_left: vec![0.0; frames],
+            send_post_right: vec![0.0; frames],
+        }
+    }
 }
 
 /// The owned gate links' source tracks for one destination, in slot order.
@@ -578,19 +647,13 @@ fn freeze_destination_sources(gate: *mut c_void, destination: u32) -> Vec<u32> {
     links.iter().map(|link| link.source_track).collect()
 }
 
-/// Orders the sidechain closure `discovery` (BFS order from the target)
-/// so every node renders after the sources in `edges` that feed it.
-/// The target counts as already rendered (it is the chunk's final
-/// consumer). Registration rejects cycles, but a gate-only manual link
-/// could form one: a stuck remainder appends in discovery order rather
-/// than dropping a source, matching the live walk's stale-tap fallback
-/// for a cycle member. Pure so the ordering is testable without a graph.
-fn sidechain_render_order(
+fn dependency_order(
     discovery: &[u32],
     edges: &std::collections::HashMap<u32, Vec<u32>>,
-    target: u32,
+    seeded_done: &[u32],
 ) -> Vec<u32> {
-    let mut done: std::collections::HashSet<u32> = std::collections::HashSet::from([target]);
+    let mut done: std::collections::HashSet<u32> =
+        seeded_done.iter().copied().collect();
     let mut remaining: Vec<u32> = discovery.to_vec();
     let mut order = Vec::with_capacity(remaining.len());
     while !remaining.is_empty() {
@@ -607,6 +670,21 @@ fn sidechain_render_order(
     }
     order.extend(remaining);
     order
+}
+
+/// Orders the sidechain closure `discovery` (BFS order from the target)
+/// so every node renders after the sources in `edges` that feed it.
+/// The target counts as already rendered (it is the chunk's final
+/// consumer). Registration rejects cycles, but a gate-only manual link
+/// could form one: a stuck remainder appends in discovery order rather
+/// than dropping a source, matching the live walk's stale-tap fallback
+/// for a cycle member. Pure so the ordering is testable without a graph.
+fn sidechain_render_order(
+    discovery: &[u32],
+    edges: &std::collections::HashMap<u32, Vec<u32>>,
+    target: u32,
+) -> Vec<u32> {
+    dependency_order(discovery, edges, &[target])
 }
 
 impl FreezePlayback<'_> {
@@ -635,37 +713,169 @@ impl FreezePlayback<'_> {
             sample_rate: f64::from(sample_rate),
             notes: store.pin_snapshot()?,
             sidechain_sources: Vec::new(),
+            participants: Vec::new(),
+            outbound: std::collections::HashMap::new(),
         };
-        playback.resolve_sidechain_sources();
+        playback.resolve_participants();
         Some(playback)
     }
 
-    /// Collects the transitive sidechain closure feeding the target from
-    /// the gate slots the sandbox delivery path reads, so a link
-    /// registered without its persistent route record still stages.
-    fn resolve_sidechain_sources(&mut self) {
-        use std::collections::{HashMap, HashSet, VecDeque};
-        let mut edges: HashMap<u32, Vec<u32>> = HashMap::new();
-        let mut discovery: Vec<u32> = Vec::new();
-        let mut visited: HashSet<u32> = HashSet::from([self.track_id]);
-        let mut queue: VecDeque<u32> = VecDeque::from([self.track_id]);
-        while let Some(destination) = queue.pop_front() {
-            let mut sources = Vec::new();
-            for source in freeze_destination_sources(self.state.sidechain, destination) {
-                if source != 0 && source != destination && !sources.contains(&source) {
-                    sources.push(source);
-                }
-            }
-            sources.sort_unstable();
-            for &source in &sources {
-                if visited.insert(source) {
-                    discovery.push(source);
-                    queue.push_back(source);
-                }
-            }
-            edges.insert(destination, sources);
+    /// Every track id in the live table, read under the tracks lock (the
+    /// guard drops before any session opens, since sessions take the same
+    /// non-recursive lock). Empty when the graph cannot be pinned: the
+    /// routed closure then degrades to detector edges among the sidechain
+    /// sources themselves.
+    fn candidate_track_ids(&self) -> Vec<u32> {
+        let Some(guard) = crate::track_session::GraphLock::acquire(self.host) else {
+            return Vec::new();
+        };
+        let count = unsafe { hirari_engine_track_count(self.state.track_table) };
+        let pointers = unsafe { hirari_engine_track_ptrs(self.state.track_table) };
+        if pointers.is_null() || count == 0 {
+            return Vec::new();
         }
-        self.sidechain_sources = sidechain_render_order(&discovery, &edges, self.track_id);
+        let _ = &guard;
+        let mut ids: Vec<u32> = Vec::new();
+        for &track in unsafe { slice::from_raw_parts(pointers, count) } {
+            if track.is_null() {
+                continue;
+            }
+            if let Some(runtime) = self.state.runtime(track) {
+                let id = runtime.track_id();
+                if id != 0 && !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Collects everything the staged walk must render, as one combined
+    /// inbound closure over the target:
+    ///
+    /// - the target expands over sidechain detector edges only (its own
+    ///   routed-in audio stays outside the capture, as before);
+    /// - every other participant expands over detector edges *and*
+    ///   routed/sent edges (route or send gain > 0 in the routing kernel,
+    ///   snapshotted here), because a contributor's own routed-in audio
+    ///   and detector feeds shape what it fans out;
+    /// - sidechain inbound comes from the gate slots the sandbox delivery
+    ///   path reads, so a link registered without its persistent route
+    ///   record still stages.
+    ///
+    /// The visited set bounds the closure at one render per track, so a
+    /// routing cycle cannot loop or duplicate a participant; the walk
+    /// order below falls back to discovery order for a stuck cycle
+    /// remainder. The target is never a participant, even if an edge
+    /// points back at it.
+    fn resolve_participants(&mut self) {
+        use std::collections::{HashMap, HashSet, VecDeque};
+        let candidates = self.candidate_track_ids();
+        let mut combined: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut detector_sources: HashSet<u32> = HashSet::new();
+        let mut outbound: HashMap<u32, Vec<FreezeRoutedEdge>> = HashMap::new();
+        let mut visited: HashSet<u32> = HashSet::from([self.track_id]);
+        let mut discovery: Vec<u32> = Vec::new();
+        let mut queue: VecDeque<(u32, bool)> = VecDeque::from([(self.track_id, false)]);
+        while let Some((destination, expand_routed)) = queue.pop_front() {
+            let mut inbound: Vec<u32> = Vec::new();
+            for source in freeze_destination_sources(self.state.sidechain, destination) {
+                if source != 0 && source != destination {
+                    detector_sources.insert(source);
+                    if !inbound.contains(&source) {
+                        inbound.push(source);
+                    }
+                }
+            }
+            if expand_routed {
+                for &candidate in &candidates {
+                    if candidate == 0 || candidate == destination || candidate == self.track_id {
+                        continue;
+                    }
+                    let route_gain = unsafe {
+                        crate::routing_engine_core::hirari_routing_engine_connection_gain(
+                            self.state.routing,
+                            candidate,
+                            destination,
+                        )
+                    };
+                    if route_gain.is_finite() && route_gain > 0.0 {
+                        outbound.entry(candidate).or_default().push(FreezeRoutedEdge {
+                            destination,
+                            gain: route_gain,
+                            send_pre_fader: None,
+                        });
+                        if !inbound.contains(&candidate) {
+                            inbound.push(candidate);
+                        }
+                    }
+                    let send_gain = unsafe {
+                        crate::routing_engine_core::hirari_routing_engine_send_gain(
+                            self.state.routing,
+                            candidate,
+                            destination,
+                        )
+                    };
+                    if send_gain.is_finite() && send_gain > 0.0 {
+                        let pre_fader = unsafe {
+                            crate::routing_engine_core::hirari_routing_engine_send_pre_fader(
+                                self.state.routing,
+                                candidate,
+                                destination,
+                            )
+                        };
+                        outbound.entry(candidate).or_default().push(FreezeRoutedEdge {
+                            destination,
+                            gain: send_gain,
+                            send_pre_fader: Some(pre_fader),
+                        });
+                        if !inbound.contains(&candidate) {
+                            inbound.push(candidate);
+                        }
+                    }
+                }
+            }
+            inbound.sort_unstable();
+            inbound.dedup();
+            for &node in &inbound {
+                if visited.insert(node) {
+                    discovery.push(node);
+                    queue.push_back((node, true));
+                }
+            }
+            combined.insert(destination, inbound);
+        }
+        let participant_set: HashSet<u32> = discovery.iter().copied().collect();
+        let mut filtered: HashMap<u32, Vec<u32>> = HashMap::new();
+        for node in &discovery {
+            let deps = combined
+                .get(node)
+                .map_or_else(Vec::new, |inbound| {
+                    inbound
+                        .iter()
+                        .copied()
+                        .filter(|dep| participant_set.contains(dep))
+                        .collect()
+                });
+            filtered.insert(*node, deps);
+        }
+        self.participants = dependency_order(&discovery, &filtered, &[]);
+        self.sidechain_sources = self
+            .participants
+            .iter()
+            .copied()
+            .filter(|id| detector_sources.contains(id))
+            .collect();
+        for edges in outbound.values_mut() {
+            edges.sort_by_key(|edge| {
+                (
+                    edge.destination,
+                    edge.send_pre_fader.map_or(0, |pre| if pre { 1 } else { 2 }),
+                )
+            });
+        }
+        self.outbound = outbound;
     }
 
     pub(crate) fn track_end(&self) -> u64 {
@@ -701,13 +911,16 @@ impl FreezePlayback<'_> {
         self.reset_track_notes(self.track);
     }
 
-    /// Restarts every staged source's offline state (strip, chain, built-in
-    /// instrument, hints, delay line) and clears its staged MIDI, exactly
-    /// as the target's reset does, so the render is deterministic from
-    /// playhead zero and no offline tail leaks into live playback.
+    /// Restarts every staged participant's offline state (strip, chain,
+    /// built-in instrument, hints, delay line), clears its staged MIDI and
+    /// its bus stages, exactly as the target's reset does, so the render is
+    /// deterministic from playhead zero and no offline tail leaks into
+    /// live playback. Participants cover the detector sources and every
+    /// routed contributor whose offline render mutated processor state.
     pub(crate) fn reset_sidechain_sources(&self) {
-        for &source_id in &self.sidechain_sources {
-            let Some(session) = crate::track_session::TrackSession::open(self.host, source_id)
+        for &participant_id in &self.participants {
+            let Some(session) =
+                crate::track_session::TrackSession::open(self.host, participant_id)
             else {
                 continue;
             };
@@ -717,6 +930,10 @@ impl FreezePlayback<'_> {
                 )
             };
             self.reset_track_notes(session.track());
+            let bus = self.state.bus_state(session.track());
+            if !bus.is_null() {
+                unsafe { crate::bus_audio::hirari_bus_audio_clear(bus, MAX_BUS_FRAMES as u32) };
+            }
         }
     }
 
@@ -756,17 +973,307 @@ impl FreezePlayback<'_> {
         );
     }
 
-    /// Renders every sidechain source over `[playhead, playhead + frames)`
-    /// and publishes its taps, in render order, before the target's chain
-    /// runs. A source that cannot be resolved or prepared publishes
-    /// silence for this chunk — deterministic, and never the previous
+    /// Renders the whole staged closure over `[playhead, playhead + frames)`
+    /// and publishes every detector source's taps before the target's
+    /// chain runs. A participant that cannot be resolved or prepared
+    /// contributes silence — deterministic, and never the previous
     /// block's tap replayed as if it were this window's signal.
+    ///
+    /// Accumulation model (mirrors the live `walk_graph` + fanout, run as
+    /// one bounded offline walk per freeze chunk):
+    ///
+    /// - Cadence: the chunk renders in sub-chunks of the smallest work
+    ///   capacity among resolvable participants (also capped at the bus
+    ///   stage cap when a bus participates), so every participant
+    ///   processes the same timeline window in the same step, exactly as
+    ///   one live block. Each participant renders exactly once per
+    ///   sub-chunk, in dependency order (routed contributors and detector
+    ///   sources before the nodes they feed; a cycle remainder keeps
+    ///   discovery order and its back-edges contribute nothing that
+    ///   sub-chunk, as a live fanout into an already-walked node is
+    ///   cleared unread at the next block).
+    /// - Per sub-chunk, every participant is staged first (its MIDI for
+    ///   the window scheduled, its work buffer cleared, its bus stages
+    ///   cleared), then walked in order: a bus reads its pre-FX stage
+    ///   into its work buffer, `process_accumulated` runs its regions,
+    ///   MIDI, inserts and finalize on top of whatever earlier fanout
+    ///   accumulated (mute, deactivation and a frozen snapshot honoured
+    ///   inside, solo gating not applied — the freeze capture model),
+    ///   a detector source publishes this sub-chunk's taps at once (so a
+    ///   consumer source later in the same sub-chunk reads this window,
+    ///   not a stale tap), a bus replaces its post stage, and the node
+    ///   fans out: a normal route contributes its post-fader work tap at
+    ///   the route gain, a send contributes its pre- or post-fader send
+    ///   tap (the send's snapshotted tap point) at the send gain — into
+    ///   a bus destination's pre-FX stage, into a non-bus destination's
+    ///   work buffer for routes, and nowhere for a send into a non-bus
+    ///   destination (the live kernel drops those too). Non-finite
+    ///   contribution samples sum as silence.
+    /// - The fanout is a stateless gain/tap sum, not the routing kernel:
+    ///   calling the kernel would advance its send-PDC delay histories
+    ///   with freeze audio and leak it into later live sends. Send-PDC
+    ///   compensation is therefore not applied; feedback edges, plugin
+    ///   aux outputs and monitor input are likewise outside this walk
+    ///   (declared exclusions — the live walk's one-block-delayed and
+    ///   device-input paths have no offline counterpart here).
+    /// - At chunk end every detector source's accumulated taps are
+    ///   re-published at chunk length, preserving the gate state the
+    ///   pre-walk staging published.
     pub(crate) fn stage_sidechain_sources(&self, playhead: u64, frames: u32) {
-        if frames == 0 {
+        // The gate stores at most 4096 frames per publish; freeze chunks
+        // are 1024 (`RENDER_BLOCK_FRAMES`), far below the cap. A larger
+        // window publishes nothing, exactly as the per-source staging did.
+        const MAX_PUBLISH_FRAMES: u32 = 4096;
+        if frames == 0 || frames > MAX_PUBLISH_FRAMES || self.participants.is_empty() {
             return;
         }
-        for &source_id in &self.sidechain_sources {
-            self.stage_sidechain_source(source_id, playhead, frames);
+        // One sub-chunk size for the whole walk: the smallest resolvable
+        // participant work capacity, capped at the bus stage size when a
+        // bus participates (its pre/post stages address at most that).
+        let mut capacity = frames;
+        let mut resolvable = false;
+        for &participant_id in &self.participants {
+            let Some(session) =
+                crate::track_session::TrackSession::open(self.host, participant_id)
+            else {
+                continue;
+            };
+            let Some(runtime) = track_runtime::runtime(session.runtime()) else {
+                continue;
+            };
+            let work_storage = runtime.work_storage();
+            if work_storage.is_null() {
+                continue;
+            }
+            let participant_capacity =
+                unsafe { hirari_audio_buffer_storage_samples(work_storage) };
+            if participant_capacity == 0 {
+                continue;
+            }
+            resolvable = true;
+            capacity = capacity.min(participant_capacity);
+            if !self.state.bus_state(session.track()).is_null() {
+                capacity = capacity.min(MAX_BUS_FRAMES as u32);
+            }
+        }
+        let count = frames as usize;
+        let mut taps: std::collections::HashMap<u32, ChunkTaps> = self
+            .sidechain_sources
+            .iter()
+            .map(|&source_id| (source_id, ChunkTaps::new(count)))
+            .collect();
+        if !resolvable {
+            for &source_id in &self.sidechain_sources {
+                self.publish_silent_sidechain_source(source_id, frames);
+            }
+            return;
+        }
+        let mut offset = 0u32;
+        while offset < frames {
+            let sub = capacity.min(frames - offset).max(1);
+            let sub_playhead = playhead + u64::from(offset);
+            let at = offset as usize;
+            let n = sub as usize;
+            // Stage every participant before any fanout lands in its work
+            // buffer: schedule this window's MIDI, clear the work buffer
+            // and the bus stages, exactly as the live block head does.
+            // Sessions never nest, so each participant is opened, staged
+            // and dropped in turn.
+            for &participant_id in &self.participants {
+                let Some(session) =
+                    crate::track_session::TrackSession::open(self.host, participant_id)
+                else {
+                    continue;
+                };
+                let Some(runtime) = track_runtime::runtime(session.runtime()) else {
+                    continue;
+                };
+                runtime.set_sidechain_gate(self.state.sidechain);
+                self.stage_track(
+                    session.track(),
+                    session.runtime(),
+                    participant_id,
+                    sub_playhead,
+                    sub,
+                );
+                runtime.stage(sub, self.bpm_at(sub_playhead), true);
+                let bus = self.state.bus_state(session.track());
+                if !bus.is_null() {
+                    unsafe { crate::bus_audio::hirari_bus_audio_clear(bus, sub) };
+                }
+            }
+            // Walk in dependency order. A node's planes are copied out
+            // before its session drops; the fanout then opens each
+            // destination in turn and sums into it before its own step.
+            let mut processed: std::collections::HashSet<u32> =
+                std::collections::HashSet::new();
+            for &participant_id in &self.participants {
+                let is_source = taps.contains_key(&participant_id);
+                let mut planes = NodePlanes::zero(n);
+                let mut rendered = false;
+                if let Some(session) =
+                    crate::track_session::TrackSession::open(self.host, participant_id)
+                {
+                    if let Some(runtime) = track_runtime::runtime(session.runtime()) {
+                        runtime.set_sidechain_gate(self.state.sidechain);
+                        let bus = self.state.bus_state(session.track());
+                        if !bus.is_null() {
+                            if let Some(work) = runtime.work(sub) {
+                                unsafe {
+                                    hirari_bus_audio_read(bus, work.left, work.right, sub, false)
+                                };
+                            }
+                        }
+                        runtime.process_accumulated(sub, sub_playhead, false);
+                        if !bus.is_null() {
+                            if let Some(work) = runtime.work(sub) {
+                                unsafe {
+                                    hirari_bus_audio_replace_post(
+                                        bus,
+                                        work.left.cast_const(),
+                                        work.right.cast_const(),
+                                        sub,
+                                    )
+                                };
+                            }
+                        }
+                        freeze_copy_tap(
+                            runtime.work(sub),
+                            &mut planes.work_left,
+                            &mut planes.work_right,
+                        );
+                        freeze_copy_tap(
+                            runtime.send_pre(sub),
+                            &mut planes.send_pre_left,
+                            &mut planes.send_pre_right,
+                        );
+                        freeze_copy_tap(
+                            runtime.send_post(sub),
+                            &mut planes.send_post_left,
+                            &mut planes.send_post_right,
+                        );
+                        rendered = true;
+                        if is_source {
+                            if let Some(accumulated) = taps.get_mut(&participant_id) {
+                                freeze_copy_tap(
+                                    runtime.pre_insert(sub),
+                                    &mut accumulated.pre_left[at..at + n],
+                                    &mut accumulated.pre_right[at..at + n],
+                                );
+                                freeze_copy_tap(
+                                    runtime.pre_fader(sub),
+                                    &mut accumulated.post_left[at..at + n],
+                                    &mut accumulated.post_right[at..at + n],
+                                );
+                                freeze_copy_tap(
+                                    runtime.work(sub),
+                                    &mut accumulated.fader_left[at..at + n],
+                                    &mut accumulated.fader_right[at..at + n],
+                                );
+                                // Publish this sub-chunk now so a consumer
+                                // source later in the walk reads this
+                                // window's detector signal.
+                                self.publish_sidechain_source(
+                                    participant_id,
+                                    sub,
+                                    &accumulated.pre_left[at..at + n],
+                                    &accumulated.pre_right[at..at + n],
+                                    &accumulated.post_left[at..at + n],
+                                    &accumulated.post_right[at..at + n],
+                                    &accumulated.fader_left[at..at + n],
+                                    &accumulated.fader_right[at..at + n],
+                                );
+                            }
+                        }
+                    }
+                }
+                if is_source && !rendered {
+                    self.publish_silent_sidechain_source(participant_id, sub);
+                }
+                processed.insert(participant_id);
+                if rendered {
+                    self.fan_out_frozen_node(participant_id, &planes, sub, &processed);
+                }
+            }
+            offset += sub;
+        }
+        for (&source_id, accumulated) in &taps {
+            self.publish_sidechain_source(
+                source_id,
+                frames,
+                &accumulated.pre_left,
+                &accumulated.pre_right,
+                &accumulated.post_left,
+                &accumulated.post_right,
+                &accumulated.fader_left,
+                &accumulated.fader_right,
+            );
+        }
+    }
+
+    /// Sums one processed participant's routed/sent contributions into
+    /// the participants that walk after it this sub-chunk. Destinations
+    /// already walked (including the source itself and cycle back-edges)
+    /// are skipped: in the live walk their fanout lands after their own
+    /// step and is cleared unread at the next block.
+    fn fan_out_frozen_node(
+        &self,
+        source_id: u32,
+        planes: &NodePlanes,
+        frames: u32,
+        processed: &std::collections::HashSet<u32>,
+    ) {
+        let Some(edges) = self.outbound.get(&source_id) else {
+            return;
+        };
+        for edge in edges {
+            if processed.contains(&edge.destination)
+                || !edge.gain.is_finite()
+                || edge.gain <= 0.0
+            {
+                continue;
+            }
+            let (source_left, source_right) = match edge.send_pre_fader {
+                None => (&planes.work_left, &planes.work_right),
+                Some(true) => (&planes.send_pre_left, &planes.send_pre_right),
+                Some(false) => (&planes.send_post_left, &planes.send_post_right),
+            };
+            let Some(session) =
+                crate::track_session::TrackSession::open(self.host, edge.destination)
+            else {
+                continue;
+            };
+            let Some(runtime) = track_runtime::runtime(session.runtime()) else {
+                continue;
+            };
+            let bus = self.state.bus_state(session.track());
+            if !bus.is_null() {
+                // Bus destinations accumulate into the pre-FX stage the
+                // destination step reads over its work buffer — routes
+                // and sends alike, as the live fanout does.
+                unsafe {
+                    hirari_bus_audio_accumulate(
+                        bus,
+                        source_left.as_ptr(),
+                        source_right.as_ptr(),
+                        frames,
+                        edge.gain,
+                    )
+                };
+            } else if edge.send_pre_fader.is_none() {
+                // A route into a non-bus destination sums into the work
+                // buffer its step is about to render (regions add on
+                // top, inserts/fader then apply). A send into a non-bus
+                // destination is dropped, mirroring the live kernel.
+                if let Some(work) = runtime.work(frames) {
+                    let count = frames as usize;
+                    let dest_left =
+                        unsafe { slice::from_raw_parts_mut(work.left, count) };
+                    let dest_right =
+                        unsafe { slice::from_raw_parts_mut(work.right, count) };
+                    freeze_sum_into(dest_left, dest_right, source_left, source_right, edge.gain);
+                }
+            }
         }
     }
 
@@ -812,88 +1319,50 @@ impl FreezePlayback<'_> {
         );
     }
 
-    fn stage_sidechain_source(&self, source_id: u32, playhead: u64, frames: u32) {
-        // The gate stores at most 4096 frames per publish; freeze chunks
-        // are 1024 (`RENDER_BLOCK_FRAMES`), far below the cap.
-        const MAX_PUBLISH_FRAMES: u32 = 4096;
-        if frames > MAX_PUBLISH_FRAMES {
-            return;
+}
+
+/// Copies one runtime tap into owned planes (the common window only).
+fn freeze_copy_tap(tap: Option<crate::track_runtime::Tap>, left: &mut [f32], right: &mut [f32]) {
+    if let Some(tap) = tap {
+        let count = left.len().min(right.len());
+        unsafe {
+            ptr::copy_nonoverlapping(tap.left, left.as_mut_ptr(), count);
+            ptr::copy_nonoverlapping(tap.right, right.as_mut_ptr(), count);
         }
-        // The session holds the tracks lock, so the runtime and its taps
-        // cannot be released under this render.
-        let Some(session) = crate::track_session::TrackSession::open(self.host, source_id)
-        else {
-            self.publish_silent_sidechain_source(source_id, frames);
-            return;
-        };
-        let track = session.track();
-        let raw_runtime = session.runtime();
-        let Some(runtime) = track_runtime::runtime(raw_runtime) else {
-            self.publish_silent_sidechain_source(source_id, frames);
-            return;
-        };
-        runtime.set_sidechain_gate(self.state.sidechain);
-        // The work buffer is device-block sized and a freeze chunk can
-        // exceed it, so the source renders in work-capacity sub-chunks —
-        // each staged, cleared and processed exactly as the live walk's
-        // `process_accumulated` step — and its three taps (pre-insert,
-        // pre-fader post-EQ, post-fader work) accumulate into one
-        // chunk-sized publish set.
-        let work_storage = runtime.work_storage();
-        let capacity = if work_storage.is_null() {
-            0
-        } else {
-            unsafe { hirari_audio_buffer_storage_samples(work_storage) }
-        };
-        if capacity == 0 {
-            self.publish_silent_sidechain_source(source_id, frames);
-            return;
+    }
+}
+
+/// Sums `source * gain` into the destination planes, sanitizing
+/// non-finite source samples to silence (the bus accumulate kernel's
+/// rule) so a corrupt plane can never poison the destination block.
+fn freeze_sum_into(
+    dest_left: &mut [f32],
+    dest_right: &mut [f32],
+    source_left: &[f32],
+    source_right: &[f32],
+    gain: f32,
+) {
+    if !gain.is_finite() {
+        return;
+    }
+    let frames = dest_left
+        .len()
+        .min(dest_right.len())
+        .min(source_left.len())
+        .min(source_right.len());
+    for index in 0..frames {
+        if source_left[index].is_finite() {
+            dest_left[index] += source_left[index] * gain;
         }
-        let count = frames as usize;
-        let (mut pre_left, mut pre_right) = (vec![0.0f32; count], vec![0.0f32; count]);
-        let (mut post_left, mut post_right) = (vec![0.0f32; count], vec![0.0f32; count]);
-        let (mut fader_left, mut fader_right) = (vec![0.0f32; count], vec![0.0f32; count]);
-        let mut offset = 0u32;
-        while offset < frames {
-            let sub = capacity.min(frames - offset);
-            let sub_playhead = playhead + u64::from(offset);
-            self.stage_track(track, raw_runtime, source_id, sub_playhead, sub);
-            runtime.stage(sub, self.bpm_at(sub_playhead), true);
-            runtime.process_accumulated(sub, sub_playhead, false);
-            let at = offset as usize;
-            let n = sub as usize;
-            unsafe {
-                if let Some(tap) = runtime.pre_insert(sub) {
-                    ptr::copy_nonoverlapping(tap.left, pre_left.as_mut_ptr().add(at), n);
-                    ptr::copy_nonoverlapping(tap.right, pre_right.as_mut_ptr().add(at), n);
-                }
-                if let Some(tap) = runtime.pre_fader(sub) {
-                    ptr::copy_nonoverlapping(tap.left, post_left.as_mut_ptr().add(at), n);
-                    ptr::copy_nonoverlapping(tap.right, post_right.as_mut_ptr().add(at), n);
-                }
-                if let Some(tap) = runtime.work(sub) {
-                    ptr::copy_nonoverlapping(tap.left, fader_left.as_mut_ptr().add(at), n);
-                    ptr::copy_nonoverlapping(tap.right, fader_right.as_mut_ptr().add(at), n);
-                }
-            }
-            offset += sub;
+        if source_right[index].is_finite() {
+            dest_right[index] += source_right[index] * gain;
         }
-        self.publish_sidechain_source(
-            source_id,
-            frames,
-            &pre_left,
-            &pre_right,
-            &post_left,
-            &post_right,
-            &fader_left,
-            &fader_right,
-        );
     }
 }
 
 #[cfg(test)]
 mod freeze_sidechain_order_tests {
-    use super::sidechain_render_order;
+    use super::{dependency_order, sidechain_render_order};
     use std::collections::HashMap;
 
     fn edges(pairs: &[(u32, &[u32])]) -> HashMap<u32, Vec<u32>> {
@@ -938,6 +1407,41 @@ mod freeze_sidechain_order_tests {
     #[test]
     fn no_links_render_nothing() {
         assert!(sidechain_render_order(&[], &edges(&[(1, &[])]), 1).is_empty());
+    }
+
+    #[test]
+    fn routed_contributors_render_before_the_source_they_feed() {
+        // Participant walk: feeder <- mid <- source, each feeding the next.
+        let order = dependency_order(
+            &[10, 20, 30],
+            &edges(&[(10, &[20]), (20, &[30]), (30, &[])]),
+            &[],
+        );
+        assert_eq!(order, vec![30, 20, 10]);
+    }
+
+    #[test]
+    fn routed_cycles_fall_back_to_discovery_order_without_dropping_nodes() {
+        // bus_a <-> bus_b sends: neither is ready first, both survive in
+        // discovery order (the walk is bounded by the visited set).
+        let order = dependency_order(
+            &[10, 20],
+            &edges(&[(10, &[20]), (20, &[10])]),
+            &[],
+        );
+        assert_eq!(order, vec![10, 20]);
+    }
+
+    #[test]
+    fn detector_and_routed_edges_compose_in_one_order() {
+        // source(10) reads detector 20 and routed feeder 30; 20 is fed
+        // by routed 30 too. Everything upstream of 10 renders first.
+        let order = dependency_order(
+            &[10, 20, 30],
+            &edges(&[(10, &[20, 30]), (20, &[30]), (30, &[])]),
+            &[],
+        );
+        assert_eq!(order, vec![30, 20, 10]);
     }
 }
 

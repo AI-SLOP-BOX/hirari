@@ -274,16 +274,21 @@ impl HirariCore {
         })
     }
 
-    /// Requests cancellation of the running freeze job. Returns `true`
-    /// when a cancel is in effect — immediately, or latched while a
-    /// segment is publishing (that segment completes and records, then
-    /// the batch stops) — and `false` only when no live worker exists.
+    /// Requests cancellation of the freeze job in the slot. Returns
+    /// `true` whenever a job is present — running, publishing (the
+    /// cancel latches while that segment completes and records, then
+    /// the batch stops), or finished-but-not-yet-polled (the latch is
+    /// a no-op success: the worker already exited, so the user's
+    /// "stop it" intent is moot and the next poll surfaces the real
+    /// result instead of a spurious cancel failure). Returns `false`
+    /// only when the slot is empty — no job was started, or the
+    /// finished job was already taken by `poll_track_freeze`.
     pub fn cancel_track_freeze(&self) -> bool {
         self.freeze_worker
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_ref()
-            .is_some_and(|job| !job.thread.is_finished() && job.progress.cancel())
+            .is_some_and(|job| job.progress.cancel())
     }
 
     pub fn poll_track_freeze(&self) -> Option<anyhow::Result<()>> {

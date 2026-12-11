@@ -1022,6 +1022,239 @@ fn freezing_stages_midi_sidechain_sources() {
 }
 
 #[test]
+fn freezing_a_sidechain_source_fed_by_a_send_stages_the_routed_content() {
+    // A -(pre-fader send)-> S(bus, silent own signal) -(detector)-> T.
+    // The staged detector envelope for T must follow A's pulses even
+    // though S itself contributes nothing: the send into S is
+    // accumulated offline in the same chunk cadence. With the send
+    // disabled the same source stages silence (unrouted unchanged).
+    let mut fixture = TrackFreezeEngine::new();
+    let feeder = fixture.engine().add_track(0);
+    let source = fixture.engine().add_track(3);
+    fixture.track = fixture.engine().add_track(0);
+    let target = fixture.track;
+    let rate = fixture.engine().get_sample_rate() as u32;
+    assert!(rate > 0);
+    let pulses = fixture.artifact("routed-sidechain-pulses");
+    write_pulse_wav(
+        &pulses,
+        rate,
+        8192,
+        &[(2048, 4096, 0.9), (6144, 8192, 0.9)],
+    );
+    assert!(fixture.engine().add_region(feeder, pulses.to_str().unwrap(), 0.0));
+    let program = fixture.artifact("routed-sidechain-program");
+    write_pulse_wav(&program, rate, 8192, &[(0, 8192, 0.5)]);
+    assert!(fixture.engine().add_region(target, program.to_str().unwrap(), 0.0));
+    assert!(
+        fixture.engine().set_send_route(feeder, source, 1.0, true, true),
+        "pre-fader send into the bus source"
+    );
+    assert!(fixture.engine().set_sidechain_link(source, target, 0, 1, true));
+    assert!(fixture.engine().has_sidechain_link(source, target, 0));
+
+    let gate = fixture.engine().get_core().handle(crate::engine_session::H_SIDECHAIN_ENGINE);
+    let mut envelope = Vec::with_capacity(8192);
+    for end in (1024..=8192u64).step_by(1024) {
+        if fixture.is_frozen() {
+            assert!(unsafe {
+                crate::track_freeze_host::hirari_track_unfreeze(fixture.host(), target)
+            });
+        }
+        assert!(freeze(fixture.host(), target, end, rate), "freeze to {end}");
+        envelope.extend(staged_sidechain_tap(gate, target));
+    }
+    assert_eq!(envelope.len(), 8192);
+    let mean_abs = |window: &[f32]| {
+        window.iter().map(|sample| sample.abs()).sum::<f32>() / window.len() as f32
+    };
+    for chunk in 0..8 {
+        let window = &envelope[chunk * 1024..(chunk + 1) * 1024];
+        if (2..4).contains(&chunk) || (6..8).contains(&chunk) {
+            assert!(
+                mean_abs(window) > 0.5,
+                "routed pulse chunk {chunk} must stage the send into S, got {}",
+                mean_abs(window)
+            );
+        } else {
+            assert_eq!(
+                mean_abs(window),
+                0.0,
+                "silent chunk {chunk} must stage silence (S has no own signal)"
+            );
+        }
+    }
+
+    // The routed envelope ducks a constant program at the delivery seam,
+    // following the feeder's pulses window by window.
+    let rms = |window: &[f32]| {
+        (window.iter().map(|sample| sample * sample).sum::<f32>() / window.len() as f32).sqrt()
+    };
+    let mut ducked = vec![0.5f32; 8192];
+    let mut ducked_right = vec![0.5f32; 8192];
+    let mut compressor =
+        crate::sidechain_compressor::SidechainCompressorEngine::new(f64::from(rate));
+    compressor.set_params(0.1, 10.0, 0.1, 20.0);
+    compressor.process(&mut ducked, &mut ducked_right, Some((&envelope, &envelope)));
+    assert!(
+        rms(&ducked[3072..4096]) < rms(&ducked[1024..2048]) * 0.6,
+        "routed pulses must duck inside their windows: pulse {} vs silent {}",
+        rms(&ducked[3072..4096]),
+        rms(&ducked[1024..2048])
+    );
+
+    // Unrouted source unchanged: disabling the send leaves S silent, so
+    // the staged tap is silence even where A pulses.
+    assert!(unsafe {
+        crate::track_freeze_host::hirari_track_unfreeze(fixture.host(), target)
+    });
+    assert!(fixture.engine().set_send_route(feeder, source, 0.0, true, false));
+    assert!(freeze(fixture.host(), target, 4096, rate));
+    let unrouted = staged_sidechain_tap(gate, target);
+    assert!(
+        unrouted.iter().all(|sample| *sample == 0.0),
+        "without the send the source stages its own silence"
+    );
+}
+
+#[test]
+fn freezing_a_sidechain_source_fed_by_a_route_stages_the_routed_content() {
+    // A -(normal route)-> S(silent own signal) -(detector)-> T: the route
+    // contribution (A's post-fader work at the route gain) is accumulated
+    // into S's work buffer before S processes, so S's published tap
+    // carries A's constant pulse.
+    let mut fixture = TrackFreezeEngine::new();
+    let feeder = fixture.engine().add_track(0);
+    let source = fixture.engine().add_track(0);
+    fixture.track = fixture.engine().add_track(0);
+    let target = fixture.track;
+    let rate = fixture.engine().get_sample_rate() as u32;
+    assert!(rate > 0);
+    let pulses = fixture.artifact("route-fed-pulses");
+    write_pulse_wav(&pulses, rate, 4096, &[(0, 4096, 0.9)]);
+    assert!(fixture.engine().add_region(feeder, pulses.to_str().unwrap(), 0.0));
+    let program = fixture.artifact("route-fed-program");
+    write_pulse_wav(&program, rate, 4096, &[(0, 4096, 0.5)]);
+    assert!(fixture.engine().add_region(target, program.to_str().unwrap(), 0.0));
+    assert!(
+        fixture.engine().set_route_gain(feeder, source, 1.0, true),
+        "normal route into the source"
+    );
+    assert!(fixture.engine().set_sidechain_link(source, target, 0, 2, true));
+
+    let gate = fixture.engine().get_core().handle(crate::engine_session::H_SIDECHAIN_ENGINE);
+    assert!(freeze(fixture.host(), target, 4096, rate));
+    let tap = staged_sidechain_tap(gate, target);
+    let mean_abs = tap.iter().map(|sample| sample.abs()).sum::<f32>() / tap.len() as f32;
+    // Post-fader work tap: the feeder's strip shapes the 0.9 pulse, so
+    // assert a clearly staged signal (silence would be exactly 0).
+    assert!(
+        mean_abs > 0.35,
+        "the routed source tap must carry the feeder pulse, got {mean_abs}"
+    );
+}
+
+#[test]
+fn freezing_a_sidechain_source_fed_through_a_contributor_stages_both_levels() {
+    // A -(pre-fader send)-> M(bus, silent) -(normal route)-> S(bus, silent)
+    // -(detector)-> T. The routed closure is transitive: M is a routed
+    // contributor of the detector source S, and A is a routed contributor
+    // of M, so the staged walk must render A, then M, then S in one
+    // sub-chunk cadence and S's published tap must carry A's pulse even
+    // though neither M nor S contributes any signal of its own. This also
+    // exercises the route-into-bus fanout (M's post-fader work summed at
+    // the route gain into S's pre-FX stage, read over S's work buffer at
+    // its step) on top of the send-into-bus accumulation at M.
+    let mut fixture = TrackFreezeEngine::new();
+    let feeder = fixture.engine().add_track(0);
+    let middle = fixture.engine().add_track(3);
+    let source = fixture.engine().add_track(3);
+    fixture.track = fixture.engine().add_track(0);
+    let target = fixture.track;
+    let rate = fixture.engine().get_sample_rate() as u32;
+    assert!(rate > 0);
+    let pulses = fixture.artifact("two-level-fed-pulses");
+    write_pulse_wav(&pulses, rate, 4096, &[(0, 4096, 0.9)]);
+    assert!(fixture.engine().add_region(feeder, pulses.to_str().unwrap(), 0.0));
+    let program = fixture.artifact("two-level-fed-program");
+    write_pulse_wav(&program, rate, 4096, &[(0, 4096, 0.5)]);
+    assert!(fixture.engine().add_region(target, program.to_str().unwrap(), 0.0));
+    assert!(
+        fixture.engine().set_send_route(feeder, middle, 1.0, true, true),
+        "pre-fader send into the middle bus"
+    );
+    assert!(
+        fixture.engine().set_route_gain(middle, source, 1.0, true),
+        "normal route from the middle bus into the source bus"
+    );
+    assert!(fixture.engine().set_sidechain_link(source, target, 0, 2, true));
+
+    let gate = fixture.engine().get_core().handle(crate::engine_session::H_SIDECHAIN_ENGINE);
+    assert!(freeze(fixture.host(), target, 4096, rate));
+    let tap = staged_sidechain_tap(gate, target);
+    let mean_abs = tap.iter().map(|sample| sample.abs()).sum::<f32>() / tap.len() as f32;
+    // Both bus stages pass the pulse through their (unity, no-insert)
+    // chains, so assert a clearly staged signal at the second level:
+    // breaking either accumulation level stages silence instead.
+    assert!(
+        mean_abs > 0.35,
+        "the two-level routed source tap must carry the feeder pulse, got {mean_abs}"
+    );
+}
+
+#[test]
+fn freezing_with_a_routed_cycle_in_the_sidechain_closure_still_completes() {
+    // bus_a -> bus_b (send) plus gate-only detector links both ways form
+    // a cycle in the combined closure of the detector source bus_b. The
+    // staged walk is bounded by its visited set: the freeze must complete
+    // (back-edge contributions contribute nothing) rather than hang or
+    // drop the target capture.
+    let mut fixture = TrackFreezeEngine::new();
+    let bus_a = fixture.engine().add_track(3);
+    let bus_b = fixture.engine().add_track(3);
+    fixture.track = fixture.engine().add_track(0);
+    let target = fixture.track;
+    let rate = fixture.engine().get_sample_rate() as u32;
+    assert!(rate > 0);
+    let program = fixture.artifact("cycle-program");
+    write_pulse_wav(&program, rate, 4096, &[(0, 4096, 0.5)]);
+    assert!(fixture.engine().add_region(target, program.to_str().unwrap(), 0.0));
+    assert!(fixture.engine().set_send_route(bus_a, bus_b, 1.0, true, true));
+    assert!(fixture.engine().set_sidechain_link(bus_b, target, 0, 2, true));
+
+    let gate = fixture.engine().get_core().handle(crate::engine_session::H_SIDECHAIN_ENGINE);
+    // The edit host refuses a second send closing the cycle, so register
+    // the back detector links directly in the gate (the stale-tap cycle
+    // the 343 staging already had to survive): bus_b reads bus_a and
+    // bus_a reads bus_b. The closure BFS is visited-bounded regardless.
+    let silent = vec![0.0f32; 128];
+    assert!(unsafe {
+        crate::sidechain_manager::hirari_sidechain_engine_register_link(
+            gate, bus_b, 0, bus_a,
+            silent.as_ptr(), silent.as_ptr(), 128, rate, 1, 1.0, 2,
+        )
+    });
+    assert!(unsafe {
+        crate::sidechain_manager::hirari_sidechain_engine_register_link(
+            gate, bus_a, 0, bus_b,
+            silent.as_ptr(), silent.as_ptr(), 128, rate, 1, 1.0, 2,
+        )
+    });
+    assert!(
+        freeze(fixture.host(), target, 4096, rate),
+        "a routed cycle must not hang the freeze"
+    );
+    // The target capture is its own program, unaffected by the cycle.
+    let peak = (0..4096_u32)
+        .map(|i| fixture.current_sample(0, i).abs())
+        .fold(0.0f32, f32::max);
+    assert!((0.49..=0.51).contains(&peak), "target program peak {peak}");
+    // The detector tap was still published for the final chunk.
+    let tap = staged_sidechain_tap(gate, target);
+    assert_eq!(tap.len(), 1024);
+}
+
+#[test]
 fn freeze_without_a_sidechain_link_captures_the_target_unchanged() {
     let mut fixture = TrackFreezeEngine::new();
     let source = fixture.engine().add_track(0);
