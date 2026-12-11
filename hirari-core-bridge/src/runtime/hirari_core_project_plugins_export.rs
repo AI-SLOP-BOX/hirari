@@ -108,10 +108,24 @@ impl HirariCore {
     /// a self-contained archive directory. Sources are never modified; name
     /// collisions are disambiguated deterministically and a manifest records
     /// the original-to-archived mapping for relinking.
+    ///
+    /// Every source — layout regions first, then track freeze artifacts
+    /// (`frozen_path` on frozen tracks, the same derivation
+    /// `ProjectDocument::from_layout_json` uses), then OpenUTAU vocal
+    /// source/rendered paths from the live mirror save persists — goes
+    /// through the one containment-checked collector
+    /// (`archive_collect_live_sources`): a *relative* stored path must
+    /// canonical-resolve inside the project directory (a relative
+    /// in-project symlink to an external file is refused by name before
+    /// anything is copied, mirroring `ProjectArchive::plan`), absolute
+    /// paths are allowed wherever they point, followed symlinks are
+    /// accepted by content when they resolve inside, and missing/broken
+    /// paths are named `missing` in the manifest. Copied files are
+    /// SHA-256-verified against their source after the copy, like the
+    /// packaged-archive seam.
     pub fn archive_project(&self, project_path: &str, archive_dir: &str) -> anyhow::Result<usize> {
-        use std::collections::HashMap;
         use std::fs;
-        use std::path::{Path, PathBuf};
+        use std::path::Path;
         if project_path.trim().is_empty() || archive_dir.trim().is_empty() {
             return Err(anyhow::anyhow!("project and archive paths are required"));
         }
@@ -120,70 +134,19 @@ impl HirariCore {
             return Err(anyhow::anyhow!("project file does not exist"));
         }
         let root = Path::new(archive_dir);
-        fs::create_dir_all(root)?;
-        let assets = root.join("Assets");
-        fs::create_dir_all(&assets)?;
         let layout: serde_json::Value = serde_json::from_str(&self.get_project_layout_json())
             .map_err(|_| anyhow::anyhow!("project layout is invalid"))?;
-        let mut seen = HashMap::<String, PathBuf>::new();
-        let mut manifest = String::from("source\tarchived\tstatus\n");
-        if let Some(tracks) = layout.as_array() {
-            for track in tracks {
-                if let Some(regions) = track.get("regions").and_then(|v| v.as_array()) {
-                    for region in regions {
-                        let Some(source) = region
-                            .get("path")
-                            .and_then(|v| v.as_str())
-                            .filter(|p| !p.is_empty())
-                        else {
-                            continue;
-                        };
-                        let source_path = Path::new(source);
-                        let Some(file_name) = source_path.file_name().and_then(|n| n.to_str())
-                        else {
-                            continue;
-                        };
-                        let mut target = assets.join(file_name);
-                        if let Some(existing) = seen.get(source) {
-                            target = existing.clone();
-                        } else {
-                            let mut suffix = 1u32;
-                            while target.exists() {
-                                let stem = source_path
-                                    .file_stem()
-                                    .and_then(|n| n.to_str())
-                                    .unwrap_or("asset");
-                                let ext = source_path
-                                    .extension()
-                                    .and_then(|n| n.to_str())
-                                    .unwrap_or("");
-                                target = assets.join(if ext.is_empty() {
-                                    format!("{stem}-{suffix}")
-                                } else {
-                                    format!("{stem}-{suffix}.{ext}")
-                                });
-                                suffix += 1;
-                            }
-                            if source_path.is_file() {
-                                fs::copy(source_path, &target)?;
-                                seen.insert(source.to_owned(), target.clone());
-                            }
-                        }
-                        let status = if target.is_file() {
-                            "collected"
-                        } else {
-                            "missing"
-                        };
-                        manifest.push_str(&format!(
-                            "{}\t{}\t{}\n",
-                            source,
-                            target.strip_prefix(root).unwrap_or(&target).display(),
-                            status
-                        ));
-                    }
-                }
-            }
-        }
+        let vocals = self
+            .openutau_vocals
+            .lock()
+            .map_err(|_| anyhow::anyhow!("OpenUtau metadata lock poisoned"))?;
+        let vocal_pairs: Vec<(&str, &str)> = vocals
+            .iter()
+            .map(|vocal| (vocal.source_path.as_str(), vocal.rendered_audio_path.as_str()))
+            .collect();
+        let sources = archive_live_source_paths(&layout, &vocal_pairs);
+        let project_root = crate::support_parent_dir::parent_or_dot(project);
+        let (collected, manifest) = archive_collect_live_sources(project_root, &sources, root)?;
         fs::copy(
             project,
             root.join(
@@ -193,7 +156,7 @@ impl HirariCore {
             ),
         )?;
         fs::write(root.join("archive-manifest.tsv"), manifest)?;
-        Ok(seen.len())
+        Ok(collected)
     }
 
     /// Read-only canonical native route snapshot for CLI, UI, and automation.
@@ -1306,6 +1269,190 @@ fn collect_media_relative_string(relative: &std::path::Path) -> String {
     }
 }
 
+/// Every media path the live archive collects, in manifest order:
+/// layout region paths (track order), then freeze artifacts
+/// (`frozen_path` on tracks the layout marks `frozen` — the same
+/// derivation `ProjectDocument::from_layout_json` turns into
+/// `freeze_artifacts`), then OpenUTAU vocal source/rendered paths.
+/// `vocal_pairs` are `(source_path, rendered_audio_path)` rows from the
+/// live OpenUTAU mirror, taken by the caller so this stays a pure
+/// extraction over the two shapes already at the archive seam.
+fn archive_live_source_paths(
+    layout: &serde_json::Value,
+    vocal_pairs: &[(&str, &str)],
+) -> Vec<String> {
+    let mut sources = Vec::new();
+    let Some(tracks) = layout.as_array() else {
+        return sources;
+    };
+    for track in tracks {
+        if let Some(regions) = track.get("regions").and_then(|v| v.as_array()) {
+            for region in regions {
+                if let Some(path) = region
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .filter(|p| !p.is_empty())
+                {
+                    sources.push(path.to_owned());
+                }
+            }
+        }
+    }
+    for track in tracks {
+        if track.get("frozen").and_then(|v| v.as_bool()) == Some(true) {
+            if let Some(path) = track
+                .get("frozen_path")
+                .and_then(|v| v.as_str())
+                .filter(|p| !p.trim().is_empty())
+            {
+                sources.push(path.to_owned());
+            }
+        }
+    }
+    for (source_path, rendered_audio_path) in vocal_pairs {
+        for path in [*source_path, *rendered_audio_path] {
+            if !path.trim().is_empty() {
+                sources.push(path.to_owned());
+            }
+        }
+    }
+    sources
+}
+
+/// Containment-checked collector behind `archive_project`, applying the
+/// packaged-archive seam's rule (`ProjectArchive::plan`/
+/// `resolve_path_checked`) to the live UI archive: a *relative* stored
+/// path must canonical-resolve inside the project root — a relative
+/// in-project symlink to an external file is refused by name *before*
+/// the archive directory is created or anything is copied, instead of
+/// embedding the external bytes. Absolute paths are allowed wherever
+/// they point; followed symlinks are accepted by content when they
+/// resolve inside; missing/broken paths pass resolution through and
+/// are recorded `missing`. Copies are SHA-256-verified against the
+/// source after copying (and a mismatch removes the copy and refuses),
+/// mirroring `ProjectArchive::create`. Returns the number of distinct
+/// files copied and the manifest text (`source\tarchived\tstatus`
+/// lines, one per occurrence, duplicates reusing the first target).
+fn archive_collect_live_sources(
+    project_root: &std::path::Path,
+    sources: &[String],
+    archive_root: &std::path::Path,
+) -> anyhow::Result<(usize, String)> {
+    use std::collections::{HashMap, HashSet};
+    use std::fs;
+    use std::path::PathBuf;
+
+    struct Planned {
+        source: String,
+        resolved: PathBuf,
+        target: PathBuf,
+        present: bool,
+    }
+
+    let assets = archive_root.join("Assets");
+    let mut planned: Vec<Planned> = Vec::new();
+    let mut planned_index: HashMap<String, usize> = HashMap::new();
+    let mut planned_targets: HashSet<PathBuf> = HashSet::new();
+    let mut manifest = String::from("source\tarchived\tstatus\n");
+
+    // Plan phase: resolve and name every source before writing
+    // anything, so a containment refusal leaves no partial archive.
+    for source in sources {
+        if let Some(&index) = planned_index.get(source) {
+            let entry = &planned[index];
+            manifest.push_str(&format!(
+                "{}\t{}\t{}\n",
+                source,
+                entry
+                    .target
+                    .strip_prefix(archive_root)
+                    .unwrap_or(&entry.target)
+                    .display(),
+                if entry.present { "collected" } else { "missing" }
+            ));
+            continue;
+        }
+        let resolved =
+            crate::project_archive::ProjectArchive::checked_dependency_path(project_root, source)?;
+        let present = fs::metadata(&resolved).is_ok_and(|metadata| metadata.is_file());
+        let file_name = resolved
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or("asset");
+        let stem = resolved
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .unwrap_or("asset");
+        let ext = resolved
+            .extension()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        let mut target = assets.join(file_name);
+        let mut suffix = 1u32;
+        while target.exists() || planned_targets.contains(&target) {
+            target = assets.join(if ext.is_empty() {
+                format!("{stem}-{suffix}")
+            } else {
+                format!("{stem}-{suffix}.{ext}")
+            });
+            suffix += 1;
+        }
+        planned_targets.insert(target.clone());
+        manifest.push_str(&format!(
+            "{}\t{}\t{}\n",
+            source,
+            target.strip_prefix(archive_root).unwrap_or(&target).display(),
+            if present { "collected" } else { "missing" }
+        ));
+        planned_index.insert(source.clone(), planned.len());
+        planned.push(Planned {
+            source: source.clone(),
+            resolved,
+            target,
+            present,
+        });
+    }
+
+    fs::create_dir_all(archive_root)?;
+    fs::create_dir_all(&assets)?;
+
+    // Copy phase: hash the source, copy, then verify the copy's size
+    // and hash (the `ProjectArchive::create` post-copy compare). A
+    // mismatch removes the unverified copy and refuses the archive.
+    let mut collected = 0usize;
+    for entry in &planned {
+        if !entry.present {
+            continue;
+        }
+        let source_hash = crate::project_archive::ProjectArchive::dependency_sha256(&entry.resolved)
+            .with_context(|| format!("could not read media {}", entry.source))?;
+        let source_len = fs::metadata(&entry.resolved)
+            .with_context(|| format!("could not read media {}", entry.source))?
+            .len();
+        fs::copy(&entry.resolved, &entry.target).with_context(|| {
+            format!(
+                "could not copy {} into {}",
+                entry.source,
+                entry.target.display()
+            )
+        })?;
+        let copied_hash = crate::project_archive::ProjectArchive::dependency_sha256(&entry.target)
+            .with_context(|| format!("could not read copied media {}", entry.target.display()))?;
+        let copied_len = fs::metadata(&entry.target)?.len();
+        if copied_len != source_len || copied_hash != source_hash {
+            let _ = fs::remove_file(&entry.target);
+            anyhow::bail!(
+                "archived media failed verification: {} (source {})",
+                entry.target.display(),
+                entry.source
+            );
+        }
+        collected += 1;
+    }
+    Ok((collected, manifest))
+}
+
 /// Whether a clip's stored path names an existing file. Relative
 /// paths resolve against the project folder first (the saved-project
 /// convention), then as-is.
@@ -2109,5 +2256,271 @@ mod backup_diff_diagnostic_tests {
             "generation zero names no backup"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod live_archive_tests {
+    use super::*;
+
+    fn archive_fixture_dir(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "hirari-live-archive-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+        ));
+        std::fs::create_dir_all(&dir).expect("archive fixture dir");
+        dir
+    }
+
+    fn write_constant_wav(path: &std::path::Path, sample: i16, frames: u32) {
+        let mut wav = Vec::with_capacity(44 + frames as usize * 2);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + frames * 2).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&96_000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(frames * 2).to_le_bytes());
+        for _ in 0..frames {
+            wav.extend_from_slice(&sample.to_le_bytes());
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("wav parent dir");
+        }
+        std::fs::write(path, &wav).expect("fixture wav must be writable");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_symlink_escaping_project_is_refused_by_name_with_no_package() {
+        let root = archive_fixture_dir("escaping");
+        let project_dir = root.join("proj");
+        let external_wav = root.join("external").join("real.wav");
+        write_constant_wav(&external_wav, 256, 4800);
+        let link = project_dir.join("audio").join("link.wav");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&external_wav, &link).unwrap();
+        let archive_root = root.join("archive-out");
+
+        let error = archive_collect_live_sources(
+            &project_dir,
+            &["audio/link.wav".to_owned()],
+            &archive_root,
+        )
+        .expect_err("a relative symlink escaping the project must refuse");
+        let message = error.to_string();
+        assert!(
+            message.contains("escapes the project directory") && message.contains("link.wav"),
+            "the refusal must name the escaping asset: {message}"
+        );
+        assert!(
+            !archive_root.exists(),
+            "a refused archive must leave no package behind"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_symlink_resolving_inside_project_is_packaged_by_content() {
+        let root = archive_fixture_dir("internal");
+        let project_dir = root.join("proj");
+        let internal_wav = project_dir.join("audio").join("real.wav");
+        write_constant_wav(&internal_wav, -256, 4800);
+        let link = project_dir.join("audio").join("link.wav");
+        std::os::unix::fs::symlink(&internal_wav, &link).unwrap();
+        let archive_root = root.join("archive-out");
+
+        let (collected, manifest) = archive_collect_live_sources(
+            &project_dir,
+            &["audio/link.wav".to_owned()],
+            &archive_root,
+        )
+        .expect("an in-project symlink must collect");
+        assert_eq!(collected, 1);
+        assert_eq!(
+            std::fs::read(archive_root.join("Assets").join("link.wav")).expect("collected link"),
+            std::fs::read(&internal_wav).expect("internal source"),
+            "the followed target's bytes are packaged under the stored name"
+        );
+        assert!(
+            manifest.contains("audio/link.wav\tAssets/link.wav\tcollected"),
+            "manifest must record the collected mapping: {manifest}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn absolute_path_outside_project_is_accepted() {
+        let root = archive_fixture_dir("absolute");
+        let project_dir = root.join("proj");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let external_wav = root.join("external").join("real.wav");
+        write_constant_wav(&external_wav, 512, 4800);
+        let archive_root = root.join("archive-out");
+        let source = external_wav.to_string_lossy().into_owned();
+
+        let (collected, manifest) =
+            archive_collect_live_sources(&project_dir, &[source.clone()], &archive_root)
+                .expect("an absolute stored path is allowed wherever it points");
+        assert_eq!(collected, 1);
+        assert_eq!(
+            std::fs::read(archive_root.join("Assets").join("real.wav")).expect("collected real"),
+            std::fs::read(&external_wav).expect("external source")
+        );
+        assert!(
+            manifest.contains(&format!("{source}\tAssets/real.wav\tcollected")),
+            "manifest must record the collected mapping: {manifest}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn broken_relative_symlink_is_named_missing_not_refused() {
+        let root = archive_fixture_dir("broken");
+        let project_dir = root.join("proj");
+        let link = project_dir.join("audio").join("broken.wav");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(root.join("external").join("gone.wav"), &link).unwrap();
+        let archive_root = root.join("archive-out");
+
+        let (collected, manifest) = archive_collect_live_sources(
+            &project_dir,
+            &["audio/broken.wav".to_owned()],
+            &archive_root,
+        )
+        .expect("a broken symlink must be named missing, not refuse the archive");
+        assert_eq!(collected, 0);
+        assert!(
+            manifest.contains("audio/broken.wav\tAssets/broken.wav\tmissing"),
+            "manifest must name the missing asset: {manifest}"
+        );
+        assert!(
+            !archive_root.join("Assets").join("broken.wav").exists(),
+            "no bytes are fabricated for a missing asset"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn freeze_and_openutau_sources_are_extracted_and_collected() {
+        let root = archive_fixture_dir("freeze");
+        let project_dir = root.join("proj");
+        for relative in [
+            "audio/take.wav",
+            "freeze/take-freeze.wav",
+            "vocals/source.ust",
+            "vocals/rendered.wav",
+        ] {
+            let path = project_dir.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, format!("bytes of {relative}")).unwrap();
+        }
+        let layout = serde_json::json!([
+            {
+                "id": 1,
+                "frozen": true,
+                "frozen_path": "freeze/take-freeze.wav",
+                "regions": [{"id": 10, "path": "audio/take.wav"}],
+            },
+            {
+                "id": 2,
+                "frozen": false,
+                "frozen_path": "freeze/ignored.wav",
+                "regions": [],
+            },
+        ]);
+        let vocal_pairs: Vec<(&str, &str)> = vec![
+            ("vocals/source.ust", "vocals/rendered.wav"),
+            ("", "vocals/rendered.wav"),
+        ];
+        let sources = archive_live_source_paths(&layout, &vocal_pairs);
+        assert_eq!(
+            sources,
+            vec![
+                "audio/take.wav".to_owned(),
+                "freeze/take-freeze.wav".to_owned(),
+                "vocals/source.ust".to_owned(),
+                "vocals/rendered.wav".to_owned(),
+                // The second vocal row's rendered path is a repeat
+                // occurrence: extraction keeps per-occurrence order,
+                // the collector copies it once.
+                "vocals/rendered.wav".to_owned(),
+            ],
+            "regions, then frozen tracks' artifacts, then vocal paths; \
+             an unfrozen track's frozen_path and empty paths are excluded"
+        );
+
+        let archive_root = root.join("archive-out");
+        let (collected, manifest) =
+            archive_collect_live_sources(&project_dir, &sources, &archive_root)
+                .expect("freeze and vocal artifacts must collect through the checked seam");
+        assert_eq!(collected, 4);
+        for name in ["take.wav", "take-freeze.wav", "source.ust", "rendered.wav"] {
+            assert!(
+                archive_root.join("Assets").join(name).is_file(),
+                "collected asset must exist: {name}"
+            );
+        }
+        assert!(
+            manifest.contains("freeze/take-freeze.wav\tAssets/take-freeze.wav\tcollected"),
+            "manifest must record the freeze artifact: {manifest}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn archive_project_end_to_end_collects_absolute_region() {
+        let core = crate::HirariCore::new_offline().expect("offline core must initialize");
+        let root = archive_fixture_dir("end-to-end");
+        let project_dir = root.join("proj");
+        let media = project_dir.join("audio").join("tone.wav");
+        write_constant_wav(&media, 256, 4800);
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        assert!(core.add_region(track, &media.to_string_lossy(), 0.0));
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let project_path = project_dir.join("session.hirari");
+        assert!(core.save_project(&project_path.to_string_lossy()));
+        let archive_root = root.join("archive-out");
+
+        let collected = core
+            .archive_project(
+                &project_path.to_string_lossy(),
+                &archive_root.to_string_lossy(),
+            )
+            .expect("live archive must collect the referenced media");
+        assert_eq!(collected, 1);
+        assert_eq!(
+            std::fs::read(archive_root.join("Assets").join("tone.wav")).expect("collected tone"),
+            std::fs::read(&media).expect("source tone")
+        );
+        assert!(
+            archive_root.join("session.hirari").is_file(),
+            "the project file itself is copied"
+        );
+        let manifest =
+            std::fs::read_to_string(archive_root.join("archive-manifest.tsv")).expect("manifest");
+        assert!(
+            manifest.contains("\tAssets/tone.wav\tcollected"),
+            "manifest must record the collected asset: {manifest}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
