@@ -497,9 +497,10 @@ pub struct ExternalSyncSnapshot {
     pub bpm: Option<f64>,
     pub timecode: Option<Timecode>,
     pub clock_ticks: u64,
-    /// Configured MMC device id: `0x7f` (broadcast/any) accepts every
-    /// addressed device; otherwise only matching or broadcast MMC
-    /// commands are applied.
+    /// Configured device id (named for MMC): `0x7f` (broadcast/any)
+    /// accepts every addressed device; otherwise only matching or
+    /// broadcast SysEx — MMC commands/locates and MTC full frames —
+    /// are applied (see `sysex_device_accepted`).
     pub mmc_device_id: u8,
     /// Configured nominal project frame rate from the timecode lock
     /// preferences (`30` unless the routing layer carried a real
@@ -539,10 +540,11 @@ enum ExternalSyncPending {
 /// without bound on a host input thread.
 const MAX_EXTERNAL_SYNC_SYSEX_BYTES: usize = 64;
 
-/// MMC broadcast device id. A follower configured with this id accepts
-/// MMC addressed to any device (the `SyncProjectSettings` default and
-/// the host-routing default); a specifically configured follower
-/// additionally accepts broadcast-addressed commands.
+/// SysEx broadcast device id (MMC and Universal real-time, including
+/// MTC full frame). A follower configured with this id accepts SysEx
+/// addressed to any device (the `SyncProjectSettings` default and the
+/// host-routing default); a specifically configured follower
+/// additionally accepts broadcast-addressed messages.
 const MMC_BROADCAST_DEVICE_ID: u8 = 0x7f;
 
 /// Byte-stream follower for incoming external sync. Hosts feed raw MIDI
@@ -586,6 +588,11 @@ pub struct ExternalSyncFollower {
     /// happens stopped, with timing reset, so `last_pulse_us` is
     /// `None` — therefore `ExternalSyncFollower::poll_timeout`
     /// expires the arm by this timestamp instead (see there).
+    /// Poll-driven expiry alone is not enough: the engine poll
+    /// early-returns during load/backup/freeze, so an arm could
+    /// survive arbitrarily long there. The consume sites (Start,
+    /// Continue, MMC) therefore re-check the arm age against the
+    /// current feed timestamp via `expire_spp_arm_if_stale`.
     spp_armed_at_us: Option<u64>,
 }
 
@@ -716,9 +723,10 @@ impl ExternalSyncFollower {
         );
     }
 
-    /// [`Self::configure`] plus the configured MMC device id recorded
-    /// for the addressing filter in `on_sysex` (`0x7f` = broadcast/any;
-    /// see `mmc_device_accepted`). The id is stored verbatim: settings
+    /// [`Self::configure`] plus the configured device id recorded for
+    /// the SysEx addressing filter in `on_sysex` — MMC and MTC full
+    /// frame alike (`0x7f` = broadcast/any; see
+    /// `sysex_device_accepted`). Stored verbatim: settings
     /// validation already bounds it to `<= 0x7f`, and an out-of-range
     /// id simply matches no addressed device (broadcast still does).
     pub fn configure_with_mmc_device_id(
@@ -772,6 +780,22 @@ impl ExternalSyncFollower {
     fn disarm_spp_next_start(&mut self) {
         self.spp_arms_next_start = false;
         self.spp_armed_at_us = None;
+    }
+
+    /// Expires an SPP arm strictly older than the same 2 s window
+    /// `poll_timeout` uses, judged against `now_us` (a poll time or
+    /// the current feed timestamp). Only the flag/timestamp clear;
+    /// the seeked beat itself is retained — Start is what resets it
+    /// to 0 when it treats the arm as gone, while Continue/MMC Play
+    /// preserve the beat regardless (see `on_start`/`on_continue`).
+    fn expire_spp_arm_if_stale(&mut self, now_us: u64) {
+        if self.spp_arms_next_start
+            && self
+                .spp_armed_at_us
+                .is_some_and(|armed_at| now_us.saturating_sub(armed_at) > 2_000_000)
+        {
+            self.disarm_spp_next_start();
+        }
     }
 
     fn is_locked(&self) -> bool {
@@ -854,7 +878,9 @@ impl ExternalSyncFollower {
     /// the timeout dropped a running follower (engine playing should stop).
     /// In MIDI Clock mode an SPP arm older than the same 2 s window
     /// also expires here, silently: the follower was stopped, so that
-    /// alone does not report a running-timeout drop.
+    /// alone does not report a running-timeout drop. (Consume sites
+    /// re-check the same age against their feed timestamp, so this
+    /// poll path is a backstop, not the only expiry.)
     pub fn poll_timeout(&mut self, now_us: u64) -> bool {
         match self.controller.protocol {
             SyncProtocol::MidiClock => {
@@ -862,13 +888,7 @@ impl ExternalSyncFollower {
                 // is only set while stopped, and every transition to
                 // stopped resets clock timing), so the clock timeout
                 // below cannot fire while armed; expire by arm age.
-                if self.spp_arms_next_start
-                    && self
-                        .spp_armed_at_us
-                        .is_some_and(|armed_at| now_us.saturating_sub(armed_at) > 2_000_000)
-                {
-                    self.disarm_spp_next_start();
-                }
+                self.expire_spp_arm_if_stale(now_us);
                 let timed_out = self.clock.poll_timeout(now_us);
                 if timed_out {
                     self.controller.running = false;
@@ -954,12 +974,19 @@ impl ExternalSyncFollower {
         }
     }
 
-    /// MMC addressing filter: a broadcast-configured follower
-    /// (`0x7f`, the settings/host-routing default) accepts every
-    /// device id; a specifically configured follower accepts its own
-    /// device id and broadcast (`0x7f`) commands, per the MMC spec.
-    /// Applies regardless of port tagging (untagged feeds included).
-    fn mmc_device_accepted(&self, device_id: u8) -> bool {
+    /// SysEx device-addressing filter, shared by MMC and MTC full
+    /// frame: a broadcast-configured follower (`0x7f`, the
+    /// settings/host-routing default) accepts every device id; a
+    /// specifically configured follower accepts its own device id and
+    /// broadcast (`0x7f`), per Universal SysEx addressing
+    /// (`F0 7F <device> ...` — MMC `06 ...` and MTC full frame
+    /// `01 01 ...` alike). Gating before `on_timecode`/`apply_mmc`
+    /// means a rejected frame leaves no timecode record and never
+    /// reaches timecode-lock ingest. MTC quarter frames carry no
+    /// device byte at all and cannot be filtered here; their gate is
+    /// the packet-level port filter in `feed_sourced`, and that path
+    /// is unchanged. Applies regardless of port tagging.
+    fn sysex_device_accepted(&self, device_id: u8) -> bool {
         self.mmc_device_id == MMC_BROADCAST_DEVICE_ID
             || device_id == self.mmc_device_id
             || device_id == MMC_BROADCAST_DEVICE_ID
@@ -980,11 +1007,11 @@ impl ExternalSyncFollower {
                 return;
             }
             0xfa => {
-                self.on_start(events);
+                self.on_start(timestamp_us, events);
                 return;
             }
             0xfb => {
-                self.on_continue(events);
+                self.on_continue(timestamp_us, events);
                 return;
             }
             0xfc => {
@@ -1092,8 +1119,16 @@ impl ExternalSyncFollower {
         }
     }
 
-    fn on_start(&mut self, events: &mut Vec<ExternalSyncFeedEvent>) {
+    fn on_start(&mut self, timestamp_us: u64, events: &mut Vec<ExternalSyncFeedEvent>) {
         if self.controller.protocol == SyncProtocol::MidiClock {
+            // Consume-site age check: poll-driven expiry cannot run
+            // while the engine poll early-returns (load/backup/
+            // freeze), so a stale arm must not be honored here.
+            // Judged against this Start byte's feed timestamp with
+            // the same strictly-greater 2 s window as `poll_timeout`;
+            // an expired arm is treated as unarmed, so the `else`
+            // branch below resets the beat to 0 via `clock.start()`.
+            self.expire_spp_arm_if_stale(timestamp_us);
             if self.spp_arms_next_start {
                 // SPP immediately before Start: start AT the SPP beat.
                 // `continue_playback` preserves the seeked beat while
@@ -1113,8 +1148,14 @@ impl ExternalSyncFollower {
         events.push(ExternalSyncFeedEvent::Started);
     }
 
-    fn on_continue(&mut self, events: &mut Vec<ExternalSyncFeedEvent>) {
+    fn on_continue(&mut self, timestamp_us: u64, events: &mut Vec<ExternalSyncFeedEvent>) {
         if self.controller.protocol == SyncProtocol::MidiClock {
+            // Consume-site age check (see `on_start`), but Continue
+            // semantics are unchanged by expiry: Continue already
+            // preserves the SPP-seeked beat via `continue_playback`
+            // with or without an arm, so a stale arm only clears the
+            // flag here — it must not reset the beat like Start does.
+            self.expire_spp_arm_if_stale(timestamp_us);
             // Continue already preserves the SPP-seeked beat; consume
             // the arm so a later plain Start still restarts at 0.
             self.disarm_spp_next_start();
@@ -1163,17 +1204,17 @@ impl ExternalSyncFollower {
         timestamp_us: u64,
         events: &mut Vec<ExternalSyncFeedEvent>,
     ) {
-        // `decode_mmc` guarantees the 6-byte framing, so `bytes[2]` is
-        // the addressed device id. MMC transport and Locate honor the
-        // configured device filter; the MTC full-frame device byte is
-        // producer addressing and is not device-filtered here (the
-        // packet-level port filter in `feed_sourced` still applies).
+        // `decode_mmc`/`decode_mmc_locate`/`decode_mtc_full_frame`
+        // guarantee the framing, so `bytes[2]`/the returned id is the
+        // addressed device. All three SysEx kinds honor the configured
+        // device filter (`sysex_device_accepted`); the packet-level
+        // port filter in `feed_sourced` still applies first.
         if let Some(command) = decode_mmc(bytes) {
-            if self.mmc_device_accepted(bytes[2]) {
-                self.apply_mmc(command, events);
+            if self.sysex_device_accepted(bytes[2]) {
+                self.apply_mmc(command, timestamp_us, events);
             }
         } else if let Some((device_id, timecode, _subframes)) = decode_mmc_locate(bytes) {
-            if self.mmc_device_accepted(device_id) {
+            if self.sysex_device_accepted(device_id) {
                 // Locate moves the assembled timecode (and, in timecode
                 // modes, restarts lock acquisition at the new position, so
                 // position comes from the locate timecode there). In
@@ -1189,12 +1230,29 @@ impl ExternalSyncFollower {
                 events.push(ExternalSyncFeedEvent::MmcLocate(timecode));
             }
         } else if let Some(timecode) = decode_mtc_full_frame(bytes) {
-            self.on_timecode(timecode, timestamp_us, events);
+            // `bytes[2]` is the full-frame device byte (validated
+            // `<= 0x7f` by the decoder): same gate as MMC above.
+            if self.sysex_device_accepted(bytes[2]) {
+                self.on_timecode(timecode, timestamp_us, events);
+            }
         }
         // All other SysEx is not external sync and is ignored.
     }
 
-    fn apply_mmc(&mut self, command: MmcCommand, events: &mut Vec<ExternalSyncFeedEvent>) {
+    fn apply_mmc(
+        &mut self,
+        command: MmcCommand,
+        timestamp_us: u64,
+        events: &mut Vec<ExternalSyncFeedEvent>,
+    ) {
+        // Consume-site age check (see `on_start`), judged against
+        // this MMC packet's feed timestamp. MMC semantics are
+        // otherwise unchanged by expiry, like Continue: Play
+        // preserves the seeked beat via `continue_playback`, Stop
+        // stops, and FastForward/Rewind seek ±4 beats over the
+        // retained `controller.beat` — expiry only clears the flag,
+        // it never resets the beat here.
+        self.expire_spp_arm_if_stale(timestamp_us);
         // Every MMC transport command consumes/disarms a pending SPP
         // locate (MMC Locate, handled in `on_sysex`, disarms too):
         // Play continues from the seeked beat, Stop drops it, and
@@ -1732,7 +1790,7 @@ mod external_sync_feed_tests {
         let mut fresh = clock_follower();
         fresh.feed(&[0xf2, 32, 0], 0);
         assert!(!fresh.poll_timeout(2_000_000));
-        fresh.feed(&[0xfa], 2_000_001);
+        fresh.feed(&[0xfa], 2_000_000);
         assert_eq!(fresh.snapshot().beat, 8.0);
         // Past the window the arm expires. Expiry alone reports false
         // (the follower was stopped, so nothing running was dropped);
@@ -1746,6 +1804,85 @@ mod external_sync_feed_tests {
         assert!(!expired.running && !expired.locked);
         stale.feed(&[0xfa], 2_000_002);
         assert_eq!(stale.snapshot().beat, 0.0);
+    }
+
+    #[test]
+    fn spp_arm_expires_at_start_without_any_poll_timeout() {
+        // Freeze/load simulation: NO `poll_timeout` calls at all (the
+        // engine poll early-returns there); only feed timestamps
+        // advance. Exactly 2 s is not > 2 s, so a within-window Start
+        // still honors the arm and begins at the SPP beat.
+        let mut fresh = clock_follower();
+        fresh.feed(&[0xf2, 32, 0], 0);
+        assert_eq!(
+            fresh.feed(&[0xfa], 2_000_000),
+            vec![ExternalSyncFeedEvent::Started]
+        );
+        let fresh_started = fresh.snapshot();
+        assert_eq!(fresh_started.beat, 8.0);
+        assert!(fresh_started.running && !fresh_started.locked);
+        // Past the window the arm is expired at the consume site:
+        // Start treats it as unarmed and resets the beat to 0, even
+        // though no poll ever expired it. The seeked beat is still
+        // visible before Start (expiry clears only the flag).
+        let mut stale = clock_follower();
+        stale.feed(&[0xf2, 32, 0], 0);
+        assert_eq!(stale.snapshot().beat, 8.0);
+        // A stopped clock tick is ignored, but its timestamp shows
+        // feed time advancing >2 s past the arm with no poll in between.
+        assert!(stale.feed(&[0xf8], 3_000_000).is_empty());
+        assert_eq!(stale.snapshot().beat, 8.0);
+        assert_eq!(
+            stale.feed(&[0xfa], 3_000_001),
+            vec![ExternalSyncFeedEvent::Started]
+        );
+        let stale_started = stale.snapshot();
+        assert_eq!(stale_started.beat, 0.0);
+        assert_eq!(stale_started.clock_ticks, 0);
+        assert!(stale_started.running && !stale_started.locked);
+    }
+
+    #[test]
+    fn continue_and_mmc_play_with_expired_arm_preserve_beat() {
+        // Declared current Continue semantics: Continue preserves the
+        // SPP-seeked beat via `continue_playback` with or without an
+        // arm, so expiry does NOT reset it (unlike Start). A stale
+        // arm only loses its flag, so a later plain Start restarts
+        // at 0 — exactly as any Continue already disarmed it.
+        let mut continued = clock_follower();
+        continued.feed(&[0xf2, 32, 0], 0);
+        assert_eq!(
+            continued.feed(&[0xfb], 3_000_000),
+            vec![ExternalSyncFeedEvent::Continued]
+        );
+        let continued_snap = continued.snapshot();
+        assert_eq!(continued_snap.beat, 8.0);
+        assert!(continued_snap.running && !continued_snap.locked);
+        assert_eq!(
+            continued.feed(&[0xfa], 3_100_000),
+            vec![ExternalSyncFeedEvent::Started]
+        );
+        assert_eq!(continued.snapshot().beat, 0.0);
+        // MMC Play takes the same `continue_playback` path, so it
+        // likewise preserves the beat on an expired arm (and on a
+        // fresh one); expiry changes nothing observable there.
+        let play = encode_mmc(0x7f, MmcCommand::Play).unwrap();
+        let mut stale_mmc = clock_follower();
+        stale_mmc.feed(&[0xf2, 32, 0], 0);
+        assert_eq!(
+            stale_mmc.feed(&play, 3_000_000),
+            vec![ExternalSyncFeedEvent::Mmc(MmcCommand::Play)]
+        );
+        assert_eq!(stale_mmc.snapshot().beat, 8.0);
+        assert!(stale_mmc.snapshot().running);
+        let mut fresh_mmc = clock_follower();
+        fresh_mmc.feed(&[0xf2, 32, 0], 0);
+        assert_eq!(
+            fresh_mmc.feed(&play, 1_000),
+            vec![ExternalSyncFeedEvent::Mmc(MmcCommand::Play)]
+        );
+        assert_eq!(fresh_mmc.snapshot().beat, 8.0);
+        assert!(fresh_mmc.snapshot().running);
     }
 
     #[test]
@@ -2466,6 +2603,78 @@ mod external_sync_feed_tests {
         settings.mmc_device_id = 7;
         let from_settings = ExternalSyncFollower::from_settings(&settings).unwrap();
         assert_eq!(from_settings.snapshot().mmc_device_id, 7);
+    }
+
+    #[test]
+    fn mtc_full_frame_honors_device_filter_in_mtc_mode_quarter_frames_unchanged() {
+        // Semantics table (MTC mode, lock_frames=1 so a single accepted
+        // frame locks — any ingest of a rejected frame would show):
+        // configured=7: wire 8 ignored, wire 7 accepted, wire 0x7f
+        // accepted; unconfigured (0x7f): wire 8 accepted. Quarter
+        // frames have no device byte and stay unfiltered.
+        let tc = Timecode {
+            hours: 1,
+            minutes: 2,
+            seconds: 3,
+            frames: 12,
+            fps: 25,
+        };
+        let mtc_follower = |mmc_device_id: u8| {
+            let mut settings = mtc_settings(25, 1);
+            settings.mmc_device_id = mmc_device_id;
+            ExternalSyncFollower::from_settings(&settings).unwrap()
+        };
+        // Wrong device: no event, no timecode record, no lock ingest.
+        let mut wrong = mtc_follower(7);
+        let wrong_frame = tc.mtc_full_frame(8).unwrap().to_vec();
+        assert!(wrong.feed(&wrong_frame, 0).is_empty());
+        let ignored = wrong.snapshot();
+        assert_eq!(ignored.timecode, None);
+        assert!(!ignored.running && !ignored.locked);
+        assert!(wrong.transport_position(48_000.0, 120.0).is_none());
+        // Matching device and broadcast both accepted when configured.
+        for wire_device in [7, 0x7f] {
+            let mut accepted = mtc_follower(7);
+            let frame = tc.mtc_full_frame(wire_device).unwrap().to_vec();
+            assert_eq!(
+                accepted.feed(&frame, 0),
+                vec![ExternalSyncFeedEvent::MtcTimecode(tc)],
+                "wire device {wire_device:#x}"
+            );
+            let snapshot = accepted.snapshot();
+            assert_eq!(snapshot.timecode, Some(tc));
+            assert!(snapshot.running && snapshot.locked);
+            assert_eq!(
+                accepted
+                    .transport_position(48_000.0, 120.0)
+                    .unwrap()
+                    .timecode,
+                Some(tc)
+            );
+        }
+        // Unconfigured (broadcast default): any addressed device accepted.
+        let mut any_device = mtc_follower(0x7f);
+        assert_eq!(any_device.snapshot().mmc_device_id, 0x7f);
+        let frame = tc.mtc_full_frame(8).unwrap().to_vec();
+        assert_eq!(
+            any_device.feed(&frame, 0),
+            vec![ExternalSyncFeedEvent::MtcTimecode(tc)]
+        );
+        assert!(any_device.snapshot().locked);
+        // Port filter still gates full frames before device assembly:
+        // matching device on the wrong port is dropped whole.
+        let mut wrong_port = mtc_follower(7);
+        let frame = tc.mtc_full_frame(7).unwrap().to_vec();
+        assert!(wrong_port.feed_sourced(&frame, 0, Some(2)).is_empty());
+        assert_eq!(wrong_port.snapshot().timecode, None);
+        assert!(!wrong_port.snapshot().locked);
+        // Quarter frames carry no device byte: unchanged, still
+        // assemble and lock a device-configured follower.
+        let mut quarter = mtc_follower(7);
+        let events = feed_mtc_tc(&mut quarter, tc, 0);
+        assert!(events.contains(&ExternalSyncFeedEvent::MtcTimecode(tc)));
+        assert!(quarter.snapshot().locked);
+        assert_eq!(quarter.snapshot().timecode, Some(tc));
     }
 
     #[test]
