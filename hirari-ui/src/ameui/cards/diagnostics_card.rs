@@ -96,13 +96,107 @@ fn parse_plugin_editor_open_slots(json: &str) -> Vec<(u32, u32)> {
 /// identical — otherwise reloading the same project in one
 /// session would never re-attach (round-25 P1-2). Thread-local in
 /// the plugin-strip idiom (the app struct stays untouched here).
+/// A partial editor-close rollback (`parent_restored: false`, see
+/// `ara_editor_apply_close_partial_rollback`) drops its slot from
+/// the set so the next publish pass re-offers the parent (round-32
+/// P2-1 residual).
+type AraEditorOpenPublished = (usize, u64, String, std::collections::HashSet<(u32, u32)>);
+
 thread_local! {
-    static ARA_EDITOR_OPEN_PUBLISHED: std::cell::RefCell<(
-        usize,
-        u64,
-        String,
-        std::collections::HashSet<(u32, u32)>,
-    )> = std::cell::RefCell::new((0, 0, String::new(), std::collections::HashSet::new()));
+    static ARA_EDITOR_OPEN_PUBLISHED: std::cell::RefCell<AraEditorOpenPublished> =
+        std::cell::RefCell::new((0, 0, String::new(), std::collections::HashSet::new()));
+}
+
+/// The slot a partial editor-close rollback must re-offer its
+/// parent for, parsed from the Core close result
+/// (`ara2_close_editor_json`, post-round-31 transaction): the
+/// detach restart failed (`ok: false`,
+/// `code: ara2_editor_close_restart_failed`), the stash intent
+/// was restored (`stash_restored: true` — the slot is back in the
+/// editor-open stash), but the parent offer could NOT be
+/// restored (`parent_restored: false` — it stays cleared at 0).
+/// Every other verdict returns `None`: a full rollback
+/// (`parent_restored: true`, offer back at the previous handle —
+/// the still-attached worker is covered by the publish loop's
+/// attached-skip), a setter failure that mutated nothing, and a
+/// successful close all leave the published set untouched.
+/// Malformed results (missing/non-`false` `parent_restored`,
+/// missing slot ids) never guess.
+fn ara_editor_close_partial_rollback_slot(result: &str) -> Option<(u32, u32)> {
+    let value: serde_json::Value = serde_json::from_str(result).ok()?;
+    if value.get("ok").and_then(|value| value.as_bool()) != Some(false)
+        || value.get("code").and_then(|value| value.as_str())
+            != Some("ara2_editor_close_restart_failed")
+        || value
+            .get("parent_restored")
+            .and_then(|value| value.as_bool())
+            != Some(false)
+        || value
+            .get("stash_restored")
+            .and_then(|value| value.as_bool())
+            != Some(true)
+    {
+        return None;
+    }
+    let track_id = u32::try_from(value.get("track_id")?.as_u64()?).ok()?;
+    let plugin_index = u32::try_from(value.get("plugin_index")?.as_u64()?).ok()?;
+    Some((track_id, plugin_index))
+}
+
+/// Drops a partial-rollback close's slot from the published set
+/// (round-32 P2-1 residual): the stash restore makes the slots
+/// envelope byte-identical to its pre-close text, so the
+/// published-set keys (core, generation, envelope) are unchanged
+/// and without this the slot would never pend again — the
+/// still-attached worker masks the stranded parent-0 offer until
+/// its next natural restart seeds 0, after which this envelope
+/// never re-attaches the editor. Removing only this slot makes
+/// the next publish pass re-offer the parent exactly once,
+/// still gated by the slot's existing failure stamp (the stamps
+/// are deliberately NOT cleared here, so a re-offer that fails
+/// again backs off instead of storming) and leaving healthy
+/// published slots untouched. Returns the dropped slot, or
+/// `None` for every non-partial verdict (set untouched).
+fn ara_editor_apply_close_partial_rollback(
+    published: &mut AraEditorOpenPublished,
+    result: &str,
+) -> Option<(u32, u32)> {
+    let slot = ara_editor_close_partial_rollback_slot(result)?;
+    published.3.remove(&slot);
+    Some(slot)
+}
+
+/// Thread-local side of `ara_editor_apply_close_partial_rollback`,
+/// called by the ARA CLOSE button's status handling (the sole UI
+/// caller of `ara2_close_editor_json`, on the same thread as the
+/// publish poll that owns the set).
+fn ara_editor_invalidate_published_after_close(result: &str) -> Option<(u32, u32)> {
+    ARA_EDITOR_OPEN_PUBLISHED.with(|published| {
+        ara_editor_apply_close_partial_rollback(&mut published.borrow_mut(), result)
+    })
+}
+
+/// Syncs the published-set keys (core, generation, envelope —
+/// clearing the set on any change) and derives one poll's
+/// pending slots: the envelope's slots not yet marked published.
+fn ara_editor_pending_open_slots(
+    published: &mut AraEditorOpenPublished,
+    core_key: usize,
+    generation: u64,
+    slots_json: &str,
+    slots: &[(u32, u32)],
+) -> Vec<(u32, u32)> {
+    if published.0 != core_key || published.1 != generation || published.2 != slots_json {
+        published.0 = core_key;
+        published.1 = generation;
+        published.2 = slots_json.to_owned();
+        published.3.clear();
+    }
+    slots
+        .iter()
+        .copied()
+        .filter(|slot| !published.3.contains(slot))
+        .collect()
 }
 
 /// Poll-counted retry window for a failed editor-parent publish
@@ -380,18 +474,13 @@ impl HirariAmeApp {
             return;
         }
         let pending: Vec<(u32, u32)> = ARA_EDITOR_OPEN_PUBLISHED.with(|published| {
-            let mut published = published.borrow_mut();
-            if published.0 != core_key || published.1 != generation || published.2 != slots_json {
-                published.0 = core_key;
-                published.1 = generation;
-                published.2 = slots_json.clone();
-                published.3.clear();
-            }
-            slots
-                .iter()
-                .copied()
-                .filter(|slot| !published.3.contains(slot))
-                .collect()
+            ara_editor_pending_open_slots(
+                &mut published.borrow_mut(),
+                core_key,
+                generation,
+                &slots_json,
+                &slots,
+            )
         });
         if pending.is_empty() {
             return;
@@ -662,6 +751,15 @@ impl HirariAmeApp {
                 .on_press(move |_| {
                     if let Some(core) = &close_core {
                         let result = core.ara2_close_editor_json(editor_track, editor_plugin);
+                        // Round-32 P2-1 residual: a partial rollback
+                        // (stash restored, parent offer left at 0)
+                        // must drop this slot from the published set
+                        // so the next publish pass re-offers the
+                        // parent; the restored stash makes the slots
+                        // envelope byte-identical, so the set would
+                        // otherwise never pend the slot again. A
+                        // full rollback leaves the set untouched.
+                        let _ = ara_editor_invalidate_published_after_close(&result);
                         close_status.set(ara_editor_close_status(&result));
                     }
                 });
@@ -1050,6 +1148,226 @@ mod tests {
             !partial.contains("CLOSE PREVENTED"),
             "an incomplete rollback must not claim prevented: {partial}"
         );
+    }
+
+    #[test]
+    fn ara_editor_close_partial_rollback_reoffers_slot_exactly_once() {
+        let slot = (3, 0);
+        let healthy = (5, 0);
+        let slots = vec![slot, healthy];
+        let envelope = r#"{"ok":true,"operation":"plugin_editor_open_slots","slots":[[3,0],[5,0]],"load_generation":7}"#;
+        // Synthetic partial-rollback verdict (Core post-376 shape):
+        // detach restart failed, stash restored, parent offer left
+        // cleared at 0 (`parent_restored: false`).
+        let partial = r#"{"ok":false,"code":"ara2_editor_close_restart_failed","operation":"ara2_close_editor","track_id":3,"plugin_index":0,"parent_handle":0,"was_attached":true,"detached":false,"restarted":false,"stash_removed":false,"stash_restored":true,"parent_restored":false,"close_preserved":false}"#;
+        assert_eq!(ara_editor_close_partial_rollback_slot(partial), Some(slot));
+
+        // Pre-close: both slots already marked published under this
+        // envelope. The rollback restores the stash, so the next
+        // poll reads the byte-identical envelope with unchanged
+        // (core, generation) keys — without invalidation the slot
+        // would never pend again.
+        let mut published: AraEditorOpenPublished = (
+            42,
+            7,
+            envelope.to_owned(),
+            std::collections::HashSet::from([slot, healthy]),
+        );
+        assert!(
+            ara_editor_pending_open_slots(&mut published, 42, 7, envelope, &slots).is_empty(),
+            "both slots start published under the pre-close envelope"
+        );
+        assert_eq!(
+            ara_editor_apply_close_partial_rollback(&mut published, partial),
+            Some(slot)
+        );
+        // Only the rolled-back slot drops out; the healthy slot
+        // stays published and untouched.
+        assert_eq!(
+            published.3,
+            std::collections::HashSet::from([healthy]),
+            "partial rollback must drop only its own slot"
+        );
+
+        // Next publish pass: exactly the rolled-back slot pends, and
+        // one successful re-offer attempt marks it published again —
+        // no second attempt, no attempt for the healthy slot.
+        let pending = ara_editor_pending_open_slots(&mut published, 42, 7, envelope, &slots);
+        assert_eq!(pending, vec![slot]);
+        let mut failures = std::collections::HashMap::new();
+        let attempts = std::cell::RefCell::new(Vec::new());
+        run_ara_editor_open_publish_loop(
+            &pending,
+            10,
+            None,
+            &mut failures,
+            |_| false,
+            |attempted| {
+                attempts.borrow_mut().push(attempted);
+                true
+            },
+            |marked| {
+                published.3.insert(marked);
+            },
+        );
+        assert_eq!(attempts.into_inner(), vec![slot], "exactly one re-offer");
+        assert!(failures.is_empty(), "successful re-offer stamps nothing");
+        assert!(
+            ara_editor_pending_open_slots(&mut published, 42, 7, envelope, &slots).is_empty(),
+            "re-offered slot is published again under the same envelope"
+        );
+    }
+
+    #[test]
+    fn ara_editor_close_partial_rollback_failed_reoffer_respects_backoff() {
+        let slot = (3, 0);
+        let healthy = (5, 0);
+        let slots = vec![slot, healthy];
+        let envelope = r#"{"ok":true,"operation":"plugin_editor_open_slots","slots":[[3,0],[5,0]],"load_generation":7}"#;
+        let partial = r#"{"ok":false,"code":"ara2_editor_close_restart_failed","operation":"ara2_close_editor","track_id":3,"plugin_index":0,"parent_handle":0,"was_attached":true,"detached":false,"restarted":false,"stash_removed":false,"stash_restored":true,"parent_restored":false,"close_preserved":false}"#;
+        let mut published: AraEditorOpenPublished = (
+            42,
+            7,
+            envelope.to_owned(),
+            std::collections::HashSet::from([slot, healthy]),
+        );
+        assert_eq!(
+            ara_editor_apply_close_partial_rollback(&mut published, partial),
+            Some(slot)
+        );
+        // A failure stamp from before the close (poll 1: in backoff
+        // through poll 29, retry at poll 30) survives the
+        // invalidation — drops from the published set never clear
+        // stamps, so the re-offer is still backoff-gated.
+        let mut failures = std::collections::HashMap::from([(slot, 1u64)]);
+        let mut attempt_polls = Vec::new();
+        for poll in 5..=59u64 {
+            // Each poll re-derives pendency from the (unchanged)
+            // envelope, exactly like `publish_ara_editor_parent`.
+            let pending = ara_editor_pending_open_slots(&mut published, 42, 7, envelope, &slots);
+            assert_eq!(pending, vec![slot], "poll {poll}: only the slot pends");
+            let attempts = std::cell::RefCell::new(Vec::new());
+            run_ara_editor_open_publish_loop(
+                &pending,
+                poll,
+                None,
+                &mut failures,
+                |_| false,
+                |attempted| {
+                    attempts.borrow_mut().push(attempted);
+                    false
+                },
+                |marked| {
+                    published.3.insert(marked);
+                },
+            );
+            let attempts = attempts.into_inner();
+            if !attempts.is_empty() {
+                assert_eq!(
+                    attempts,
+                    vec![slot],
+                    "poll {poll}: only the slot is attempted"
+                );
+                attempt_polls.push(poll);
+            }
+        }
+        // Pre-close stamp gates polls 5..=29; the retry at poll 30
+        // fails and re-stamps, gating polls 31..=58; next retry at
+        // poll 59. No retry storm, and the healthy slot (never
+        // pending, still published) is never attempted.
+        assert_eq!(attempt_polls, vec![30, 59]);
+        assert_eq!(failures.get(&slot), Some(&59));
+        assert_eq!(published.3, std::collections::HashSet::from([healthy]));
+    }
+
+    #[test]
+    fn ara_editor_close_other_verdicts_leave_published_set_untouched() {
+        let slot = (3, 0);
+        let healthy = (5, 0);
+        let slots = vec![slot, healthy];
+        let envelope = r#"{"ok":true,"operation":"plugin_editor_open_slots","slots":[[3,0],[5,0]],"load_generation":7}"#;
+        let untouched = [
+            // Full rollback: offer restored to the previous handle —
+            // byte-identical behavior (attached-skip covers it).
+            r#"{"ok":false,"code":"ara2_editor_close_restart_failed","operation":"ara2_close_editor","track_id":3,"plugin_index":0,"parent_handle":1234,"was_attached":true,"detached":false,"restarted":false,"stash_removed":false,"stash_restored":true,"parent_restored":true,"close_preserved":true}"#,
+            // Setter failure before any mutation (no parent_restored).
+            r#"{"ok":false,"code":"ara2_editor_parent_failed","operation":"ara2_close_editor","track_id":3,"plugin_index":0,"parent_handle":0,"was_attached":true,"detached":false,"restarted":false,"stash_removed":false,"close_preserved":true}"#,
+            // Successful closes (detached and not-attached alike).
+            r#"{"ok":true,"operation":"ara2_close_editor","track_id":3,"plugin_index":0,"parent_handle":0,"was_attached":true,"detached":true,"restarted":true,"stash_removed":true,"close_preserved":false}"#,
+            r#"{"ok":true,"operation":"ara2_close_editor","track_id":3,"plugin_index":0,"parent_handle":0,"was_attached":false,"detached":false,"restarted":false,"stash_removed":true,"close_preserved":false}"#,
+            // Partial shape but the stash was NOT restored: the slot
+            // is not in the stash, so there is nothing to re-offer.
+            r#"{"ok":false,"code":"ara2_editor_close_restart_failed","track_id":3,"plugin_index":0,"stash_restored":false,"parent_restored":false,"close_preserved":false}"#,
+            // Partial shape but `parent_restored` missing.
+            r#"{"ok":false,"code":"ara2_editor_close_restart_failed","track_id":3,"plugin_index":0,"stash_restored":true,"close_preserved":false}"#,
+            // Partial shape but slot ids missing: never guess a slot.
+            r#"{"ok":false,"code":"ara2_editor_close_restart_failed","stash_restored":true,"parent_restored":false,"close_preserved":false}"#,
+            "not json",
+            "",
+        ];
+        for result in untouched {
+            let mut published: AraEditorOpenPublished = (
+                42,
+                7,
+                envelope.to_owned(),
+                std::collections::HashSet::from([slot, healthy]),
+            );
+            assert_eq!(
+                ara_editor_apply_close_partial_rollback(&mut published, result),
+                None,
+                "verdict must not invalidate: {result}"
+            );
+            assert_eq!(
+                published.3,
+                std::collections::HashSet::from([slot, healthy]),
+                "published set untouched: {result}"
+            );
+            assert!(
+                ara_editor_pending_open_slots(&mut published, 42, 7, envelope, &slots).is_empty(),
+                "nothing pends after a non-partial verdict: {result}"
+            );
+        }
+    }
+
+    #[test]
+    fn ara_editor_invalidate_published_after_close_drops_only_partial_slot() {
+        // The exact thread-local entry point the ARA CLOSE button
+        // calls: partial verdict drops only its slot, a full
+        // rollback through the same entry point changes nothing.
+        let slot = (3, 0);
+        let healthy = (5, 0);
+        let partial = r#"{"ok":false,"code":"ara2_editor_close_restart_failed","operation":"ara2_close_editor","track_id":3,"plugin_index":0,"parent_handle":0,"was_attached":true,"detached":false,"restarted":false,"stash_removed":false,"stash_restored":true,"parent_restored":false,"close_preserved":false}"#;
+        let full = r#"{"ok":false,"code":"ara2_editor_close_restart_failed","operation":"ara2_close_editor","track_id":3,"plugin_index":0,"parent_handle":1234,"was_attached":true,"detached":false,"restarted":false,"stash_removed":false,"stash_restored":true,"parent_restored":true,"close_preserved":true}"#;
+        ARA_EDITOR_OPEN_PUBLISHED.with(|published| {
+            *published.borrow_mut() = (
+                42,
+                7,
+                "envelope".to_owned(),
+                std::collections::HashSet::from([slot, healthy]),
+            );
+        });
+        assert_eq!(
+            ara_editor_invalidate_published_after_close(partial),
+            Some(slot)
+        );
+        ARA_EDITOR_OPEN_PUBLISHED.with(|published| {
+            assert_eq!(
+                published.borrow().3,
+                std::collections::HashSet::from([healthy]),
+                "only the partial-rollback slot drops out"
+            );
+        });
+        assert_eq!(ara_editor_invalidate_published_after_close(full), None);
+        ARA_EDITOR_OPEN_PUBLISHED.with(|published| {
+            assert_eq!(
+                published.borrow().3,
+                std::collections::HashSet::from([healthy]),
+                "full rollback leaves the set untouched"
+            );
+            // Reset so this thread's set cannot leak into a later
+            // test that reuses the thread.
+            *published.borrow_mut() = (0, 0, String::new(), std::collections::HashSet::new());
+        });
     }
 
     #[test]
