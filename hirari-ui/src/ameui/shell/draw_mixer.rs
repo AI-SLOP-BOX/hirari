@@ -2424,6 +2424,30 @@ impl HirariAmeApp {
         }
     }
 
+    /// Actual mixer panel width in px: the width of the framework
+    /// HorizontalScrollView viewport in `scrollable_mixer_view`
+    /// (cards/mixer_strips), which is what CENTER SELECTED must
+    /// measure visible strips against. On the MIXER desk page that
+    /// panel is the full window width (`mixer_desk_view(viewport_width)`
+    /// in view.rs). On the ARRANGE screen it is the narrower dock
+    /// channel column (`mixer_channel_width` in view.rs): the desk
+    /// center+inspector widths come from the shared
+    /// `arrange_desk_widths` helper view.rs itself uses, then the
+    /// same mixer/EQ split view.rs applies (8px stack spacing,
+    /// EQ dock at 255/1000 of the mixer dock clamped to 154..=368,
+    /// 20px of frame/gap allowance) — keep in step with view.rs.
+    /// The paint's canvas bounds cannot supply this: they are the
+    /// (possibly wider) canvas content frame, not the HSV viewport.
+    fn mixer_panel_width(&self) -> f64 {
+        if self.workspace_screen.get() == "MIXER" {
+            return f64::from(self.viewport_width.get());
+        }
+        let (_, center_width, inspector_width) = self.arrange_desk_widths();
+        let mixer_width = center_width + inspector_width + 8;
+        let eq_width = (mixer_width * 255 / 1000).clamp(154, 368);
+        f64::from(mixer_width.saturating_sub(eq_width + 20))
+    }
+
     pub(in crate::ameui) fn on_mixer_header_action(&mut self, action: MixerHeaderAction) {
         // Keep the column mirror authoritative even if a press lands
         // before the next paint republishes it.
@@ -2475,9 +2499,14 @@ impl HirariAmeApp {
                 // effective scale (fit x user strip width), so the
                 // logical viewport/content math below — and the
                 // pixel conversion in `scrollable_mixer_view` —
-                // stay correct at any custom width.
+                // stay correct at any custom width. The viewport is
+                // the HSV panel width (`mixer_panel_width`), not the
+                // window width: on the arrange dock the panel is the
+                // narrower channel column, so measuring against the
+                // window would report strips beyond the panel as
+                // already visible and clamp the max offset too tight.
                 let scale_x = f64::from(self.mixer_canvas_scale_x).clamp(0.001, 2.2);
-                let viewport_logical = f64::from(self.viewport_width.get()).max(1.0) / scale_x;
+                let viewport_logical = self.mixer_panel_width().max(1.0) / scale_x;
                 let content_logical = columns.len() as f64 * MIXER_COLUMN_STRIDE + 144.0;
                 let current = self.mixer_scroll_offset.get();
                 let centered =
@@ -3572,6 +3601,192 @@ mod mixer_visibility_scroll_tests {
             nudged * scale
         );
         let _ = ids;
+    }
+
+    #[test]
+    fn mixer_panel_width_is_dock_channel_on_arrange_and_viewport_on_desk() {
+        let context = StateContext::default();
+        let app = create_app(&context, None, None);
+        // 1600px window: browser 224 + inspector 228 + gaps leave a
+        // 1132px center; mixer dock 1368, EQ dock 348, channel 1000.
+        app.viewport_width.set(1600);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        assert_eq!(app.mixer_panel_width(), 1000.0);
+        // Desk page: panel is the full viewport width.
+        app.workspace_screen.set("MIXER".to_owned());
+        assert_eq!(app.mixer_panel_width(), 1600.0);
+        app.viewport_width.set(900);
+        assert_eq!(app.mixer_panel_width(), 900.0);
+        // 900px dock: browser 132 + inspector 174, center 578, mixer
+        // dock 760, EQ dock 193, channel 547.
+        app.workspace_screen.set("ARRANGE".to_owned());
+        assert_eq!(app.mixer_panel_width(), 547.0);
+    }
+
+    /// Overflow mixer on the ARRANGE screen (30 tracks, 1600x900):
+    /// the dock channel panel is 1000px and the desk sits on the 58%
+    /// dock fit floor, painted once so the canvas scale is live.
+    fn overflow_dock(selected: usize) -> (ame_ui::testing::UiTestHarness<HirariAmeApp>, Vec<u32>) {
+        let context = StateContext::default();
+        let app = create_app(&context, None, None);
+        let core = app.core.clone().unwrap();
+        let mut ids = Vec::new();
+        for _ in 0..30 {
+            let track_id = core.add_audio_track();
+            assert_ne!(track_id, 0);
+            ids.push(track_id);
+        }
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        app.mixer_show_hidden.set(false);
+        app.mixer_strip_width_percent.set(100);
+        set_mixer_show_hidden_mirror(false);
+        app.refresh_arrange_state(&core);
+        app.piano_track.set(ids[selected]);
+        app.mixer_scroll_offset.set(0.0);
+        let viewport = ame_ui::app::Viewport {
+            width: 1600,
+            height: 900,
+        };
+        let mut harness = ame_ui::testing::UiTestHarness::new(app, viewport).unwrap();
+        harness.set_full_bleed(true).unwrap();
+        harness.resize(viewport).unwrap();
+        let _ = harness.capture_snapshot().unwrap();
+        let scale = f64::from(harness.app().mixer_canvas_scale_x);
+        assert!(
+            (scale - 0.58).abs() < 0.02,
+            "overflow dock must sit on the 58% floor, scale {scale}"
+        );
+        (harness, ids)
+    }
+
+    /// Framework motion offset of the mixer dock HSV, identified by
+    /// its max offset (canvas content width minus the 1000px panel).
+    fn framework_dock_offset(harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>) -> f64 {
+        let id = mixer_canvas_node_id(harness);
+        let [_x, _y, width, _height] = harness.layout_metrics(id).unwrap().bounds.map(f64::from);
+        let expected_max = width - 1000.0;
+        let offsets = harness.renderer().horizontal_scroll_offsets();
+        let maxes: Vec<f32> = offsets
+            .iter()
+            .map(|(_, _, max_offset)| *max_offset)
+            .collect();
+        let scrollable: Vec<f32> = offsets
+            .iter()
+            .filter(|(_, _, max_offset)| (*max_offset as f64 - expected_max).abs() < 2.0)
+            .map(|(_, offset, _)| *offset)
+            .collect();
+        assert_eq!(
+            scrollable.len(),
+            1,
+            "one mixer dock HSV with max ~{expected_max}, got maxes {maxes:?}"
+        );
+        f64::from(scrollable[0])
+    }
+
+    #[test]
+    fn center_selected_on_dock_uses_panel_width_not_window_width() {
+        // Round-34 P3-6 (first half): on the arrange dock the HSV
+        // viewport is the 1000px channel panel, not the 1600px
+        // window. Strip 28 spans logical 1764..1827 — beyond the
+        // panel edge (1000/0.58 ~= 1724) but inside the window-width
+        // window (1600/0.58 ~= 2759, wider than the whole 2034
+        // content), so the old window-width math reported it
+        // already visible. CENTER must now actually scroll, and a
+        // press on the centered strip must edit strip 28.
+        let (mut harness, ids) = overflow_dock(2);
+        let scale = f64::from(harness.app().mixer_canvas_scale_x);
+        assert_eq!(harness.app().mixer_panel_width(), 1000.0);
+        let panel_logical = 1000.0 / scale;
+        let content_logical = 30.0 * MIXER_COLUMN_STRIDE + 144.0;
+        let strip28_right = 29.0 * MIXER_COLUMN_STRIDE;
+        assert!(
+            strip28_right > panel_logical && strip28_right < 1600.0 / scale,
+            "strip 28 must sit beyond the panel but inside the window window \
+             (right {strip28_right}, panel {panel_logical}, window {})",
+            1600.0 / scale
+        );
+
+        // Already-visible strip 2 still takes the nudge branch so
+        // the value-change-keyed scroll command re-applies.
+        harness
+            .app_mut()
+            .on_mixer_header_action(MixerHeaderAction::CenterSelected);
+        let nudged = harness.app().mixer_scroll_offset.get();
+        assert!(
+            (nudged - 1.0 / scale).abs() < 0.01,
+            "already-visible strip must nudge ~1px, got {nudged} (scale {scale})"
+        );
+
+        // Strip 28 (beyond the panel): CENTER must scroll for real.
+        harness.app_mut().piano_track.set(ids[28]);
+        harness.app_mut().mixer_scroll_offset.set(0.0);
+        let expected = mixer_centered_offset(0.0, Some(28), panel_logical, content_logical);
+        assert!(
+            expected > 100.0,
+            "centering strip 28 must scroll, got {expected}"
+        );
+        harness
+            .app_mut()
+            .on_mixer_header_action(MixerHeaderAction::CenterSelected);
+        assert_eq!(harness.app().mixer_scroll_offset.get(), expected);
+        assert!(
+            harness
+                .app()
+                .status
+                .get()
+                .starts_with("CENTERED SELECTED STRIP"),
+            "status: {}",
+            harness.app().status.get()
+        );
+        let _ = harness.capture_snapshot().unwrap();
+        let framework_offset = framework_dock_offset(&harness);
+        assert!(
+            (framework_offset - expected * scale).abs() < 3.0,
+            "framework offset {framework_offset} must match requested {}px",
+            expected * scale
+        );
+
+        // Press the centered strip's fader near the rail top in
+        // content coordinates: y 60 is below the dock pan-rail band
+        // (49±8, checked first) but inside the fader hit band
+        // (travel top 62, hit from top-12), so the gain clamps to max.
+        let fader_x = 2.0 + (28.0 * MIXER_COLUMN_STRIDE + 28.0) * scale;
+        assert!(harness
+            .canvas_pointer(
+                "mixer_dock",
+                CanvasPointerPhase::Down,
+                fader_x,
+                60.0,
+                Default::default(),
+            )
+            .unwrap());
+        let volume = |index: usize| {
+            harness
+                .app()
+                .tracks
+                .with(|tracks| tracks.iter().find(|t| t.id == ids[index]).map(|t| t.volume))
+        };
+        assert!(
+            volume(28).unwrap() > 1.7,
+            "centered strip 28 must be edited, got {:?}",
+            volume(28)
+        );
+        assert_eq!(volume(0), Some(1.0), "first strip must not be edited");
+        assert_eq!(
+            volume(2),
+            Some(1.0),
+            "already-visible strip 2 must not be edited"
+        );
+        assert!(harness
+            .canvas_pointer(
+                "mixer_dock",
+                CanvasPointerPhase::Up,
+                fader_x,
+                60.0,
+                Default::default(),
+            )
+            .unwrap());
     }
 }
 
