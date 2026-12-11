@@ -669,8 +669,24 @@ mod tests {
         // gain in place and remeasures on target under the ceiling.
         let path = std::env::temp_dir().join(format!("hirari-lufs-file-{unique}.wav"));
         write_wav_pcm(&path, &sine_programme(0.05), 48_000, 2, 24).unwrap();
-        let applied_db = normalize_wav_file_loudness(&path, -14.0, -1.0).unwrap();
-        assert!(applied_db > 1.0, "quiet programme must gain up, got {applied_db}");
+        let outcome = normalize_wav_file_loudness(&path, -14.0, -1.0).unwrap();
+        assert!(
+            outcome.applied_db > 1.0,
+            "quiet programme must gain up, got {}",
+            outcome.applied_db
+        );
+        // Reached-target outcome: the full requested delta applied,
+        // so no caption may be softened to ceiling-capped or fallback.
+        assert!(!outcome.ceiling_capped, "outcome: {outcome:?}");
+        assert!(!outcome.peak_normalized_fallback, "outcome: {outcome:?}");
+        assert_eq!(outcome.ceiling_dbtp, -1.0);
+        let achieved = outcome
+            .achieved_lufs
+            .expect("measurable programme must report achieved loudness");
+        assert!(
+            (achieved - (-14.0)).abs() < 0.5,
+            "reported achieved {achieved} LUFS"
+        );
         let (samples, rate, channels, bits) =
             crate::preview_audio_runtime::decode_audio_channels(&path).unwrap();
         assert_eq!((channels, bits), (2, 24), "rewrite keeps the decoded depth");
@@ -678,6 +694,10 @@ mod tests {
         assert!(
             (after - (-14.0)).abs() < 0.5,
             "published file landed at {after} LUFS"
+        );
+        assert!(
+            (after - achieved).abs() < 0.5,
+            "remeasured {after} vs reported achieved {achieved}"
         );
         let true_peak_db = true_peak_for_export(&samples, 2, rate.round() as u32).unwrap();
         assert!(
@@ -697,6 +717,117 @@ mod tests {
         );
         assert_eq!(fs::read(&silent_path).unwrap(), before);
         let _ = fs::remove_file(silent_path);
+    }
+
+    #[test]
+    fn loudness_normalize_outcome_reports_ceiling_capped_achieved_lufs() {
+        // Same peaky programme as the ceiling-cap test above: quiet
+        // body, one hot peak. The outcome must say the gain was
+        // ceiling-capped and must report the achieved loudness the
+        // capped gain actually lands on — below the −15 LUFS the
+        // remeasured programme admits — never a reached target.
+        let mut source = sine_programme(0.05);
+        source[2_000] = 0.9;
+        source[2_001] = 0.9;
+        let before = integrated_lufs_for_export(&source, 2, 48_000).unwrap();
+        let (normalized, outcome) =
+            prepare_loudness_normalized_export_buffer_with_ceiling_and_outcome(
+                &source, 24, 48_000, 2, -14.0, -1.0, false,
+            )
+            .unwrap();
+        assert!(outcome.ceiling_capped, "outcome: {outcome:?}");
+        assert!(!outcome.peak_normalized_fallback, "outcome: {outcome:?}");
+        assert_eq!(outcome.ceiling_dbtp, -1.0);
+        let achieved = outcome
+            .achieved_lufs
+            .expect("measurable programme must report achieved loudness");
+        assert!(
+            achieved < -15.0,
+            "ceiling-bound achieved loudness reached target: {achieved}"
+        );
+        assert!(
+            (achieved - (before + outcome.applied_db)).abs() < 1e-4,
+            "achieved {achieved} != before {before} + applied {}",
+            outcome.applied_db
+        );
+        let after = integrated_lufs_for_export(&normalized, 2, 48_000).unwrap();
+        assert!(
+            (after - achieved).abs() < 0.5,
+            "remeasured {after} vs reported achieved {achieved}"
+        );
+    }
+
+    #[test]
+    fn loudness_normalize_outcome_reports_unmeasured_peak_fallback() {
+        // Short programme (100 ms < one 400 ms gate block): the gated
+        // analyzer cannot measure it, so normalization falls back to
+        // sample-peak normalization at the ceiling. The outcome must
+        // flag that path and report no achieved LUFS at all — a
+        // caller captioning this outcome must never claim a LUFS
+        // result. Driven through the WAV-file helper, the same entry
+        // point the single-WAV bounce caption uses.
+        let unique = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let path = std::env::temp_dir().join(format!("hirari-lufs-short-{unique}.wav"));
+        let mut source = Vec::with_capacity(4_800 * 2);
+        for frame in 0..4_800usize {
+            let sample =
+                0.05 * (2.0 * std::f32::consts::PI * 1000.0 * frame as f32 / 48_000.0).sin();
+            source.push(sample);
+            source.push(sample);
+        }
+        assert!(
+            integrated_lufs_for_export(&source, 2, 48_000).is_none(),
+            "precondition: short programme must be unmeasurable"
+        );
+        write_wav_pcm16(&path, &source, 48_000, 2).unwrap();
+        let outcome = normalize_wav_file_loudness(&path, -14.0, -1.0).unwrap();
+        assert!(outcome.peak_normalized_fallback, "outcome: {outcome:?}");
+        assert_eq!(outcome.achieved_lufs, None, "outcome: {outcome:?}");
+        assert!(!outcome.ceiling_capped, "outcome: {outcome:?}");
+        assert_eq!(outcome.ceiling_dbtp, -1.0);
+        // Sample peak was carried to the ceiling (no gain clamp on
+        // this path): applied gain is ceiling − peak in dB, up to
+        // PCM16 quantization of the decoded source peak.
+        let expected_applied_db = -1.0 - 20.0 * 0.05f32.log10();
+        assert!(
+            (outcome.applied_db - expected_applied_db).abs() < 0.1,
+            "applied {} vs peak-to-ceiling {}",
+            outcome.applied_db,
+            expected_applied_db
+        );
+        let (samples, _rate, _channels, _bits) =
+            crate::preview_audio_runtime::decode_audio_channels(&path).unwrap();
+        let ceiling_linear = 10f32.powf(-1.0 / 20.0);
+        let peak = samples.iter().fold(0.0_f32, |peak, s| peak.max(s.abs()));
+        assert!(
+            peak <= ceiling_linear + 1e-4,
+            "fallback peak {peak} over ceiling {ceiling_linear}"
+        );
+        let _ = fs::remove_file(path);
+
+        // The >2-channel unmeasurable case takes the same flagged
+        // fallback through the buffer API.
+        let mut four_channel = Vec::with_capacity(48_000 * 4);
+        for frame in 0..48_000usize {
+            let sample =
+                0.05 * (2.0 * std::f32::consts::PI * 1000.0 * frame as f32 / 48_000.0).sin();
+            four_channel.extend_from_slice(&[sample, sample, sample, sample]);
+        }
+        let (_prepared, outcome) =
+            prepare_loudness_normalized_export_buffer_with_outcome(
+                &four_channel, 24, 48_000, 4, -14.0, false,
+            )
+            .unwrap();
+        assert!(outcome.peak_normalized_fallback, "outcome: {outcome:?}");
+        assert_eq!(outcome.achieved_lufs, None, "outcome: {outcome:?}");
+        assert_eq!(outcome.ceiling_dbtp, -1.0);
     }
 
     #[test]

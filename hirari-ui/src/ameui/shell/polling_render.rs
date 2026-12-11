@@ -196,14 +196,62 @@ fn loudness_normalize_refusal(error: &hirari_core_bridge::export::WavExportError
 /// Applies the stored export loudness preset (the EXPORT card picker,
 /// also the queue button's preset) to one already-published WAV file:
 /// measure → ceiling-capped gain → atomic rewrite at the decoded bit
-/// depth. Returns the applied gain in dB. The gain lands on the
+/// depth. Returns the achieved normalization outcome (applied gain,
+/// achieved loudness when measurable, ceiling-capped and
+/// unmeasured-fallback flags). The gain lands on the
 /// exported file only; project/master state is never touched.
 fn normalize_published_wav_loudness(
     path: &std::path::Path,
     target_lufs: f32,
     ceiling_dbtp: f32,
-) -> Result<f32, hirari_core_bridge::export::WavExportError> {
+) -> Result<
+    hirari_core_bridge::export::LoudnessNormalizeOutcome,
+    hirari_core_bridge::export::WavExportError,
+> {
     hirari_core_bridge::export::normalize_wav_file_loudness(path, target_lufs, ceiling_dbtp)
+}
+
+/// Caption for a single-WAV bounce whose loudness normalization
+/// succeeded, built from the achieved outcome so it claims only what
+/// the gain actually did (round-30 P2-1):
+/// * reached the target → "normalized to {target} LUFS ({db:+.1} dB)"
+///   (byte-identical to the caption before this outcome existed);
+/// * ceiling-capped → "normalized toward {target} LUFS —
+///   ceiling-capped at {achieved:.1} LUFS ({db:+.1} dB)", naming the
+///   loudness the capped gain landed on;
+/// * unmeasured fallback (short / multichannel / out-of-range
+///   programme the gated analyzer cannot measure) →
+///   "peak-normalized to {ceiling} dBTP (loudness unmeasured)" —
+///   a peak result carrying no LUFS claim at all.
+fn loudness_normalized_caption(
+    outcome: &hirari_core_bridge::export::LoudnessNormalizeOutcome,
+    target_lufs: f32,
+) -> String {
+    if outcome.peak_normalized_fallback {
+        format!(
+            "Audio exported · peak-normalized to {} dBTP (loudness unmeasured)",
+            outcome.ceiling_dbtp
+        )
+    } else if outcome.ceiling_capped {
+        match outcome.achieved_lufs {
+            Some(achieved_lufs) => format!(
+                "Audio exported · normalized toward {target_lufs:.0} LUFS — ceiling-capped at {achieved_lufs:.1} LUFS ({applied_db:+.1} dB)",
+                applied_db = outcome.applied_db
+            ),
+            // Unreachable by construction (capped outcomes are
+            // measured), but an unmeasured outcome must never be
+            // captioned with a LUFS claim.
+            None => format!(
+                "Audio exported · peak-normalized to {} dBTP (loudness unmeasured)",
+                outcome.ceiling_dbtp
+            ),
+        }
+    } else {
+        format!(
+            "Audio exported · normalized to {target_lufs:.0} LUFS ({applied_db:+.1} dB)",
+            applied_db = outcome.applied_db
+        )
+    }
 }
 
 /// The in-flight queue job's `(name, destination)` for `core_ptr`, if
@@ -1043,18 +1091,19 @@ impl HirariAmeApp {
                     // removed rather than reported as the normalized
                     // export the user asked for. A destination the
                     // decoder cannot re-read (e.g. WAVE64) keeps its
-                    // bounce and captions the skip instead.
+                    // bounce and captions the skip instead. Success
+                    // captions from the achieved outcome (reached /
+                    // ceiling-capped / unmeasured fallback) so a
+                    // capped or unmeasured programme never claims
+                    // the LUFS target was reached.
                     let caption = match (
                         crate::ameui::cards::queue_loudness_preset(core_ptr),
                         self.audio_export_destination.get(),
                     ) {
                         (Some(preset), Some(destination)) => {
                             let (target, ceiling) = preset.limits();
-                            match normalize_published_wav_loudness(&destination, target, ceiling)
-                            {
-                                Ok(applied_db) => format!(
-                                    "Audio exported · normalized to {target:.0} LUFS ({applied_db:+.1} dB)"
-                                ),
+                            match normalize_published_wav_loudness(&destination, target, ceiling) {
+                                Ok(outcome) => loudness_normalized_caption(&outcome, target),
                                 Err(hirari_core_bridge::export::WavExportError::SilentBuffer) => {
                                     let _ = std::fs::remove_file(&destination);
                                     "Export failed: loudness normalize refused — silent \
@@ -2085,6 +2134,65 @@ mod tests {
     }
 
     #[test]
+    fn loudness_caption_reached_target_is_unchanged() {
+        // Reached target: byte-identical to the caption before the
+        // outcome existed.
+        let outcome = hirari_core_bridge::export::LoudnessNormalizeOutcome {
+            applied_db: 5.0,
+            achieved_lufs: Some(-14.0),
+            ceiling_capped: false,
+            peak_normalized_fallback: false,
+            ceiling_dbtp: -1.0,
+        };
+        assert_eq!(
+            loudness_normalized_caption(&outcome, -14.0),
+            "Audio exported · normalized to -14 LUFS (+5.0 dB)"
+        );
+    }
+
+    #[test]
+    fn loudness_caption_ceiling_capped_is_honest() {
+        // Ceiling-bound programme: the caption must name the achieved
+        // loudness and must not claim the target was reached.
+        let outcome = hirari_core_bridge::export::LoudnessNormalizeOutcome {
+            applied_db: 2.0,
+            achieved_lufs: Some(-18.0),
+            ceiling_capped: true,
+            peak_normalized_fallback: false,
+            ceiling_dbtp: -1.0,
+        };
+        let caption = loudness_normalized_caption(&outcome, -14.0);
+        assert_eq!(
+            caption,
+            "Audio exported · normalized toward -14 LUFS — ceiling-capped at -18.0 LUFS (+2.0 dB)"
+        );
+        assert!(
+            !caption.contains("normalized to -14 LUFS"),
+            "caption: {caption}"
+        );
+    }
+
+    #[test]
+    fn loudness_caption_unmeasured_fallback_is_honest() {
+        // Unmeasurable programme peak-normalized by the fallback:
+        // the caption names the peak ceiling and carries no LUFS
+        // claim at all.
+        let outcome = hirari_core_bridge::export::LoudnessNormalizeOutcome {
+            applied_db: 25.0,
+            achieved_lufs: None,
+            ceiling_capped: false,
+            peak_normalized_fallback: true,
+            ceiling_dbtp: -1.0,
+        };
+        let caption = loudness_normalized_caption(&outcome, -14.0);
+        assert_eq!(
+            caption,
+            "Audio exported · peak-normalized to -1 dBTP (loudness unmeasured)"
+        );
+        assert!(!caption.contains("LUFS"), "caption: {caption}");
+    }
+
+    #[test]
     fn single_wav_export_normalizes_to_the_stored_preset() {
         use hirari_core_bridge::export::{integrated_lufs_for_export, true_peak_for_export};
         use hirari_core_bridge::loudness::LoudnessPreset;
@@ -2107,10 +2215,6 @@ mod tests {
         wait_for_render(&mut app);
 
         let caption = app.render_caption.get();
-        assert!(
-            caption.contains("normalized to -14 LUFS"),
-            "caption: {caption}"
-        );
         assert!(path.exists(), "normalized bounce must be published");
         assert_eq!(
             core.master_gain(),
@@ -2132,6 +2236,46 @@ mod tests {
             integrated <= -12.0 && integrated >= -30.0,
             "normalized bounce integrated {integrated} LUFS"
         );
+        // The caption must claim only the achieved outcome
+        // (round-30 P2-1): "normalized to -14 LUFS" only when this
+        // bounce actually measures on target; a ceiling-capped
+        // caption must name the measured loudness; the unmeasured
+        // fallback names the peak ceiling and no LUFS at all. (This
+        // test previously asserted the reached-target caption
+        // unconditionally, which the capped case falsifies.)
+        let reached = caption.contains("normalized to -14 LUFS");
+        let capped = caption.contains("normalized toward -14 LUFS — ceiling-capped at ");
+        let fallback = caption.contains("peak-normalized to -1 dBTP (loudness unmeasured)");
+        assert!(
+            reached || capped || fallback,
+            "caption claims no honest loudness outcome: {caption}"
+        );
+        if reached {
+            assert!(
+                (integrated - (-14.0)).abs() <= 1.0,
+                "caption claims -14 LUFS reached but bounce measures {integrated} LUFS: {caption}"
+            );
+        } else if capped {
+            let tail = caption
+                .split("ceiling-capped at ")
+                .nth(1)
+                .expect("capped caption must name the achieved loudness");
+            let reported: f32 = tail
+                .split(" LUFS")
+                .next()
+                .expect("capped caption must name the achieved loudness")
+                .parse()
+                .expect("capped caption achieved loudness must parse");
+            assert!(
+                (reported - integrated).abs() <= 1.0,
+                "caption reports {reported} LUFS but bounce measures {integrated} LUFS: {caption}"
+            );
+        } else {
+            assert!(
+                !caption.contains("LUFS"),
+                "fallback caption must not claim LUFS: {caption}"
+            );
+        }
         crate::ameui::cards::set_queue_loudness_preset(core_ptr, None);
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -209,7 +209,86 @@ pub fn prepare_loudness_normalized_export_buffer_with_ceiling(
         ceiling_dbtp,
         dither,
     )
-    .map(|(prepared, _applied_db)| prepared)
+    .map(|(prepared, _outcome)| prepared)
+}
+
+/// Achieved outcome of a loudness normalization, carried to callers
+/// that report what actually happened to the audio (the single-WAV
+/// bounce caption) instead of only the gain that was applied:
+///
+/// * `applied_db` is the whole-file gain that was multiplied in.
+/// * `achieved_lufs` is the measured integrated loudness after that
+///   gain — `integrated_before + applied_db` on the measurable path
+///   (a whole-file gain shifts gated loudness by exactly the gain) —
+///   or `None` when the programme could not be measured at all.
+/// * `ceiling_capped` is true when the requested loudness delta did
+///   not fully apply because the gain was capped: the ceiling
+///   headroom was the binding constraint in ordinary programmes
+///   (`min(requested, headroom)` picked the headroom), or the
+///   −60..=+24 dB gain clamp bound the result at the extremes. On
+///   this path `achieved_lufs` falls short of the target (for an
+///   upward normalization) and a caption must not claim the target
+///   was reached.
+/// * `peak_normalized_fallback` is true when the gated analyzer
+///   could not measure the programme (under one 400 ms gate block,
+///   more than two channels, or an integrated reading outside the
+///   measurable range) and the unmeasurable fallback peak-normalized
+///   the sample peak to `ceiling_dbtp` instead. Loudness was never
+///   measured on this path, so no LUFS claim of any kind is honest.
+/// * `ceiling_dbtp` is the true-peak (or, on the fallback, sample
+///   peak) ceiling the gain was bounded by.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LoudnessNormalizeOutcome {
+    pub applied_db: f32,
+    pub achieved_lufs: Option<f32>,
+    pub ceiling_capped: bool,
+    pub peak_normalized_fallback: bool,
+    pub ceiling_dbtp: f32,
+}
+
+/// [`prepare_loudness_normalized_export_buffer_with_ceiling`] plus the
+/// [`LoudnessNormalizeOutcome`]: prepared samples and what the
+/// normalization actually achieved.
+pub fn prepare_loudness_normalized_export_buffer_with_ceiling_and_outcome(
+    samples: &[f32],
+    bit_depth: u32,
+    sample_rate: u32,
+    channels: u16,
+    target_lufs: f32,
+    ceiling_dbtp: f32,
+    dither: bool,
+) -> Result<(Vec<f32>, LoudnessNormalizeOutcome), WavExportError> {
+    prepare_loudness_normalized_export_buffer_inner(
+        samples,
+        bit_depth,
+        sample_rate,
+        channels,
+        target_lufs,
+        ceiling_dbtp,
+        dither,
+    )
+}
+
+/// [`prepare_loudness_normalized_export_buffer`] plus the
+/// [`LoudnessNormalizeOutcome`], with the ceiling derived from the
+/// target via [`loudness_ceiling_for_target`].
+pub fn prepare_loudness_normalized_export_buffer_with_outcome(
+    samples: &[f32],
+    bit_depth: u32,
+    sample_rate: u32,
+    channels: u16,
+    target_lufs: f32,
+    dither: bool,
+) -> Result<(Vec<f32>, LoudnessNormalizeOutcome), WavExportError> {
+    prepare_loudness_normalized_export_buffer_with_ceiling_and_outcome(
+        samples,
+        bit_depth,
+        sample_rate,
+        channels,
+        target_lufs,
+        loudness_ceiling_for_target(target_lufs),
+        dither,
+    )
 }
 
 /// [`prepare_loudness_normalized_export_buffer_with_ceiling`] with the
@@ -245,7 +324,7 @@ fn prepare_loudness_normalized_export_buffer_inner(
     target_lufs: f32,
     ceiling_dbtp: f32,
     dither: bool,
-) -> Result<(Vec<f32>, f32), WavExportError> {
+) -> Result<(Vec<f32>, LoudnessNormalizeOutcome), WavExportError> {
     if samples.is_empty() {
         return Err(WavExportError::EmptyBuffer);
     }
@@ -290,7 +369,24 @@ fn prepare_loudness_normalized_export_buffer_inner(
             let applied_db = requested_db.min(headroom_db).clamp(-60.0, 24.0);
             let gain = 10f32.powf(applied_db / 20.0);
             if gain.is_finite() && gain > 0.0 {
-                return Ok((apply_gain_and_dither(samples, bit_depth, gain, dither), applied_db));
+                // `applied_db != requested_db` is exactly "the
+                // requested delta did not fully apply": `min` picked
+                // the ceiling headroom, or the clamp bound the
+                // result. The achieved loudness is the measured
+                // integrated shifted by the applied gain — a
+                // whole-file gain moves gated loudness by exactly
+                // that much, so no second measurement is needed.
+                let outcome = LoudnessNormalizeOutcome {
+                    applied_db,
+                    achieved_lufs: Some(integrated + applied_db),
+                    ceiling_capped: (applied_db - requested_db).abs() > 1e-6,
+                    peak_normalized_fallback: false,
+                    ceiling_dbtp,
+                };
+                return Ok((
+                    apply_gain_and_dither(samples, bit_depth, gain, dither),
+                    outcome,
+                ));
             }
         }
     }
@@ -300,11 +396,23 @@ fn prepare_loudness_normalized_export_buffer_inner(
     let ceiling_linear = 10f32.powf(ceiling_dbtp / 20.0);
     let gain = ceiling_linear / peak;
     let applied_db = ceiling_dbtp - 20.0 * peak.log10();
-    Ok((apply_gain_and_dither(samples, bit_depth, gain, dither), applied_db))
+    let outcome = LoudnessNormalizeOutcome {
+        applied_db,
+        achieved_lufs: None,
+        ceiling_capped: false,
+        peak_normalized_fallback: true,
+        ceiling_dbtp,
+    };
+    Ok((
+        apply_gain_and_dither(samples, bit_depth, gain, dither),
+        outcome,
+    ))
 }
 
 /// Loudness-normalizes an already-published WAV file in place and
-/// returns the applied gain in dB: decode → measure (gated integrated
+/// returns the [`LoudnessNormalizeOutcome`] (applied gain, achieved
+/// loudness when measurable, ceiling-capped and unmeasured-fallback
+/// flags): decode → measure (gated integrated
 /// + cumulative true peak) → ceiling-capped whole-file gain → atomic
 /// rewrite at the decoded bit depth (16/24/32). This is the settle
 /// step for bounce paths that publish a WAV first (single Mix/Cycle,
@@ -325,7 +433,7 @@ pub fn normalize_wav_file_loudness(
     path: &Path,
     target_lufs: f32,
     ceiling_dbtp: f32,
-) -> Result<f32, WavExportError> {
+) -> Result<LoudnessNormalizeOutcome, WavExportError> {
     let (samples, decoded_rate, decoded_channels, bits_per_sample) =
         crate::preview_audio_runtime::decode_audio_channels(path)
             .map_err(WavExportError::Io)?;
@@ -340,7 +448,7 @@ pub fn normalize_wav_file_loudness(
     if !matches!(bits_per_sample, 16 | 24 | 32) {
         return Err(WavExportError::UnsupportedFormat);
     }
-    let (prepared, applied_db) = prepare_loudness_normalized_export_buffer_inner(
+    let (prepared, outcome) = prepare_loudness_normalized_export_buffer_inner(
         &samples,
         bits_per_sample,
         sample_rate,
@@ -350,7 +458,7 @@ pub fn normalize_wav_file_loudness(
         false,
     )?;
     write_wav_pcm(path, &prepared, sample_rate, channels, bits_per_sample)?;
-    Ok(applied_db)
+    Ok(outcome)
 }
 
 /// Writes one validated file per stem. A stem is published only after its
