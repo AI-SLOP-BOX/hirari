@@ -256,6 +256,71 @@ fn background_freeze_can_be_cancelled_before_it_publishes() {
 }
 
 #[test]
+fn freeze_cancelled_mid_write_leaves_no_render_dir_and_retries_clean() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new_offline().unwrap();
+    let track = core.add_midi_track();
+    assert_ne!(track, 0);
+    // A long note makes the disk-write phase (progress 85..=99) long
+    // enough to cancel inside it deterministically: the offline render
+    // can only publish percents <= 85, so observing >= 86 proves the
+    // write loop is running, with most of it still ahead.
+    core.set_midi_note(track, 69, 100, 0, 1_440_000);
+    let parent =
+        std::env::temp_dir().join(format!("hirari-freeze-write-cancel-{}", std::process::id()));
+    std::fs::create_dir_all(&parent).unwrap();
+    let project = parent.join("Session.hirari").to_string_lossy().into_owned();
+    core.start_track_freeze(track, Some(project.clone()), 0, false).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        if matches!(core.track_freeze_progress(), Some(percent) if percent >= 86) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "freeze worker never reached its write phase"
+        );
+        std::thread::yield_now();
+    }
+    assert!(core.cancel_track_freeze());
+    let error = loop {
+        if let Some(result) = core.poll_track_freeze() {
+            break result.unwrap_err();
+        }
+        assert!(std::time::Instant::now() < deadline, "freeze worker did not stop");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    assert_eq!(error.to_string(), "Track freeze cancelled");
+    assert!(!core.is_track_frozen(track));
+    // The streaming failure must leave no partial Freeze.wav (and no
+    // stream temp/lock sibling) behind: the unique render directory is
+    // gone, not leaked next to a partial artifact.
+    let renders = parent.join("Rendered Audio");
+    assert!(
+        !renders.exists() || std::fs::read_dir(&renders).unwrap().next().is_none(),
+        "mid-write cancel must not leak its render directory"
+    );
+    // A retry freeze succeeds clean against the same project.
+    core.start_track_freeze(track, Some(project.clone()), 0, false).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        if let Some(result) = core.poll_track_freeze() {
+            result.unwrap();
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "freeze worker did not finish");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(core.is_track_frozen(track));
+    let artifact_found = std::fs::read_dir(&renders)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .any(|entry| entry.path().join("Freeze.wav").is_file());
+    assert!(artifact_found, "retry freeze must publish its Freeze.wav artifact");
+    std::fs::remove_dir_all(parent).unwrap();
+}
+
+#[test]
 fn freeze_all_freezes_each_target_once_with_per_track_undo_and_persists() {
     let _guard = native_engine_test_guard();
     let core = crate::HirariCore::new_offline().unwrap();
@@ -1562,6 +1627,93 @@ fn a_failed_disk_freeze_leaves_no_orphan_artifact() {
     assert!(!fixture.is_frozen());
     assert!(!missing.exists());
     assert_eq!(fixture.retained(), 0);
+}
+
+#[test]
+fn cancel_during_freeze_write_preserves_preexisting_artifact() {
+    // Host-level companion to the worker mid-write cancel test: the
+    // artifact path is pre-populated with a complete earlier file, and
+    // the cancel lands inside the write loop (progress >= 86 is only
+    // reachable there — the offline render publishes at most 85). The
+    // streaming writer writes a temp sibling and renames over the
+    // artifact only on completion, so a mid-write cancel never
+    // replaced the pre-existing file — the `!streamed` branch must
+    // leave it byte-identical (an existing snapshot may reference it)
+    // while the writer's own temp/lock cleanup still runs. Only a
+    // file THIS stream created (post-rename sync failure) is removed;
+    // that case is covered by the worker test's unique-directory
+    // cleanup assertion.
+    let fixture = TrackFreezeEngine::new();
+    let rate = fixture.engine().get_sample_rate() as u32;
+    assert!(rate > 0);
+    let source = fixture.artifact("write-cancel-take");
+    write_test_tone_wav(&source, rate, rate * 20);
+    assert!(fixture.engine().add_region(fixture.track, source.to_str().unwrap(), 0.0));
+    let artifact_dir = fixture.dir.join("render-cancelled-write");
+    std::fs::create_dir_all(&artifact_dir).unwrap();
+    let artifact = artifact_dir.join("Freeze.wav");
+    std::fs::write(&artifact, b"partial").unwrap();
+    let artifact_path = artifact.to_string_lossy().into_owned();
+
+    let progress = std::sync::Arc::new(crate::track_freeze_host::FreezeProgress::default());
+    let thread_progress = progress.clone();
+    let host = fixture.host() as usize;
+    let track = fixture.track;
+    let freeze_thread = std::thread::spawn(move || unsafe {
+        crate::track_freeze_host::freeze_project_end_to_file(
+            host as *mut std::ffi::c_void,
+            track,
+            rate,
+            0,
+            &artifact_path,
+            false,
+            Some(&thread_progress),
+        )
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while progress.percent() < 86 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "freeze never reached its write phase"
+        );
+        std::thread::yield_now();
+    }
+    assert!(progress.cancel());
+    assert!(!freeze_thread.join().unwrap(), "a mid-write cancel must fail the freeze");
+    assert!(!fixture.is_frozen());
+    assert_eq!(
+        std::fs::read(&artifact).expect("pre-existing artifact must survive"),
+        b"partial",
+        "a cancelled stream never renamed over the pre-existing artifact"
+    );
+    assert_eq!(
+        std::fs::read_dir(&artifact_dir).unwrap().count(),
+        1,
+        "no stream temp or lock file may remain beside the preserved artifact"
+    );
+    // With the preserved file removed by its owner, the worker's
+    // non-recursive `remove_dir` cleanup succeeds on the empty
+    // directory — no writer debris strands it.
+    std::fs::remove_file(&artifact).unwrap();
+    std::fs::remove_dir(&artifact_dir).unwrap();
+
+    // A retry to the same artifact succeeds clean.
+    std::fs::create_dir_all(&artifact_dir).unwrap();
+    let retry_path = artifact.to_string_lossy().into_owned();
+    assert!(unsafe {
+        crate::track_freeze_host::freeze_project_end_to_file(
+            fixture.host(),
+            fixture.track,
+            rate,
+            0,
+            &retry_path,
+            false,
+            None,
+        )
+    });
+    assert!(fixture.is_frozen());
+    let written = std::fs::read(&artifact).expect("retry freeze writes its artifact");
+    assert_eq!(&written[0..4], b"RIFF");
 }
 
 #[test]

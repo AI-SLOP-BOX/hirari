@@ -767,8 +767,15 @@ fn publish_audio(
 }
 
 /// Renders the freeze, streams it to `artifact` when one is given, and publishes
-/// the snapshot under that path. A rejected publication leaves neither an orphan
-/// file nor a half-published freeze behind.
+/// the snapshot under that path. A failed stream (cancel or IO error
+/// mid-write), a failed wet-marker append, or a rejected publication leaves
+/// neither an orphan file nor a half-published freeze behind: every failure
+/// after the stream completes removes the file at `path`, and a failed
+/// stream removes it only when this stream created it (the writer renames
+/// its temp over `path` before the final directory sync, so a post-rename
+/// failure can leave a fresh file there; a pre-existing file the writer
+/// never replaced is untouched). Either way the caller's unique render
+/// directory is empty again and its `remove_dir` cleanup succeeds.
 fn freeze_impl(
     ops: &HirariTrackFreezeHostOps,
     host: *mut c_void,
@@ -888,14 +895,35 @@ fn render_and_publish(
         let write_progress = |frames: usize| {
             progress.is_none_or(|job| job.update(85 + (frames as u64 * 14 / total_samples) as u8))
         };
+        let artifact_path = Path::new(OsStr::from_bytes(path));
+        // The streaming writer writes a temp sibling and renames it over
+        // `path` only in `finish()`, so on a mid-write cancel/IO failure
+        // `path` still holds whatever was there before: nothing (unique
+        // render directories), or a pre-existing file an arbitrary-path
+        // caller supplied. Only the post-rename directory-sync failure
+        // inside `finish()` leaves a fresh file at `path`.
+        let artifact_existed_before = artifact_path.symlink_metadata().is_ok();
         let streamed = crate::export::write_freeze_audio(
-            Path::new(OsStr::from_bytes(path)),
+            artifact_path,
             sample_rate,
             left,
             right,
             write_progress,
         );
         if !streamed {
+            // Remove the artifact only when this stream created it: a
+            // fresh file left by a post-rename sync failure would strand
+            // the caller's unique render directory (its non-recursive
+            // `remove_dir` cleanup on the Rejected outcome silently
+            // fails on a non-empty directory — one leaked directory per
+            // occurrence). A pre-existing file must survive: the writer
+            // never renamed over it, and an existing snapshot may still
+            // reference it. (The wet-marker and publish failures below
+            // remove unconditionally because by then the stream has
+            // completed and `path` holds this freeze's own output.)
+            if !artifact_existed_before {
+                let _ = std::fs::remove_file(artifact_path);
+            }
             return false;
         }
         if wet && !append_wet_marker(path) {
