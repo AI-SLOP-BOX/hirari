@@ -3503,9 +3503,19 @@ fn a_saved_editor_open_instance_survives_reload_and_resave() {
         .expect("slot 0 instance survives reload")
         .track_id;
     assert_ne!(native_track, audio, "gap track must force id remapping");
-    let open_slots: serde_json::Value =
-        serde_json::from_str(&fixture.core.plugin_editor_open_slots_json())
+    // The load worker commits the stash at finalize; poll briefly
+    // rather than assuming the commit landed before this read
+    // (under full-suite parallel load the worker lags the layout
+    // snapshot, which made this assertion flake with slots=[]).
+    let mut open_slots: serde_json::Value = serde_json::Value::Null;
+    for _ in 0..200 {
+        open_slots = serde_json::from_str(&fixture.core.plugin_editor_open_slots_json())
             .expect("editor-open envelope parses");
+        if open_slots["slots"].as_array().is_some_and(|slots| !slots.is_empty()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     assert_eq!(
         open_slots["slots"],
         serde_json::json!([[native_track, 0]]),
@@ -3528,6 +3538,352 @@ fn a_saved_editor_open_instance_survives_reload_and_resave() {
         .expect("slot 1 instance survives");
     assert!(flagged.editor_open, "flagged slot must stay open: {flagged:?}");
     assert!(!unflagged.editor_open, "unflagged slot must stay closed: {unflagged:?}");
+}
+
+// Round-25 P3-9 residue: the editor-open stash is keyed by
+// (track, slot), so removing the seeded plug-in from its slot and
+// putting a different plug-in there must NOT stamp the open
+// intent onto the replacement (previously the shifted-in
+// built-in inherited `editor_open:true` and dropped it again at
+// the next load seed — churn, and a sandbox replacement would
+// have auto-opened on reload).
+#[test]
+fn replacing_the_plugin_in_an_editor_open_slot_does_not_stamp_the_new_plugin() {
+    let fixture = CoreProjectLoadFixture::new("plugin-editor-open-replace");
+    let first = fixture.core.add_audio_track();
+    assert_ne!(first, 0);
+    let gap = fixture.core.add_audio_track();
+    assert_ne!(gap, 0);
+    assert!(fixture.core.remove_track(gap));
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let gone_path = "/nonexistent-hirari/EditorOpenPlugin.vst3";
+    let document = document_with_sandbox_slots(
+        &fixture,
+        audio,
+        vec![
+            MissingSlotSpec {
+                path: gone_path.to_owned(),
+                plugin_id: "editor-open-plugin".to_owned(),
+                binary_hash: "cd".repeat(32),
+                vendor: None,
+                plugin_version: String::new(),
+                state_blob: Vec::new(),
+                gui_state: Vec::new(),
+                editor_open: true,
+                parameter_values: Vec::new(),
+                bypassed: false,
+            },
+            MissingSlotSpec {
+                path: "builtin://passthrough".to_owned(),
+                plugin_id: "passthrough".to_owned(),
+                binary_hash: String::new(),
+                vendor: None,
+                plugin_version: String::new(),
+                state_blob: Vec::new(),
+                gui_state: Vec::new(),
+                editor_open: false,
+                parameter_values: Vec::new(),
+                bypassed: false,
+            },
+        ],
+    );
+    document.save_atomic(&fixture.path).unwrap();
+    fixture
+        .core
+        .load_project_v2(&fixture.path)
+        .expect("editor-open project must reload");
+    let native_track = fixture
+        .document()
+        .plugin_instances
+        .iter()
+        .find(|instance| instance.slot_index == 0)
+        .expect("slot 0 instance survives reload")
+        .track_id;
+    // The placeholder slot publishes its seeded slot (stored
+    // identity behind the synthetic placeholder path). Poll
+    // briefly: under full-suite parallel load the load worker's
+    // stash commit can lag the layout snapshot (same hardening
+    // as `a_saved_editor_open_instance_survives_reload_and_resave`).
+    let mut open_slots: serde_json::Value = serde_json::Value::Null;
+    for _ in 0..200 {
+        open_slots = serde_json::from_str(&fixture.core.plugin_editor_open_slots_json())
+            .expect("editor-open envelope parses");
+        if open_slots["slots"].as_array().is_some_and(|slots| !slots.is_empty()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        open_slots["slots"],
+        serde_json::json!([[native_track, 0]]),
+        "placeholder slot must publish its seeded identity: {open_slots}"
+    );
+    // Remove the seeded plug-in; the passthrough shifts into slot
+    // 0, then a fresh built-in appends behind it. Neither may
+    // inherit the removed plug-in's open intent.
+    assert!(fixture.core.remove_plugin(native_track, 0));
+    let open_slots: serde_json::Value =
+        serde_json::from_str(&fixture.core.plugin_editor_open_slots_json())
+            .expect("editor-open envelope parses");
+    assert_eq!(
+        open_slots["slots"],
+        serde_json::json!([]),
+        "the shifted-in plug-in must not be attach-published: {open_slots}"
+    );
+    assert!(fixture.core.add_plugin(native_track, 0));
+    fixture
+        .core
+        .save_project_v2(&fixture.path, "candidate", fixture.core.get_tempo())
+        .expect("resave must succeed");
+    let saved = crate::project::ProjectDocument::load(&fixture.path).expect("saved doc loads");
+    for instance in &saved.plugin_instances {
+        assert!(
+            !instance.editor_open,
+            "no instance may inherit the removed plug-in's open intent: {instance:?}"
+        );
+    }
+    let open_slots: serde_json::Value =
+        serde_json::from_str(&fixture.core.plugin_editor_open_slots_json())
+            .expect("editor-open envelope parses");
+    assert_eq!(
+        open_slots["slots"],
+        serde_json::json!([]),
+        "the stamp must have pruned the stale stash entry: {open_slots}"
+    );
+}
+
+// Declared move semantics: editor-open intent is keyed to the
+// seeded (track, slot) + plug-in identity and does NOT travel
+// with a moved plug-in. Moving the seeded plug-in to another
+// slot closes both slots at save (the destination has its own
+// entry or none, and a missing-plugin placeholder has no live
+// editor for the union to rescue it with).
+#[test]
+fn moving_an_editor_open_plugin_does_not_carry_open_intent_to_its_new_slot() {
+    let fixture = CoreProjectLoadFixture::new("plugin-editor-open-move");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let gone_path = "/nonexistent-hirari/EditorOpenPlugin.vst3";
+    let document = document_with_sandbox_slots(
+        &fixture,
+        audio,
+        vec![
+            MissingSlotSpec {
+                path: gone_path.to_owned(),
+                plugin_id: "editor-open-plugin".to_owned(),
+                binary_hash: "cd".repeat(32),
+                vendor: None,
+                plugin_version: String::new(),
+                state_blob: Vec::new(),
+                gui_state: Vec::new(),
+                editor_open: true,
+                parameter_values: Vec::new(),
+                bypassed: false,
+            },
+            MissingSlotSpec {
+                path: "builtin://passthrough".to_owned(),
+                plugin_id: "passthrough".to_owned(),
+                binary_hash: String::new(),
+                vendor: None,
+                plugin_version: String::new(),
+                state_blob: Vec::new(),
+                gui_state: Vec::new(),
+                editor_open: false,
+                parameter_values: Vec::new(),
+                bypassed: false,
+            },
+        ],
+    );
+    document.save_atomic(&fixture.path).unwrap();
+    fixture
+        .core
+        .load_project_v2(&fixture.path)
+        .expect("editor-open project must reload");
+    let native_track = fixture
+        .document()
+        .plugin_instances
+        .iter()
+        .find(|instance| instance.slot_index == 0)
+        .expect("slot 0 instance survives reload")
+        .track_id;
+    assert!(fixture.core.move_plugin(native_track, 0, 1));
+    let open_slots: serde_json::Value =
+        serde_json::from_str(&fixture.core.plugin_editor_open_slots_json())
+            .expect("editor-open envelope parses");
+    assert_eq!(
+        open_slots["slots"],
+        serde_json::json!([]),
+        "neither slot may attach-publish after the move: {open_slots}"
+    );
+    fixture
+        .core
+        .save_project_v2(&fixture.path, "candidate", fixture.core.get_tempo())
+        .expect("resave must succeed");
+    let saved = crate::project::ProjectDocument::load(&fixture.path).expect("saved doc loads");
+    assert_eq!(saved.plugin_instances.len(), 2, "both slots survive");
+    let shifted = saved
+        .plugin_instances
+        .iter()
+        .find(|plugin| plugin.slot_index == 0)
+        .expect("slot 0 instance survives");
+    assert!(
+        !shifted.editor_open,
+        "the plug-in shifted into the seeded slot must stay closed: {shifted:?}"
+    );
+    let moved = saved
+        .plugin_instances
+        .iter()
+        .find(|plugin| plugin.slot_index == 1)
+        .expect("slot 1 instance survives");
+    assert_eq!(
+        moved.bundle_path, gone_path,
+        "slot 1 must hold the moved seeded plug-in: {moved:?}"
+    );
+    // (The stored plugin_id is not asserted here: placeholder
+    // records are slot-keyed, so after a move the derived
+    // instance falls back to the bundle file stem — pre-existing
+    // placeholder behavior, orthogonal to editor-open.)
+    assert!(
+        !moved.editor_open,
+        "open intent does not travel with a moved plug-in: {moved:?}"
+    );
+}
+
+// Editor close affordance: closing a loaded editor-open slot clears
+// the parent offer and removes the slot from the editor-open stash,
+// so the next save stamps it closed (the stamp is stash ∪
+// live-attached; this placeholder slot is never live-attached, so
+// the stash entry is the only thing that could keep it open) and
+// the shell publish loop no longer lists it for re-attach. A failed
+// close (missing slot / invalid track) must not touch the stash,
+// and a second close honestly reports already-closed instead of
+// claiming a detach that never happened.
+#[test]
+fn closing_an_editor_open_slot_clears_stash_and_stamps_closed_on_save() {
+    let fixture = CoreProjectLoadFixture::new("plugin-editor-close");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let gone_path = "/nonexistent-hirari/EditorClosePlugin.vst3";
+    let document = document_with_sandbox_slots(
+        &fixture,
+        audio,
+        vec![
+            MissingSlotSpec {
+                path: gone_path.to_owned(),
+                plugin_id: "editor-close-plugin".to_owned(),
+                binary_hash: "ef".repeat(32),
+                vendor: None,
+                plugin_version: String::new(),
+                state_blob: Vec::new(),
+                gui_state: Vec::new(),
+                editor_open: true,
+                parameter_values: Vec::new(),
+                bypassed: false,
+            },
+            MissingSlotSpec {
+                path: "builtin://passthrough".to_owned(),
+                plugin_id: "passthrough".to_owned(),
+                binary_hash: String::new(),
+                vendor: None,
+                plugin_version: String::new(),
+                state_blob: Vec::new(),
+                gui_state: Vec::new(),
+                editor_open: false,
+                parameter_values: Vec::new(),
+                bypassed: false,
+            },
+        ],
+    );
+    document.save_atomic(&fixture.path).unwrap();
+    fixture
+        .core
+        .load_project_v2(&fixture.path)
+        .expect("editor-close project must reload");
+    let native_track = fixture
+        .document()
+        .plugin_instances
+        .iter()
+        .find(|instance| instance.slot_index == 0)
+        .expect("slot 0 instance survives reload")
+        .track_id;
+    // Poll briefly for the load worker's stash commit (same
+    // hardening as the editor-open reload tests).
+    let mut open_slots: serde_json::Value = serde_json::Value::Null;
+    for _ in 0..200 {
+        open_slots = serde_json::from_str(&fixture.core.plugin_editor_open_slots_json())
+            .expect("editor-open envelope parses");
+        if open_slots["slots"].as_array().is_some_and(|slots| !slots.is_empty()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        open_slots["slots"],
+        serde_json::json!([[native_track, 0]]),
+        "flagged slot must seed the stash at load: {open_slots}"
+    );
+    // Refusals first: invalid track and missing slot fail honestly
+    // and leave the stash untouched.
+    let invalid: serde_json::Value =
+        serde_json::from_str(&fixture.core.ara2_close_editor_json(0, 0)).unwrap();
+    assert_eq!(invalid["ok"], false);
+    assert_eq!(invalid["code"], "invalid_ara2_audio_request");
+    let missing: serde_json::Value =
+        serde_json::from_str(&fixture.core.ara2_close_editor_json(native_track, 9)).unwrap();
+    assert_eq!(missing["ok"], false, "missing slot close: {missing}");
+    assert_eq!(missing["code"], "ara2_sandbox_slot_unavailable");
+    assert_eq!(missing["detached"], false);
+    let open_slots: serde_json::Value =
+        serde_json::from_str(&fixture.core.plugin_editor_open_slots_json())
+            .expect("editor-open envelope parses");
+    assert_eq!(
+        open_slots["slots"],
+        serde_json::json!([[native_track, 0]]),
+        "failed closes must not clear the stash: {open_slots}"
+    );
+    // The close itself: parent offer cleared, stash entry removed.
+    // The placeholder was never live-attached, so the result must
+    // say was_attached/detached false rather than claiming a detach.
+    let closed: serde_json::Value =
+        serde_json::from_str(&fixture.core.ara2_close_editor_json(native_track, 0)).unwrap();
+    assert_eq!(closed["ok"], true, "close result: {closed}");
+    assert_eq!(closed["operation"], "ara2_close_editor");
+    assert_eq!(closed["parent_handle"], 0);
+    assert_eq!(closed["was_attached"], false, "close result: {closed}");
+    assert_eq!(closed["detached"], false, "close result: {closed}");
+    assert_eq!(closed["restarted"], false, "close result: {closed}");
+    assert_eq!(closed["stash_removed"], true, "close result: {closed}");
+    // The publish loop reads this envelope every poll: the closed
+    // slot must be gone immediately, not re-attached next poll.
+    let open_slots: serde_json::Value =
+        serde_json::from_str(&fixture.core.plugin_editor_open_slots_json())
+            .expect("editor-open envelope parses");
+    assert_eq!(
+        open_slots["slots"],
+        serde_json::json!([]),
+        "closed slot must leave the publish pending list: {open_slots}"
+    );
+    // Second close: honest already-closed, still ok, nothing removed.
+    let again: serde_json::Value =
+        serde_json::from_str(&fixture.core.ara2_close_editor_json(native_track, 0)).unwrap();
+    assert_eq!(again["ok"], true, "second close: {again}");
+    assert_eq!(again["was_attached"], false, "second close: {again}");
+    assert_eq!(again["detached"], false, "second close: {again}");
+    assert_eq!(again["stash_removed"], false, "second close: {again}");
+    // Save stamps closed: the stash entry is gone and no
+    // live-attached editor re-unions the slot.
+    fixture
+        .core
+        .save_project_v2(&fixture.path, "candidate", fixture.core.get_tempo())
+        .expect("resave must succeed");
+    let saved = crate::project::ProjectDocument::load(&fixture.path).expect("saved doc loads");
+    for instance in &saved.plugin_instances {
+        assert!(
+            !instance.editor_open,
+            "closed slot must stamp closed on save: {instance:?}"
+        );
+    }
 }
 
 // The region's editable state has a lock, and the engine refuses geometry

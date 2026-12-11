@@ -546,6 +546,76 @@ pub(crate) fn stamp_plugin_probe_identities(
     }
 }
 
+/// Identity of the plug-in instance an editor-open stash entry
+/// was seeded for. The stash is keyed by `(track_id, slot_index)`
+/// like the GUI-state stash, so without recording *which* plug-in
+/// the open intent belongs to, removing/replacing/moving the
+/// plug-in in that slot stamped `editor_open:true` onto whatever
+/// instance now occupies it — an unrelated plug-in (including a
+/// built-in, whose flag the load seed then drops: pure churn)
+/// auto-opened on reload. Captured from the loaded instance at
+/// seed/commit time and from the derived instance for
+/// live-attached union entries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PluginEditorOpenIdentity {
+    pub plugin_id: String,
+    pub binary_hash: String,
+}
+
+impl PluginEditorOpenIdentity {
+    pub(crate) fn from_instance(instance: &PluginInstanceContract) -> Self {
+        Self {
+            plugin_id: instance.plugin_id.clone(),
+            binary_hash: instance.binary_hash.clone(),
+        }
+    }
+
+    /// Whether the plug-in currently identified by
+    /// `(plugin_id, binary_hash)` is the one this entry was seeded
+    /// for. A byte-identical binary (both hashes present and
+    /// equal) is the same plug-in even if renamed/moved (portable
+    /// relink); otherwise the plugin id must match and the hashes
+    /// must not contradict (either side empty is
+    /// undiscriminable: legacy or missing-binary identity).
+    pub(crate) fn matches_plugin_identity(&self, plugin_id: &str, binary_hash: &str) -> bool {
+        if !self.binary_hash.is_empty() && self.binary_hash == binary_hash {
+            return true;
+        }
+        !self.plugin_id.is_empty()
+            && self.plugin_id == plugin_id
+            && (self.binary_hash.is_empty()
+                || binary_hash.is_empty()
+                || self.binary_hash == binary_hash)
+    }
+
+    /// Whether `instance` is the seeded plug-in. Built-in
+    /// instances never match: they have no attachable editor, so
+    /// stamping one would only churn (dropped by the load seed).
+    pub(crate) fn matches_instance(&self, instance: &PluginInstanceContract) -> bool {
+        instance.format != PluginFormat::BuiltIn
+            && self.matches_plugin_identity(&instance.plugin_id, &instance.binary_hash)
+    }
+
+    /// Lightweight read-time check for the slots accessor, which
+    /// identifies the live plug-in at a sandbox slot by path only:
+    /// a missing-plugin placeholder path resolves to its stored
+    /// identity, any other path contributes its file stem (the
+    /// same derivation hydration uses for `plugin_id`) with an
+    /// empty hash. The authoritative hash check runs at stamp
+    /// time; this check only stops a replaced plug-in (different
+    /// stem) from being attach-published in the first place.
+    pub(crate) fn matches_path(&self, path: &str) -> bool {
+        if let Some(entry) = crate::project::missing_plugin_placeholder_for_path(path) {
+            return self.matches_plugin_identity(&entry.plugin_id, &entry.binary_hash);
+        }
+        let stem = std::path::Path::new(path)
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default();
+        self.matches_plugin_identity(stem, "")
+    }
+}
+
 /// The `(track_id, slot_index)` slots whose stored instance flags
 /// its editor open, collected at load for the transactional
 /// editor-open stash (mirroring the GUI-state stash): only
@@ -562,6 +632,56 @@ pub(crate) fn plugin_editor_open_slots(
         .collect()
 }
 
+/// The seed-time identity map for `plugins`: slot → identity of
+/// the flagged plug-in instance, with the same built-in/drop
+/// rule as [`plugin_editor_open_slots`].
+pub(crate) fn plugin_editor_open_identities(
+    plugins: &[PluginInstanceContract],
+) -> std::collections::HashMap<(u32, u32), PluginEditorOpenIdentity> {
+    plugins
+        .iter()
+        .filter(|plugin| plugin.editor_open && plugin.format != PluginFormat::BuiltIn)
+        .map(|plugin| {
+            (
+                (plugin.track_id, plugin.slot_index),
+                PluginEditorOpenIdentity::from_instance(plugin),
+            )
+        })
+        .collect()
+}
+
+/// Unions live-attached slots into the editor-open stash,
+/// recording the *current* instance identity for slots that have
+/// no entry yet (a plug-in whose editor the user opened this
+/// session). A slot that already carries a seeded identity is
+/// left untouched — overwriting it with whatever instance now
+/// occupies the slot (e.g. an editor attach-published for a
+/// replacement plug-in) would resurrect intent the stamp-time
+/// identity check is about to prune; the seeded identity matches
+/// only if it is still the same plug-in.
+pub(crate) fn union_live_editor_open(
+    open: &mut std::collections::HashMap<(u32, u32), PluginEditorOpenIdentity>,
+    plugins: &[PluginInstanceContract],
+    attached: &[(u32, u32)],
+) {
+    for &(track_id, slot_index) in attached {
+        if open.contains_key(&(track_id, slot_index)) {
+            continue;
+        }
+        if let Some(instance) = plugins
+            .iter()
+            .find(|plugin| plugin.track_id == track_id && plugin.slot_index == slot_index)
+        {
+            if instance.format != PluginFormat::BuiltIn {
+                open.insert(
+                    (track_id, slot_index),
+                    PluginEditorOpenIdentity::from_instance(instance),
+                );
+            }
+        }
+    }
+}
+
 /// Stamps the (load-stashed ∪ live-attached) editor-open set onto
 /// freshly derived instances at save time. Hydration rebuilds
 /// `plugin_instances` from live tracks with `editor_open: false`,
@@ -569,13 +689,31 @@ pub(crate) fn plugin_editor_open_slots(
 /// and a reload would come back with every editor closed. A slot
 /// absent from the set is stamped closed, which re-emits the
 /// legacy omission (no `editor_open` key).
+///
+/// An entry stamps only when the instance now at its slot still
+/// matches the seeded identity (see
+/// [`PluginEditorOpenIdentity::matches_instance`]); entries whose
+/// slot is gone or whose plug-in was replaced/moved are pruned
+/// from `open` in place, so the active stash the caller writes
+/// back carries no stale intent. Declared move semantics: open
+/// intent does not travel with a moved plug-in (the entry stays
+/// at the seeded slot) — at its new slot the plug-in is closed
+/// unless the live-attached union added it this save.
 pub(crate) fn stamp_plugin_editor_open(
     plugins: &mut [PluginInstanceContract],
-    open: &std::collections::HashSet<(u32, u32)>,
+    open: &mut std::collections::HashMap<(u32, u32), PluginEditorOpenIdentity>,
 ) {
+    let mut matched = std::collections::HashSet::new();
     for plugin in plugins.iter_mut() {
-        plugin.editor_open = open.contains(&(plugin.track_id, plugin.slot_index));
+        let key = (plugin.track_id, plugin.slot_index);
+        plugin.editor_open = open
+            .get(&key)
+            .is_some_and(|identity| identity.matches_instance(plugin));
+        if plugin.editor_open {
+            matched.insert(key);
+        }
     }
+    open.retain(|key, _| matched.contains(key));
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

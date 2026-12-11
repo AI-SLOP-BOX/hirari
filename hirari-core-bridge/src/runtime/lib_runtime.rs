@@ -279,7 +279,16 @@ pub struct HirariCore {
     /// project's open editors into this snapshot. At save the
     /// active set is unioned with the slots whose editors are
     /// live-attached right now and stamped onto the instances.
-    plugin_editor_open_stash: std::sync::Mutex<std::collections::HashSet<(u32, u32)>>,
+    /// Values carry the seeded plug-in identity (plugin id +
+    /// binary hash) so the stamp can prune entries whose slot's
+    /// plug-in was removed/replaced/moved instead of stamping
+    /// the intent onto the replacement instance. The pending set
+    /// stays slot-only (seeded during track restore); the commit
+    /// in the loader converts it to identities from the loaded
+    /// document.
+    plugin_editor_open_stash: std::sync::Mutex<
+        std::collections::HashMap<(u32, u32), crate::project_contracts::PluginEditorOpenIdentity>,
+    >,
     plugin_editor_open_stash_pending: std::sync::Mutex<std::collections::HashSet<(u32, u32)>>,
     /// Monotonic count of committed project loads/news/restores.
     /// The UI keys its editor-open published set on it (via the

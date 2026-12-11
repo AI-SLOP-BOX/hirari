@@ -467,19 +467,160 @@ fn plugin_editor_open_stamp_and_seed_follow_the_slot_set() {
     // built-in flag is meaningless (no attachable editor) and drops.
     let seeded = crate::project_contracts::plugin_editor_open_slots(&plugins);
     assert_eq!(seeded, std::collections::HashSet::from([(1, 1)]));
-    // Stamp: exactly the listed slots become open, everything else
-    // closed (which serializes back to the legacy omission).
-    crate::project_contracts::stamp_plugin_editor_open(
-        &mut plugins,
-        &std::collections::HashSet::from([(1, 0), (2, 0)]),
-    );
+    let seeded_identities = crate::project_contracts::plugin_editor_open_identities(&plugins);
+    assert_eq!(seeded_identities.len(), 1);
+    assert_eq!(seeded_identities[&(1, 1)].plugin_id, "Foo");
+    // Stamp: exactly the listed slots whose instance still matches
+    // the seeded identity become open, everything else closed
+    // (which serializes back to the legacy omission). The
+    // built-in instance never stamps open, even when listed: it
+    // has no attachable editor and the load seed would drop the
+    // flag next load (churn). Non-matching entries are pruned
+    // from the stash map in place.
+    let identity = crate::project_contracts::PluginEditorOpenIdentity {
+        plugin_id: "Foo".to_owned(),
+        binary_hash: String::new(),
+    };
+    let mut open = std::collections::HashMap::from([
+        ((1, 0), identity.clone()),
+        ((2, 0), identity),
+    ]);
+    crate::project_contracts::stamp_plugin_editor_open(&mut plugins, &mut open);
     assert!(plugins[0].editor_open);
     assert!(!plugins[1].editor_open);
-    assert!(plugins[2].editor_open);
+    assert!(
+        !plugins[2].editor_open,
+        "built-in instances must never stamp editor_open"
+    );
     assert_eq!(
         crate::project_contracts::plugin_editor_open_slots(&plugins),
         std::collections::HashSet::from([(1, 0)])
     );
+    assert_eq!(
+        open.keys().copied().collect::<std::collections::HashSet<_>>(),
+        std::collections::HashSet::from([(1, 0)]),
+        "stamp must prune the built-in entry from the stash"
+    );
+}
+
+#[test]
+fn editor_open_stamp_requires_the_seeded_plugin_identity() {
+    // Round-25 P3-9 residue: the stash is keyed by slot, so a
+    // plug-in removed/replaced/moved out of a seeded slot must not
+    // pass its open intent to the instance now occupying the slot.
+    let parse = |plugin_id: &str, binary_hash: &str, format: &str| {
+        let text = format!(
+            r#"{{"instance_id":"track:1:slot:0","track_id":1,"slot_index":0,"format":"{format}","bundle_path":"/tmp/{plugin_id}.vst3","plugin_id":"{plugin_id}","binary_hash":"{binary_hash}","editor_open":false}}"#
+        );
+        serde_json::from_str::<PluginInstanceContract>(&text).expect("instance parses")
+    };
+    let identity = |plugin_id: &str, binary_hash: &str| {
+        crate::project_contracts::PluginEditorOpenIdentity {
+            plugin_id: plugin_id.to_owned(),
+            binary_hash: binary_hash.to_owned(),
+        }
+    };
+    let stamp_one = |mut plugin: PluginInstanceContract,
+                     seeded: crate::project_contracts::PluginEditorOpenIdentity|
+     -> (bool, bool) {
+        let mut open = std::collections::HashMap::from([((1, 0), seeded)]);
+        crate::project_contracts::stamp_plugin_editor_open(
+            std::slice::from_mut(&mut plugin),
+            &mut open,
+        );
+        (plugin.editor_open, open.contains_key(&(1, 0)))
+    };
+    // Same plug-in reinserted at the slot: identity match, intent
+    // preserved (and the entry survives the stamp-time prune).
+    assert_eq!(
+        stamp_one(parse("FooSynth", "aa", "Vst3"), identity("FooSynth", "aa")),
+        (true, true)
+    );
+    // Replaced by a different plug-in: closed, entry pruned.
+    assert_eq!(
+        stamp_one(parse("BarSynth", "bb", "Vst3"), identity("FooSynth", "aa")),
+        (false, false)
+    );
+    // Same path/name but the binary was replaced in place (hash
+    // mismatch with both sides discriminating): closed.
+    assert_eq!(
+        stamp_one(parse("FooSynth", "cc", "Vst3"), identity("FooSynth", "aa")),
+        (false, false)
+    );
+    // Same byte-identical binary under a new name/path (portable
+    // relink): open intent follows the binary.
+    assert_eq!(
+        stamp_one(parse("FooSynthRenamed", "aa", "Vst3"), identity("FooSynth", "aa")),
+        (true, true)
+    );
+    // Legacy/missing seed carried no hash: plugin id alone
+    // discriminates, the current hash does not contradict it.
+    assert_eq!(
+        stamp_one(parse("FooSynth", "dd", "Vst3"), identity("FooSynth", "")),
+        (true, true)
+    );
+    // A built-in now occupying the slot never stamps open.
+    assert_eq!(
+        stamp_one(parse("FooSynth", "aa", "BuiltIn"), identity("FooSynth", "aa")),
+        (false, false)
+    );
+}
+
+#[test]
+fn editor_open_live_union_never_overwrites_a_seeded_identity() {
+    let parse = |slot_index: u32, plugin_id: &str, binary_hash: &str| {
+        let text = format!(
+            r#"{{"instance_id":"track:1:slot:{slot_index}","track_id":1,"slot_index":{slot_index},"format":"Vst3","bundle_path":"/tmp/{plugin_id}.vst3","plugin_id":"{plugin_id}","binary_hash":"{binary_hash}","editor_open":false}}"#
+        );
+        serde_json::from_str::<PluginInstanceContract>(&text).expect("instance parses")
+    };
+    let mut plugins = vec![
+        // Slot 0: the seeded plug-in was replaced; its editor is
+        // (attach-)live, but the union must not re-seed the entry
+        // with the replacement's identity.
+        parse(0, "BarSynth", "bb"),
+        // Slot 1: no seeded entry; a live-attached editor unions
+        // in with the current instance's identity.
+        parse(1, "BazSynth", "cc"),
+    ];
+    let mut open = std::collections::HashMap::from([(
+        (1, 0),
+        crate::project_contracts::PluginEditorOpenIdentity {
+            plugin_id: "FooSynth".to_owned(),
+            binary_hash: "aa".to_owned(),
+        },
+    )]);
+    crate::project_contracts::union_live_editor_open(&mut open, &plugins, &[(1, 0), (1, 1)]);
+    assert_eq!(
+        open[&(1, 0)].plugin_id, "FooSynth",
+        "seeded identity must survive the live union untouched"
+    );
+    assert_eq!(open[&(1, 1)].plugin_id, "BazSynth");
+    crate::project_contracts::stamp_plugin_editor_open(&mut plugins, &mut open);
+    assert!(
+        !plugins[0].editor_open,
+        "replacement at a seeded slot must stamp closed"
+    );
+    assert!(
+        plugins[1].editor_open,
+        "live-attached slot without a seeded entry must stamp open"
+    );
+    assert_eq!(
+        open.keys().copied().collect::<std::collections::HashSet<_>>(),
+        std::collections::HashSet::from([(1, 1)]),
+        "only the matched entry survives the stamp prune"
+    );
+}
+
+#[test]
+fn editor_open_identity_matches_path_by_file_stem() {
+    let identity = crate::project_contracts::PluginEditorOpenIdentity {
+        plugin_id: "FooSynth".to_owned(),
+        binary_hash: "aa".repeat(32),
+    };
+    assert!(identity.matches_path("/Library/Audio/Plug-Ins/VST3/FooSynth.vst3"));
+    assert!(identity.matches_path("/elsewhere/FooSynth.clap"));
+    assert!(!identity.matches_path("/Library/Audio/Plug-Ins/VST3/BarSynth.vst3"));
 }
 
 #[test]

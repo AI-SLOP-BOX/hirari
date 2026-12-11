@@ -536,15 +536,52 @@ impl HirariCore {
             *stash = std::mem::take(&mut *pending);
         }
         {
-            let mut pending = self
-                .plugin_editor_open_stash_pending
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // The pending set is slot-only (seeded during track
+            // restore with native ids); convert it to the active
+            // identity map here, where the loaded document and the
+            // persisted→native id remap are both in scope. Each
+            // entry records the seeded plug-in's (plugin_id,
+            // binary_hash) so a later remove/replace/move at that
+            // slot prunes the intent at stamp time instead of
+            // stamping it onto the replacement instance. A pending
+            // slot with no matching document instance (cannot
+            // happen for a seeded slot on a valid load) is dropped
+            // rather than carried identity-less.
+            let pending = std::mem::take(
+                &mut *self
+                    .plugin_editor_open_stash_pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            );
+            let mut persisted_by_native: std::collections::HashMap<u32, u32> =
+                std::collections::HashMap::with_capacity(native_track_ids.len());
+            for (persisted_id, native_id) in &native_track_ids {
+                persisted_by_native.insert(*native_id, *persisted_id);
+            }
+            let mut identities: std::collections::HashMap<
+                (u32, u32),
+                crate::project_contracts::PluginEditorOpenIdentity,
+            > = std::collections::HashMap::with_capacity(pending.len());
+            for (native_id, slot_index) in pending {
+                let Some(persisted_id) = persisted_by_native.get(&native_id).copied() else {
+                    continue;
+                };
+                if let Some(instance) = document.plugin_instances.iter().find(|plugin| {
+                    plugin.track_id == persisted_id && plugin.slot_index == slot_index
+                }) {
+                    identities.insert(
+                        (native_id, slot_index),
+                        crate::project_contracts::PluginEditorOpenIdentity::from_instance(
+                            instance,
+                        ),
+                    );
+                }
+            }
             let mut stash = self
                 .plugin_editor_open_stash
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *stash = std::mem::take(&mut *pending);
+            *stash = identities;
         }
         self.bump_load_generation();
         Ok(())

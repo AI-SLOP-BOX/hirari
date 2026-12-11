@@ -942,26 +942,42 @@ impl HirariCore {
     }
 
     pub fn plugin_editor_open_slots_json(&self) -> String {
-        let mut slots: Vec<(u32, u32)> = self
+        let stashed: Vec<((u32, u32), crate::project_contracts::PluginEditorOpenIdentity)> = self
             .plugin_editor_open_stash
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .iter()
-            .copied()
+            .map(|(slot, identity)| (*slot, identity.clone()))
             .collect();
-        slots.sort_unstable();
         // Prune stale slots (plugin removed/moved/track deleted
         // since the stash was seeded): publishing a parent for a
         // slot that no longer exists fails every poll and would
         // head-of-line-block later slots (round-25 D3). The stash
         // itself is left intact for the save-time union stamp,
-        // which simply finds no instance to stamp.
+        // which prunes entries whose seeded plug-in identity no
+        // longer matches the slot. The read-time filter also
+        // identity-checks the live path at each slot (file stem,
+        // or the stored identity behind a missing-plugin
+        // placeholder): publishing a parent for a *replacement*
+        // plug-in would attach its editor, and the save-time
+        // live union must never be what carries stale intent
+        // onto it. The authoritative (hash) check is the stamp.
         let snapshots = self.sandbox_snapshots();
-        slots.retain(|&(track_id, plugin_index)| {
-            snapshots
-                .iter()
-                .any(|s| s.track_id == track_id && s.plugin_index == plugin_index)
-        });
+        let paths = self.sandbox_plugin_paths();
+        let mut slots: Vec<(u32, u32)> = stashed
+            .into_iter()
+            .filter(|&((track_id, plugin_index), ref identity)| {
+                snapshots.iter().enumerate().any(|(index, s)| {
+                    s.track_id == track_id
+                        && s.plugin_index == plugin_index
+                        && paths
+                            .get(index)
+                            .is_some_and(|path| identity.matches_path(path))
+                })
+            })
+            .map(|(slot, _)| slot)
+            .collect();
+        slots.sort_unstable();
         serde_json::json!({
             "ok": true,
             "operation": "plugin_editor_open_slots",
@@ -1131,6 +1147,109 @@ impl HirariCore {
             "plugin_index": plugin_index,
             "parent_handle": parent_handle,
             "restarted": restarted,
+        })
+        .to_string()
+    }
+
+    /// Closes the plug-in editor for one sandbox slot: the explicit
+    /// counterpart to `ara2_set_editor_parent_json`. It clears the
+    /// host parent offer for the slot (`parent_handle = 0`, cached
+    /// host-side so no future worker start re-seeds it) and removes
+    /// the slot from the editor-open stash (active and pending), so
+    /// the save-time stamp (stash ∪ live-attached, see
+    /// `hirari_core_project_persistence`) writes the slot closed and
+    /// the shell publish loop no longer re-attaches it. The parent
+    /// setter alone does not restart the worker, so a worker whose
+    /// editor is live-attached is restarted here (the same
+    /// save/restore restart the parent publish uses): the fresh
+    /// mapping seeds parent 0 and the rebind attaches nothing.
+    /// `detached` is true only when a live-attached editor was
+    /// actually restarted away; a slot that was not attached reports
+    /// `was_attached: false`/`detached: false` (the open intent, if
+    /// any, is still cleared via `stash_removed`) so callers never
+    /// claim a detach that did not happen. Reopening stays the
+    /// existing ARA PARENT press: a nonzero parent publish reattaches,
+    /// and the live-attached union re-seeds the stash at the next
+    /// save. A failed parent clear or restart reports `ok: false`
+    /// with the underlying code and leaves `detached: false`.
+    pub fn ara2_close_editor_json(&self, track_id: u32, plugin_index: u32) -> String {
+        if track_id == 0 {
+            return serde_json::json!({"ok": false, "code": "invalid_ara2_audio_request"})
+                .to_string();
+        }
+        let was_attached = {
+            let state: serde_json::Value = serde_json::from_str(
+                &self.ara2_editor_view_state_json(track_id, plugin_index),
+            )
+            .unwrap_or_default();
+            state.get("attached").and_then(|value| value.as_bool()) == Some(true)
+        };
+        let parent_result = self.ara2_set_editor_parent_json(track_id, plugin_index, 0);
+        let parent_value: serde_json::Value =
+            serde_json::from_str(&parent_result).unwrap_or_default();
+        if parent_value.get("ok").and_then(|value| value.as_bool()) != Some(true) {
+            let code = parent_value
+                .get("code")
+                .and_then(|value| value.as_str())
+                .unwrap_or("ara2_editor_close_failed");
+            return serde_json::json!({
+                "ok": false,
+                "code": code,
+                "operation": "ara2_close_editor",
+                "track_id": track_id,
+                "plugin_index": plugin_index,
+                "parent_handle": 0,
+                "was_attached": was_attached,
+                "detached": false,
+                "restarted": false,
+                "stash_removed": false,
+            })
+            .to_string();
+        }
+        // Remove the open intent before the restart so neither the
+        // publish loop nor a concurrent save can resurrect the slot
+        // while the worker reloads without a parent.
+        let stash_removed = self
+            .plugin_editor_open_stash
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&(track_id, plugin_index))
+            .is_some();
+        let pending_removed = self
+            .plugin_editor_open_stash_pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&(track_id, plugin_index));
+        let stash_removed = stash_removed || pending_removed;
+        let mut restarted = false;
+        if was_attached {
+            restarted = self.ara2_restart_worker_for_session(track_id, plugin_index);
+            if !restarted {
+                return serde_json::json!({
+                    "ok": false,
+                    "code": "ara2_editor_close_restart_failed",
+                    "operation": "ara2_close_editor",
+                    "track_id": track_id,
+                    "plugin_index": plugin_index,
+                    "parent_handle": 0,
+                    "was_attached": was_attached,
+                    "detached": false,
+                    "restarted": false,
+                    "stash_removed": stash_removed,
+                })
+                .to_string();
+            }
+        }
+        serde_json::json!({
+            "ok": true,
+            "operation": "ara2_close_editor",
+            "track_id": track_id,
+            "plugin_index": plugin_index,
+            "parent_handle": 0,
+            "was_attached": was_attached,
+            "detached": was_attached && restarted,
+            "restarted": restarted,
+            "stash_removed": stash_removed,
         })
         .to_string()
     }
