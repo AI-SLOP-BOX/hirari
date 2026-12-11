@@ -1439,6 +1439,10 @@ pub struct HirariAmeApp {
     auto_edit: Option<AutoEdit>,
     seeking: bool,
     panning: bool,
+    /// Latched once a ruler press crosses the click threshold: the
+    /// release must never seek after a pan (drag-out-and-back), and
+    /// the crossing move pans the full travel from the press point.
+    panning_crossed: bool,
     pan_last_x: f64,
     down_x: f64,
     down_y: f64,
@@ -1690,31 +1694,36 @@ pub fn create_app(
             None
         }
     });
-    // Stored external-sync settings restore the same way: an enabled
-    // stored block configures the engine (and the host follower)
+    // Stored external-sync settings restore the same way: any
+    // stored block — enabled or disabled — configures the engine
     // once, right after the audio preferences and before the first
-    // poll mirrors it into the AUDIO card. A disabled or absent
-    // block is the legacy default and configures nothing, so the
-    // auto-detect fallback stays the absent-settings behavior.
+    // poll mirrors it into the AUDIO card. A disabled block still
+    // routes through `configure_external_sync_from_settings_json`:
+    // the per-core sync adopts the stored protocol/source with
+    // `enabled: false` (and the host follower resets), so the
+    // poll-mirrored cycler paint shows the stored choices instead
+    // of the engine defaults — otherwise the first press would
+    // overwrite the stored protocol/source with painted defaults.
+    // Only an absent (or corrupt, already warned about in
+    // `settings`) block configures nothing, leaving the legacy
+    // auto-detect fallback as the absent-settings behavior.
     if let Some(core) = &core {
         if let Some(stored) = crate::settings::load_external_sync() {
-            if stored.enabled {
-                match stored.to_json() {
-                    Ok(json) => {
-                        let response = core.configure_external_sync_from_settings_json(&json);
-                        let accepted: serde_json::Value =
-                            serde_json::from_str(&response).unwrap_or_default();
-                        if !accepted["ok"].as_bool().unwrap_or(false) {
-                            log::warn!(
-                                "stored external sync settings were rejected by the engine; defaults stay active"
-                            );
-                        }
-                    }
-                    Err(error) => {
+            match stored.to_json() {
+                Ok(json) => {
+                    let response = core.configure_external_sync_from_settings_json(&json);
+                    let accepted: serde_json::Value =
+                        serde_json::from_str(&response).unwrap_or_default();
+                    if !accepted["ok"].as_bool().unwrap_or(false) {
                         log::warn!(
-                            "stored external sync settings invalid ({error}); defaults stay active"
+                            "stored external sync settings were rejected by the engine; defaults stay active"
                         );
                     }
+                }
+                Err(error) => {
+                    log::warn!(
+                        "stored external sync settings invalid ({error}); defaults stay active"
+                    );
                 }
             }
         }
@@ -1996,6 +2005,7 @@ pub fn create_app(
         auto_edit: None,
         seeking: false,
         panning: false,
+        panning_crossed: false,
         pan_last_x: 0.0,
         down_x: 0.0,
         down_y: 0.0,

@@ -787,10 +787,18 @@ impl HirariAmeApp {
                             }
                             return true;
                         }
-                        // Ruler drag pans; lane drags seek (slice 4). The
-                        // cycle brace is edited on the TimelineView ruler.
+                        // Ruler click seeks; ruler drag pans (slice 4).
+                        // The cycle brace is edited on the TimelineView
+                        // ruler. Record the press point so the release
+                        // can tell a click (seek to the pressed beat,
+                        // the lane-Seek precedent) from a pan drag; the
+                        // pan itself is deferred until the click
+                        // threshold is crossed (see the Moved arm).
                         self.panning = true;
+                        self.panning_crossed = false;
                         self.pan_last_x = event.x;
+                        self.down_x = event.x;
+                        self.down_y = event.y;
                         true
                     } else if (event.y as f32) >= self.arrange_geometry.ruler_height
                         && (event.x as f32) >= self.arrange_geometry.header_width
@@ -1348,10 +1356,23 @@ impl HirariAmeApp {
                         return true;
                     }
                     if self.panning {
+                        // A ruler press still within the click threshold
+                        // has not panned yet: it may release as a seek
+                        // (see the Up arm). The crossing move pans the
+                        // FULL travel from the press point (no lag from
+                        // sub-threshold moves) and latches `panning_crossed`
+                        // so a drag back inside the threshold can never
+                        // release as a seek (round-25 P2-3/D6).
                         let px_per_beat = self.arrange_geometry.px_per_beat;
-                        if px_per_beat > 0.0 {
+                        if px_per_beat > 0.0 && self.click_distance(&event) > 4.0 {
+                            let from_x = if self.panning_crossed {
+                                self.pan_last_x
+                            } else {
+                                self.down_x
+                            };
+                            self.panning_crossed = true;
                             let delta_beats =
-                                ((event.x - self.pan_last_x) / f64::from(px_per_beat)) as f32;
+                                ((event.x - from_x) / f64::from(px_per_beat)) as f32;
                             self.arrange_scroll_beats
                                 .set((self.arrange_scroll_beats.get() - delta_beats).max(0.0));
                         }
@@ -1440,6 +1461,22 @@ impl HirariAmeApp {
                     if let Some(drag) = self.take_comp_lane_drag() {
                         if event.phase == CanvasPointerPhase::Up && self.seeking {
                             self.commit_comp_lane_drag(drag, &event);
+                        }
+                    }
+                    if event.phase == CanvasPointerPhase::Up && self.panning {
+                        // Ruler click (the press never crossed the pan
+                        // threshold): seek to the pressed beat like a
+                        // lane click, without disturbing the clip
+                        // selection (the TimelineView scrub precedent).
+                        // A press in the header indent pans only — it
+                        // has no beat. Seek is transport state, not an
+                        // undoable edit, exactly like `seek_arrange`'s
+                        // lane callers.
+                        if !self.panning_crossed
+                            && self.click_distance(&event) <= 4.0
+                            && self.down_x >= f64::from(self.arrange_geometry.header_width)
+                        {
+                            self.seek_arrange(self.down_x);
                         }
                     }
                     if let Some((x1, y1, x2, y2)) = self.arrange_marquee.take() {

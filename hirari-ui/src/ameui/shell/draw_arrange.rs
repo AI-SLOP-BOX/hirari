@@ -2243,6 +2243,113 @@ mod navigation_tests {
     }
 
     #[test]
+    fn ruler_click_seeks_and_ruler_drag_pans() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("engine");
+        app.timeline_end_beats.set(128.0);
+        let tracks = visible_arrange_tracks(app.tracks.get());
+        let geometry = arrange_canvas_geometry(1100.0, 400.0, 128.0, tracks.len().max(1), 1.0, 0.0);
+        app.arrange_geometry = geometry;
+        core.set_playhead(0);
+
+        // A click in the ruler band (above the arranger lane, between
+        // section chips) seeks to the pressed beat on release, like a
+        // lane click: a sub-threshold move still seeks to the press
+        // point, and the view does not pan.
+        let down_x = f64::from(geometry.x_for_beat(16.0));
+        assert!(
+            app.on_canvas_pointer_event("arrange", pointer(CanvasPointerPhase::Down, down_x, 5.0))
+        );
+        assert!(app.on_canvas_pointer_event(
+            "arrange",
+            pointer(CanvasPointerPhase::Moved, down_x + 2.0, 5.0)
+        ));
+        assert_eq!(app.arrange_scroll_beats.get(), 0.0);
+        assert!(app.on_canvas_pointer_event(
+            "arrange",
+            pointer(CanvasPointerPhase::Up, down_x + 2.0, 5.0)
+        ));
+        let seek_beat = core.samples_to_beats(core.get_playhead());
+        assert!(
+            (seek_beat - 16.0).abs() < 0.001,
+            "ruler click should seek to beat 16, got {seek_beat}"
+        );
+        assert_eq!(app.arrange_scroll_beats.get(), 0.0);
+        assert!(!app.panning, "pan state must clear on release");
+
+        // A drag in the ruler band pans and never seeks.
+        app.arrange_scroll_beats.set(0.0);
+        core.set_playhead(core.beats_to_samples(8.0));
+        let drag_start = f64::from(geometry.x_for_beat(48.0));
+        assert!(app.on_canvas_pointer_event(
+            "arrange",
+            pointer(CanvasPointerPhase::Down, drag_start, 5.0)
+        ));
+        assert!(app.on_canvas_pointer_event(
+            "arrange",
+            pointer(CanvasPointerPhase::Moved, drag_start - 68.0, 5.0)
+        ));
+        assert!(app.on_canvas_pointer_event(
+            "arrange",
+            pointer(CanvasPointerPhase::Up, drag_start - 68.0, 5.0)
+        ));
+        assert_eq!(core.get_playhead(), core.beats_to_samples(8.0));
+        let expected_scroll = 68.0 / f64::from(geometry.px_per_beat);
+        assert!(
+            (f64::from(app.arrange_scroll_beats.get()) - expected_scroll).abs() < 0.001,
+            "scroll {} != {expected_scroll}",
+            app.arrange_scroll_beats.get()
+        );
+
+        // A cancelled press seeks nothing.
+        app.arrange_scroll_beats.set(0.0);
+        assert!(
+            app.on_canvas_pointer_event("arrange", pointer(CanvasPointerPhase::Down, down_x, 5.0))
+        );
+        assert!(app.on_canvas_pointer_event(
+            "arrange",
+            pointer(CanvasPointerPhase::Cancelled, down_x, 5.0)
+        ));
+        assert_eq!(core.get_playhead(), core.beats_to_samples(8.0));
+    }
+
+    #[test]
+    fn ruler_chip_click_still_arms_its_cycle_section() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("engine");
+        app.timeline_end_beats.set(128.0);
+        app.markers.set(vec![
+            ArrangeMarker {
+                id: 1,
+                label: "A".to_owned(),
+                beat: 0.0,
+                color: [255, 0, 0],
+                end_beat: None,
+            },
+            ArrangeMarker {
+                id: 2,
+                label: "B".to_owned(),
+                beat: 32.0,
+                color: [0, 255, 0],
+                end_beat: None,
+            },
+        ]);
+        let geometry = arrange_canvas_geometry(1100.0, 400.0, 128.0, 1, 1.0, 0.0);
+        app.arrange_geometry = geometry;
+        core.set_playhead(0);
+        let x = f64::from(geometry.x_for_beat(16.0));
+        assert!(app.on_canvas_pointer_event("arrange", pointer(CanvasPointerPhase::Down, x, 5.0)));
+        assert!(app.on_canvas_pointer_event("arrange", pointer(CanvasPointerPhase::Up, x, 5.0)));
+        // The chip armed the section's cycle instead of seeking.
+        assert_eq!(core.get_playhead(), 0);
+        assert_eq!(app.cycle_start_beats.get(), 0.0);
+        assert_eq!(app.cycle_end_beats.get(), 32.0);
+        assert!(app.loop_enabled.get());
+    }
+
+    #[test]
     fn overlapping_audio_and_midi_can_each_be_selected_on_one_track() {
         let context = StateContext::default();
         let mut app = create_app(&context, None, None);
