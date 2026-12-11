@@ -271,15 +271,19 @@ impl HirariAmeApp {
         // every Mix/Cycle export surface — queue jobs (encode-at-settle
         // for FLAC/AIFF/MP3/AAC, published-WAV gain for WAV jobs) and
         // single bounces alike (see the queue button above and
-        // polling_render's settles). Stems ignore it. Options come
-        // from the core delivery-preset table (the same constants the
-        // MASTER card judges against), never UI copies; the label
-        // names both the loudness target and the true-peak ceiling
-        // the normalize gain is capped at.
+        // polling_render's settles). Stems ignore it: they are a
+        // momentary button action, not a mode this card can disable
+        // the picker for, so a caption in the picker row says so
+        // plainly whenever a preset is active. Options come from the core
+        // delivery-preset table (the same constants the MASTER card
+        // judges against), never UI copies; the label names both the
+        // loudness target and the true-peak ceiling the normalize
+        // gain is capped at.
         let loudness_row = {
             type Preset = hirari_core_bridge::loudness::LoudnessPreset;
             let loudness_ptr = core_ptr;
-            let current = queue_loudness_preset(core_ptr)
+            let preset = queue_loudness_preset(core_ptr);
+            let current = preset
                 .map(|preset| preset.id().to_owned())
                 .unwrap_or_else(|| "off".to_owned());
             let mut options = vec![SelectOption::new("off", "Off")];
@@ -302,10 +306,21 @@ impl HirariAmeApp {
                     let preset = Preset::ALL.iter().copied().find(|p| p.id() == value);
                     set_queue_loudness_preset(loudness_ptr, preset);
                 });
-            Some(View::HStack(vec![
+            // Honesty caption for the stems bypass, in the picker row
+            // itself: the row keeps its height in both states (Off
+            // paints exactly today's two children; an active preset
+            // appends the caption), so toggling a preset never shifts
+            // the rows below.
+            let mut loudness_children = vec![
                 View::Caption("Export loudness".to_owned()),
                 View::from(loudness).frame(Some(208), None),
-            ]))
+            ];
+            if preset.is_some() {
+                loudness_children.push(View::Caption(
+                    "Stems export unnormalized (loudness applies to Mix/Cycle)".to_owned(),
+                ));
+            }
+            Some(View::HStack(loudness_children))
         };
         let mut rows = vec![
             View::HStack(vec![icon("export"), View::Text("Export".to_owned())]),
@@ -448,6 +463,117 @@ mod tests {
         assert_eq!(queue_loudness_preset(4243), None);
         set_queue_loudness_preset(4242, None);
         assert_eq!(queue_loudness_preset(4242), None);
+    }
+
+    #[test]
+    fn export_card_loudness_caption_discloses_stems_bypass_only_when_active() {
+        // Stems are a momentary button action, not a card mode, so the
+        // picker cannot be disabled for them: instead a caption in
+        // the picker row names the bypass while a preset is active.
+        // While Off the row carries no caption (byte-identical to the
+        // pre-caption row) and in both states it keeps its height.
+        const STEMS_CAPTION: &str = "Stems export unnormalized (loudness applies to Mix/Cycle)";
+
+        fn collect_texts(node: &ame_ui::view::ViewNode, out: &mut Vec<String>) {
+            match &node.kind {
+                ame_ui::view::ViewKind::Text(text)
+                | ame_ui::view::ViewKind::Caption(text)
+                | ame_ui::view::ViewKind::Title(text) => out.push(text.clone()),
+                ame_ui::view::ViewKind::TextSized { text, .. } => out.push(text.clone()),
+                ame_ui::view::ViewKind::Button { label, .. } => out.push(label.clone()),
+                _ => {}
+            }
+            for child in &node.children {
+                collect_texts(child, out);
+            }
+        }
+
+        fn loudness_select(
+            tree: &ame_ui::view::ViewTree,
+        ) -> Option<(ame_ui::view::ViewId, String, bool)> {
+            let mut nodes = vec![&tree.root];
+            while let Some(node) = nodes.pop() {
+                if let ame_ui::view::ViewKind::Select {
+                    action_id,
+                    selected,
+                    disabled,
+                    ..
+                } = &node.kind
+                {
+                    if action_id.as_deref() == Some("export.queue_loudness") {
+                        return Some((node.id, selected.clone(), *disabled));
+                    }
+                }
+                nodes.extend(&node.children);
+            }
+            None
+        }
+
+        let context = ame_ui::app::StateContext::default();
+        let mut app = crate::ameui::create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must initialize");
+        let core_ptr = &*core as *const HirariCore as usize;
+        // Explicit Off: no earlier test's choice may leak in through a
+        // reused core address.
+        set_queue_loudness_preset(core_ptr, None);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("PROJECT".to_owned());
+        app.export_format.set(0);
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1240,
+                height: 1400,
+            },
+        )
+        .unwrap();
+
+        let paint_texts = |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| -> Vec<String> {
+            let mut texts = Vec::new();
+            collect_texts(&harness.tree().root, &mut texts);
+            texts
+        };
+        let stems_captions = |texts: &[String]| {
+            texts
+                .iter()
+                .filter(|text| text.as_str() == STEMS_CAPTION)
+                .count()
+        };
+
+        // Off: no caption text anywhere, and the picker itself is the
+        // unchanged Off select (enabled; idle, not busy).
+        assert_eq!(stems_captions(&paint_texts(&harness)), 0);
+        let (select, selected, disabled) =
+            loudness_select(harness.tree()).expect("loudness picker must paint");
+        assert_eq!(selected, "off");
+        assert!(!disabled, "idle picker must be enabled");
+
+        // Choosing a preset through the picker stores it and brings
+        // the honesty caption in — the picker stays enabled because
+        // it still governs Mix/Cycle/Queue exports.
+        assert!(harness.choose_select_option(select, "streaming").unwrap());
+        assert_eq!(
+            queue_loudness_preset(core_ptr),
+            Some(QueueLoudnessPreset::Streaming)
+        );
+        harness.refresh().unwrap();
+        assert_eq!(
+            stems_captions(&paint_texts(&harness)),
+            1,
+            "active preset must carry exactly one stems-bypass caption"
+        );
+        let (_, selected, disabled) =
+            loudness_select(harness.tree()).expect("loudness picker must repaint");
+        assert_eq!(selected, "streaming");
+        assert!(!disabled, "captioned design keeps the picker enabled");
+
+        // Back to Off: the caption is gone again (the picker row
+        // keeps its height across the toggle, so nothing below moves).
+        let (select, _, _) = loudness_select(harness.tree()).expect("loudness picker must repaint");
+        assert!(harness.choose_select_option(select, "off").unwrap());
+        assert_eq!(queue_loudness_preset(core_ptr), None);
+        harness.refresh().unwrap();
+        assert_eq!(stems_captions(&paint_texts(&harness)), 0);
     }
 
     #[test]
