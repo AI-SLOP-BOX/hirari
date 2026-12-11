@@ -341,28 +341,20 @@ impl HirariCore {
         true
     }
 
-    /// Trims the oldest marker-history entries down to `cap`, dropping
-    /// whole `depth_after` groups (contiguous runs, the same grouping
-    /// the bundled undo/redo consume) so a group straddling the trim
-    /// boundary is never half-consumed: the surviving groups undo to
-    /// their own earliest `before`. The one exception is a sole
-    /// remaining group larger than `cap` — dropping it whole would
-    /// discard the newest edits' undo path entirely, so its oldest
-    /// entries are drained to `cap` instead (the remaining chain is
-    /// still linked `before`/`after` snapshots).
+    /// Trims the oldest marker-history entries down to exactly `cap`,
+    /// draining oldest entries regardless of `depth_after` group
+    /// boundaries. A partially drained group still bundles on
+    /// undo/redo (the helpers consume the surviving contiguous entries
+    /// together): undo installs the earliest survivor's `before`, so
+    /// moves whose entries were trimmed stay applied — exactly cap
+    /// semantics, as with the native undo cap dropping its oldest
+    /// steps. Each entry carries full `before`/`after` snapshots and
+    /// the surviving chain stays linked, so the earliest survivor is
+    /// a consistent undo target.
     fn trim_marker_history_to_cap(history: &mut Vec<crate::MarkerHistoryEntry>, cap: usize) {
-        while history.len() > cap {
-            let oldest_depth = history[0].depth_after;
-            let group_end = history
-                .iter()
-                .position(|entry| entry.depth_after != oldest_depth)
-                .unwrap_or(history.len());
-            if group_end == history.len() {
-                let excess = history.len() - cap;
-                history.drain(..excess);
-                break;
-            }
-            history.drain(..group_end);
+        if history.len() > cap {
+            let excess = history.len() - cap;
+            history.drain(..excess);
         }
     }
 

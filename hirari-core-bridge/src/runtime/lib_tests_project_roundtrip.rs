@@ -5305,12 +5305,14 @@ fn marker_restore_json_records_no_history() {
     assert!(core.marker_redo_history.lock().unwrap().is_empty());
 }
 
-/// Round-34 P3-11 (pure trim): marker trimming drops whole
-/// `depth_after` groups from the oldest end so a group straddling
-/// the boundary is never half-consumed; a sole group larger than
-/// the cap drains to the cap instead of vanishing whole.
+/// Round-35 P2-1 (pure trim): marker trimming drains exactly to
+/// the cap from the oldest end, regardless of `depth_after` group
+/// boundaries. A partially drained oldest group keeps its surviving
+/// entries (they still bundle on undo, installing the earliest
+/// survivor's `before`); only entries past the cap are gone. The
+/// former sole-group partial drain is subsumed by this uniform rule.
 #[test]
-fn marker_history_trim_drops_whole_oldest_groups() {
+fn marker_history_trim_drains_exactly_to_cap() {
     let entry = |depth_after: u32| crate::MarkerHistoryEntry {
         depth_after,
         before: Vec::new(),
@@ -5323,11 +5325,11 @@ fn marker_history_trim_drops_whole_oldest_groups() {
             .collect::<Vec<_>>()
     };
 
-    // Excess 1 straddles the oldest group of 2: the whole group goes,
-    // leaving the next groups intact below the cap.
+    // Excess 1 straddles the oldest group of 2: exactly one entry
+    // drains, leaving one survivor of that group at the cap.
     let mut history: Vec<_> = [1, 1, 2, 2, 2, 3].into_iter().map(entry).collect();
     crate::HirariCore::trim_marker_history_to_cap(&mut history, 5);
-    assert_eq!(depths(&history), [2, 2, 2, 3]);
+    assert_eq!(depths(&history), [1, 2, 2, 2, 3]);
 
     // Excess 1 exactly equals the oldest group: lands on the cap.
     let mut history: Vec<_> = [1, 2, 2, 3, 3].into_iter().map(entry).collect();
@@ -5338,6 +5340,14 @@ fn marker_history_trim_drops_whole_oldest_groups() {
     let mut history: Vec<_> = [7, 7, 7, 7, 7, 7].into_iter().map(entry).collect();
     crate::HirariCore::trim_marker_history_to_cap(&mut history, 4);
     assert_eq!(depths(&history), [7, 7, 7, 7]);
+
+    // Round-35 P2-1 trigger: 20 depth-1 entries + 1 depth-2 entry at
+    // cap 8 keeps the 7 newest depth-1 entries plus the depth-2
+    // entry. Whole-group draining would leave only the depth-2 entry.
+    let mut history: Vec<_> = (0..20).map(|_| entry(1)).collect();
+    history.push(entry(2));
+    crate::HirariCore::trim_marker_history_to_cap(&mut history, 8);
+    assert_eq!(depths(&history), [1, 1, 1, 1, 1, 1, 1, 2]);
 
     // Under the cap (and at cap 0) the rule is total.
     let mut history: Vec<_> = [1, 2].into_iter().map(entry).collect();
@@ -5426,12 +5436,12 @@ fn marker_history_is_trimmed_to_undo_depth_cap() {
     assert!(core.marker_redo_history.lock().unwrap().is_empty());
 }
 
-/// Round-34 P3-11 (group boundary, integrated): nine marker moves in
-/// three native-depth groups of 2/2/5 against a cap of 8 trim the
-/// whole oldest group (not one entry of it), and bundled undo/redo
-/// then walk the two surviving groups exactly.
+/// Round-35 P2-1 (group boundary, integrated): nine marker moves in
+/// three native-depth groups of 2/2/5 against a cap of 8 drain
+/// exactly one oldest entry, partially draining the depth-1 group;
+/// bundled undo/redo then walk the survivors exactly.
 #[test]
-fn marker_history_trim_never_half_consumes_a_group() {
+fn marker_history_trim_partially_drains_oldest_group() {
     let _guard = native_engine_test_guard();
     let core = crate::HirariCore::new().expect("core must initialize");
     drain_native_history(&core);
@@ -5440,6 +5450,7 @@ fn marker_history_trim_never_half_consumes_a_group() {
 
     seed_one_native_step(&core);
     assert!(core.move_marker(7, 8.0, None));
+    let after_first_depth1_move = core.markers_json();
     assert!(core.move_marker(8, 24.0, None));
     let after_first_group = core.markers_json();
 
@@ -5463,8 +5474,8 @@ fn marker_history_trim_never_half_consumes_a_group() {
         .collect();
     assert_eq!(
         depths,
-        [2, 2, 3, 3, 3, 3, 3],
-        "the depth-1 group must be trimmed whole, never half-consumed"
+        [1, 2, 2, 3, 3, 3, 3, 3],
+        "trim must drain exactly to the cap, not a whole group past it"
     );
     drop(history);
 
@@ -5472,13 +5483,14 @@ fn marker_history_trim_never_half_consumes_a_group() {
     assert_eq!(core.markers_json(), after_second_group);
     core.undo();
     assert_eq!(core.markers_json(), after_first_group);
-    // The trimmed depth-1 group stays gone: undoing its native step
-    // leaves the table at the group boundary instead of resurrecting
-    // a partial move.
+    // Undoing the depth-1 native step bundles its one survivor,
+    // installing that survivor's `before`: the trimmed first move
+    // (marker 7 to beat 8) stays applied, the survivor's move
+    // (marker 8 to beat 24) is undone.
     core.undo();
-    assert_eq!(core.markers_json(), after_first_group);
+    assert_eq!(core.markers_json(), after_first_depth1_move);
     assert!(core.marker_history.lock().unwrap().is_empty());
-    assert_eq!(core.marker_redo_history.lock().unwrap().len(), 7);
+    assert_eq!(core.marker_redo_history.lock().unwrap().len(), 8);
 
     core.redo();
     assert_eq!(core.markers_json(), after_first_group);
@@ -5486,7 +5498,72 @@ fn marker_history_trim_never_half_consumes_a_group() {
     assert_eq!(core.markers_json(), after_second_group);
     core.redo();
     assert_eq!(core.markers_json(), after_third_group);
-    assert_eq!(core.marker_history.lock().unwrap().len(), 7);
+    assert_eq!(core.marker_history.lock().unwrap().len(), 8);
+    assert!(core.marker_redo_history.lock().unwrap().is_empty());
+}
+
+/// Round-35 P2-1 (integrated trigger): cap 8 with 20 moves at native
+/// depth 1 followed by one move at depth 2 keeps 8 entries (7 depth-1
+/// survivors + the depth-2 entry) instead of draining all 20 depth-1
+/// entries. Undoing the depth-2 step bundles the depth-2 entry;
+/// undoing the depth-1 step bundles the surviving depth-1 entries,
+/// installing the earliest survivor's `before` — the thirteen
+/// trimmed-away earliest moves stay applied, as under any cap trim.
+#[test]
+fn marker_history_trim_p2_1_trigger_keeps_surviving_depth1_group() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core must initialize");
+    drain_native_history(&core);
+    assert!(core.set_undo_max_depth(8), "live setter must apply");
+    let seeded = seed_marker_table_without_history(&core);
+    let mut tables = vec![seeded.clone()];
+
+    seed_one_native_step(&core);
+    for step in 0..20 {
+        assert!(core.move_marker(7, 5.0 + f64::from(step), None));
+        tables.push(core.markers_json());
+    }
+
+    seed_one_native_step(&core);
+    assert!(core.move_marker(7, 25.0, None));
+    let after_depth2_move = core.markers_json();
+
+    let history = core.marker_history.lock().unwrap();
+    let depths: Vec<u32> = history
+        .iter()
+        .map(|entry| entry.depth_after)
+        .collect();
+    assert_eq!(
+        depths,
+        [1, 1, 1, 1, 1, 1, 1, 2],
+        "recording the depth-2 move must drain exactly one oldest entry"
+    );
+    assert_eq!(
+        serde_json::to_string(&history[0].before).unwrap(),
+        tables[13],
+        "the earliest survivor is the 14th depth-1 move"
+    );
+    drop(history);
+
+    // Native undo of the depth-2 step bundles the depth-2 entry.
+    core.undo();
+    assert_eq!(core.markers_json(), tables[20]);
+
+    // Native undo of the depth-1 step bundles the seven survivors,
+    // installing the earliest survivor's `before` (tables[13]). The
+    // thirteen trimmed-away earliest moves remain applied — declared
+    // cap semantics, not a resurrection of the seeded table.
+    core.undo();
+    assert_eq!(core.markers_json(), tables[13]);
+    assert_ne!(core.markers_json(), seeded);
+    assert!(core.marker_history.lock().unwrap().is_empty());
+    assert_eq!(core.marker_redo_history.lock().unwrap().len(), 8);
+
+    core.redo();
+    assert_eq!(core.markers_json(), tables[20]);
+    core.redo();
+    assert_eq!(core.markers_json(), after_depth2_move);
+    assert_eq!(core.marker_history.lock().unwrap().len(), 8);
     assert!(core.marker_redo_history.lock().unwrap().is_empty());
 }
 
