@@ -98,13 +98,15 @@ impl HirariAmeApp {
         // Export queue: QUEUE MIX enqueues one mixdown job in the
         // selected format's codec (WAV variants today, plus FLAC /
         // AIFF / MP3 / AAC; lossy jobs carry the bitrate selector's
-        // kbps) at project rate with a -23 LUFS target; RUN QUEUE
-        // picks a folder and the poll executes the queue.
+        // kbps) at project rate. Loudness normalize follows the
+        // queue-loudness picker (off → -23 LUFS target field, unused);
+        // RUN QUEUE picks a folder and the poll executes the queue.
         let queue_core = self.core.clone();
         let queue_core_ptr = core_ptr;
         let queue_format = self.export_format.clone();
         let queue_rate = self.sample_rate.clone();
         let queue_count = self.export_queue_count.clone();
+        let queue_loudness_ptr = core_ptr;
         let queue_project = self.untitled_project_name.clone();
         let queue_status = self.status.clone();
         let queue_feedback = self.transport_feedback.clone();
@@ -135,13 +137,29 @@ impl HirariAmeApp {
                         })
                         .collect()
                 };
+                // Loudness normalize: the picker above stores a
+                // delivery preset keyed by core. Non-WAV jobs apply
+                // the ceiling-capped gain at their settle encode;
+                // WAV jobs bounce straight to their destination and
+                // the poll applies the same gain to that published
+                // file before confirming the job (polling_render).
+                // Either way the gain lands on the exported copy
+                // only, never on the project or its master gain.
+                // Single Mix/Cycle exports read the same stored
+                // preset at their settle (polling_render); stems
+                // never normalize (a per-stem loudness is not a
+                // programme loudness).
+                let (normalize, lufs_target) = match queue_loudness_preset(queue_loudness_ptr) {
+                    Some(preset) => (true, preset.limits().0),
+                    _ => (false, -23.0),
+                };
                 let mut job = serde_json::json!({
                     "name": format!("{base}-mix"),
                     "codec": codec,
                     "bit_depth": bit_depth,
                     "sample_rate": sample_rate,
-                    "normalize": false,
-                    "lufs_target": -23.0,
+                    "normalize": normalize,
+                    "lufs_target": lufs_target,
                 });
                 // Lossy jobs carry the bitrate selector's choice;
                 // WAV/AIFF/FLAC jobs keep today's exact job shape.
@@ -249,6 +267,46 @@ impl HirariAmeApp {
         } else {
             None
         };
+        // Export loudness picker: one stored delivery preset governing
+        // every Mix/Cycle export surface — queue jobs (encode-at-settle
+        // for FLAC/AIFF/MP3/AAC, published-WAV gain for WAV jobs) and
+        // single bounces alike (see the queue button above and
+        // polling_render's settles). Stems ignore it. Options come
+        // from the core delivery-preset table (the same constants the
+        // MASTER card judges against), never UI copies; the label
+        // names both the loudness target and the true-peak ceiling
+        // the normalize gain is capped at.
+        let loudness_row = {
+            type Preset = hirari_core_bridge::loudness::LoudnessPreset;
+            let loudness_ptr = core_ptr;
+            let current = queue_loudness_preset(core_ptr)
+                .map(|preset| preset.id().to_owned())
+                .unwrap_or_else(|| "off".to_owned());
+            let mut options = vec![SelectOption::new("off", "Off")];
+            for preset in Preset::ALL {
+                let (target, ceiling) = preset.limits();
+                options.push(SelectOption::new(
+                    preset.id(),
+                    format!(
+                        "{} {:.0} LUFS / {:.0} dBTP",
+                        preset.label(),
+                        target,
+                        ceiling
+                    ),
+                ));
+            }
+            let loudness = SelectView::new(current, options)
+                .action_id("export.queue_loudness")
+                .disabled(busy)
+                .on_change(move |value| {
+                    let preset = Preset::ALL.iter().copied().find(|p| p.id() == value);
+                    set_queue_loudness_preset(loudness_ptr, preset);
+                });
+            Some(View::HStack(vec![
+                View::Caption("Export loudness".to_owned()),
+                View::from(loudness).frame(Some(208), None),
+            ]))
+        };
         let mut rows = vec![
             View::HStack(vec![icon("export"), View::Text("Export".to_owned())]),
             View::HStack(vec![
@@ -260,6 +318,9 @@ impl HirariAmeApp {
         ];
         if let Some(bitrate_row) = bitrate_row {
             rows.push(bitrate_row);
+        }
+        if let Some(loudness_row) = loudness_row {
+            rows.push(loudness_row);
         }
         rows.push(View::HStack(vec![
             render_button.into(),
@@ -330,6 +391,28 @@ fn set_queue_lossy_bitrate(core_ptr: usize, kbps: u16) {
     QUEUE_LOSSY_BITRATE.with(|slot| slot.set((core_ptr, kbps)));
 }
 
+/// Export loudness-normalize preset, keyed by core identity like the
+/// lossy bitrate above (cards keep such prefs in thread-locals). It
+/// governs queue jobs (the queue button reads it) and single
+/// Mix/Cycle settles (polling_render reads it); stems ignore it.
+/// `None` (the default for every new core) exports exactly today's
+/// unnormalized audio everywhere.
+type QueueLoudnessPreset = hirari_core_bridge::loudness::LoudnessPreset;
+
+thread_local! {
+    static QUEUE_LOUDNESS_PRESET: std::cell::Cell<(usize, Option<QueueLoudnessPreset>)> =
+        const { std::cell::Cell::new((0, None)) };
+}
+
+pub(crate) fn queue_loudness_preset(core_ptr: usize) -> Option<QueueLoudnessPreset> {
+    let (stored_ptr, stored) = QUEUE_LOUDNESS_PRESET.with(|slot| slot.get());
+    (stored_ptr == core_ptr).then_some(stored).flatten()
+}
+
+pub(crate) fn set_queue_loudness_preset(core_ptr: usize, preset: Option<QueueLoudnessPreset>) {
+    QUEUE_LOUDNESS_PRESET.with(|slot| slot.set((core_ptr, preset)));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,6 +433,83 @@ mod tests {
         // An out-of-options stored value falls back to the default.
         set_queue_lossy_bitrate(4242, 999);
         assert_eq!(queue_lossy_bitrate(4242, 6), 320);
+    }
+
+    #[test]
+    fn queue_loudness_preset_defaults_off_and_is_keyed_by_core() {
+        // Unknown core pointer: no normalize (today's behaviour).
+        assert_eq!(queue_loudness_preset(usize::MAX - 1), None);
+        // A stored choice serves its own core only, and Off clears it.
+        set_queue_loudness_preset(4242, Some(QueueLoudnessPreset::Streaming));
+        assert_eq!(
+            queue_loudness_preset(4242),
+            Some(QueueLoudnessPreset::Streaming)
+        );
+        assert_eq!(queue_loudness_preset(4243), None);
+        set_queue_loudness_preset(4242, None);
+        assert_eq!(queue_loudness_preset(4242), None);
+    }
+
+    #[test]
+    fn export_card_queue_button_applies_loudness_preset_to_every_codec() {
+        // One fresh harness per format (switching formats changes the
+        // card's row structure). The preset is stored explicitly for
+        // the harness core's pointer so no earlier test's choice leaks
+        // in through a reused address.
+        for (format, codec, normalize, lufs_target) in [
+            (6u32, "MP3", true, -14.0),
+            (4, "FLAC", true, -14.0),
+            // WAV jobs normalize at the poll settle (the published
+            // WAV takes the gain before the job is confirmed), so
+            // they carry the preset exactly like the encode jobs.
+            (0, "WAV", true, -14.0),
+            (3, "WAV", true, -14.0),
+        ] {
+            let context = ame_ui::app::StateContext::default();
+            let mut app = crate::ameui::create_app(&context, None, None);
+            let core = app.core.clone().expect("headless core must initialize");
+            let core_ptr = &*core as *const HirariCore as usize;
+            set_queue_loudness_preset(core_ptr, Some(QueueLoudnessPreset::Streaming));
+            let gain_before = core.master_gain();
+            app.show_genesis.set(false);
+            app.workspace_screen.set("PROJECT".to_owned());
+            app.export_format.set(format);
+            let mut harness = ame_ui::testing::UiTestHarness::new(
+                app,
+                ame_ui::app::Viewport {
+                    width: 1240,
+                    height: 1400,
+                },
+            )
+            .unwrap();
+            let button = harness
+                .find_button("Queue mix")
+                .expect("queue button must paint");
+            assert!(
+                harness.click_button(button).unwrap(),
+                "queue button must engage for {codec}"
+            );
+            let snapshot: serde_json::Value =
+                serde_json::from_str(&core.export_queue_snapshot_json()).unwrap();
+            let jobs = snapshot["jobs"].as_array().unwrap();
+            assert_eq!(jobs.len(), 1, "codec {codec}: {snapshot}");
+            assert_eq!(jobs[0]["codec"], codec, "snapshot: {snapshot}");
+            assert_eq!(jobs[0]["normalize"], normalize, "job: {}", jobs[0]);
+            assert_eq!(
+                jobs[0]["lufs_target"].as_f64().unwrap(),
+                lufs_target,
+                "job: {}",
+                jobs[0]
+            );
+            // Normalizing an export must never move the project gain:
+            // the gain lands on the exported copy only.
+            assert_eq!(
+                core.master_gain(),
+                gain_before,
+                "master gain moved for {codec}"
+            );
+            set_queue_loudness_preset(core_ptr, None);
+        }
     }
 
     #[test]

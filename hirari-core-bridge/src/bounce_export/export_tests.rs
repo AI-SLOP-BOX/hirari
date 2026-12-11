@@ -36,8 +36,10 @@ mod tests {
 
     #[test]
     fn wave64_float_writer_round_trips_through_reader() {
-        let path =
-            std::env::temp_dir().join(format!("hirari-export-roundtrip-{}.w64", std::process::id()));
+        let path = std::env::temp_dir().join(format!(
+            "hirari-export-roundtrip-{}.w64",
+            std::process::id()
+        ));
         let source = vec![0.0, 0.5, -0.5, 1.0];
         write_wave64_float32(&path, &source, 96_000, 2).unwrap();
         let (rate, channels, decoded) = read_wave64_float32(&path).unwrap();
@@ -49,8 +51,10 @@ mod tests {
 
     #[test]
     fn wave64_reader_rejects_oversized_files_before_loading() {
-        let path =
-            std::env::temp_dir().join(format!("hirari-export-oversized-{}.w64", std::process::id()));
+        let path = std::env::temp_dir().join(format!(
+            "hirari-export-oversized-{}.w64",
+            std::process::id()
+        ));
         let file = fs::File::create(&path).unwrap();
         file.set_len(513 * 1024 * 1024 + 1).unwrap();
         assert_eq!(
@@ -162,10 +166,8 @@ mod tests {
 
     #[test]
     fn low_level_writers_share_the_same_sample_rate_floor() {
-        let path = std::env::temp_dir().join(format!(
-            "hirari-invalid-rate-{}.wav",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("hirari-invalid-rate-{}.wav", std::process::id()));
         assert_eq!(
             write_wav_pcm(&path, &[0.0, 0.0], 1, 1, 16),
             Err(WavExportError::InvalidSampleRate)
@@ -290,7 +292,10 @@ mod tests {
             bitrate_kbps: 0,
         });
         assert!(orchestrator.jobs.is_empty());
-        assert_eq!(orchestrator.last_error.as_deref(), Some("invalid export job"));
+        assert_eq!(
+            orchestrator.last_error.as_deref(),
+            Some("invalid export job")
+        );
         assert!(!orchestrator.audit_export());
     }
 
@@ -327,7 +332,10 @@ mod tests {
             bitrate_kbps: 0,
         });
         assert!(orchestrator.jobs.is_empty());
-        assert_eq!(orchestrator.last_error.as_deref(), Some("invalid export job"));
+        assert_eq!(
+            orchestrator.last_error.as_deref(),
+            Some("invalid export job")
+        );
     }
 
     #[test]
@@ -407,8 +415,288 @@ mod tests {
                 .unwrap();
         let after = integrated_lufs_for_export(&normalized, 2, 48_000).unwrap();
         assert!(before > after);
-        assert!((after - (-23.0)).abs() < 0.5, "before {before}, after {after}");
-        assert!(normalized.iter().all(|sample| sample.is_finite() && sample.abs() <= 1.0));
+        assert!(
+            (after - (-23.0)).abs() < 0.5,
+            "before {before}, after {after}"
+        );
+        assert!(normalized
+            .iter()
+            .all(|sample| sample.is_finite() && sample.abs() <= 1.0));
+    }
+
+    fn sine_programme(amplitude: f32) -> Vec<f32> {
+        let frames = 96_000usize;
+        let mut source = Vec::with_capacity(frames * 2);
+        for frame in 0..frames {
+            let sample =
+                amplitude * (2.0 * std::f32::consts::PI * 1000.0 * frame as f32 / 48_000.0).sin();
+            source.push(sample);
+            source.push(sample);
+        }
+        source
+    }
+
+    #[test]
+    fn loudness_normalization_rises_to_streaming_target_under_ceiling() {
+        // Quiet programme: normalization must gain UP to -14 LUFS while
+        // keeping the peak at or below the -1 dBTP export ceiling, and
+        // must leave the source buffer (the project render) untouched —
+        // the gain lands on the exported copy only.
+        let source = sine_programme(0.05);
+        let untouched = source.clone();
+        let before = integrated_lufs_for_export(&source, 2, 48_000).unwrap();
+        let normalized =
+            prepare_loudness_normalized_export_buffer(&source, 24, 48_000, 2, -14.0, false)
+                .unwrap();
+        let after = integrated_lufs_for_export(&normalized, 2, 48_000).unwrap();
+        assert!(after > before, "before {before}, after {after}");
+        assert!(
+            (after - (-14.0)).abs() < 0.5,
+            "before {before}, after {after}"
+        );
+        let ceiling = 10f32.powf(EXPORT_LOUDNESS_CEILING_DBTP / 20.0);
+        let peak = normalized.iter().fold(0.0_f32, |peak, s| peak.max(s.abs()));
+        assert!(peak <= ceiling + 1e-5, "peak {peak} over ceiling {ceiling}");
+        assert_eq!(source, untouched);
+    }
+
+    #[test]
+    fn loudness_normalization_turns_down_loud_programme_to_target() {
+        let source = sine_programme(0.5);
+        let before = integrated_lufs_for_export(&source, 2, 48_000).unwrap();
+        let normalized =
+            prepare_loudness_normalized_export_buffer(&source, 24, 48_000, 2, -23.0, false)
+                .unwrap();
+        let after = integrated_lufs_for_export(&normalized, 2, 48_000).unwrap();
+        assert!(after < before, "before {before}, after {after}");
+        assert!(
+            (after - (-23.0)).abs() < 0.5,
+            "before {before}, after {after}"
+        );
+    }
+
+    #[test]
+    fn loudness_normalization_ceiling_caps_gain_on_peaky_programme() {
+        // Quiet body with one hot peak: chasing -14 LUFS would drive the
+        // peak through the ceiling, so the applied gain stops at the
+        // ceiling and the result honestly stays below target.
+        let mut source = sine_programme(0.05);
+        source[2_000] = 0.9;
+        source[2_001] = 0.9;
+        let normalized =
+            prepare_loudness_normalized_export_buffer(&source, 24, 48_000, 2, -14.0, false)
+                .unwrap();
+        let ceiling = 10f32.powf(EXPORT_LOUDNESS_CEILING_DBTP / 20.0);
+        let peak = normalized.iter().fold(0.0_f32, |peak, s| peak.max(s.abs()));
+        assert!(peak <= ceiling + 1e-5, "peak {peak} over ceiling {ceiling}");
+        let after = integrated_lufs_for_export(&normalized, 2, 48_000).unwrap();
+        assert!(
+            after < -15.0,
+            "ceiling-bound result reached target: {after}"
+        );
+    }
+
+    #[test]
+    fn loudness_normalization_refuses_silence_honestly() {
+        let silence = vec![0.0f32; 48_000 * 2];
+        assert_eq!(
+            prepare_loudness_normalized_export_buffer(&silence, 16, 48_000, 2, -14.0, false),
+            Err(WavExportError::SilentBuffer)
+        );
+        assert_eq!(silence, vec![0.0f32; 48_000 * 2]);
+    }
+
+    #[test]
+    fn loudness_ceiling_for_target_reads_the_preset_table_strictest_first() {
+        use crate::loudness::LoudnessPreset;
+        // Every preset's own target resolves through the table; the
+        // shared −24 LUFS target takes ATSC's stricter −2 dBTP, never
+        // the Japanese Broadcast −1.0 (target-only callers must not
+        // publish over any ceiling their target names).
+        for preset in LoudnessPreset::ALL {
+            let (target, ceiling) = preset.limits();
+            let strictest = LoudnessPreset::ALL
+                .iter()
+                .filter(|candidate| candidate.limits().0 == target)
+                .map(|candidate| candidate.limits().1)
+                .fold(f32::INFINITY, f32::min);
+            assert_eq!(loudness_ceiling_for_target(target), strictest, "{preset:?}");
+            assert!(strictest <= ceiling);
+        }
+        assert_eq!(loudness_ceiling_for_target(-24.0), -2.0);
+        assert_eq!(loudness_ceiling_for_target(-14.0), -1.0);
+        // No preset names these targets: the −1 dBTP fallback applies.
+        assert_eq!(loudness_ceiling_for_target(-9.0), EXPORT_LOUDNESS_CEILING_DBTP);
+        assert_eq!(loudness_ceiling_for_target(-30.0), EXPORT_LOUDNESS_CEILING_DBTP);
+    }
+
+    #[test]
+    fn true_peak_measurement_sees_inter_sample_peaks() {
+        // 6 kHz sine at 48 kHz on a π/8-offset phase grid: the
+        // highest *sample* is A·cos(π/8) ≈ 0.924·A, but the waveform
+        // peak between samples is A. The cumulative true-peak measure
+        // must report the inter-sample peak, not the sample peak.
+        let amplitude = 0.8f32;
+        let frames = 48_000usize;
+        let mut source = Vec::with_capacity(frames * 2);
+        for frame in 0..frames {
+            let sample = amplitude
+                * (std::f32::consts::FRAC_PI_8 + std::f32::consts::FRAC_PI_4 * frame as f32)
+                    .cos();
+            source.push(sample);
+            source.push(sample);
+        }
+        let sample_peak_db = 20.0
+            * source
+                .iter()
+                .fold(0.0_f32, |peak, s| peak.max(s.abs()))
+                .log10();
+        let true_peak_db = true_peak_for_export(&source, 2, 48_000).unwrap();
+        let waveform_peak_db = 20.0 * amplitude.log10();
+        assert!(
+            true_peak_db > sample_peak_db + 0.3,
+            "true peak {true_peak_db} must exceed sample peak {sample_peak_db}"
+        );
+        assert!(
+            (true_peak_db - waveform_peak_db).abs() < 1.5,
+            "true peak {true_peak_db} vs waveform peak {waveform_peak_db}"
+        );
+    }
+
+    #[test]
+    fn loudness_normalization_caps_by_true_peak_not_sample_peak() {
+        // Quiet body (normalizing up wants many dB) carrying one
+        // short hot segment whose inter-sample peak sits above its
+        // sample peak: capping by sample peak would publish true
+        // peak over the ceiling, capping by true peak must not. The
+        // segment is short enough (5 ms) that the gated integrated
+        // stays dominated by the body, so the requested delta is
+        // large and only the ceiling can stop it.
+        let mut source = sine_programme(0.1);
+        for frame in 48_000..48_240 {
+            let sample = 0.8
+                * (std::f32::consts::FRAC_PI_8 + std::f32::consts::FRAC_PI_4 * frame as f32)
+                    .cos();
+            source[frame * 2] = sample;
+            source[frame * 2 + 1] = sample;
+        }
+        let source_true_peak_db = true_peak_for_export(&source, 2, 48_000).unwrap();
+        let source_sample_peak_db = 20.0
+            * source
+                .iter()
+                .fold(0.0_f32, |peak, s| peak.max(s.abs()))
+                .log10();
+        assert!(
+            source_true_peak_db > source_sample_peak_db + 0.3,
+            "precondition: segment true peak {source_true_peak_db} over sample peak \
+             {source_sample_peak_db}"
+        );
+        let normalized = prepare_loudness_normalized_export_buffer_with_ceiling(
+            &source, 24, 48_000, 2, -14.0, -1.0, false,
+        )
+        .unwrap();
+        let true_peak_db = true_peak_for_export(&normalized, 2, 48_000).unwrap();
+        assert!(
+            true_peak_db <= -1.0 + 0.01,
+            "true peak after gain {true_peak_db} over the −1 dBTP ceiling"
+        );
+        // The cap genuinely engaged: the quiet body does not reach
+        // the −14 LUFS target through the hot segment's ceiling.
+        let after = integrated_lufs_for_export(&normalized, 2, 48_000).unwrap();
+        assert!(after < -14.5, "ceiling-bound result reached target: {after}");
+    }
+
+    #[test]
+    fn loudness_normalization_respects_the_atsc_ceiling_at_the_same_target() {
+        // Peaky programme normalized to −24 LUFS: the preset table
+        // names two ceilings there (ATSC −2, Japanese −1) and the
+        // target-only path must honour the stricter one, remeasured
+        // as true peak after the gain.
+        let mut source = sine_programme(0.05);
+        source[2_000] = 0.9;
+        source[2_001] = 0.9;
+        for (ceiling, normalized) in [
+            (
+                -2.0,
+                prepare_loudness_normalized_export_buffer_with_ceiling(
+                    &source, 24, 48_000, 2, -24.0, -2.0, false,
+                )
+                .unwrap(),
+            ),
+            (
+                -2.0,
+                prepare_loudness_normalized_export_buffer(&source, 24, 48_000, 2, -24.0, false)
+                    .unwrap(),
+            ),
+        ] {
+            let true_peak_db = true_peak_for_export(&normalized, 2, 48_000).unwrap();
+            assert!(
+                true_peak_db <= ceiling + 0.01,
+                "true peak {true_peak_db} over ATSC ceiling {ceiling}"
+            );
+        }
+    }
+
+    #[test]
+    fn loudness_normalization_turns_down_programme_above_zero_lufs() {
+        // Float programme hotter than 0 LUFS integrated: the meter
+        // range the master preset math admits (≤ +24) turns it down
+        // to target instead of falling back to peak normalization.
+        let source = sine_programme(1.5);
+        let before = integrated_lufs_for_export(&source, 2, 48_000).unwrap();
+        assert!(before > 0.0, "precondition: programme above 0 LUFS, got {before}");
+        let normalized =
+            prepare_loudness_normalized_export_buffer(&source, 24, 48_000, 2, -23.0, false)
+                .unwrap();
+        let after = integrated_lufs_for_export(&normalized, 2, 48_000).unwrap();
+        assert!(
+            (after - (-23.0)).abs() < 0.5,
+            "before {before}, after {after}"
+        );
+    }
+
+    #[test]
+    fn wav_file_loudness_helper_lands_on_target_and_refuses_silence_without_rewrite() {
+        let unique = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        // Happy path: published PCM24 WAV at a known level takes the
+        // gain in place and remeasures on target under the ceiling.
+        let path = std::env::temp_dir().join(format!("hirari-lufs-file-{unique}.wav"));
+        write_wav_pcm(&path, &sine_programme(0.05), 48_000, 2, 24).unwrap();
+        let applied_db = normalize_wav_file_loudness(&path, -14.0, -1.0).unwrap();
+        assert!(applied_db > 1.0, "quiet programme must gain up, got {applied_db}");
+        let (samples, rate, channels, bits) =
+            crate::preview_audio_runtime::decode_audio_channels(&path).unwrap();
+        assert_eq!((channels, bits), (2, 24), "rewrite keeps the decoded depth");
+        let after = integrated_lufs_for_export(&samples, 2, rate.round() as u32).unwrap();
+        assert!(
+            (after - (-14.0)).abs() < 0.5,
+            "published file landed at {after} LUFS"
+        );
+        let true_peak_db = true_peak_for_export(&samples, 2, rate.round() as u32).unwrap();
+        assert!(
+            true_peak_db <= -1.0 + 0.01,
+            "published true peak {true_peak_db} over ceiling"
+        );
+        let _ = fs::remove_file(&path);
+
+        // Silence: refused, and the published bytes are untouched so
+        // the caller can report or remove the file honestly.
+        let silent_path = std::env::temp_dir().join(format!("hirari-lufs-silent-{unique}.wav"));
+        write_wav_pcm16(&silent_path, &vec![0.0f32; 96_000], 48_000, 2).unwrap();
+        let before = fs::read(&silent_path).unwrap();
+        assert_eq!(
+            normalize_wav_file_loudness(&silent_path, -14.0, -1.0),
+            Err(WavExportError::SilentBuffer)
+        );
+        assert_eq!(fs::read(&silent_path).unwrap(), before);
+        let _ = fs::remove_file(silent_path);
     }
 
     #[test]

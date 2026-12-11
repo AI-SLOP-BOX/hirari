@@ -69,11 +69,29 @@ fn apply_gain_and_dither(samples: &[f32], bit_depth: u32, gain: f32, dither: boo
 /// offline export buffers. Buffers shorter than one 400 ms gate block or
 /// with more than two channels have no supported measurement and return
 /// `None`.
-pub fn integrated_lufs_for_export(
+pub fn integrated_lufs_for_export(samples: &[f32], channels: u16, sample_rate: u32) -> Option<f32> {
+    measure_export_loudness(samples, channels, sample_rate).map(|(integrated, _true_peak_db)| integrated)
+}
+
+/// Cumulative true peak (dBTP) of a mono/stereo interleaved offline
+/// export buffer: the maximum of the analyzer's per-block Catmull-Rom
+/// inter-sample estimates over the whole buffer (the analyzer's
+/// `latest_metrics` are per-block, so the caller-owned cumulative max
+/// is taken here — the same cumulative-stats discipline the master
+/// meter's preset math uses). Same `None` conditions as
+/// [`integrated_lufs_for_export`].
+pub fn true_peak_for_export(samples: &[f32], channels: u16, sample_rate: u32) -> Option<f32> {
+    measure_export_loudness(samples, channels, sample_rate).map(|(_integrated, true_peak_db)| true_peak_db)
+}
+
+/// One analyzer pass returning `(integrated LUFS, cumulative true peak
+/// dBTP)`. Mono is measured as dual-mono, exactly as the integrated
+/// measurement has always done.
+fn measure_export_loudness(
     samples: &[f32],
     channels: u16,
     sample_rate: u32,
-) -> Option<f32> {
+) -> Option<(f32, f32)> {
     if samples.is_empty()
         || !matches!(channels, 1 | 2)
         || !(8_000..=384_000).contains(&sample_rate)
@@ -98,16 +116,108 @@ pub fn integrated_lufs_for_export(
         }
     }
     let mut analyzer = LoudnessAnalyzerEngine::new(f64::from(sample_rate));
+    let mut true_peak_db = f32::NEG_INFINITY;
     for (left_block, right_block) in left.chunks(4096).zip(right.chunks(4096)) {
-        analyzer.process(left_block, right_block);
+        let metrics = analyzer.process(left_block, right_block);
+        true_peak_db = true_peak_db.max(metrics.true_peak_db);
     }
-    Some(analyzer.integrated_lufs())
+    if !true_peak_db.is_finite() {
+        return None;
+    }
+    Some((analyzer.integrated_lufs(), true_peak_db))
 }
 
-/// Applies broadcast loudness normalization for an offline export buffer.
-/// The existing peak-normalization fallback is used for channel counts and
-/// short buffers the gated analyzer cannot measure, so `normalize` never
-/// fails merely because the delivery format is not mono/stereo.
+/// Fallback true-peak ceiling for loudness-normalized exports whose
+/// target matches no [`crate::loudness::LoudnessPreset`] (see
+/// [`loudness_ceiling_for_target`]): the −1 dBTP ceiling of the
+/// Streaming/EBU R128/Japanese presets.
+pub const EXPORT_LOUDNESS_CEILING_DBTP: f32 = -1.0;
+
+/// Rounding/dither guard subtracted from the ceiling when capping the
+/// normalization gain. The gain is computed from the measured
+/// (cumulative, inter-sample) true peak, so in float the post-gain true
+/// peak lands exactly at the applied cap; PCM quantization (≤½ LSB)
+/// and optional dither noise (≈1 LSB) can only move it by a small
+/// fraction of this guard at any programme level that reaches the
+/// ceiling, keeping the published true peak at or below the preset
+/// ceiling by construction.
+pub const EXPORT_LOUDNESS_GUARD_DB: f32 = 0.05;
+
+/// Ceiling for a loudness target with no preset attached: the
+/// [`crate::loudness::LoudnessPreset`] table's ceiling for that target.
+/// Presets sharing a target resolve to the *strictest* (minimum)
+/// ceiling among them — −24 LUFS therefore yields ATSC A/85's
+/// −2.0 dBTP, never the Japanese Broadcast −1.0 — so a target-only
+/// caller can never publish over any preset ceiling that its target
+/// names. The cost is declared: a Japanese Broadcast job driven
+/// through a target-only path caps 1 dB earlier than its preset
+/// allows (compliant, possibly quieter when ceiling-bound); callers
+/// holding the preset itself use
+/// [`prepare_loudness_normalized_export_buffer_with_ceiling`] with
+/// `preset.limits().1`. Targets matching no preset fall back to
+/// [`EXPORT_LOUDNESS_CEILING_DBTP`].
+pub fn loudness_ceiling_for_target(target_lufs: f32) -> f32 {
+    let mut ceiling: Option<f32> = None;
+    for preset in crate::loudness::LoudnessPreset::ALL {
+        let (target, preset_ceiling) = preset.limits();
+        if (target - target_lufs).abs() < 0.001 {
+            ceiling = Some(match ceiling {
+                Some(current) => current.min(preset_ceiling),
+                None => preset_ceiling,
+            });
+        }
+    }
+    ceiling.unwrap_or(EXPORT_LOUDNESS_CEILING_DBTP)
+}
+
+/// Applies broadcast loudness normalization for an offline export buffer:
+/// the rendered buffer is measured (BS.1770 gated integrated plus
+/// cumulative inter-sample true peak), then a single whole-file gain —
+/// the loudness delta (`target − integrated`) capped by the
+/// [`EXPORT_LOUDNESS_GUARD_DB`]-guarded ceiling headroom
+/// (`ceiling − true peak`) — is multiplied into a copy. This is
+/// gain-apply on the exported copy only: no re-render, and the source
+/// buffer (the project render) is never mutated. The applied gain is
+/// clamped to the same −60..=+24 dB range the delivery normalization
+/// has always enforced.
+///
+/// Honest refusals and fallbacks:
+/// * a silent buffer (zero peak, at or under the −70 LUFS gated floor)
+///   has no programme to normalize and returns
+///   [`WavExportError::SilentBuffer`] instead of a dishonest success;
+/// * buffers the gated analyzer cannot measure (more than two channels,
+///   under one 400 ms gate block) fall back to peak normalization to the
+///   same ceiling — a peak result, not a LUFS result, kept so multichannel
+///   and short-programme exports never fail merely for their format
+///   (declared residual: that fallback bounds the sample peak, not an
+///   interpolated true peak).
+pub fn prepare_loudness_normalized_export_buffer_with_ceiling(
+    samples: &[f32],
+    bit_depth: u32,
+    sample_rate: u32,
+    channels: u16,
+    target_lufs: f32,
+    ceiling_dbtp: f32,
+    dither: bool,
+) -> Result<Vec<f32>, WavExportError> {
+    prepare_loudness_normalized_export_buffer_inner(
+        samples,
+        bit_depth,
+        sample_rate,
+        channels,
+        target_lufs,
+        ceiling_dbtp,
+        dither,
+    )
+    .map(|(prepared, _applied_db)| prepared)
+}
+
+/// [`prepare_loudness_normalized_export_buffer_with_ceiling`] with the
+/// ceiling derived from the target via [`loudness_ceiling_for_target`]
+/// (the strictest preset ceiling naming that target, −1 dBTP
+/// fallback). This is the signature the queue settle paths were built
+/// against: they carry only `lufs_target`, so the preset table lookup
+/// happens here, once, instead of in every caller.
 pub fn prepare_loudness_normalized_export_buffer(
     samples: &[f32],
     bit_depth: u32,
@@ -116,6 +226,26 @@ pub fn prepare_loudness_normalized_export_buffer(
     target_lufs: f32,
     dither: bool,
 ) -> Result<Vec<f32>, WavExportError> {
+    prepare_loudness_normalized_export_buffer_with_ceiling(
+        samples,
+        bit_depth,
+        sample_rate,
+        channels,
+        target_lufs,
+        loudness_ceiling_for_target(target_lufs),
+        dither,
+    )
+}
+
+fn prepare_loudness_normalized_export_buffer_inner(
+    samples: &[f32],
+    bit_depth: u32,
+    sample_rate: u32,
+    channels: u16,
+    target_lufs: f32,
+    ceiling_dbtp: f32,
+    dither: bool,
+) -> Result<(Vec<f32>, f32), WavExportError> {
     if samples.is_empty() {
         return Err(WavExportError::EmptyBuffer);
     }
@@ -128,7 +258,10 @@ pub fn prepare_loudness_normalized_export_buffer(
     if !(8_000..=384_000).contains(&sample_rate) || !target_lufs.is_finite() {
         return Err(WavExportError::InvalidSampleRate);
     }
-    if !(-120.0..=0.0).contains(&target_lufs) {
+    if !(-120.0..=0.0).contains(&target_lufs)
+        || !ceiling_dbtp.is_finite()
+        || !(-20.0..=0.0).contains(&ceiling_dbtp)
+    {
         return Err(WavExportError::UnsupportedFormat);
     }
     if samples.iter().any(|sample| !sample.is_finite()) {
@@ -137,15 +270,87 @@ pub fn prepare_loudness_normalized_export_buffer(
     let peak = samples
         .iter()
         .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
-    if let Some(integrated) = integrated_lufs_for_export(samples, channels, sample_rate) {
-        if let Some((normalized, _applied_db)) =
-            crate::delivery::normalize_loudness_interleaved(samples, integrated, target_lufs, 0.0)
-        {
-            return Ok(apply_gain_and_dither(&normalized, bit_depth, 1.0, dither));
+    if peak == 0.0 {
+        return Err(WavExportError::SilentBuffer);
+    }
+    if let Some((integrated, true_peak_db)) = measure_export_loudness(samples, channels, sample_rate)
+    {
+        // The gated silence floor (−70 LUFS, judged exactly as the
+        // master preset math judges it) is a sentinel for "no programme
+        // measured", not a level to scale up.
+        if integrated <= -69.9 {
+            return Err(WavExportError::SilentBuffer);
+        }
+        if integrated.is_finite() && integrated <= 24.0 {
+            // Loudness delta capped by true-peak ceiling headroom,
+            // minus the rounding/dither guard: post-gain true peak is
+            // `true_peak_db + applied_db` ≤ ceiling by construction.
+            let requested_db = target_lufs - integrated;
+            let headroom_db = ceiling_dbtp - EXPORT_LOUDNESS_GUARD_DB - true_peak_db;
+            let applied_db = requested_db.min(headroom_db).clamp(-60.0, 24.0);
+            let gain = 10f32.powf(applied_db / 20.0);
+            if gain.is_finite() && gain > 0.0 {
+                return Ok((apply_gain_and_dither(samples, bit_depth, gain, dither), applied_db));
+            }
         }
     }
-    let gain = if peak > 0.0 { 1.0 / peak } else { 1.0 };
-    Ok(apply_gain_and_dither(samples, bit_depth, gain, dither))
+    // Unmeasurable fallback (see the doc comment): peak-normalize to the
+    // loudness ceiling rather than to 0 dBFS, so the fallback can never
+    // publish a hotter peak than the measured path allows.
+    let ceiling_linear = 10f32.powf(ceiling_dbtp / 20.0);
+    let gain = ceiling_linear / peak;
+    let applied_db = ceiling_dbtp - 20.0 * peak.log10();
+    Ok((apply_gain_and_dither(samples, bit_depth, gain, dither), applied_db))
+}
+
+/// Loudness-normalizes an already-published WAV file in place and
+/// returns the applied gain in dB: decode → measure (gated integrated
+/// + cumulative true peak) → ceiling-capped whole-file gain → atomic
+/// rewrite at the decoded bit depth (16/24/32). This is the settle
+/// step for bounce paths that publish a WAV first (single Mix/Cycle,
+/// WAV queue jobs): the project render is already on disk, so the
+/// normalization gain lands on the exported file only and never on
+/// project/master state.
+///
+/// Declared container semantics: the rewrite is always RIFF PCM via
+/// [`write_wav_pcm`] at the decoded depth — a 32-bit IEEE-float bounce
+/// therefore republishes as PCM32 (samples preserved through the gain;
+/// post-gain peaks sit at or below the ceiling, so no float-only
+/// range is lost) and any container the shared decoder cannot re-read
+/// (e.g. WAVE64) is refused with [`WavExportError::Io`] before
+/// anything is written. A [`WavExportError::SilentBuffer`] refusal
+/// likewise writes nothing: the published file is left byte-identical
+/// for the caller to report or remove.
+pub fn normalize_wav_file_loudness(
+    path: &Path,
+    target_lufs: f32,
+    ceiling_dbtp: f32,
+) -> Result<f32, WavExportError> {
+    let (samples, decoded_rate, decoded_channels, bits_per_sample) =
+        crate::preview_audio_runtime::decode_audio_channels(path)
+            .map_err(WavExportError::Io)?;
+    if !decoded_rate.is_finite()
+        || decoded_rate.round() < 8_000.0
+        || decoded_rate.round() > 384_000.0
+    {
+        return Err(WavExportError::InvalidSampleRate);
+    }
+    let sample_rate = decoded_rate.round() as u32;
+    let channels = u16::try_from(decoded_channels).map_err(|_| WavExportError::InvalidChannelCount)?;
+    if !matches!(bits_per_sample, 16 | 24 | 32) {
+        return Err(WavExportError::UnsupportedFormat);
+    }
+    let (prepared, applied_db) = prepare_loudness_normalized_export_buffer_inner(
+        &samples,
+        bits_per_sample,
+        sample_rate,
+        channels,
+        target_lufs,
+        ceiling_dbtp,
+        false,
+    )?;
+    write_wav_pcm(path, &prepared, sample_rate, channels, bits_per_sample)?;
+    Ok(applied_db)
 }
 
 /// Writes one validated file per stem. A stem is published only after its
@@ -239,7 +444,9 @@ pub fn export_interleaved_buffer_to_aiff(
     channels: u16,
     renderer_connected: bool,
 ) -> Result<(), WavExportError> {
-    if !renderer_connected { return Err(WavExportError::RendererNotConnected); }
+    if !renderer_connected {
+        return Err(WavExportError::RendererNotConnected);
+    }
     write_aiff_pcm16(path, samples, sample_rate, channels)
 }
 
@@ -253,13 +460,20 @@ pub fn export_interleaved_buffer_to_flac(
     channels: u16,
     renderer_connected: bool,
 ) -> Result<(), WavExportError> {
-    if !renderer_connected { return Err(WavExportError::RendererNotConnected); }
-    if path.as_os_str().is_empty() { return Err(WavExportError::InvalidPath); }
+    if !renderer_connected {
+        return Err(WavExportError::RendererNotConnected);
+    }
+    if path.as_os_str().is_empty() {
+        return Err(WavExportError::InvalidPath);
+    }
     let temporary = path.with_extension(format!("flac-input-{}.wav", std::process::id()));
     write_wav_pcm16(&temporary, samples, sample_rate, channels)?;
     let _output_lock = match OutputPublicationLock::acquire(path) {
         Ok(lock) => lock,
-        Err(error) => { let _ = fs::remove_file(&temporary); return Err(error); }
+        Err(error) => {
+            let _ = fs::remove_file(&temporary);
+            return Err(error);
+        }
     };
     let result = std::process::Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
@@ -268,8 +482,16 @@ pub fn export_interleaved_buffer_to_flac(
         .arg(path)
         .status()
         .map_err(|error| WavExportError::Io(error.to_string()))
-        .and_then(|status| if status.success() { Ok(()) } else { Err(WavExportError::Io("ffmpeg FLAC encoding failed".into())) });
+        .and_then(|status| {
+            if status.success() {
+                Ok(())
+            } else {
+                Err(WavExportError::Io("ffmpeg FLAC encoding failed".into()))
+            }
+        });
     let _ = fs::remove_file(&temporary);
-    if result.is_err() { let _ = fs::remove_file(path); }
+    if result.is_err() {
+        let _ = fs::remove_file(path);
+    }
     result
 }

@@ -1081,9 +1081,11 @@ mod tests {
         // Taller viewport than the pre-roll test: the sync row sits
         // low in the audio card, and the FPS row below it must
         // paint inside the harness viewport to be clickable.
+        // (1500px: card growth in later batches pushed the button
+        // to y=1403 in a 1400px viewport.)
         let viewport = ame_ui::app::Viewport {
             width: 1586,
-            height: 1400,
+            height: 1500,
         };
         let mut harness = ame_ui::testing::UiTestHarness::new(app, viewport).unwrap();
         harness.set_full_bleed(true).unwrap();

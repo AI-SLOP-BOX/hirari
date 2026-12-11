@@ -181,6 +181,61 @@ fn ffmpeg_gate_failure(core: &HirariCore, codec: &str) -> Option<String> {
     ffmpeg_gate_failure_detail(&core.export_ffmpeg_gate_json(codec))
 }
 
+/// Human detail for a refused post-render loudness normalization. The
+/// silent-programme refusal is the case the user can act on (render
+/// audio first); decode/IO refusals surface the core message as-is.
+fn loudness_normalize_refusal(error: &hirari_core_bridge::export::WavExportError) -> String {
+    use hirari_core_bridge::export::WavExportError;
+    match error {
+        WavExportError::SilentBuffer => "silent programme — no loudness to normalize".to_owned(),
+        WavExportError::Io(message) => message.clone(),
+        other => format!("{other:?}"),
+    }
+}
+
+/// Applies the stored export loudness preset (the EXPORT card picker,
+/// also the queue button's preset) to one already-published WAV file:
+/// measure → ceiling-capped gain → atomic rewrite at the decoded bit
+/// depth. Returns the applied gain in dB. The gain lands on the
+/// exported file only; project/master state is never touched.
+fn normalize_published_wav_loudness(
+    path: &std::path::Path,
+    target_lufs: f32,
+    ceiling_dbtp: f32,
+) -> Result<f32, hirari_core_bridge::export::WavExportError> {
+    hirari_core_bridge::export::normalize_wav_file_loudness(path, target_lufs, ceiling_dbtp)
+}
+
+/// The in-flight queue job's `(name, destination)` for `core_ptr`, if
+/// a queue run is on the worker right now (same thread-local the
+/// settle path reads).
+fn export_queue_current_run(core_ptr: usize) -> Option<(String, Option<std::path::PathBuf>)> {
+    export_queue_run_with(|slot| {
+        let run = slot.as_ref()?;
+        if run.core_ptr != core_ptr {
+            return None;
+        }
+        Some((run.current_name.clone()?, run.current_destination.clone()))
+    })
+}
+
+/// The front queue job's loudness target when the job named `name`
+/// asked for normalization as a WAV job. Non-WAV jobs normalize inside
+/// their settle encode (core), so the poll only ever gains WAV jobs;
+/// `None` (not normalized, wrong codec, unreadable snapshot) leaves
+/// the settle exactly as it was.
+fn export_queue_wav_job_loudness_target(core: &HirariCore, name: &str) -> Option<f32> {
+    let snapshot: serde_json::Value =
+        serde_json::from_str(&core.export_queue_snapshot_json()).unwrap_or_default();
+    let jobs = snapshot["jobs"].as_array()?;
+    let job = jobs.iter().find(|job| job["name"].as_str() == Some(name))?;
+    if job["normalize"].as_bool() != Some(true) || job["codec"].as_str() != Some("WAV") {
+        return None;
+    }
+    let target = job["lufs_target"].as_f64()? as f32;
+    target.is_finite().then_some(target)
+}
+
 /// Scratch WAV for one single (non-queue) FLAC/AIFF/MP3/AAC export:
 /// unique hidden file beside the chosen destination, mirroring the
 /// bridge queue's scratch naming. The bounce renders PCM16 here;
@@ -261,6 +316,21 @@ impl HirariAmeApp {
             return None;
         }
         let core_ptr = core as *const HirariCore as usize;
+        // Stored export loudness preset: the gain lands on the
+        // scratch WAV before encoding, so the encoder and every
+        // downstream consumer only ever see the normalized copy. A
+        // refusal (silence) fails the export here — no destination
+        // file is published unnormalized under a normalized request.
+        if let Some(preset) = crate::ameui::cards::queue_loudness_preset(core_ptr) {
+            let (target, ceiling) = preset.limits();
+            if let Err(error) = normalize_published_wav_loudness(&scratch, target, ceiling) {
+                let _ = std::fs::remove_file(&scratch);
+                return Some(Err(format!(
+                    "loudness normalize refused: {}",
+                    loudness_normalize_refusal(&error)
+                )));
+            }
+        }
         let bitrate = crate::ameui::cards::queue_lossy_bitrate(core_ptr, format);
         let response: serde_json::Value = serde_json::from_str(&core.encode_single_export_json(
             codec,
@@ -895,13 +965,48 @@ impl HirariAmeApp {
                 // run reports the finished count; a mid-queue settle
                 // captions the done job and the drive below starts the
                 // next one.
-                let queue_outcome = if self.audio_export_cancelling.get() {
+                // WAV queue jobs bounce straight to their destination;
+                // a normalize job takes its loudness gain on that
+                // published file now, before the job is confirmed. A
+                // refusal removes the unnormalized file and settles
+                // the job as failed instead of confirming audio that
+                // never took the requested gain. Non-WAV jobs
+                // normalize inside their settle encode (core).
+                let mut queue_normalize_failure: Option<String> = None;
+                if !self.audio_export_cancelling.get() {
+                    if let Some((name, Some(destination))) = export_queue_current_run(core_ptr) {
+                        if let Some(target) = export_queue_wav_job_loudness_target(&core, &name) {
+                            let ceiling =
+                                hirari_core_bridge::export::loudness_ceiling_for_target(target);
+                            if let Err(error) =
+                                normalize_published_wav_loudness(&destination, target, ceiling)
+                            {
+                                let _ = std::fs::remove_file(&destination);
+                                queue_normalize_failure = Some(format!(
+                                    "loudness normalize refused for {name}: {}",
+                                    loudness_normalize_refusal(&error)
+                                ));
+                            }
+                        }
+                    }
+                }
+                let queue_outcome = if queue_normalize_failure.is_some() {
+                    "failed"
+                } else if self.audio_export_cancelling.get() {
                     "cancelled"
                 } else {
                     "completed"
                 };
-                if let Some(settled) = self.settle_export_queue_job(&core, queue_outcome, None) {
-                    if settled.outcome == "cancelled" {
+                if let Some(settled) = self.settle_export_queue_job(
+                    &core,
+                    queue_outcome,
+                    queue_normalize_failure.clone(),
+                ) {
+                    if let Some(message) = &queue_normalize_failure {
+                        let caption = format!("Export queue failed: {message}");
+                        self.render_caption.set(caption.clone());
+                        self.set_transport_feedback(caption);
+                    } else if settled.outcome == "cancelled" {
                         self.render_caption.set("Export cancelled".to_owned());
                     } else if settled.finished_all {
                         let message = format!(
@@ -927,13 +1032,44 @@ impl HirariAmeApp {
                         Ok(()) => self.render_caption.set("Audio exported".to_owned()),
                         Err(detail) => self.render_caption.set(format!("Export failed: {detail}")),
                     }
+                } else if self.audio_export_cancelling.get() {
+                    self.render_caption.set("Export cancelled".to_owned());
                 } else {
-                    self.render_caption
-                        .set(if self.audio_export_cancelling.get() {
-                            "Export cancelled".to_owned()
-                        } else {
-                            "Audio exported".to_owned()
-                        });
+                    // Single WAV-family bounce (formats 0-3 bounce
+                    // straight to the destination): the stored
+                    // export loudness preset, when selected, takes
+                    // its gain on the published file now. Silence
+                    // refuses honestly — the unnormalized file is
+                    // removed rather than reported as the normalized
+                    // export the user asked for. A destination the
+                    // decoder cannot re-read (e.g. WAVE64) keeps its
+                    // bounce and captions the skip instead.
+                    let caption = match (
+                        crate::ameui::cards::queue_loudness_preset(core_ptr),
+                        self.audio_export_destination.get(),
+                    ) {
+                        (Some(preset), Some(destination)) => {
+                            let (target, ceiling) = preset.limits();
+                            match normalize_published_wav_loudness(&destination, target, ceiling)
+                            {
+                                Ok(applied_db) => format!(
+                                    "Audio exported · normalized to {target:.0} LUFS ({applied_db:+.1} dB)"
+                                ),
+                                Err(hirari_core_bridge::export::WavExportError::SilentBuffer) => {
+                                    let _ = std::fs::remove_file(&destination);
+                                    "Export failed: loudness normalize refused — silent \
+                                     programme has no loudness to normalize"
+                                        .to_owned()
+                                }
+                                Err(error) => format!(
+                                    "Audio exported (loudness normalize skipped: {})",
+                                    loudness_normalize_refusal(&error)
+                                ),
+                            }
+                        }
+                        _ => "Audio exported".to_owned(),
+                    };
+                    self.render_caption.set(caption);
                 }
             }
             4 => {
@@ -1917,6 +2053,182 @@ mod tests {
         assert_eq!(
             app.transport_feedback.get().as_deref(),
             Some(expected.as_str())
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Hand-decoded PCM16 WAV (fmt + data chunks) for loudness
+    /// remeasurement of a published bounce.
+    fn decode_pcm16_wav(path: &std::path::Path) -> (Vec<f32>, u16, u32) {
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(&bytes[..4], b"RIFF", "{path:?} must be a WAV render");
+        let fmt = bytes.windows(4).position(|w| w == b"fmt ").unwrap();
+        let channels = u16::from_le_bytes(bytes[fmt + 10..fmt + 12].try_into().unwrap());
+        let rate = u32::from_le_bytes(bytes[fmt + 12..fmt + 16].try_into().unwrap());
+        let data = bytes.windows(4).position(|w| w == b"data").unwrap() + 8;
+        let samples = bytes[data..]
+            .chunks_exact(2)
+            .map(|chunk| f32::from(i16::from_le_bytes([chunk[0], chunk[1]])) / 32768.0)
+            .collect::<Vec<_>>();
+        (samples, channels, rate)
+    }
+
+    fn note_project(app: &HirariAmeApp, core: &HirariCore, beats: f64) -> u32 {
+        app.show_genesis.set(false);
+        app.workspace_screen.set("PROJECT".to_owned());
+        let track = core.add_instrument_track();
+        assert_ne!(track, 0);
+        let start = core.beats_to_samples(0.0);
+        let length = core.beats_to_samples(beats);
+        core.set_midi_note(track, 60, 100, start, length);
+        track
+    }
+
+    #[test]
+    fn single_wav_export_normalizes_to_the_stored_preset() {
+        use hirari_core_bridge::export::{integrated_lufs_for_export, true_peak_for_export};
+        use hirari_core_bridge::loudness::LoudnessPreset;
+
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().unwrap();
+        note_project(&app, &core, 4.0);
+        let gain_before = core.master_gain();
+        let core_ptr = &*core as *const HirariCore as usize;
+        crate::ameui::cards::set_queue_loudness_preset(core_ptr, Some(LoudnessPreset::Streaming));
+        app.export_format.set(0);
+        app.export_tail_index.set(0);
+        let dir = destination();
+        let path = dir.join("normalized mix.wav");
+
+        ame_ui::platform::test_hooks::set_next_save_dialog(&path);
+        invoke(&mut app, "export.render");
+        wait_for_dialog(&app, &core);
+        wait_for_render(&mut app);
+
+        let caption = app.render_caption.get();
+        assert!(
+            caption.contains("normalized to -14 LUFS"),
+            "caption: {caption}"
+        );
+        assert!(path.exists(), "normalized bounce must be published");
+        assert_eq!(
+            core.master_gain(),
+            gain_before,
+            "normalize must never move the project master gain"
+        );
+        let (samples, channels, rate) = decode_pcm16_wav(&path);
+        let true_peak_db =
+            true_peak_for_export(&samples, channels, rate).expect("published bounce must measure");
+        assert!(
+            true_peak_db <= -0.99,
+            "published true peak {true_peak_db} over the Streaming ceiling"
+        );
+        let integrated = integrated_lufs_for_export(&samples, channels, rate).unwrap();
+        // Exact landing is proven at core level on synthetic
+        // programme; here the rendered instrument's crest factor can
+        // legitimately cap the gain below target.
+        assert!(
+            integrated <= -12.0 && integrated >= -30.0,
+            "normalized bounce integrated {integrated} LUFS"
+        );
+        crate::ameui::cards::set_queue_loudness_preset(core_ptr, None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn single_wav_export_loudness_normalize_refuses_silence() {
+        use hirari_core_bridge::loudness::LoudnessPreset;
+
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().unwrap();
+        app.show_genesis.set(false);
+        app.workspace_screen.set("PROJECT".to_owned());
+        let core_ptr = &*core as *const HirariCore as usize;
+        crate::ameui::cards::set_queue_loudness_preset(core_ptr, Some(LoudnessPreset::Streaming));
+        app.cycle_start_beats.set(0.0);
+        app.cycle_end_beats.set(2.0);
+        app.export_format.set(0);
+        app.export_tail_index.set(0);
+        let dir = destination();
+        let path = dir.join("silent cycle.wav");
+
+        ame_ui::platform::test_hooks::set_next_save_dialog(&path);
+        invoke(&mut app, "export.bounce_selection");
+        wait_for_dialog(&app, &core);
+        wait_for_render(&mut app);
+
+        let caption = app.render_caption.get();
+        assert!(
+            caption.contains("loudness normalize refused") && caption.contains("silent"),
+            "caption: {caption}"
+        );
+        assert!(
+            !path.exists(),
+            "a refused normalize must not publish the unnormalized bounce as the export"
+        );
+        crate::ameui::cards::set_queue_loudness_preset(core_ptr, None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn export_queue_wav_job_takes_loudness_gain_at_settle() {
+        use hirari_core_bridge::export::{integrated_lufs_for_export, true_peak_for_export};
+
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().unwrap();
+        note_project(&app, &core, 8.0);
+        let gain_before = core.master_gain();
+        let job = serde_json::json!({
+            "name": "queue-norm",
+            "codec": "WAV",
+            "bit_depth": 16,
+            "sample_rate": 48000,
+            "normalize": true,
+            "lufs_target": -23.0,
+        });
+        let response: serde_json::Value =
+            serde_json::from_str(&core.enqueue_export_job_json(&job.to_string())).unwrap();
+        assert_eq!(response["ok"], true, "enqueue: {response}");
+        let dir = destination();
+        push_dialog_outcome(
+            &app.pending_export_queue,
+            DialogOutcome::Picked(dir.clone()),
+        );
+        app.poll_engine();
+        assert!(app.audio_export_active.get(), "job must be started");
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !app.render_caption.get().contains("Export queue finished") {
+            app.poll_render();
+            assert!(
+                Instant::now() < deadline,
+                "queue never finished; caption: {}",
+                app.render_caption.get()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(queue_snapshot_jobs(&core).is_empty(), "job must be drained");
+        let path = dir.join("queue-norm.wav");
+        assert!(path.exists(), "normalized WAV job file must be published");
+        assert_eq!(
+            core.master_gain(),
+            gain_before,
+            "queue normalize must never move the project master gain"
+        );
+        let (samples, channels, rate) = decode_pcm16_wav(&path);
+        let true_peak_db =
+            true_peak_for_export(&samples, channels, rate).expect("job file must measure");
+        assert!(
+            true_peak_db <= -0.99,
+            "job true peak {true_peak_db} over the EBU ceiling"
+        );
+        let integrated = integrated_lufs_for_export(&samples, channels, rate).unwrap();
+        assert!(
+            integrated <= -19.5 && integrated >= -32.0,
+            "normalized job integrated {integrated} LUFS (target -23)"
         );
         std::fs::remove_dir_all(dir).unwrap();
     }

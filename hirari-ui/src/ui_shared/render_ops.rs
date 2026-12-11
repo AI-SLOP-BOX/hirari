@@ -150,15 +150,6 @@ pub(crate) fn queue_codec_for_render_format(format: u32) -> (&'static str, u32) 
     }
 }
 
-/// True for the formats the STEMS bounce cannot publish: stem
-/// renders go through the engine bounce (formats 0-3, WAV-family
-/// only), while single Mix/Cycle encode through the scratch+encode
-/// path in `polling_render` and the queue encodes natively. The card
-/// therefore disables Stems (only) for these codes.
-pub(crate) fn is_queue_only_render_format(format: u32) -> bool {
-    matches!(format, 4 | 5 | 6 | 7)
-}
-
 /// Single Mix/Cycle export codec for formats 4-7: (core codec name,
 /// destination extension). `None` for the WAV-family codes 0-3,
 /// which bounce directly to their `.wav` destination.
@@ -257,9 +248,6 @@ mod tests {
         }
         assert!(is_lossy_render_format(6) && is_lossy_render_format(7));
         assert!(!is_lossy_render_format(4) && !is_lossy_render_format(0));
-        assert!(is_queue_only_render_format(4));
-        assert!(is_queue_only_render_format(7));
-        assert!(!is_queue_only_render_format(3));
         assert_eq!(render_format_label(4), "FLAC");
         assert_eq!(render_format_label(6), "MP3 lossy");
     }

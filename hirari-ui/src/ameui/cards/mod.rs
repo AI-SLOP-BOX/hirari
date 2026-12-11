@@ -8,6 +8,7 @@ mod control_room_card;
 mod diagnostics_card;
 mod export_card;
 pub(crate) use export_card::queue_lossy_bitrate;
+pub(crate) use export_card::{queue_loudness_preset, set_queue_loudness_preset};
 mod flex_card;
 mod history_card;
 mod markers_card;
