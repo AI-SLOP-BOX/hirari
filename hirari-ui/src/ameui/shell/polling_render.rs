@@ -211,9 +211,34 @@ fn normalize_published_wav_loudness(
     hirari_core_bridge::export::normalize_wav_file_loudness(path, target_lufs, ceiling_dbtp)
 }
 
+/// [`normalize_published_wav_loudness`] for the single-WAV settle
+/// only: the achieved loudness is remeasured on the gained samples
+/// (one extra analyzer pass) instead of estimated as
+/// `integrated + applied`, so the caption's achieved number is a
+/// measurement even when the gain moved quiet blocks across the
+/// −70 LUFS gate. Queue/encoder settles keep the estimate wrapper
+/// above (no caption claims their loudness, so they pay nothing).
+fn normalize_published_wav_loudness_measured(
+    path: &std::path::Path,
+    target_lufs: f32,
+    ceiling_dbtp: f32,
+) -> Result<
+    hirari_core_bridge::export::LoudnessNormalizeOutcome,
+    hirari_core_bridge::export::WavExportError,
+> {
+    hirari_core_bridge::export::normalize_wav_file_loudness_measured(
+        path,
+        target_lufs,
+        ceiling_dbtp,
+    )
+}
+
 /// Caption for a single-WAV bounce whose loudness normalization
 /// succeeded, built from the achieved outcome so it claims only what
-/// the gain actually did (round-30 P2-1):
+/// the gain actually did (round-30 P2-1). The single-WAV settle feeds
+/// it the remeasured outcome (see
+/// `normalize_published_wav_loudness_measured`), so the achieved
+/// loudness named here is measured on the gained samples:
 /// * reached the target → "normalized to {target} LUFS ({db:+.1} dB)"
 ///   (byte-identical to the caption before this outcome existed);
 /// * ceiling-capped → "normalized toward {target} LUFS —
@@ -223,34 +248,85 @@ fn normalize_published_wav_loudness(
 ///   programme the gated analyzer cannot measure) →
 ///   "peak-normalized to {ceiling} dBTP (loudness unmeasured)" —
 ///   a peak result carrying no LUFS claim at all.
-fn loudness_normalized_caption(
+/// The loudness half of a normalized-export caption (the variant
+/// wording `loudness_normalized_caption` prefixes with
+/// "Audio exported ·"), shared with queue job completion captions so
+/// a queue job claims exactly what the corresponding single export
+/// would claim for the same outcome.
+fn loudness_outcome_suffix(
     outcome: &hirari_core_bridge::export::LoudnessNormalizeOutcome,
     target_lufs: f32,
 ) -> String {
     if outcome.peak_normalized_fallback {
         format!(
-            "Audio exported · peak-normalized to {} dBTP (loudness unmeasured)",
+            "peak-normalized to {} dBTP (loudness unmeasured)",
             outcome.ceiling_dbtp
         )
     } else if outcome.ceiling_capped {
         match outcome.achieved_lufs {
             Some(achieved_lufs) => format!(
-                "Audio exported · normalized toward {target_lufs:.0} LUFS — ceiling-capped at {achieved_lufs:.1} LUFS ({applied_db:+.1} dB)",
+                "normalized toward {target_lufs:.0} LUFS — ceiling-capped at {achieved_lufs:.1} LUFS ({applied_db:+.1} dB)",
                 applied_db = outcome.applied_db
             ),
             // Unreachable by construction (capped outcomes are
             // measured), but an unmeasured outcome must never be
             // captioned with a LUFS claim.
             None => format!(
-                "Audio exported · peak-normalized to {} dBTP (loudness unmeasured)",
+                "peak-normalized to {} dBTP (loudness unmeasured)",
                 outcome.ceiling_dbtp
             ),
         }
     } else {
         format!(
-            "Audio exported · normalized to {target_lufs:.0} LUFS ({applied_db:+.1} dB)",
+            "normalized to {target_lufs:.0} LUFS ({applied_db:+.1} dB)",
             applied_db = outcome.applied_db
         )
+    }
+}
+
+fn loudness_normalized_caption(
+    outcome: &hirari_core_bridge::export::LoudnessNormalizeOutcome,
+    target_lufs: f32,
+) -> String {
+    format!(
+        "Audio exported · {}",
+        loudness_outcome_suffix(outcome, target_lufs)
+    )
+}
+
+/// Completion caption for one settled queue job. `suffix` is the
+/// job's loudness outcome wording when the job normalized (and the
+/// bridge confirmed completion); `None` (normalize off, unreadable
+/// job, or a refused/failed settle) leaves the caption byte-identical
+/// to the pre-outcome wording.
+fn queue_job_completed_caption(
+    index: usize,
+    total: usize,
+    name: &str,
+    suffix: Option<&str>,
+) -> String {
+    let base = format!("Exported queue job {index}/{total}: {name}");
+    match suffix {
+        Some(suffix) => format!("{base} · {suffix}"),
+        None => base,
+    }
+}
+
+/// Whole-queue completion caption. Same suffix rule as
+/// `queue_job_completed_caption`: appended only for a normalized
+/// final job the bridge confirmed.
+fn queue_finished_caption(
+    completed: usize,
+    output_dir: &std::path::Path,
+    suffix: Option<&str>,
+) -> String {
+    let base = format!(
+        "Export queue finished: {completed} file(s) in {}",
+        output_dir.display()
+    );
+    match suffix {
+        Some(suffix) => format!("{base} · {suffix}"),
+        None => base,
     }
 }
 
@@ -267,21 +343,150 @@ fn export_queue_current_run(core_ptr: usize) -> Option<(String, Option<std::path
     })
 }
 
-/// The front queue job's loudness target when the job named `name`
-/// asked for normalization as a WAV job. Non-WAV jobs normalize inside
-/// their settle encode (core), so the poll only ever gains WAV jobs;
-/// `None` (not normalized, wrong codec, unreadable snapshot) leaves
-/// the settle exactly as it was.
-fn export_queue_wav_job_loudness_target(core: &HirariCore, name: &str) -> Option<f32> {
+/// Loudness-normalization request of the front queue job named
+/// `name`, read from the queue snapshot.
+struct ExportQueueJobLoudness {
+    target_lufs: f32,
+    codec: String,
+    bit_depth: u32,
+}
+
+/// The loudness request of the queue job named `name` when it asked
+/// for normalization; `None` (not normalized, unreadable snapshot)
+/// leaves the settle exactly as it was. WAV jobs normalize on their
+/// published file in the poll; non-WAV jobs normalize inside their
+/// settle encode (core), which returns no outcome — the poll
+/// recomputes it measure-only from the scratch (see
+/// `queue_encoder_loudness_outcome`).
+fn export_queue_job_loudness(core: &HirariCore, name: &str) -> Option<ExportQueueJobLoudness> {
     let snapshot: serde_json::Value =
         serde_json::from_str(&core.export_queue_snapshot_json()).unwrap_or_default();
     let jobs = snapshot["jobs"].as_array()?;
     let job = jobs.iter().find(|job| job["name"].as_str() == Some(name))?;
-    if job["normalize"].as_bool() != Some(true) || job["codec"].as_str() != Some("WAV") {
+    if job["normalize"].as_bool() != Some(true) {
         return None;
     }
     let target = job["lufs_target"].as_f64()? as f32;
-    target.is_finite().then_some(target)
+    if !target.is_finite() {
+        return None;
+    }
+    Some(ExportQueueJobLoudness {
+        target_lufs: target,
+        codec: job["codec"].as_str()?.to_owned(),
+        bit_depth: job["bit_depth"].as_u64()? as u32,
+    })
+}
+
+/// Minimal PCM16 RIFF reader for the queue's encoder scratch WAVs
+/// (the bridge bounce publishes PCM16 there). Anything else (float,
+/// 24-bit, extensible fmt, truncated) returns `None` so the caller
+/// captions no loudness outcome rather than guessing one.
+fn decode_pcm16_wav_file(path: &std::path::Path) -> Option<(Vec<f32>, u16, u32)> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() < 44 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut format: Option<(u16, u16, u32)> = None;
+    let mut samples: Option<Vec<f32>> = None;
+    let mut offset = 12usize;
+    while offset + 8 <= bytes.len() {
+        let id = &bytes[offset..offset + 4];
+        let size = u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().ok()?) as usize;
+        let start = offset + 8;
+        let end = start.checked_add(size)?.min(bytes.len());
+        match id {
+            b"fmt " => {
+                if size >= 16 && end - start >= 16 {
+                    let audio_format = u16::from_le_bytes([bytes[start], bytes[start + 1]]);
+                    let channels = u16::from_le_bytes([bytes[start + 2], bytes[start + 3]]);
+                    let sample_rate = u32::from_le_bytes([
+                        bytes[start + 4],
+                        bytes[start + 5],
+                        bytes[start + 6],
+                        bytes[start + 7],
+                    ]);
+                    let bits = u16::from_le_bytes([bytes[start + 14], bytes[start + 15]]);
+                    if audio_format == 1 && bits == 16 && channels > 0 && sample_rate > 0 {
+                        format = Some((audio_format, channels, sample_rate));
+                    } else {
+                        return None;
+                    }
+                }
+            }
+            b"data" => {
+                if format.is_some() {
+                    let frames = bytes[start..end]
+                        .chunks_exact(2)
+                        .map(|chunk| f32::from(i16::from_le_bytes([chunk[0], chunk[1]])) / 32768.0)
+                        .collect();
+                    samples = Some(frames);
+                }
+            }
+            _ => {}
+        }
+        // RIFF chunks are word-aligned: odd sizes carry one pad byte.
+        offset = end + (size % 2);
+        if end == bytes.len() {
+            break;
+        }
+    }
+    let (_, channels, sample_rate) = format?;
+    Some((samples?, channels, sample_rate))
+}
+
+/// The in-flight encoder queue job's scratch WAV in `output_dir`:
+/// the bridge names it `.hirari-queue-{nonce}.wav` beside the final
+/// path, consumes it at settle, and at most one job is in flight, so
+/// the candidate with the latest modification (the just-finished
+/// bounce) is the in-flight job's scratch. Stale scratches from an
+/// abandoned earlier run are older and never win while a bounce has
+/// just completed. Pure directory seam for tests via the filesystem.
+fn queue_encoder_scratch(output_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut newest: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+    for entry in std::fs::read_dir(output_dir).ok()? {
+        let Ok(entry) = entry else { continue };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(".hirari-queue-") || !name.ends_with(".wav") {
+            continue;
+        }
+        let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else {
+            continue;
+        };
+        if newest
+            .as_ref()
+            .is_none_or(|(current, _)| modified > *current)
+        {
+            newest = Some((modified, entry.path()));
+        }
+    }
+    newest.map(|(_, path)| path)
+}
+
+/// Measure-only loudness outcome for an encoder queue job about to
+/// settle: decode its PCM16 scratch and run the same
+/// outcome-returning prepare the core settle encode runs (same
+/// samples, bit depth, target, derived ceiling), discarding the
+/// prepared buffer — the gain lands exactly once, inside the core
+/// encode. `None` (no scratch, unreadable scratch, refused
+/// normalization) captions no outcome; a refusal still fails the
+/// encode in core exactly as before.
+fn queue_encoder_loudness_outcome(
+    output_dir: &std::path::Path,
+    target_lufs: f32,
+    bit_depth: u32,
+) -> Option<hirari_core_bridge::export::LoudnessNormalizeOutcome> {
+    let scratch = queue_encoder_scratch(output_dir)?;
+    let (samples, channels, sample_rate) = decode_pcm16_wav_file(&scratch)?;
+    hirari_core_bridge::export::prepare_loudness_normalized_export_buffer_with_outcome(
+        &samples,
+        bit_depth,
+        sample_rate,
+        channels,
+        target_lufs,
+        false,
+    )
+    .ok()
+    .map(|(_, outcome)| outcome)
 }
 
 /// Scratch WAV for one single (non-queue) FLAC/AIFF/MP3/AAC export:
@@ -312,7 +517,14 @@ fn single_export_scratch_path(final_path: &std::path::Path) -> std::path::PathBu
 /// What a queue settle decided, for the caption/advance logic in
 /// `poll_render`.
 struct ExportQueueSettled {
+    /// Outcome the poll asked the bridge to record.
     outcome: String,
+    /// Outcome the bridge actually recorded for this settle (an
+    /// encoder job whose settle encode failed records `failed`
+    /// under a `completed` ask). Loudness outcome wording is only
+    /// captioned when this is `completed` and the job was removed.
+    bridge_outcome: String,
+    removed: bool,
     name: String,
     index: usize,
     total: usize,
@@ -352,8 +564,16 @@ impl HirariAmeApp {
     /// the failure detail for the caption; `None` means "not a
     /// single-codec export" (WAV singles and queue jobs keep their
     /// existing settle paths) or a racing cancel (scratch removed,
-    /// caller captions the cancel).
-    fn finish_single_export_encode(&self, core: &HirariCore) -> Option<Result<(), String>> {
+    /// caller captions the cancel). `Ok(Some((outcome, target)))`
+    /// carries the loudness normalization outcome applied to the
+    /// scratch before encoding, so the caller captions the achieved
+    /// result exactly like the single-WAV path; `Ok(None)` is a
+    /// normalize-off encode.
+    fn finish_single_export_encode(
+        &self,
+        core: &HirariCore,
+    ) -> Option<Result<Option<(hirari_core_bridge::export::LoudnessNormalizeOutcome, f32)>, String>>
+    {
         let scratch = self.audio_export_scratch.get()?;
         self.audio_export_scratch.set(None);
         let destination = self.audio_export_destination.get()?;
@@ -369,14 +589,18 @@ impl HirariAmeApp {
         // downstream consumer only ever see the normalized copy. A
         // refusal (silence) fails the export here — no destination
         // file is published unnormalized under a normalized request.
+        let mut normalized = None;
         if let Some(preset) = crate::ameui::cards::queue_loudness_preset(core_ptr) {
             let (target, ceiling) = preset.limits();
-            if let Err(error) = normalize_published_wav_loudness(&scratch, target, ceiling) {
-                let _ = std::fs::remove_file(&scratch);
-                return Some(Err(format!(
-                    "loudness normalize refused: {}",
-                    loudness_normalize_refusal(&error)
-                )));
+            match normalize_published_wav_loudness(&scratch, target, ceiling) {
+                Ok(outcome) => normalized = Some((outcome, target)),
+                Err(error) => {
+                    let _ = std::fs::remove_file(&scratch);
+                    return Some(Err(format!(
+                        "loudness normalize refused: {}",
+                        loudness_normalize_refusal(&error)
+                    )));
+                }
             }
         }
         let bitrate = crate::ameui::cards::queue_lossy_bitrate(core_ptr, format);
@@ -388,7 +612,7 @@ impl HirariAmeApp {
         ))
         .unwrap_or_default();
         if response["ok"].as_bool().unwrap_or(false) {
-            Some(Ok(()))
+            Some(Ok(normalized))
         } else {
             let detail = response["error"]
                 .as_str()
@@ -785,6 +1009,7 @@ impl HirariAmeApp {
         ))
         .unwrap_or_default();
         let removed = response["removed"].as_bool().unwrap_or(false);
+        let bridge_outcome = response["outcome"].as_str().unwrap_or(outcome).to_owned();
         let queued_after = response["queued"].as_u64().unwrap_or(0) as usize;
         let completed = completed_before + usize::from(outcome == "completed" && removed);
         let finished_all = outcome == "completed" && removed && queued_after == 0;
@@ -805,6 +1030,8 @@ impl HirariAmeApp {
         });
         Some(ExportQueueSettled {
             outcome: outcome.to_owned(),
+            bridge_outcome,
+            removed,
             name,
             index: completed_before + 1,
             total,
@@ -1019,21 +1246,48 @@ impl HirariAmeApp {
                 // refusal removes the unnormalized file and settles
                 // the job as failed instead of confirming audio that
                 // never took the requested gain. Non-WAV jobs
-                // normalize inside their settle encode (core).
+                // normalize inside their settle encode (core); the
+                // core returns no outcome there, so the poll
+                // recomputes it measure-only from the encoder scratch
+                // before the settle consumes it. Either way a
+                // successful normalize's outcome is captioned on the
+                // job completion status below (reached /
+                // ceiling-capped / unmeasured fallback, like the
+                // single-WAV caption); normalize-off jobs caption
+                // exactly as before.
                 let mut queue_normalize_failure: Option<String> = None;
+                let mut queue_loudness: Option<(
+                    hirari_core_bridge::export::LoudnessNormalizeOutcome,
+                    f32,
+                )> = None;
                 if !self.audio_export_cancelling.get() {
                     if let Some((name, Some(destination))) = export_queue_current_run(core_ptr) {
-                        if let Some(target) = export_queue_wav_job_loudness_target(&core, &name) {
-                            let ceiling =
-                                hirari_core_bridge::export::loudness_ceiling_for_target(target);
-                            if let Err(error) =
-                                normalize_published_wav_loudness(&destination, target, ceiling)
-                            {
-                                let _ = std::fs::remove_file(&destination);
-                                queue_normalize_failure = Some(format!(
-                                    "loudness normalize refused for {name}: {}",
-                                    loudness_normalize_refusal(&error)
-                                ));
+                        if let Some(job) = export_queue_job_loudness(&core, &name) {
+                            let target = job.target_lufs;
+                            if job.codec == "WAV" {
+                                let ceiling =
+                                    hirari_core_bridge::export::loudness_ceiling_for_target(target);
+                                match normalize_published_wav_loudness(
+                                    &destination,
+                                    target,
+                                    ceiling,
+                                ) {
+                                    Ok(outcome) => queue_loudness = Some((outcome, target)),
+                                    Err(error) => {
+                                        let _ = std::fs::remove_file(&destination);
+                                        queue_normalize_failure = Some(format!(
+                                            "loudness normalize refused for {name}: {}",
+                                            loudness_normalize_refusal(&error)
+                                        ));
+                                    }
+                                }
+                            } else if let Some(output_dir) = destination.parent() {
+                                queue_loudness = queue_encoder_loudness_outcome(
+                                    output_dir,
+                                    target,
+                                    job.bit_depth,
+                                )
+                                .map(|outcome| (outcome, target));
                             }
                         }
                     }
@@ -1056,19 +1310,44 @@ impl HirariAmeApp {
                         self.set_transport_feedback(caption);
                     } else if settled.outcome == "cancelled" {
                         self.render_caption.set("Export cancelled".to_owned());
-                    } else if settled.finished_all {
-                        let message = format!(
-                            "Export queue finished: {} file(s) in {}",
-                            settled.completed,
-                            settled.output_dir.display()
-                        );
-                        self.render_caption.set(message.clone());
-                        self.set_transport_feedback(message);
                     } else {
-                        self.render_caption.set(format!(
-                            "Exported queue job {}/{}: {}",
-                            settled.index, settled.total, settled.name
-                        ));
+                        // The loudness outcome is captioned only when
+                        // the bridge confirmed this job completed
+                        // (an encoder settle-encode failure records
+                        // `failed` on the bridge and must not gain a
+                        // success outcome claim).
+                        let suffix = if settled.removed && settled.bridge_outcome == "completed" {
+                            queue_loudness
+                                .as_ref()
+                                .map(|(outcome, target)| loudness_outcome_suffix(outcome, *target))
+                        } else {
+                            None
+                        };
+                        if settled.finished_all {
+                            let message = queue_finished_caption(
+                                settled.completed,
+                                &settled.output_dir,
+                                suffix.as_deref(),
+                            );
+                            self.render_caption.set(message.clone());
+                            self.set_transport_feedback(message);
+                        } else {
+                            let caption = queue_job_completed_caption(
+                                settled.index,
+                                settled.total,
+                                &settled.name,
+                                suffix.as_deref(),
+                            );
+                            // The drive below replaces the render
+                            // caption with the next job's progress in
+                            // this same poll; a completed normalized
+                            // job also surfaces its outcome on the
+                            // transport feedback so it stays visible.
+                            if suffix.is_some() {
+                                self.set_transport_feedback(caption.clone());
+                            }
+                            self.render_caption.set(caption);
+                        }
                     }
                 } else if let Some(encoded) = self.finish_single_export_encode(&core) {
                     // Single encoder-format export: the bounce just
@@ -1077,7 +1356,10 @@ impl HirariAmeApp {
                     // way) and caption from the encode outcome — a
                     // failed encode is never reported as exported.
                     match encoded {
-                        Ok(()) => self.render_caption.set("Audio exported".to_owned()),
+                        Ok(Some((outcome, target))) => self
+                            .render_caption
+                            .set(loudness_normalized_caption(&outcome, target)),
+                        Ok(None) => self.render_caption.set("Audio exported".to_owned()),
                         Err(detail) => self.render_caption.set(format!("Export failed: {detail}")),
                     }
                 } else if self.audio_export_cancelling.get() {
@@ -1095,14 +1377,22 @@ impl HirariAmeApp {
                     // captions from the achieved outcome (reached /
                     // ceiling-capped / unmeasured fallback) so a
                     // capped or unmeasured programme never claims
-                    // the LUFS target was reached.
+                    // the LUFS target was reached — and on this
+                    // single-WAV path the outcome's achieved loudness
+                    // is remeasured on the gained samples (see
+                    // `normalize_published_wav_loudness_measured`),
+                    // not the integrated+applied estimate.
                     let caption = match (
                         crate::ameui::cards::queue_loudness_preset(core_ptr),
                         self.audio_export_destination.get(),
                     ) {
                         (Some(preset), Some(destination)) => {
                             let (target, ceiling) = preset.limits();
-                            match normalize_published_wav_loudness(&destination, target, ceiling) {
+                            match normalize_published_wav_loudness_measured(
+                                &destination,
+                                target,
+                                ceiling,
+                            ) {
                                 Ok(outcome) => loudness_normalized_caption(&outcome, target),
                                 Err(hirari_core_bridge::export::WavExportError::SilentBuffer) => {
                                     let _ = std::fs::remove_file(&destination);
@@ -2193,6 +2483,212 @@ mod tests {
     }
 
     #[test]
+    fn queue_loudness_captions_reached_capped_and_fallback() {
+        // Reached target: the job caption appends the same suffix
+        // the single-WAV caption carries.
+        let reached = hirari_core_bridge::export::LoudnessNormalizeOutcome {
+            applied_db: 3.5,
+            achieved_lufs: Some(-23.0),
+            ceiling_capped: false,
+            peak_normalized_fallback: false,
+            ceiling_dbtp: -1.0,
+        };
+        let suffix = loudness_outcome_suffix(&reached, -23.0);
+        assert_eq!(suffix, "normalized to -23 LUFS (+3.5 dB)");
+        assert_eq!(
+            queue_job_completed_caption(1, 2, "queue-a", Some(&suffix)),
+            "Exported queue job 1/2: queue-a · normalized to -23 LUFS (+3.5 dB)"
+        );
+        assert_eq!(
+            queue_finished_caption(2, std::path::Path::new("/tmp/q"), Some(&suffix)),
+            "Export queue finished: 2 file(s) in /tmp/q · normalized to -23 LUFS (+3.5 dB)"
+        );
+
+        // Ceiling-capped: names the achieved loudness, never claims
+        // the target was reached.
+        let capped = hirari_core_bridge::export::LoudnessNormalizeOutcome {
+            applied_db: 1.0,
+            achieved_lufs: Some(-25.5),
+            ceiling_capped: true,
+            peak_normalized_fallback: false,
+            ceiling_dbtp: -1.0,
+        };
+        let suffix = loudness_outcome_suffix(&capped, -23.0);
+        assert_eq!(
+            queue_job_completed_caption(2, 2, "queue-b", Some(&suffix)),
+            "Exported queue job 2/2: queue-b · normalized toward -23 LUFS — ceiling-capped at -25.5 LUFS (+1.0 dB)"
+        );
+
+        // Unmeasured fallback: peak wording, no LUFS claim anywhere.
+        let fallback = hirari_core_bridge::export::LoudnessNormalizeOutcome {
+            applied_db: 9.0,
+            achieved_lufs: None,
+            ceiling_capped: false,
+            peak_normalized_fallback: true,
+            ceiling_dbtp: -2.0,
+        };
+        let suffix = loudness_outcome_suffix(&fallback, -23.0);
+        assert_eq!(suffix, "peak-normalized to -2 dBTP (loudness unmeasured)");
+        let caption = queue_job_completed_caption(1, 1, "queue-c", Some(&suffix));
+        assert!(!caption.contains("LUFS"), "caption: {caption}");
+    }
+
+    #[test]
+    fn queue_captions_without_loudness_suffix_are_unchanged() {
+        // Normalize off (no suffix): byte-identical to the captions
+        // before queue loudness surfacing existed.
+        assert_eq!(
+            queue_job_completed_caption(1, 3, "plain", None),
+            "Exported queue job 1/3: plain"
+        );
+        assert_eq!(
+            queue_finished_caption(3, std::path::Path::new("/tmp/q"), None),
+            "Export queue finished: 3 file(s) in /tmp/q"
+        );
+    }
+
+    #[test]
+    fn pcm16_scratch_reader_parses_chunks_and_rejects_other_depths() {
+        fn chunk(id: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut out = id.to_vec();
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(payload);
+            if payload.len() % 2 == 1 {
+                out.push(0);
+            }
+            out
+        }
+        fn fmt_chunk(bits: u16) -> Vec<u8> {
+            let mut fmt = Vec::new();
+            fmt.extend_from_slice(&1u16.to_le_bytes());
+            fmt.extend_from_slice(&2u16.to_le_bytes());
+            fmt.extend_from_slice(&48_000u32.to_le_bytes());
+            fmt.extend_from_slice(&192_000u32.to_le_bytes());
+            fmt.extend_from_slice(&4u16.to_le_bytes());
+            fmt.extend_from_slice(&bits.to_le_bytes());
+            chunk(b"fmt ", &fmt)
+        }
+        let mut data = Vec::new();
+        for sample in [0i16, 16_384, -16_384, 32_767] {
+            data.extend_from_slice(&sample.to_le_bytes());
+        }
+        let mut wav = b"RIFF".to_vec();
+        wav.extend_from_slice(&0u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        // Odd-sized unknown chunk before data exercises pad handling.
+        wav.extend_from_slice(&chunk(b"JUNK", &[7, 7, 7]));
+        wav.extend_from_slice(&fmt_chunk(16));
+        wav.extend_from_slice(&chunk(b"data", &data));
+
+        let dir = destination();
+        let path = dir.join("scratch.wav");
+        std::fs::write(&path, &wav).unwrap();
+        let (samples, channels, rate) = decode_pcm16_wav_file(&path).expect("PCM16 scratch parses");
+        assert_eq!((channels, rate), (2, 48_000));
+        assert_eq!(samples, vec![0.0, 0.5, -0.5, 32_767.0 / 32_768.0]);
+
+        let mut wav24 = b"RIFF".to_vec();
+        wav24.extend_from_slice(&0u32.to_le_bytes());
+        wav24.extend_from_slice(b"WAVE");
+        wav24.extend_from_slice(&fmt_chunk(24));
+        wav24.extend_from_slice(&chunk(b"data", &data));
+        std::fs::write(&path, wav24).unwrap();
+        assert!(
+            decode_pcm16_wav_file(&path).is_none(),
+            "non-PCM16 scratch must caption no outcome"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn queue_encoder_scratch_finder_requires_hidden_queue_wav() {
+        let dir = destination();
+        assert!(
+            queue_encoder_scratch(&dir).is_none(),
+            "empty output dir has no in-flight scratch"
+        );
+        std::fs::write(dir.join("queue-a.aiff"), b"final").unwrap();
+        std::fs::write(dir.join(".hirari-single-1.wav"), b"other").unwrap();
+        assert!(
+            queue_encoder_scratch(&dir).is_none(),
+            "single-export scratches and final files are not queue scratches"
+        );
+        let scratch = dir.join(".hirari-queue-1-2.wav");
+        std::fs::write(&scratch, b"scratch").unwrap();
+        assert_eq!(queue_encoder_scratch(&dir), Some(scratch));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn loudness_caption_achieved_matches_remeasure_on_gate_straddle() {
+        // Caption-level gate-straddle check (construction mirrors the
+        // bridge test): the ≈−2.1 dB ceiling-bound turn-down pushes
+        // quiet-tail blocks under the −70 LUFS gate, so the gated
+        // result lands ~3 LU above the integrated+applied estimate.
+        // The single-WAV caption must print the remeasured achieved
+        // loudness (the measured settle wrapper's source), matching
+        // an independent remeasure of the published file.
+        use hirari_core_bridge::export::{integrated_lufs_for_export, write_wav_pcm16};
+
+        let loud_amp = 0.080_f32;
+        let medium_amp = loud_amp * 10f32.powf(-15.0 / 20.0);
+        let quiet_amp = loud_amp * 10f32.powf(-48.0 / 20.0);
+        let mut source = Vec::with_capacity(576_000 * 2);
+        for (amplitude, frames) in [
+            (loud_amp, 96_000usize),
+            (medium_amp, 96_000),
+            (quiet_amp, 384_000),
+        ] {
+            for frame in 0..frames {
+                let sample = amplitude
+                    * (2.0 * std::f64::consts::PI * 1000.0 * frame as f64 / 48_000.0).sin() as f32;
+                source.push(sample);
+                source.push(sample);
+            }
+        }
+        for index in 0..8usize {
+            let sample = if (index / 2) % 2 == 0 { 0.99 } else { -0.99 };
+            source[(48_000 + index) * 2] = sample;
+            source[(48_000 + index) * 2 + 1] = sample;
+        }
+        let integrated_before = integrated_lufs_for_export(&source, 2, 48_000).unwrap();
+        let target = integrated_before - 1.0;
+        let dir = destination();
+        let path = dir.join("gate-straddle.wav");
+        write_wav_pcm16(&path, &source, 48_000, 2).unwrap();
+
+        let outcome = normalize_published_wav_loudness_measured(&path, target, -1.0).unwrap();
+        assert!(outcome.ceiling_capped, "outcome: {outcome:?}");
+        let caption = loudness_normalized_caption(&outcome, target);
+        let tail = caption
+            .split("ceiling-capped at ")
+            .nth(1)
+            .unwrap_or_else(|| panic!("capped caption must name achieved: {caption}"));
+        let reported: f32 = tail
+            .split(" LUFS")
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap_or_else(|_| panic!("caption achieved must parse: {caption}"));
+        let (samples, channels, rate) = decode_pcm16_wav(&path);
+        let remeasured = integrated_lufs_for_export(&samples, channels, rate).unwrap();
+        assert!(
+            (reported - remeasured).abs() < 0.15,
+            "caption reports {reported} LUFS but published file remeasures \
+             {remeasured} LUFS: {caption}"
+        );
+        let estimate = integrated_before + outcome.applied_db;
+        assert!(
+            (reported - estimate).abs() > 1.0,
+            "gate straddle must drift the estimate: caption {reported} vs \
+             estimate {estimate} (integrated_before {integrated_before}, \
+             applied {})",
+            outcome.applied_db
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn single_wav_export_normalizes_to_the_stored_preset() {
         use hirari_core_bridge::export::{integrated_lufs_for_export, true_peak_for_export};
         use hirari_core_bridge::loudness::LoudnessPreset;
@@ -2373,6 +2869,139 @@ mod tests {
         assert!(
             integrated <= -19.5 && integrated >= -32.0,
             "normalized job integrated {integrated} LUFS (target -23)"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Drives one enqueued job through a RUN QUEUE pick to its
+    /// finished caption, returning the app/core/dir for assertions.
+    fn run_queue_job_to_finish(app: &mut HirariAmeApp, core: &HirariCore, dir: &PathBuf) {
+        push_dialog_outcome(
+            &app.pending_export_queue,
+            DialogOutcome::Picked(dir.clone()),
+        );
+        app.poll_engine();
+        assert!(app.audio_export_active.get(), "job must be started");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !app.render_caption.get().contains("Export queue finished") {
+            app.poll_render();
+            assert!(
+                Instant::now() < deadline,
+                "queue never finished; caption: {}",
+                app.render_caption.get()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(queue_snapshot_jobs(core).is_empty(), "job must be drained");
+    }
+
+    #[test]
+    fn export_queue_wav_job_completion_caption_reports_loudness_outcome() {
+        use hirari_core_bridge::export::integrated_lufs_for_export;
+
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().unwrap();
+        note_project(&app, &core, 8.0);
+        let job = serde_json::json!({
+            "name": "queue-caption",
+            "codec": "WAV",
+            "bit_depth": 16,
+            "sample_rate": 48000,
+            "normalize": true,
+            "lufs_target": -23.0,
+        });
+        let response: serde_json::Value =
+            serde_json::from_str(&core.enqueue_export_job_json(&job.to_string())).unwrap();
+        assert_eq!(response["ok"], true, "enqueue: {response}");
+        let dir = destination();
+        run_queue_job_to_finish(&mut app, &core, &dir);
+
+        let caption = app.render_caption.get();
+        let path = dir.join("queue-caption.wav");
+        assert!(path.exists(), "normalized WAV job file must be published");
+        let (samples, channels, rate) = decode_pcm16_wav(&path);
+        let integrated = integrated_lufs_for_export(&samples, channels, rate).unwrap();
+        // The finished caption must carry the achieved outcome
+        // (reached / ceiling-capped / unmeasured fallback), honestly
+        // matching what the published job file measures.
+        let reached = caption.contains("normalized to -23 LUFS");
+        let capped = caption.contains("normalized toward -23 LUFS — ceiling-capped at ");
+        let fallback = caption.contains("peak-normalized to -1 dBTP (loudness unmeasured)");
+        assert!(
+            caption.starts_with("Export queue finished: 1 file(s) in")
+                && (reached || capped || fallback),
+            "finished caption claims no honest loudness outcome: {caption}"
+        );
+        if reached {
+            assert!(
+                (integrated - (-23.0)).abs() <= 1.0,
+                "caption claims -23 LUFS reached but job measures {integrated} LUFS: {caption}"
+            );
+        } else if capped {
+            let tail = caption
+                .split("ceiling-capped at ")
+                .nth(1)
+                .expect("capped caption must name the achieved loudness");
+            let reported: f32 = tail
+                .split(" LUFS")
+                .next()
+                .expect("capped caption must name the achieved loudness")
+                .parse()
+                .expect("capped caption achieved loudness must parse");
+            assert!(
+                (reported - integrated).abs() <= 1.0,
+                "caption reports {reported} LUFS but job measures {integrated} LUFS: {caption}"
+            );
+        }
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some(caption.as_str()),
+            "finished feedback must carry the same outcome caption"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn export_queue_encoder_job_completion_caption_reports_loudness_outcome() {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().unwrap();
+        note_project(&app, &core, 8.0);
+        // AIFF encodes natively (no ffmpeg gate), exercising the
+        // encoder settle path: bounce to PCM16 scratch, core encodes
+        // with the loudness gain, poll captions the recomputed
+        // measure-only outcome.
+        let job = serde_json::json!({
+            "name": "queue-encoder",
+            "codec": "AIFF",
+            "bit_depth": 16,
+            "sample_rate": 48000,
+            "normalize": true,
+            "lufs_target": -23.0,
+        });
+        let response: serde_json::Value =
+            serde_json::from_str(&core.enqueue_export_job_json(&job.to_string())).unwrap();
+        assert_eq!(response["ok"], true, "enqueue: {response}");
+        let dir = destination();
+        run_queue_job_to_finish(&mut app, &core, &dir);
+
+        let caption = app.render_caption.get();
+        let reached = caption.contains("normalized to -23 LUFS");
+        let capped = caption.contains("normalized toward -23 LUFS — ceiling-capped at ");
+        let fallback = caption.contains("peak-normalized to -1 dBTP (loudness unmeasured)");
+        assert!(
+            caption.starts_with("Export queue finished: 1 file(s) in")
+                && (reached || capped || fallback),
+            "encoder finished caption claims no honest loudness outcome: {caption}"
+        );
+        let path = dir.join("queue-encoder.aiff");
+        let aiff = std::fs::read(&path).expect("encoded AIFF job must be published");
+        assert_eq!(&aiff[..4], b"FORM", "job file must be an AIFF encode");
+        assert_eq!(&aiff[8..12], b"AIFF", "job file must be an AIFF encode");
+        assert!(
+            !dir.join(".hirari-queue-1-2.wav").exists(),
+            "no queue scratch may remain beside the encoded job"
         );
         std::fs::remove_dir_all(dir).unwrap();
     }

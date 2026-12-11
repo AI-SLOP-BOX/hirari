@@ -1,4 +1,5 @@
 use crate::loudness_analyzer::LoudnessAnalyzerEngine;
+use crate::master_meter::TruePeakOversampler;
 
 /// Returns an interleaved frame range for selection/loop exports without
 /// mutating the source render buffer.
@@ -127,6 +128,48 @@ fn measure_export_loudness(
     Some((analyzer.integrated_lufs(), true_peak_db))
 }
 
+/// Oversampled (4× FIR) true-peak maximum, linear, over an interleaved
+/// buffer of any channel count: the shared
+/// [`TruePeakOversampler`] (the same coefficients/history/sanitising
+/// as the master meter's cumulative true peak), fed one channel pair
+/// at a time as deinterleaved planes. The oversampler's two lanes are
+/// processed independently, so pairing arbitrary neighbour channels
+/// (and silence for an odd trailing channel) loses nothing — every
+/// channel's oversampled peak, floored by its sample peak, enters the
+/// maximum. Unlike the gated measurement this needs no minimum
+/// duration and no channel-count limit, which is why the unmeasurable
+/// fallback can bound true peak with it. Cost: two planes are
+/// allocated (one frame-count each, reused per pair) and the FIR runs
+/// its 4 phases × 12 taps per channel-frame, once per fallback export.
+fn oversampled_true_peak_linear(samples: &[f32], channels: u16) -> f32 {
+    let channels = channels as usize;
+    if channels == 0 || samples.is_empty() {
+        return 0.0;
+    }
+    let frames = samples.len() / channels;
+    if frames == 0 {
+        return 0.0;
+    }
+    let mut peak = 0.0_f32;
+    let mut left = Vec::with_capacity(frames);
+    let mut right = Vec::with_capacity(frames);
+    for first in (0..channels).step_by(2) {
+        left.clear();
+        left.extend((0..frames).map(|frame| samples[frame * channels + first]));
+        right.clear();
+        if first + 1 < channels {
+            let second = first + 1;
+            right.extend((0..frames).map(|frame| samples[frame * channels + second]));
+        } else {
+            right.resize(frames, 0.0);
+        }
+        let mut oversampler = TruePeakOversampler::new();
+        let (block_left, block_right) = oversampler.process_block(&left, &right);
+        peak = peak.max(block_left).max(block_right);
+    }
+    peak
+}
+
 /// Fallback true-peak ceiling for loudness-normalized exports whose
 /// target matches no [`crate::loudness::LoudnessPreset`] (see
 /// [`loudness_ceiling_for_target`]): the −1 dBTP ceiling of the
@@ -135,12 +178,13 @@ pub const EXPORT_LOUDNESS_CEILING_DBTP: f32 = -1.0;
 
 /// Rounding/dither guard subtracted from the ceiling when capping the
 /// normalization gain. The gain is computed from the measured
-/// (cumulative, inter-sample) true peak, so in float the post-gain true
-/// peak lands exactly at the applied cap; PCM quantization (≤½ LSB)
-/// and optional dither noise (≈1 LSB) can only move it by a small
-/// fraction of this guard at any programme level that reaches the
-/// ceiling, keeping the published true peak at or below the preset
-/// ceiling by construction.
+/// (cumulative, inter-sample) true peak — by the gated analyzer on
+/// the measurable path, by the shared FIR oversampler on the
+/// unmeasurable fallback — so in float the post-gain true peak lands
+/// exactly at the applied cap; PCM quantization (≤½ LSB) and optional
+/// dither noise (≈1 LSB) can only move it by a small fraction of this
+/// guard at any programme level that reaches the ceiling, keeping the
+/// published true peak at or below the preset ceiling by construction.
 pub const EXPORT_LOUDNESS_GUARD_DB: f32 = 0.05;
 
 /// Ceiling for a loudness target with no preset attached: the
@@ -186,11 +230,15 @@ pub fn loudness_ceiling_for_target(target_lufs: f32) -> f32 {
 ///   has no programme to normalize and returns
 ///   [`WavExportError::SilentBuffer`] instead of a dishonest success;
 /// * buffers the gated analyzer cannot measure (more than two channels,
-///   under one 400 ms gate block) fall back to peak normalization to the
-///   same ceiling — a peak result, not a LUFS result, kept so multichannel
-///   and short-programme exports never fail merely for their format
-///   (declared residual: that fallback bounds the sample peak, not an
-///   interpolated true peak).
+///   under one 400 ms gate block, or integrated outside the measurable
+///   range) fall back to peak normalization to the same ceiling — a
+///   peak result, not a LUFS result, kept so multichannel and
+///   short-programme exports never fail merely for their format. The
+///   fallback bounds the oversampled (4× FIR) true peak minus
+///   [`EXPORT_LOUDNESS_GUARD_DB`], not the sample peak: the shared
+///   oversampler is duration- and channel-count-agnostic (unlike the
+///   gated analyzer), so inter-sample overshoot cannot publish over
+///   the ceiling on this path either.
 pub fn prepare_loudness_normalized_export_buffer_with_ceiling(
     samples: &[f32],
     bit_depth: u32,
@@ -208,6 +256,7 @@ pub fn prepare_loudness_normalized_export_buffer_with_ceiling(
         target_lufs,
         ceiling_dbtp,
         dither,
+        false,
     )
     .map(|(prepared, _outcome)| prepared)
 }
@@ -217,10 +266,13 @@ pub fn prepare_loudness_normalized_export_buffer_with_ceiling(
 /// bounce caption) instead of only the gain that was applied:
 ///
 /// * `applied_db` is the whole-file gain that was multiplied in.
-/// * `achieved_lufs` is the measured integrated loudness after that
-///   gain — `integrated_before + applied_db` on the measurable path
-///   (a whole-file gain shifts gated loudness by exactly the gain) —
-///   or `None` when the programme could not be measured at all.
+/// * `achieved_lufs` is the integrated loudness after that gain on
+///   the measurable path — the estimate `integrated_before +
+///   applied_db` (exact only while the gain leaves gated-block
+///   membership unchanged), or, from
+///   [`normalize_wav_file_loudness_measured`] (the single-WAV settle
+///   path), the loudness remeasured on the gained samples — or
+///   `None` when the programme could not be measured at all.
 /// * `ceiling_capped` is true when the requested loudness delta did
 ///   not fully apply because the gain was capped: the ceiling
 ///   headroom was the binding constraint in ordinary programmes
@@ -233,10 +285,11 @@ pub fn prepare_loudness_normalized_export_buffer_with_ceiling(
 ///   could not measure the programme (under one 400 ms gate block,
 ///   more than two channels, or an integrated reading outside the
 ///   measurable range) and the unmeasurable fallback peak-normalized
-///   the sample peak to `ceiling_dbtp` instead. Loudness was never
-///   measured on this path, so no LUFS claim of any kind is honest.
-/// * `ceiling_dbtp` is the true-peak (or, on the fallback, sample
-///   peak) ceiling the gain was bounded by.
+///   the oversampled true peak to `ceiling_dbtp` minus
+///   [`EXPORT_LOUDNESS_GUARD_DB`] instead. Loudness was never measured
+///   on this path, so no LUFS claim of any kind is honest — but the
+///   peak claim is a true-peak claim on both paths.
+/// * `ceiling_dbtp` is the true-peak ceiling the gain was bounded by.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LoudnessNormalizeOutcome {
     pub applied_db: f32,
@@ -266,6 +319,7 @@ pub fn prepare_loudness_normalized_export_buffer_with_ceiling_and_outcome(
         target_lufs,
         ceiling_dbtp,
         dither,
+        false,
     )
 }
 
@@ -324,6 +378,7 @@ fn prepare_loudness_normalized_export_buffer_inner(
     target_lufs: f32,
     ceiling_dbtp: f32,
     dither: bool,
+    remeasure_achieved: bool,
 ) -> Result<(Vec<f32>, LoudnessNormalizeOutcome), WavExportError> {
     if samples.is_empty() {
         return Err(WavExportError::EmptyBuffer);
@@ -372,30 +427,61 @@ fn prepare_loudness_normalized_export_buffer_inner(
                 // `applied_db != requested_db` is exactly "the
                 // requested delta did not fully apply": `min` picked
                 // the ceiling headroom, or the clamp bound the
-                // result. The achieved loudness is the measured
-                // integrated shifted by the applied gain — a
-                // whole-file gain moves gated loudness by exactly
-                // that much, so no second measurement is needed.
+                // result. By default the achieved loudness is the
+                // estimate `integrated + applied_db` — exact only
+                // while the gain leaves gated-block membership
+                // unchanged (blocks crossing the −70 LUFS absolute
+                // gate change the survivor set, and thus the gated
+                // mean, by more than the gain). The measured variant
+                // (single-WAV settle only) pays one extra analyzer
+                // pass over the gained samples and reports the
+                // remeasured value instead; flags are unaffected.
+                let prepared = apply_gain_and_dither(samples, bit_depth, gain, dither);
+                let achieved_lufs = if remeasure_achieved {
+                    match measure_export_loudness(&prepared, channels, sample_rate) {
+                        Some((remeasured, _true_peak_db)) => remeasured,
+                        // Unreachable by construction (the gained
+                        // buffer satisfies every precondition the
+                        // first measure just met); keep the estimate
+                        // rather than inventing a reading.
+                        None => integrated + applied_db,
+                    }
+                } else {
+                    integrated + applied_db
+                };
                 let outcome = LoudnessNormalizeOutcome {
                     applied_db,
-                    achieved_lufs: Some(integrated + applied_db),
+                    achieved_lufs: Some(achieved_lufs),
                     ceiling_capped: (applied_db - requested_db).abs() > 1e-6,
                     peak_normalized_fallback: false,
                     ceiling_dbtp,
                 };
-                return Ok((
-                    apply_gain_and_dither(samples, bit_depth, gain, dither),
-                    outcome,
-                ));
+                return Ok((prepared, outcome));
             }
         }
     }
     // Unmeasurable fallback (see the doc comment): peak-normalize to the
     // loudness ceiling rather than to 0 dBFS, so the fallback can never
-    // publish a hotter peak than the measured path allows.
-    let ceiling_linear = 10f32.powf(ceiling_dbtp / 20.0);
-    let gain = ceiling_linear / peak;
-    let applied_db = ceiling_dbtp - 20.0 * peak.log10();
+    // publish a hotter peak than the measured path allows. The bound
+    // peak is the oversampled true peak (the gated analyzer's
+    // duration/channel constraints do not apply to the FIR
+    // oversampler, and its block maximum is floored by the sample
+    // peak, so `bound_peak >= peak > 0` here), with the same
+    // rounding/dither guard as the measured path. Like the previous
+    // sample-peak fallback this gain carries no −60..=+24 dB clamp:
+    // peak-normalizing a short or multichannel programme to the
+    // guarded ceiling is the fallback's whole job, and the guard —
+    // not a gain range — is what keeps its published true peak at or
+    // below the ceiling.
+    let oversampled_peak = oversampled_true_peak_linear(samples, channels);
+    let bound_peak = if oversampled_peak > 0.0 {
+        oversampled_peak
+    } else {
+        peak
+    };
+    let ceiling_linear = 10f32.powf((ceiling_dbtp - EXPORT_LOUDNESS_GUARD_DB) / 20.0);
+    let gain = ceiling_linear / bound_peak;
+    let applied_db = ceiling_dbtp - EXPORT_LOUDNESS_GUARD_DB - 20.0 * bound_peak.log10();
     let outcome = LoudnessNormalizeOutcome {
         applied_db,
         achieved_lufs: None,
@@ -429,10 +515,53 @@ fn prepare_loudness_normalized_export_buffer_inner(
 /// anything is written. A [`WavExportError::SilentBuffer`] refusal
 /// likewise writes nothing: the published file is left byte-identical
 /// for the caller to report or remove.
+///
+/// The returned `achieved_lufs` is the estimate form
+/// (`integrated_before + applied_db`); see
+/// [`normalize_wav_file_loudness_measured`] for the remeasured form
+/// the single-WAV caption uses.
 pub fn normalize_wav_file_loudness(
     path: &Path,
     target_lufs: f32,
     ceiling_dbtp: f32,
+) -> Result<LoudnessNormalizeOutcome, WavExportError> {
+    normalize_wav_file_loudness_inner(path, target_lufs, ceiling_dbtp, false)
+}
+
+/// [`normalize_wav_file_loudness`] with the achieved loudness
+/// remeasured: after the gain lands on the decoded samples, the
+/// gained buffer runs through the analyzer a second time and the
+/// outcome carries that measured integrated loudness instead of the
+/// `integrated_before + applied_db` estimate. The estimate is exact
+/// only while the gain leaves gated-block membership unchanged —
+/// quiet blocks straddling the −70 LUFS absolute gate (or the
+/// relative gate it feeds) can move the true gated result by LU when
+/// they cross, exactly the programmes a 0.1-precision caption must
+/// not misdescribe. Flags (`ceiling_capped`,
+/// `peak_normalized_fallback`) are computed exactly as in the
+/// estimate form; only the achieved number's source changes.
+///
+/// Cost, declared: one extra full analysis pass over the gained
+/// samples. That is why this form exists only for the single-WAV
+/// settle path, whose caption prints the achieved loudness — queue
+/// and encoder settle paths keep [`normalize_wav_file_loudness`]'s
+/// estimate and pay nothing. (Queue completion captions do print
+/// the outcome suffix from that estimate, so the absolute-gate
+/// drift above applies to them in the same declared way; the
+/// single-WAV caption is the only remeasured one.)
+pub fn normalize_wav_file_loudness_measured(
+    path: &Path,
+    target_lufs: f32,
+    ceiling_dbtp: f32,
+) -> Result<LoudnessNormalizeOutcome, WavExportError> {
+    normalize_wav_file_loudness_inner(path, target_lufs, ceiling_dbtp, true)
+}
+
+fn normalize_wav_file_loudness_inner(
+    path: &Path,
+    target_lufs: f32,
+    ceiling_dbtp: f32,
+    remeasure_achieved: bool,
 ) -> Result<LoudnessNormalizeOutcome, WavExportError> {
     let (samples, decoded_rate, decoded_channels, bits_per_sample) =
         crate::preview_audio_runtime::decode_audio_channels(path)
@@ -456,6 +585,7 @@ pub fn normalize_wav_file_loudness(
         target_lufs,
         ceiling_dbtp,
         false,
+        remeasure_achieved,
     )?;
     write_wav_pcm(path, &prepared, sample_rate, channels, bits_per_sample)?;
     Ok(outcome)

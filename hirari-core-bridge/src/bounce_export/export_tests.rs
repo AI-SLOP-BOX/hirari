@@ -436,6 +436,30 @@ mod tests {
         source
     }
 
+    /// Independent oversampled-true-peak remeasurement for tests:
+    /// every channel is deinterleaved into its own plane and run
+    /// through a fresh shared FIR oversampler against silence, and
+    /// the per-channel maxima (each floored by its sample peak) are
+    /// combined for the whole interleaved buffer. Deliberately
+    /// channel-by-channel rather than the production path's
+    /// neighbour pairing, so a pairing/channel slip in the fallback
+    /// cannot hide behind the same grouping here.
+    fn oversampled_true_peak_db_for_test(samples: &[f32], channels: u16) -> f32 {
+        let channels = channels as usize;
+        let frames = samples.len() / channels;
+        let mut peak = 0.0_f32;
+        for channel in 0..channels {
+            let plane: Vec<f32> = (0..frames)
+                .map(|frame| samples[frame * channels + channel])
+                .collect();
+            let silence = vec![0.0_f32; frames];
+            let mut oversampler = crate::master_meter::TruePeakOversampler::new();
+            let (left, right) = oversampler.process_block(&plane, &silence);
+            peak = peak.max(left).max(right);
+        }
+        20.0 * peak.log10()
+    }
+
     #[test]
     fn loudness_normalization_rises_to_streaming_target_under_ceiling() {
         // Quiet programme: normalization must gain UP to -14 LUFS while
@@ -761,11 +785,11 @@ mod tests {
     fn loudness_normalize_outcome_reports_unmeasured_peak_fallback() {
         // Short programme (100 ms < one 400 ms gate block): the gated
         // analyzer cannot measure it, so normalization falls back to
-        // sample-peak normalization at the ceiling. The outcome must
-        // flag that path and report no achieved LUFS at all — a
-        // caller captioning this outcome must never claim a LUFS
-        // result. Driven through the WAV-file helper, the same entry
-        // point the single-WAV bounce caption uses.
+        // peak normalization at the ceiling. The outcome must flag
+        // that path and report no achieved LUFS at all — a caller
+        // captioning this outcome must never claim a LUFS result.
+        // Driven through the WAV-file helper, the same entry point
+        // the single-WAV bounce caption uses.
         let unique = format!(
             "{}-{}",
             std::process::id(),
@@ -792,13 +816,16 @@ mod tests {
         assert_eq!(outcome.achieved_lufs, None, "outcome: {outcome:?}");
         assert!(!outcome.ceiling_capped, "outcome: {outcome:?}");
         assert_eq!(outcome.ceiling_dbtp, -1.0);
-        // Sample peak was carried to the ceiling (no gain clamp on
-        // this path): applied gain is ceiling − peak in dB, up to
-        // PCM16 quantization of the decoded source peak.
-        let expected_applied_db = -1.0 - 20.0 * 0.05f32.log10();
+        // The oversampled true peak was carried to the guarded
+        // ceiling (still no gain clamp on this path): applied gain is
+        // ceiling − guard − oversampled peak in dB, up to PCM16
+        // quantization of the decoded source programme.
+        let source_true_peak_db = oversampled_true_peak_db_for_test(&source, 2);
+        let expected_applied_db =
+            -1.0 - EXPORT_LOUDNESS_GUARD_DB - source_true_peak_db;
         assert!(
             (outcome.applied_db - expected_applied_db).abs() < 0.1,
-            "applied {} vs peak-to-ceiling {}",
+            "applied {} vs true-peak-to-guarded-ceiling {}",
             outcome.applied_db,
             expected_applied_db
         );
@@ -810,6 +837,11 @@ mod tests {
             peak <= ceiling_linear + 1e-4,
             "fallback peak {peak} over ceiling {ceiling_linear}"
         );
+        let published_true_peak_db = oversampled_true_peak_db_for_test(&samples, 2);
+        assert!(
+            published_true_peak_db <= -1.0 + 0.01,
+            "fallback true peak {published_true_peak_db} over the −1 dBTP ceiling"
+        );
         let _ = fs::remove_file(path);
 
         // The >2-channel unmeasurable case takes the same flagged
@@ -820,7 +852,7 @@ mod tests {
                 0.05 * (2.0 * std::f32::consts::PI * 1000.0 * frame as f32 / 48_000.0).sin();
             four_channel.extend_from_slice(&[sample, sample, sample, sample]);
         }
-        let (_prepared, outcome) =
+        let (prepared, outcome) =
             prepare_loudness_normalized_export_buffer_with_outcome(
                 &four_channel, 24, 48_000, 4, -14.0, false,
             )
@@ -828,6 +860,231 @@ mod tests {
         assert!(outcome.peak_normalized_fallback, "outcome: {outcome:?}");
         assert_eq!(outcome.achieved_lufs, None, "outcome: {outcome:?}");
         assert_eq!(outcome.ceiling_dbtp, -1.0);
+        // The multichannel fallback bounds the oversampled peak over
+        // every channel, not merely the global sample peak.
+        let source_true_peak_db = oversampled_true_peak_db_for_test(&four_channel, 4);
+        let expected_applied_db =
+            -1.0 - EXPORT_LOUDNESS_GUARD_DB - source_true_peak_db;
+        assert!(
+            (outcome.applied_db - expected_applied_db).abs() < 0.05,
+            "applied {} vs true-peak-to-guarded-ceiling {}",
+            outcome.applied_db,
+            expected_applied_db
+        );
+        let published_true_peak_db = oversampled_true_peak_db_for_test(&prepared, 4);
+        assert!(
+            published_true_peak_db <= -1.0 + 0.01,
+            "multichannel fallback true peak {published_true_peak_db} over the −1 dBTP ceiling"
+        );
+    }
+
+    #[test]
+    fn loudness_fallback_bounds_oversampled_true_peak_not_sample_peak() {
+        // Short (100 ms, unmeasurable) stereo programme whose samples
+        // all sit at ±0.707·A while the waveform peaks at A between
+        // samples: 12 kHz at 48 kHz on a 45° phase grid (generated in
+        // f64 so the 4-sample period stays exact). Bounding by
+        // sample peak — the old fallback — would publish the
+        // inter-sample peak over the ceiling by the overshoot
+        // margin; bounding by oversampled true peak must land at the
+        // guarded ceiling.
+        let frames = 4_800usize;
+        let mut source = Vec::with_capacity(frames * 2);
+        for frame in 0..frames {
+            let sample = (1.4
+                * (std::f64::consts::FRAC_PI_4 + std::f64::consts::FRAC_PI_2 * frame as f64)
+                    .sin()) as f32;
+            source.push(sample);
+            source.push(sample);
+        }
+        let sample_peak_db = 20.0
+            * source
+                .iter()
+                .fold(0.0_f32, |peak, s| peak.max(s.abs()))
+                .log10();
+        let source_true_peak_db = oversampled_true_peak_db_for_test(&source, 2);
+        assert!(
+            source_true_peak_db > sample_peak_db + 1.0,
+            "precondition: oversampled true peak {source_true_peak_db} must clear \
+             sample peak {sample_peak_db} by over 1 dB (sample-peak bounding \
+             would overshoot the ceiling by that margin)"
+        );
+        assert!(
+            integrated_lufs_for_export(&source, 2, 48_000).is_none(),
+            "precondition: short programme must be unmeasurable"
+        );
+        let (prepared, outcome) =
+            prepare_loudness_normalized_export_buffer_with_outcome(
+                &source, 24, 48_000, 2, -14.0, false,
+            )
+            .unwrap();
+        assert!(outcome.peak_normalized_fallback, "outcome: {outcome:?}");
+        assert_eq!(outcome.achieved_lufs, None, "outcome: {outcome:?}");
+        assert_eq!(outcome.ceiling_dbtp, -1.0);
+        let expected_applied_db =
+            -1.0 - EXPORT_LOUDNESS_GUARD_DB - source_true_peak_db;
+        assert!(
+            (outcome.applied_db - expected_applied_db).abs() < 0.05,
+            "applied {} vs oversampled-peak-to-guarded-ceiling {}",
+            outcome.applied_db,
+            expected_applied_db
+        );
+        let published_true_peak_db = oversampled_true_peak_db_for_test(&prepared, 2);
+        assert!(
+            published_true_peak_db <= -1.0 + 0.01,
+            "fallback published true peak {published_true_peak_db} over the −1 dBTP ceiling"
+        );
+        assert!(
+            (published_true_peak_db - (-1.0 - EXPORT_LOUDNESS_GUARD_DB)).abs() < 0.05,
+            "fallback true peak {published_true_peak_db} must land at the guarded ceiling"
+        );
+    }
+
+    #[test]
+    fn single_wav_measured_achieved_matches_remeasure_on_gate_straddle() {
+        // Gate-straddle programme (all 1 kHz dual-mono): loud body
+        // (2 s), medium body (2 s, 15 LU below), and a long quiet
+        // tail (8 s, 48 LU below, its 400 ms blocks just above the
+        // −70 LUFS absolute gate). Before the gain the quiet blocks
+        // pass the absolute gate and dilute the ungated mean, which
+        // drops the relative gate enough for the medium blocks to
+        // survive; integrated_before is the loud+medium mean. An
+        // 8-sample hot burst (±0.99 pairs, a 12 kHz pattern whose inter-sample
+        // peak registers ~+1.9 dBTP) inside the loud body sets the
+        // true peak, so the ceiling headroom (~−3 dB) binds against
+        // a −1 dB requested delta and the gain turns down ≈3 dB.
+        // After that gain the quiet blocks fall below the absolute
+        // gate and leave the ungated mean; the relative threshold
+        // rises and the medium blocks drop out, so the gated result
+        // lands ~3 LU above the integrated+applied estimate. The
+        // measured single-WAV outcome must report the remeasured
+        // loudness (what the capped caption prints); the legacy
+        // estimate form must keep the estimate and miss by the drift.
+        // Body level calibrated so the quiet tail's blocks sit just
+        // above the −70 LUFS absolute gate (loud block ≈ −21 LUFS,
+        // quiet ≈ −69): the ≈−2.1 dB ceiling-bound turn-down below
+        // pushes them under it.
+        let loud_amp = 0.080_f32;
+        let medium_amp = loud_amp * 10f32.powf(-15.0 / 20.0);
+        let quiet_amp = loud_amp * 10f32.powf(-48.0 / 20.0);
+        let mut source = Vec::with_capacity(576_000 * 2);
+        for (amplitude, frames) in [(loud_amp, 96_000usize), (medium_amp, 96_000), (quiet_amp, 384_000)] {
+            for frame in 0..frames {
+                let sample = amplitude
+                    * (2.0 * std::f64::consts::PI * 1000.0 * frame as f64 / 48_000.0).sin()
+                        as f32;
+                source.push(sample);
+                source.push(sample);
+            }
+        }
+        for index in 0..8usize {
+            let sample = if (index / 2) % 2 == 0 { 0.99 } else { -0.99 };
+            source[(48_000 + index) * 2] = sample;
+            source[(48_000 + index) * 2 + 1] = sample;
+        }
+        let integrated_before = integrated_lufs_for_export(&source, 2, 48_000).unwrap();
+        let true_peak_before = true_peak_for_export(&source, 2, 48_000).unwrap();
+        let ceiling = -1.0_f32;
+        let headroom_db = ceiling - EXPORT_LOUDNESS_GUARD_DB - true_peak_before;
+        let target = integrated_before - 1.0;
+        assert!(
+            headroom_db < -2.0 && headroom_db > -6.0,
+            "precondition: burst-calibrated headroom {headroom_db} (integrated_before \
+             {integrated_before}, true_peak_before {true_peak_before}) must bind a \
+             ≈3 dB turn-down against the −1 dB requested delta"
+        );
+        let unique = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let measured_path =
+            std::env::temp_dir().join(format!("hirari-lufs-gate-measured-{unique}.wav"));
+        let estimate_path =
+            std::env::temp_dir().join(format!("hirari-lufs-gate-estimate-{unique}.wav"));
+        write_wav_pcm(&measured_path, &source, 48_000, 2, 24).unwrap();
+        write_wav_pcm(&estimate_path, &source, 48_000, 2, 24).unwrap();
+
+        let measured = normalize_wav_file_loudness_measured(&measured_path, target, ceiling).unwrap();
+        assert!(measured.ceiling_capped, "outcome: {measured:?}");
+        assert!(!measured.peak_normalized_fallback, "outcome: {measured:?}");
+        assert_eq!(measured.ceiling_dbtp, ceiling);
+        assert!(
+            (measured.applied_db - headroom_db).abs() < 0.15,
+            "applied {} vs ceiling headroom {headroom_db}",
+            measured.applied_db
+        );
+        let achieved = measured
+            .achieved_lufs
+            .expect("measurable programme must report achieved loudness");
+        let estimate = integrated_before + measured.applied_db;
+        let (samples, rate, channels, _bits) =
+            crate::preview_audio_runtime::decode_audio_channels(&measured_path).unwrap();
+        assert_eq!(channels, 2);
+        let remeasured =
+            integrated_lufs_for_export(&samples, 2, rate.round() as u32).unwrap();
+        assert!(
+            (achieved - remeasured).abs() < 0.1,
+            "measured achieved {achieved} vs remeasured published {remeasured} \
+             (estimate {estimate}, integrated_before {integrated_before}, \
+             true_peak_before {true_peak_before}, applied {})",
+            measured.applied_db
+        );
+        assert!(
+            (achieved - estimate).abs() > 1.0,
+            "gate straddle must drift the estimate: achieved {achieved} vs \
+             estimate {estimate} (remeasured {remeasured}, integrated_before \
+             {integrated_before}, applied {})",
+            measured.applied_db
+        );
+        let true_peak_after =
+            true_peak_for_export(&samples, 2, rate.round() as u32).unwrap();
+        assert!(
+            true_peak_after <= ceiling + 0.01,
+            "published true peak {true_peak_after} over ceiling {ceiling}"
+        );
+        let _ = fs::remove_file(&measured_path);
+
+        // The legacy estimate form on an identical copy keeps
+        // reporting integrated+applied and misses the same remeasure
+        // by the drift — the two forms differ only in achieved source.
+        let legacy = normalize_wav_file_loudness(&estimate_path, target, ceiling).unwrap();
+        assert!(legacy.ceiling_capped, "outcome: {legacy:?}");
+        let legacy_achieved = legacy
+            .achieved_lufs
+            .expect("measurable programme must report achieved loudness");
+        assert!(
+            (legacy_achieved - (integrated_before + legacy.applied_db)).abs() < 0.1,
+            "legacy achieved {legacy_achieved} must stay the integrated+applied \
+             estimate (integrated_before {integrated_before}, applied {})",
+            legacy.applied_db
+        );
+        let (legacy_samples, legacy_rate, _channels, _bits) =
+            crate::preview_audio_runtime::decode_audio_channels(&estimate_path).unwrap();
+        let legacy_remeasured =
+            integrated_lufs_for_export(&legacy_samples, 2, legacy_rate.round() as u32).unwrap();
+        assert!(
+            (legacy_achieved - legacy_remeasured).abs() > 1.0,
+            "legacy estimate {legacy_achieved} must miss the remeasure \
+             {legacy_remeasured} by the gate-straddle drift"
+        );
+        let _ = fs::remove_file(&estimate_path);
+
+        // Silence refusal is unchanged on the measured form: refused
+        // before any remeasure, and the published bytes are untouched.
+        let silent_path =
+            std::env::temp_dir().join(format!("hirari-lufs-gate-silent-{unique}.wav"));
+        write_wav_pcm16(&silent_path, &vec![0.0f32; 96_000], 48_000, 2).unwrap();
+        let silent_before = fs::read(&silent_path).unwrap();
+        assert_eq!(
+            normalize_wav_file_loudness_measured(&silent_path, target, ceiling),
+            Err(WavExportError::SilentBuffer)
+        );
+        assert_eq!(fs::read(&silent_path).unwrap(), silent_before);
+        let _ = fs::remove_file(silent_path);
     }
 
     #[test]
