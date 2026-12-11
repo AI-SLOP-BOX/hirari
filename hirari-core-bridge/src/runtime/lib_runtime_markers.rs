@@ -341,6 +341,31 @@ impl HirariCore {
         true
     }
 
+    /// Trims the oldest marker-history entries down to `cap`, dropping
+    /// whole `depth_after` groups (contiguous runs, the same grouping
+    /// the bundled undo/redo consume) so a group straddling the trim
+    /// boundary is never half-consumed: the surviving groups undo to
+    /// their own earliest `before`. The one exception is a sole
+    /// remaining group larger than `cap` — dropping it whole would
+    /// discard the newest edits' undo path entirely, so its oldest
+    /// entries are drained to `cap` instead (the remaining chain is
+    /// still linked `before`/`after` snapshots).
+    fn trim_marker_history_to_cap(history: &mut Vec<crate::MarkerHistoryEntry>, cap: usize) {
+        while history.len() > cap {
+            let oldest_depth = history[0].depth_after;
+            let group_end = history
+                .iter()
+                .position(|entry| entry.depth_after != oldest_depth)
+                .unwrap_or(history.len());
+            if group_end == history.len() {
+                let excess = history.len() - cap;
+                history.drain(..excess);
+                break;
+            }
+            history.drain(..group_end);
+        }
+    }
+
     fn record_marker_snapshot(
         &self,
         before: Vec<MarkerContract>,
@@ -359,12 +384,21 @@ impl HirariCore {
         // together (earliest `before` on undo, latest `after` on
         // redo) instead of replaying single entries.
         let depth_after = self.engine_opt().map_or(0, |e| e.get_undo_count());
+        // Bound the stack by the live undo-depth preference (the
+        // native manager's cap: persisted `undo_max_depth` clamped to
+        // 8..=1024, default 128 with no engine) so full-table
+        // snapshots cannot accumulate without bound. Marker redo
+        // needs no trim of its own: recording clears it, and it only
+        // regrows by undo pops moving entries out of this capped
+        // history, so it can never exceed the history it came from.
+        let cap = self.undo_max_depth();
         if let Ok(mut history) = self.marker_history.lock() {
             history.push(crate::MarkerHistoryEntry {
                 depth_after,
                 before,
                 after,
             });
+            Self::trim_marker_history_to_cap(&mut history, cap);
         }
         if let Ok(mut redo) = self.marker_redo_history.lock() {
             redo.clear();

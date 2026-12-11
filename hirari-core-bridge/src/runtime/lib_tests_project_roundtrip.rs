@@ -5305,6 +5305,243 @@ fn marker_restore_json_records_no_history() {
     assert!(core.marker_redo_history.lock().unwrap().is_empty());
 }
 
+/// Round-34 P3-11 (pure trim): marker trimming drops whole
+/// `depth_after` groups from the oldest end so a group straddling
+/// the boundary is never half-consumed; a sole group larger than
+/// the cap drains to the cap instead of vanishing whole.
+#[test]
+fn marker_history_trim_drops_whole_oldest_groups() {
+    let entry = |depth_after: u32| crate::MarkerHistoryEntry {
+        depth_after,
+        before: Vec::new(),
+        after: Vec::new(),
+    };
+    let depths = |history: &[crate::MarkerHistoryEntry]| {
+        history
+            .iter()
+            .map(|entry| entry.depth_after)
+            .collect::<Vec<_>>()
+    };
+
+    // Excess 1 straddles the oldest group of 2: the whole group goes,
+    // leaving the next groups intact below the cap.
+    let mut history: Vec<_> = [1, 1, 2, 2, 2, 3].into_iter().map(entry).collect();
+    crate::HirariCore::trim_marker_history_to_cap(&mut history, 5);
+    assert_eq!(depths(&history), [2, 2, 2, 3]);
+
+    // Excess 1 exactly equals the oldest group: lands on the cap.
+    let mut history: Vec<_> = [1, 2, 2, 3, 3].into_iter().map(entry).collect();
+    crate::HirariCore::trim_marker_history_to_cap(&mut history, 4);
+    assert_eq!(depths(&history), [2, 2, 3, 3]);
+
+    // A sole group over the cap drains oldest-first to the cap.
+    let mut history: Vec<_> = [7, 7, 7, 7, 7, 7].into_iter().map(entry).collect();
+    crate::HirariCore::trim_marker_history_to_cap(&mut history, 4);
+    assert_eq!(depths(&history), [7, 7, 7, 7]);
+
+    // Under the cap (and at cap 0) the rule is total.
+    let mut history: Vec<_> = [1, 2].into_iter().map(entry).collect();
+    crate::HirariCore::trim_marker_history_to_cap(&mut history, 8);
+    assert_eq!(depths(&history), [1, 2]);
+    let mut history: Vec<_> = [1, 2, 2].into_iter().map(entry).collect();
+    crate::HirariCore::trim_marker_history_to_cap(&mut history, 0);
+    assert!(history.is_empty());
+}
+
+/// Round-34 P3-11 (pure trim): chord entries are depth-0 pop-only,
+/// so trimming drains the oldest entries freely to the cap.
+#[test]
+fn chord_history_trim_drains_oldest_entries() {
+    let chord = |tick: u64| crate::harmonic::ChordEvent {
+        tick,
+        root: 60,
+        intervals: vec![0, 4, 7],
+        name: format!("C{tick}"),
+    };
+    let entry = |tick: u64| crate::ChordHistoryEntry {
+        depth_after: 0,
+        before: vec![chord(tick)],
+        after: vec![chord(tick + 100)],
+    };
+
+    let mut history: Vec<_> = (0..6).map(entry).collect();
+    crate::HirariCore::trim_chord_history_to_cap(&mut history, 4);
+    let remaining: Vec<u64> = history
+        .iter()
+        .map(|entry| entry.before[0].tick)
+        .collect();
+    assert_eq!(remaining, [2, 3, 4, 5], "oldest two entries must be gone");
+
+    let mut history: Vec<_> = (0..2).map(entry).collect();
+    crate::HirariCore::trim_chord_history_to_cap(&mut history, 8);
+    assert_eq!(history.len(), 2, "under-cap history stays untouched");
+}
+
+/// Round-34 P3-11: recording past the undo-depth cap (8 here, via
+/// the live setter seam) trims the marker stack oldest-first; undo
+/// walks exactly the surviving entries and redo restores them, with
+/// the redo stack bounded by the same entries it came from.
+#[test]
+fn marker_history_is_trimmed_to_undo_depth_cap() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core must initialize");
+    drain_native_history(&core);
+    assert!(core.set_undo_max_depth(8), "live setter must apply");
+    assert_eq!(core.undo_max_depth(), 8);
+    let mut tables = vec![seed_marker_table_without_history(&core)];
+
+    for step in 0..12 {
+        assert!(core.move_marker(7, 5.0 + f64::from(step), None));
+        tables.push(core.markers_json());
+    }
+    let history = core.marker_history.lock().unwrap();
+    assert_eq!(history.len(), 8, "marker history must stop at the cap");
+    assert_eq!(
+        serde_json::to_string(&history[0].before).unwrap(),
+        tables[4],
+        "the four oldest entries must be trimmed away"
+    );
+    drop(history);
+    assert!(core.marker_redo_history.lock().unwrap().is_empty());
+
+    // Eight undos walk the surviving entries back to tables[4]; a
+    // ninth is inert because the trimmed entries are gone for good.
+    for expected in (4..12).rev() {
+        core.undo();
+        assert_eq!(core.markers_json(), tables[expected]);
+    }
+    core.undo();
+    assert_eq!(core.markers_json(), tables[4]);
+    assert_eq!(
+        core.marker_redo_history.lock().unwrap().len(),
+        8,
+        "redo holds exactly the entries undo moved out of the capped history"
+    );
+
+    for expected in 5..=12 {
+        core.redo();
+        assert_eq!(core.markers_json(), tables[expected]);
+    }
+    assert_eq!(core.marker_history.lock().unwrap().len(), 8);
+    assert!(core.marker_redo_history.lock().unwrap().is_empty());
+}
+
+/// Round-34 P3-11 (group boundary, integrated): nine marker moves in
+/// three native-depth groups of 2/2/5 against a cap of 8 trim the
+/// whole oldest group (not one entry of it), and bundled undo/redo
+/// then walk the two surviving groups exactly.
+#[test]
+fn marker_history_trim_never_half_consumes_a_group() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core must initialize");
+    drain_native_history(&core);
+    assert!(core.set_undo_max_depth(8), "live setter must apply");
+    let _ = seed_marker_table_without_history(&core);
+
+    seed_one_native_step(&core);
+    assert!(core.move_marker(7, 8.0, None));
+    assert!(core.move_marker(8, 24.0, None));
+    let after_first_group = core.markers_json();
+
+    seed_one_native_step(&core);
+    assert!(core.move_marker(7, 10.0, None));
+    assert!(core.move_marker(8, 26.0, None));
+    let after_second_group = core.markers_json();
+
+    seed_one_native_step(&core);
+    assert!(core.move_marker(7, 12.0, None));
+    assert!(core.move_marker(8, 28.0, None));
+    assert!(core.move_marker(7, 14.0, None));
+    assert!(core.move_marker(8, 30.0, None));
+    assert!(core.move_marker(7, 16.0, None));
+    let after_third_group = core.markers_json();
+
+    let history = core.marker_history.lock().unwrap();
+    let depths: Vec<u32> = history
+        .iter()
+        .map(|entry| entry.depth_after)
+        .collect();
+    assert_eq!(
+        depths,
+        [2, 2, 3, 3, 3, 3, 3],
+        "the depth-1 group must be trimmed whole, never half-consumed"
+    );
+    drop(history);
+
+    core.undo();
+    assert_eq!(core.markers_json(), after_second_group);
+    core.undo();
+    assert_eq!(core.markers_json(), after_first_group);
+    // The trimmed depth-1 group stays gone: undoing its native step
+    // leaves the table at the group boundary instead of resurrecting
+    // a partial move.
+    core.undo();
+    assert_eq!(core.markers_json(), after_first_group);
+    assert!(core.marker_history.lock().unwrap().is_empty());
+    assert_eq!(core.marker_redo_history.lock().unwrap().len(), 7);
+
+    core.redo();
+    assert_eq!(core.markers_json(), after_first_group);
+    core.redo();
+    assert_eq!(core.markers_json(), after_second_group);
+    core.redo();
+    assert_eq!(core.markers_json(), after_third_group);
+    assert_eq!(core.marker_history.lock().unwrap().len(), 7);
+    assert!(core.marker_redo_history.lock().unwrap().is_empty());
+}
+
+/// Round-34 P3-11: `add_chord_event` (the former inline recorder)
+/// trims through the shared recorder at the undo-depth cap; undo
+/// walks the surviving entries and redo restores them within cap.
+#[test]
+fn chord_history_is_trimmed_to_undo_depth_cap() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core must initialize");
+    drain_native_history(&core);
+    assert!(core.set_undo_max_depth(8), "live setter must apply");
+    assert_eq!(core.undo_max_depth(), 8);
+    assert_eq!(core.undo_depth(), 0, "chord adds must not add native depth");
+    let mut tables = vec![core.chord_track_json()];
+
+    for step in 0..12 {
+        assert!(core.add_chord_event(
+            480 * u64::from(step as u32 + 1),
+            60,
+            vec![0, 4, 7],
+            &format!("C{}", step + 1),
+        ));
+        tables.push(core.chord_track_json());
+    }
+    let history = core.chord_history.lock().unwrap();
+    assert_eq!(history.len(), 8, "chord history must stop at the cap");
+    assert_eq!(
+        serde_json::to_string(&history[0].before).unwrap(),
+        tables[4],
+        "the four oldest entries must be trimmed away"
+    );
+    drop(history);
+    assert!(core.chord_redo_history.lock().unwrap().is_empty());
+
+    for expected in (4..12).rev() {
+        core.undo();
+        assert_eq!(core.chord_track_json(), tables[expected]);
+    }
+    core.undo();
+    assert_eq!(core.chord_track_json(), tables[4]);
+    assert_eq!(
+        core.chord_redo_history.lock().unwrap().len(),
+        8,
+        "redo holds exactly the entries undo moved out of the capped history"
+    );
+
+    for expected in 5..=12 {
+        core.redo();
+        assert_eq!(core.chord_track_json(), tables[expected]);
+    }
+    assert_eq!(core.chord_history.lock().unwrap().len(), 8);
+    assert!(core.chord_redo_history.lock().unwrap().is_empty());
+}
+
 fn groove_contract(id: u32) -> crate::project_contracts::GrooveMapContract {
     crate::project_contracts::GrooveMapContract {
         id,

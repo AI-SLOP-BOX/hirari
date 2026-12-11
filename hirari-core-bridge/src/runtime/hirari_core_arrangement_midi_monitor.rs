@@ -68,16 +68,7 @@ impl HirariCore {
         track.sort_by_key(|event| event.tick);
         let after = track.clone();
         drop(track);
-        if let Ok(mut history) = self.chord_history.lock() {
-            history.push(crate::ChordHistoryEntry {
-                depth_after: 0,
-                before,
-                after,
-            });
-        }
-        if let Ok(mut redo) = self.chord_redo_history.lock() {
-            redo.clear();
-        }
+        self.record_chord_snapshot(before, after);
         true
     }
 
@@ -142,6 +133,18 @@ impl HirariCore {
         serde_json::to_string(&track).unwrap_or_else(|_| "[]".to_owned())
     }
 
+    /// Trims the oldest chord-history entries down to `cap`. Chord
+    /// entries are all stamped `depth_after: 0` and consumed one at a
+    /// time by the depth-0 pop path, so — unlike markers — there is
+    /// no bundled group to keep atomic and the oldest entries drain
+    /// freely.
+    fn trim_chord_history_to_cap(history: &mut Vec<crate::ChordHistoryEntry>, cap: usize) {
+        if history.len() > cap {
+            let excess = history.len() - cap;
+            history.drain(..excess);
+        }
+    }
+
     fn record_chord_snapshot(
         &self,
         before: Vec<crate::harmonic::ChordEvent>,
@@ -150,12 +153,21 @@ impl HirariCore {
         if before == after {
             return;
         }
+        // Bound the stack by the live undo-depth preference (the
+        // native manager's cap: persisted `undo_max_depth` clamped to
+        // 8..=1024, default 128 with no engine) so full-table
+        // snapshots cannot accumulate without bound. Chord redo
+        // needs no trim of its own: recording clears it, and it only
+        // regrows by undo pops moving entries out of this capped
+        // history, so it can never exceed the history it came from.
+        let cap = self.undo_max_depth();
         if let Ok(mut history) = self.chord_history.lock() {
             history.push(crate::ChordHistoryEntry {
                 depth_after: 0,
                 before,
                 after,
             });
+            Self::trim_chord_history_to_cap(&mut history, cap);
         }
         if let Ok(mut redo) = self.chord_redo_history.lock() {
             redo.clear();
