@@ -25,6 +25,44 @@ fn json_result_ok(result: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Parses `plugin_editor_open_slots_json` (`slots: [[track, slot],
+/// …]`, the slots whose saved instance flags the editor open).
+/// Malformed entries are skipped, never guessed.
+fn parse_plugin_editor_open_slots(json: &str) -> Vec<(u32, u32)> {
+    let value: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+    let Some(slots) = value.get("slots").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    slots
+        .iter()
+        .filter_map(|slot| {
+            let pair = slot.as_array()?;
+            let track_id = pair.first()?.as_u64()?;
+            let plugin_index = pair.get(1)?.as_u64()?;
+            Some((
+                u32::try_from(track_id).ok()?,
+                u32::try_from(plugin_index).ok()?,
+            ))
+        })
+        .collect()
+}
+
+/// Stored-open editor slots already re-attached this session,
+/// keyed by core address + project generation + the raw slots
+/// envelope: a load bumps the project generation (and recreates
+/// the workers), so the set resets even when the envelope text is
+/// identical — otherwise reloading the same project in one
+/// session would never re-attach (round-25 P1-2). Thread-local in
+/// the plugin-strip idiom (the app struct stays untouched here).
+thread_local! {
+    static ARA_EDITOR_OPEN_PUBLISHED: std::cell::RefCell<(
+        usize,
+        u64,
+        String,
+        std::collections::HashSet<(u32, u32)>,
+    )> = std::cell::RefCell::new((0, 0, String::new(), std::collections::HashSet::new()));
+}
+
 /// Resolves the host native parent window handle through AmeUI's
 /// typed primary-platform handle (#107): X11 Window ID (or Wayland
 /// surface) on Linux, NSView pointer on macOS, via
@@ -63,22 +101,96 @@ impl HirariAmeApp {
     /// Publishes the resolved native parent handle to the first
     /// sandbox plug-in slot, once per session. The Core side caches
     /// the handle and restarts that worker so it rebinds and attaches
-    /// its native editor view under this window.
+    /// its native editor view under this window. Afterwards, every
+    /// slot whose saved instance flags the editor open (the Core
+    /// editor-open stash) gets the same publish once per distinct
+    /// slot set, so a reloaded project re-attaches the editors it
+    /// was saved with — beyond the first slot — without a manual
+    /// ARA PARENT press per slot.
     pub(crate) fn publish_ara_editor_parent(&mut self, core: &hirari_core_bridge::HirariCore) {
-        if self.ara_editor_parent_published {
-            return;
-        }
         let handle = self.ara_editor_parent.get();
         if handle == 0 {
             return;
         }
-        let Some(snapshot) = core.sandbox_snapshots().into_iter().next() else {
+        let mut first_slot_published: Option<(u32, u32)> = None;
+        if !self.ara_editor_parent_published {
+            if let Some(snapshot) = core.sandbox_snapshots().into_iter().next() {
+                let result = core.ara2_set_editor_parent_json(
+                    snapshot.track_id,
+                    snapshot.plugin_index,
+                    handle,
+                );
+                if json_result_ok(&result) {
+                    self.ara_editor_parent_published = true;
+                    first_slot_published = Some((snapshot.track_id, snapshot.plugin_index));
+                }
+            }
+        }
+        let slots_json = core.plugin_editor_open_slots_json();
+        let slots = parse_plugin_editor_open_slots(&slots_json);
+        if slots.is_empty() {
             return;
-        };
-        let result =
-            core.ara2_set_editor_parent_json(snapshot.track_id, snapshot.plugin_index, handle);
-        if json_result_ok(&result) {
-            self.ara_editor_parent_published = true;
+        }
+        let core_key = core as *const hirari_core_bridge::HirariCore as usize;
+        let generation = core.project_generation();
+        let pending: Vec<(u32, u32)> = ARA_EDITOR_OPEN_PUBLISHED.with(|published| {
+            let mut published = published.borrow_mut();
+            if published.0 != core_key || published.1 != generation || published.2 != slots_json {
+                published.0 = core_key;
+                published.1 = generation;
+                published.2 = slots_json.clone();
+                published.3.clear();
+            }
+            slots
+                .iter()
+                .copied()
+                .filter(|slot| !published.3.contains(slot))
+                .collect()
+        });
+        // Bounded restart storm (round-25 P2-4/D3/D4/D5): at most one
+        // successful (restarting) publish per poll, and at most two
+        // failed attempts — a stale/dead slot must not head-of-line
+        // block later slots forever, and N open editors must not
+        // freeze the UI thread in N sequential restarts.
+        // Already-attached slots (and the legacy first-slot publish
+        // above, whose attach completes asynchronously) are marked
+        // published without another restart and do not consume the
+        // success budget.
+        let mut failed_attempts = 0u32;
+        for (track_id, plugin_index) in pending {
+            if first_slot_published == Some((track_id, plugin_index)) {
+                ARA_EDITOR_OPEN_PUBLISHED.with(|published| {
+                    published.borrow_mut().3.insert((track_id, plugin_index));
+                });
+                continue;
+            }
+            let view_state: serde_json::Value =
+                serde_json::from_str(&core.ara2_editor_view_state_json(track_id, plugin_index))
+                    .unwrap_or_default();
+            if view_state.get("attached").and_then(|value| value.as_bool()) == Some(true) {
+                ARA_EDITOR_OPEN_PUBLISHED.with(|published| {
+                    published.borrow_mut().3.insert((track_id, plugin_index));
+                });
+                continue;
+            }
+            // Scale before parent, mirroring the ARA PARENT button:
+            // the parent setter restarts the worker, and the fresh
+            // mapping seeds the cached scale for the rebind attach.
+            let scale = native_editor_content_scale();
+            if scale.is_finite() && scale > 0.0 {
+                let _ = core.ara2_set_editor_content_scale_json(track_id, plugin_index, scale);
+            }
+            let result = core.ara2_set_editor_parent_json(track_id, plugin_index, handle);
+            if json_result_ok(&result) {
+                ARA_EDITOR_OPEN_PUBLISHED.with(|published| {
+                    published.borrow_mut().3.insert((track_id, plugin_index));
+                });
+                break;
+            }
+            failed_attempts += 1;
+            if failed_attempts >= 2 {
+                break;
+            }
         }
     }
 
@@ -349,6 +461,20 @@ mod tests {
         assert_eq!(dsp_cpu_percent(-0.5), 0.0);
         assert_eq!(dsp_cpu_percent(f32::NAN), 0.0);
         assert_eq!(dsp_cpu_percent(f32::INFINITY), 0.0);
+    }
+
+    #[test]
+    fn parse_plugin_editor_open_slots_reads_pairs_and_skips_garbage() {
+        assert_eq!(
+            parse_plugin_editor_open_slots(r#"{"ok":true,"slots":[[3,0],[7,2]]}"#),
+            vec![(3, 0), (7, 2)]
+        );
+        assert!(parse_plugin_editor_open_slots("not json").is_empty());
+        assert!(parse_plugin_editor_open_slots(r#"{"ok":true}"#).is_empty());
+        assert_eq!(
+            parse_plugin_editor_open_slots(r#"{"slots":[[1],[2,"x"],[4,5],"junk",[6,7,8]]}"#),
+            vec![(4, 5), (6, 7)]
+        );
     }
 
     #[test]

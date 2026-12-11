@@ -75,7 +75,18 @@ impl HirariCore {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
+        self.plugin_editor_open_stash_pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
         let document = ProjectDocument::load(path)?;
+        // Editor-open slots ride the same pending transaction as the
+        // GUI blobs, but are seeded during track restore (with
+        // NATIVE track ids, beside the GUI stash seeding in
+        // restore_project_track_index) — collecting the persisted
+        // ids here would key the stash by pre-remap track ids and
+        // attach the wrong slots after any id remapping (round-25
+        // P1-1). Commit still happens only on whole-load success.
         // Three counted units per region (asset resolution, import,
         // restore), one per track, and one for finalize.
         let total = document
@@ -524,6 +535,18 @@ impl HirariCore {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             *stash = std::mem::take(&mut *pending);
         }
+        {
+            let mut pending = self
+                .plugin_editor_open_stash_pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut stash = self
+                .plugin_editor_open_stash
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *stash = std::mem::take(&mut *pending);
+        }
+        self.bump_load_generation();
         Ok(())
     }
 }

@@ -2538,6 +2538,7 @@ mod tests {
                     latency_samples: 0,
                     state_blob: spec.state_blob,
                     gui_state: spec.gui_state,
+                    editor_open: false,
                     bypassed: spec.bypassed,
                     offline: false,
                     quarantined: false,

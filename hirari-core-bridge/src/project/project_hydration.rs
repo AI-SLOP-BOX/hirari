@@ -527,6 +527,10 @@ impl ProjectDocument {
                     latency_samples: 0,
                     state_blob,
                     gui_state: track.plugin_gui_states.get(slot_index).cloned().unwrap_or_default(),
+                    // Derived instances start closed; the save path
+                    // stamps the load-stashed/live attached set via
+                    // `stamp_plugin_editor_open`.
+                    editor_open: false,
                     bypassed: track.plugin_bypasses.get(slot_index).copied().unwrap_or(false),
                     offline: false,
                     quarantined: false,

@@ -873,6 +873,13 @@ impl HirariCore {
             if let Ok(mut pending) = self.plugin_gui_state_stash_pending.lock() {
                 pending.clear();
             }
+            if let Ok(mut stash) = self.plugin_editor_open_stash.lock() {
+                stash.clear();
+            }
+            if let Ok(mut pending) = self.plugin_editor_open_stash_pending.lock() {
+                pending.clear();
+            }
+            self.bump_load_generation();
             self.release_unsaved_recordings();
             if let Ok(mut history) = self.midi_lyric_history.lock() {
                 history.clear();
@@ -1160,6 +1167,18 @@ impl HirariCore {
             // the previously open project's. Rolling back below does not need
             // to restore them because nothing was cleared on failure.
             self.clear_midi_notes();
+            // Legacy backup generations carry no editor-open flags:
+            // clear the previous project's stash (mirroring legacy
+            // load) so its slots cannot attach/stamp into the
+            // restored project (round-25 D2), and bump the load
+            // generation so the UI published-set resets.
+            if let Ok(mut stash) = self.plugin_editor_open_stash.lock() {
+                stash.clear();
+            }
+            if let Ok(mut pending) = self.plugin_editor_open_stash_pending.lock() {
+                pending.clear();
+            }
+            self.bump_load_generation();
             let _ = std::fs::remove_file(&rollback_path);
             return Ok(());
         }

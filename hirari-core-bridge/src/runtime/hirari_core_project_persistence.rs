@@ -802,6 +802,42 @@ impl HirariCore {
                 &placeholders,
             );
         }
+        // Editor-open state rides the instances the same way, but
+        // it is per-slot session state, not a binary property:
+        // union the load-stashed set with every sandbox slot whose
+        // editor is live-attached right now (the mailbox attached
+        // bit behind `ara2_editor_view_state_json`), keep the union
+        // as the active stash, and stamp it onto the instances.
+        // Union (never removal) matches the surface: there is no
+        // close/detach affordance today, and a headless save must
+        // not erase the open intent a loaded document carried.
+        {
+            let mut open = self
+                .plugin_editor_open_stash
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            for snapshot in self.sandbox_snapshots() {
+                let state: serde_json::Value = serde_json::from_str(
+                    &self.ara2_editor_view_state_json(
+                        snapshot.track_id,
+                        snapshot.plugin_index,
+                    ),
+                )
+                .unwrap_or_default();
+                if state["attached"].as_bool() == Some(true) {
+                    open.insert((snapshot.track_id, snapshot.plugin_index));
+                }
+            }
+            *self
+                .plugin_editor_open_stash
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = open.clone();
+            crate::project_contracts::stamp_plugin_editor_open(
+                &mut document.plugin_instances,
+                &open,
+            );
+        }
         Ok(document)
     }
 }

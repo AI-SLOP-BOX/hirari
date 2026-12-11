@@ -20,6 +20,7 @@ fn contracts_reject_duplicate_plugin_ids_and_bad_midi_ranges() {
         latency_samples: 0,
         state_blob: vec![],
         gui_state: vec![],
+        editor_open: false,
         bypassed: false,
         offline: false,
         quarantined: false,
@@ -69,6 +70,7 @@ fn plugin_bus_layout_supports_components_and_sidechain() {
         latency_samples: 128,
         state_blob: vec![],
         gui_state: vec![],
+        editor_open: false,
         bypassed: false,
         offline: false,
         quarantined: false,
@@ -126,6 +128,7 @@ fn macro_mapping_requires_existing_plugin_and_round_trips() {
         latency_samples: 0,
         state_blob: vec![],
         gui_state: vec![],
+        editor_open: false,
         bypassed: false,
         offline: false,
         quarantined: false,
@@ -242,6 +245,7 @@ fn builtin_branch_rejects_unknown_keys_at_load() {
         latency_samples: 0,
         state_blob: vec![1, 2, 3, 4],
         gui_state: vec![9, 9],
+        editor_open: false,
         bypassed: false,
         offline: false,
         quarantined: false,
@@ -288,6 +292,7 @@ fn builtin_branch_roundtrips_and_opaque_state_is_untouched() {
         latency_samples: 0,
         state_blob: vec![0xde, 0xad, 0xbe, 0xef],
         gui_state: vec![0xca, 0xfe],
+        editor_open: false,
         bypassed: false,
         offline: false,
         quarantined: false,
@@ -424,6 +429,60 @@ fn plugin_output_bus_manifest_round_trips_and_registers_by_path() {
 }
 
 #[test]
+fn plugin_editor_open_round_trips_and_legacy_omission_is_byte_stable() {
+    // Legacy shape: no `editor_open` key. Parses closed and
+    // reserializes without the key, so legacy documents stay
+    // byte-identical on resave.
+    let legacy = r#"{"instance_id":"t","format":"Vst3","bundle_path":"/tmp/Foo.vst3","plugin_id":"Foo"}"#;
+    let mut instance: PluginInstanceContract =
+        serde_json::from_str(legacy).expect("legacy instance parses");
+    assert!(!instance.editor_open);
+    let text = serde_json::to_string(&instance).unwrap();
+    assert!(
+        !text.contains("\"editor_open\""),
+        "closed instances must omit the key: {text}"
+    );
+    instance.editor_open = true;
+    let text = serde_json::to_string(&instance).unwrap();
+    assert!(text.contains("\"editor_open\":true"), "open instance must serialize: {text}");
+    let reloaded: PluginInstanceContract =
+        serde_json::from_str(&text).expect("open instance reparses");
+    assert!(reloaded.editor_open);
+}
+
+#[test]
+fn plugin_editor_open_stamp_and_seed_follow_the_slot_set() {
+    let parse = |track_id: u32, slot_index: u32, format: &str, editor_open: bool| {
+        let text = format!(
+            r#"{{"instance_id":"track:{track_id}:slot:{slot_index}","track_id":{track_id},"slot_index":{slot_index},"format":"{format}","bundle_path":"/tmp/Foo.vst3","plugin_id":"Foo","editor_open":{editor_open}}}"#
+        );
+        serde_json::from_str::<PluginInstanceContract>(&text).expect("instance parses")
+    };
+    let mut plugins = vec![
+        parse(1, 0, "Vst3", false),
+        parse(1, 1, "Vst3", true),
+        parse(2, 0, "BuiltIn", true),
+    ];
+    // Seed: only the flagged non-built-in slot is collected; the
+    // built-in flag is meaningless (no attachable editor) and drops.
+    let seeded = crate::project_contracts::plugin_editor_open_slots(&plugins);
+    assert_eq!(seeded, std::collections::HashSet::from([(1, 1)]));
+    // Stamp: exactly the listed slots become open, everything else
+    // closed (which serializes back to the legacy omission).
+    crate::project_contracts::stamp_plugin_editor_open(
+        &mut plugins,
+        &std::collections::HashSet::from([(1, 0), (2, 0)]),
+    );
+    assert!(plugins[0].editor_open);
+    assert!(!plugins[1].editor_open);
+    assert!(plugins[2].editor_open);
+    assert_eq!(
+        crate::project_contracts::plugin_editor_open_slots(&plugins),
+        std::collections::HashSet::from([(1, 0)])
+    );
+}
+
+#[test]
 fn hydration_stamps_registered_manifest_onto_derived_instance() {
     // Save-side persistence: hydration rebuilds plugin_instances
     // from live tracks, so the registered manifest for the binary
@@ -504,6 +563,7 @@ fn vendor_validation_plugin(vendor: Option<String>) -> PluginInstanceContract {
         latency_samples: 0,
         state_blob: vec![],
         gui_state: vec![],
+        editor_open: false,
         bypassed: false,
         offline: false,
         quarantined: false,

@@ -271,6 +271,22 @@ pub struct HirariCore {
     plugin_gui_state_stash: std::sync::Mutex<std::collections::HashMap<(u32, u32), Vec<u8>>>,
     plugin_gui_state_stash_pending:
         std::sync::Mutex<std::collections::HashMap<(u32, u32), Vec<u8>>>,
+    /// `(native track id, plugin index)` slots whose stored
+    /// instance flags the editor open, preserved across loads the
+    /// same transactional way as the GUI-state stash: pending
+    /// collects the in-flight load's set and only becomes active
+    /// on success, so a rolled-back load cannot leak another
+    /// project's open editors into this snapshot. At save the
+    /// active set is unioned with the slots whose editors are
+    /// live-attached right now and stamped onto the instances.
+    plugin_editor_open_stash: std::sync::Mutex<std::collections::HashSet<(u32, u32)>>,
+    plugin_editor_open_stash_pending: std::sync::Mutex<std::collections::HashSet<(u32, u32)>>,
+    /// Monotonic count of committed project loads/news/restores.
+    /// The UI keys its editor-open published set on it (via the
+    /// slots envelope) so an identical-content reload — same layout
+    /// hash, same slots — still re-attaches editors whose workers
+    /// were recreated by the load (round-25 P1-2).
+    load_generation: std::sync::atomic::AtomicU64,
     /// Step-sequencer pattern display settings: track-scoped (region_id == 0)
     /// or region-bound. The MIDI/instrument note content is the real data; this
     /// contract only records the lane pitches, resolution and feel a user last

@@ -922,6 +922,55 @@ impl HirariCore {
         .to_string()
     }
 
+    /// Lists the `(track_id, plugin_index)` sandbox slots whose
+    /// stored instance flags the editor open (loaded from the
+    /// project document, unioned with live-attached slots at save
+    /// time). The shell re-publishes its native parent handle for
+    /// each listed slot after a load, restoring the attached
+    /// editors without a manual ARA PARENT press. Sorted so the
+    /// envelope is stable across polls.
+    /// Bumps the committed-load counter (see the field doc). Called
+    /// at every successful project commit point (v2 load finalize,
+    /// legacy load/new-project stash clearing, backup restore).
+    pub(crate) fn bump_load_generation(&self) {
+        self.load_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn load_generation(&self) -> u64 {
+        self.load_generation.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn plugin_editor_open_slots_json(&self) -> String {
+        let mut slots: Vec<(u32, u32)> = self
+            .plugin_editor_open_stash
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .copied()
+            .collect();
+        slots.sort_unstable();
+        // Prune stale slots (plugin removed/moved/track deleted
+        // since the stash was seeded): publishing a parent for a
+        // slot that no longer exists fails every poll and would
+        // head-of-line-block later slots (round-25 D3). The stash
+        // itself is left intact for the save-time union stamp,
+        // which simply finds no instance to stamp.
+        let snapshots = self.sandbox_snapshots();
+        slots.retain(|&(track_id, plugin_index)| {
+            snapshots
+                .iter()
+                .any(|s| s.track_id == track_id && s.plugin_index == plugin_index)
+        });
+        serde_json::json!({
+            "ok": true,
+            "operation": "plugin_editor_open_slots",
+            "slots": slots,
+            "load_generation": self.load_generation(),
+        })
+        .to_string()
+    }
+
     /// Reports the sandboxed ARA editor-view lifecycle for the
     /// track's plug-in at `plugin_index`: whether the plug-in created
     /// its editor-view role object at bind, whether a native VST3

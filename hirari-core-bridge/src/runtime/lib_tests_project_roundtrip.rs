@@ -1761,6 +1761,7 @@ fn a_project_with_two_sandboxed_plugins_hydrates_both_with_one_structural_sync()
                 latency_samples: 0,
                 state_blob: Vec::new(),
                 gui_state: Vec::new(),
+                editor_open: false,
                 bypassed: false,
                 offline: false,
                 quarantined: false,
@@ -3433,6 +3434,100 @@ fn a_saved_plugin_gui_state_does_not_block_the_reload() {
         .find(|track| track.id == audio)
         .expect("the track must survive the reload");
     assert_eq!(track.plugin_gui_states[0], b"editor-layout".to_vec());
+}
+
+// Editor-open is per-instance session intent, not a plug-in blob:
+// a saved instance that flags its editor open must seed the
+// load stash (so the shell re-attaches it after the reload) and
+// survive the next save's instance stamp, while an unflagged
+// slot stays closed (and serializes to the legacy omission).
+#[test]
+fn a_saved_editor_open_instance_survives_reload_and_resave() {
+    let fixture = CoreProjectLoadFixture::new("plugin-editor-open");
+    // A live track before the flagged one plus a deleted gap track
+    // between them: persisted ids then diverge from the fresh
+    // sequential allocation on reload (the flagged track's native
+    // id shifts down by one), so a stash seeded with persisted ids
+    // would key the wrong track (round-25 P1-1).
+    let first = fixture.core.add_audio_track();
+    assert_ne!(first, 0);
+    let gap = fixture.core.add_audio_track();
+    assert_ne!(gap, 0);
+    assert!(fixture.core.remove_track(gap));
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    assert!(audio > gap);
+    let gone_path = "/nonexistent-hirari/EditorOpenPlugin.vst3";
+    let document = document_with_sandbox_slots(
+        &fixture,
+        audio,
+        vec![
+            MissingSlotSpec {
+                path: gone_path.to_owned(),
+                plugin_id: "editor-open-plugin".to_owned(),
+                binary_hash: "cd".repeat(32),
+                vendor: None,
+                plugin_version: String::new(),
+                state_blob: Vec::new(),
+                gui_state: Vec::new(),
+                editor_open: true,
+                parameter_values: Vec::new(),
+                bypassed: false,
+            },
+            MissingSlotSpec {
+                path: "builtin://passthrough".to_owned(),
+                plugin_id: "passthrough".to_owned(),
+                binary_hash: String::new(),
+                vendor: None,
+                plugin_version: String::new(),
+                state_blob: Vec::new(),
+                gui_state: Vec::new(),
+                editor_open: false,
+                parameter_values: Vec::new(),
+                bypassed: false,
+            },
+        ],
+    );
+    document.save_atomic(&fixture.path).unwrap();
+    fixture
+        .core
+        .load_project_v2(&fixture.path)
+        .expect("editor-open project must reload");
+    // The flagged slot's restored NATIVE track id (fresh allocation
+    // diverges from the persisted id thanks to the gap track above).
+    let native_track = fixture
+        .document()
+        .plugin_instances
+        .iter()
+        .find(|instance| instance.slot_index == 0)
+        .expect("slot 0 instance survives reload")
+        .track_id;
+    assert_ne!(native_track, audio, "gap track must force id remapping");
+    let open_slots: serde_json::Value =
+        serde_json::from_str(&fixture.core.plugin_editor_open_slots_json())
+            .expect("editor-open envelope parses");
+    assert_eq!(
+        open_slots["slots"],
+        serde_json::json!([[native_track, 0]]),
+        "only the flagged slot seeds the restore stash: {open_slots}"
+    );
+    fixture
+        .core
+        .save_project_v2(&fixture.path, "candidate", fixture.core.get_tempo())
+        .expect("resave must succeed");
+    let saved = crate::project::ProjectDocument::load(&fixture.path).expect("saved doc loads");
+    let flagged = saved
+        .plugin_instances
+        .iter()
+        .find(|plugin| plugin.slot_index == 0)
+        .expect("slot 0 instance survives");
+    let unflagged = saved
+        .plugin_instances
+        .iter()
+        .find(|plugin| plugin.slot_index == 1)
+        .expect("slot 1 instance survives");
+    assert!(flagged.editor_open, "flagged slot must stay open: {flagged:?}");
+    assert!(!unflagged.editor_open, "unflagged slot must stay closed: {unflagged:?}");
 }
 
 // The region's editable state has a lock, and the engine refuses geometry
@@ -11858,6 +11953,7 @@ struct MissingSlotSpec {
     plugin_version: String,
     state_blob: Vec<u8>,
     gui_state: Vec<u8>,
+    editor_open: bool,
     parameter_values: Vec<f32>,
     bypassed: bool,
 }
@@ -11922,6 +12018,7 @@ fn document_with_sandbox_slots(
             latency_samples: 0,
             state_blob: spec.state_blob,
             gui_state: spec.gui_state,
+            editor_open: spec.editor_open,
             bypassed: spec.bypassed,
             offline: false,
             quarantined: false,
@@ -12012,6 +12109,7 @@ fn a_missing_plugin_loads_as_a_placeholder_and_round_trips() {
                 gui_state: b"gone-editor".to_vec(),
                 parameter_values: vec![0.25, 0.75],
                 bypassed: false,
+                editor_open: false,
             },
             MissingSlotSpec {
                 path: "builtin://passthrough".to_owned(),
@@ -12023,6 +12121,7 @@ fn a_missing_plugin_loads_as_a_placeholder_and_round_trips() {
                 gui_state: Vec::new(),
                 parameter_values: Vec::new(),
                 bypassed: false,
+                editor_open: false,
             },
         ],
     );
@@ -12149,6 +12248,7 @@ fn relink_by_hash_restores_a_moved_plugin_with_its_state() {
             gui_state: vec![1, 2, 3],
             parameter_values: if is_minimal_gain_clap { vec![0.75] } else { Vec::new() },
             bypassed: false,
+            editor_open: false,
         }],
     );
     document.save_atomic(&fixture.path).unwrap();
@@ -12244,6 +12344,7 @@ fn a_changed_binary_hash_is_reported_and_state_is_preserved() {
             gui_state: Vec::new(),
             parameter_values: if is_minimal_gain_clap { vec![0.75] } else { Vec::new() },
             bypassed: false,
+            editor_open: false,
         }],
     );
     document.save_atomic(&fixture.path).unwrap();
@@ -12297,6 +12398,7 @@ fn relink_without_a_catalog_match_is_refused_and_the_placeholder_stays() {
             gui_state: Vec::new(),
             parameter_values: vec![0.5],
             bypassed: true,
+            editor_open: false,
         }],
     );
     document.save_atomic(&fixture.path).unwrap();
@@ -12354,6 +12456,7 @@ fn a_missing_plugin_placeholder_carries_the_stored_vendor_through_resave() {
             gui_state: Vec::new(),
             parameter_values: vec![0.5],
             bypassed: false,
+            editor_open: false,
         }],
     );
     document.save_atomic(&fixture.path).unwrap();

@@ -203,6 +203,10 @@ impl CoreApiV1 {
             .ara2_editor_view_state_json(track_id, plugin_index)
     }
 
+    pub fn plugin_editor_open_slots_json(&self) -> String {
+        self.core.plugin_editor_open_slots_json()
+    }
+
     pub fn ara2_set_editor_parent_json(
         &self,
         track_id: u32,

@@ -826,6 +826,17 @@ impl HirariCore {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         pending.clear();
+        drop(stash);
+        drop(pending);
+        self.plugin_editor_open_stash
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.plugin_editor_open_stash_pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.bump_load_generation();
         if let Some(e) = self.engine_opt() {
             // Authoring locks always precede the edit gate. Keep all four
             // mirrors locked until the complete native reset is finished so no

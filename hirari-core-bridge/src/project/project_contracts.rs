@@ -111,6 +111,17 @@ pub struct PluginInstanceContract {
     pub state_blob: Vec<u8>,
     #[serde(default)]
     pub gui_state: Vec<u8>,
+    /// Whether this instance's native editor was attached (open)
+    /// when the project was saved. The host owns no editor window:
+    /// the plug-in's child view attaches under the main window when
+    /// the host publishes its native parent handle, so this flag is
+    /// the only per-instance open/closed state a save can carry.
+    /// `false` (never attached, or unknown) is omitted from JSON,
+    /// so legacy documents resave byte-identically; on load the
+    /// shell re-publishes the parent handle for flagged sandbox
+    /// slots, re-attaching their editors without a manual step.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub editor_open: bool,
     #[serde(default)]
     pub bypassed: bool,
     #[serde(default)]
@@ -532,6 +543,38 @@ pub(crate) fn stamp_plugin_probe_identities(
         if !version.is_empty() {
             plugin.plugin_version = version;
         }
+    }
+}
+
+/// The `(track_id, slot_index)` slots whose stored instance flags
+/// its editor open, collected at load for the transactional
+/// editor-open stash (mirroring the GUI-state stash): only
+/// non-built-in instances can have an attachable editor, so a
+/// `editor_open` flag on a built-in instance is dropped here
+/// rather than re-attached or re-emitted.
+pub(crate) fn plugin_editor_open_slots(
+    plugins: &[PluginInstanceContract],
+) -> std::collections::HashSet<(u32, u32)> {
+    plugins
+        .iter()
+        .filter(|plugin| plugin.editor_open && plugin.format != PluginFormat::BuiltIn)
+        .map(|plugin| (plugin.track_id, plugin.slot_index))
+        .collect()
+}
+
+/// Stamps the (load-stashed ∪ live-attached) editor-open set onto
+/// freshly derived instances at save time. Hydration rebuilds
+/// `plugin_instances` from live tracks with `editor_open: false`,
+/// so without this the attached state would drop on every save
+/// and a reload would come back with every editor closed. A slot
+/// absent from the set is stamped closed, which re-emits the
+/// legacy omission (no `editor_open` key).
+pub(crate) fn stamp_plugin_editor_open(
+    plugins: &mut [PluginInstanceContract],
+    open: &std::collections::HashSet<(u32, u32)>,
+) {
+    for plugin in plugins.iter_mut() {
+        plugin.editor_open = open.contains(&(plugin.track_id, plugin.slot_index));
     }
 }
 
@@ -2459,6 +2502,7 @@ mod probe_identity_registry_key_and_hash_tests {
             latency_samples: 0,
             state_blob: vec![],
             gui_state: vec![],
+            editor_open: false,
             bypassed: false,
             offline: false,
             quarantined: false,
