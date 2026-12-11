@@ -1,5 +1,14 @@
 //! Minimal user preference toggles shared by the AmeUI surface and any tooling. Reads/writes
 //! the same `hirari-ui/project-path.json` settings file the rest of Hirari uses.
+//!
+//! Writes are per-key: each `store_*` helper merges only the key it owns
+//! (via [`merge_key`], which re-reads the current document), so a writer
+//! never rewrites keys it did not change from a stale snapshot — a
+//! concurrent writer's newer values for other keys survive. The
+//! preference keys are independent settings, so there is no cross-key
+//! snapshot consistency to preserve: each single-key merge is atomic on
+//! its own (temp file + rename + `sync_all`), and a crash can at worst
+//! leave a mix of per-key generations, never a torn document.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -164,14 +173,13 @@ fn load() -> Preferences {
     load_at(&path)
 }
 
-fn store(preferences: &Preferences) -> std::io::Result<()> {
-    let path = settings_path().ok_or_else(|| {
+fn settings_path_required() -> std::io::Result<PathBuf> {
+    settings_path().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::NotFound,
             "Hirari configuration directory is unavailable",
         )
-    })?;
-    store_at(&path, preferences)
+    })
 }
 
 /// Merges one key into the shared config document, preserving every other
@@ -223,59 +231,102 @@ pub(crate) fn merge_key(path: &Path, key: &str, value: &serde_json::Value) -> st
     result
 }
 
-fn store_at(path: &Path, preferences: &Preferences) -> std::io::Result<()> {
-    merge_key(
-        path,
-        "focus_mode",
-        &serde_json::Value::Bool(preferences.focus_mode),
-    )?;
+// Per-key writers: each merges ONLY the key it owns. `merge_key`
+// re-reads the current document immediately before its atomic rename,
+// so a concurrent writer's newer value for any other key (written
+// after this process loaded whatever snapshot it may hold) survives
+// untouched — including values this writer would have normalized had
+// it rewritten them from a stale snapshot. The public `store_*`
+// helpers below delegate here; they must NOT load a snapshot and
+// write it back, which is exactly the clobber this eliminates.
+
+fn store_focus_mode_at(path: &Path, focus_mode: bool) -> std::io::Result<()> {
+    merge_key(path, "focus_mode", &serde_json::Value::Bool(focus_mode))
+}
+
+fn store_mixer_show_hidden_at(path: &Path, mixer_show_hidden: bool) -> std::io::Result<()> {
     merge_key(
         path,
         "mixer_show_hidden",
-        &serde_json::Value::Bool(preferences.mixer_show_hidden),
-    )?;
+        &serde_json::Value::Bool(mixer_show_hidden),
+    )
+}
+
+fn store_mixer_strip_width_percent_at(path: &Path, percent: u32) -> std::io::Result<u32> {
+    let clamped = clamp_mixer_strip_width_percent(Some(u64::from(percent)));
     merge_key(
         path,
         "mixer_strip_width_percent",
-        &serde_json::json!(
-            clamp_mixer_strip_width_percent(preferences.mixer_strip_width_percent) as u64
-        ),
+        &serde_json::json!(clamped as u64),
     )?;
+    Ok(clamped)
+}
+
+fn store_plugin_scan_paths_at(path: &Path, paths: &[String]) -> std::io::Result<()> {
     merge_key(
         path,
         "plugin_scan_paths",
-        &serde_json::json!(normalize_plugin_scan_paths(&preferences.plugin_scan_paths)),
-    )?;
-    // The depth/interval keys are always written normalized (clamped),
-    // so a hand-edited out-of-range value the user last stored through
-    // any toggle lands back in range instead of round-tripping raw.
-    merge_key(
-        path,
-        "undo_max_depth",
-        &serde_json::json!(clamp_undo_max_depth(preferences.undo_max_depth) as u64),
-    )?;
-    merge_key(
-        path,
-        "autosave_interval_secs",
-        &serde_json::json!(clamp_autosave_interval_secs(
-            preferences.autosave_interval_secs
-        )),
-    )?;
-    merge_key(
-        path,
-        "rip_tail_index",
-        &serde_json::json!(
-            clamp_tail_index(preferences.rip_tail_index, RIP_TAIL_INDEX_DEFAULT) as u64
-        ),
-    )?;
+        &serde_json::json!(normalize_plugin_scan_paths(paths)),
+    )
+}
+
+fn store_undo_max_depth_at(path: &Path, depth: usize) -> std::io::Result<usize> {
+    let clamped = clamp_undo_max_depth(Some(depth as u64));
+    merge_key(path, "undo_max_depth", &serde_json::json!(clamped as u64))?;
+    Ok(clamped)
+}
+
+fn store_autosave_interval_secs_at(path: &Path, secs: u64) -> std::io::Result<u64> {
+    let clamped = clamp_autosave_interval_secs(Some(secs));
+    merge_key(path, "autosave_interval_secs", &serde_json::json!(clamped))?;
+    Ok(clamped)
+}
+
+fn store_rip_tail_index_at(path: &Path, index: u32) -> std::io::Result<u32> {
+    let clamped = clamp_tail_index(Some(u64::from(index)), RIP_TAIL_INDEX_DEFAULT);
+    merge_key(path, "rip_tail_index", &serde_json::json!(clamped as u64))?;
+    Ok(clamped)
+}
+
+fn store_freeze_tail_index_at(path: &Path, index: u32) -> std::io::Result<u32> {
+    let clamped = clamp_tail_index(Some(u64::from(index)), FREEZE_TAIL_INDEX_DEFAULT);
     merge_key(
         path,
         "freeze_tail_index",
-        &serde_json::json!(clamp_tail_index(
-            preferences.freeze_tail_index,
-            FREEZE_TAIL_INDEX_DEFAULT
-        ) as u64),
-    )
+        &serde_json::json!(clamped as u64),
+    )?;
+    Ok(clamped)
+}
+
+/// Full-snapshot writer kept as the seam for the pre-existing
+/// round-trip tests below: it writes every `Preferences` key (values
+/// clamped/normalized by the per-key writers) from the given snapshot.
+/// Production persist-first helpers must not use it — each writes only
+/// its own key — since a caller holding a snapshot would overwrite a
+/// concurrent writer's newer values with stale ones.
+#[cfg(test)]
+fn store_at(path: &Path, preferences: &Preferences) -> std::io::Result<()> {
+    store_focus_mode_at(path, preferences.focus_mode)?;
+    store_mixer_show_hidden_at(path, preferences.mixer_show_hidden)?;
+    store_mixer_strip_width_percent_at(
+        path,
+        clamp_mixer_strip_width_percent(preferences.mixer_strip_width_percent),
+    )?;
+    store_plugin_scan_paths_at(path, &preferences.plugin_scan_paths)?;
+    store_undo_max_depth_at(path, clamp_undo_max_depth(preferences.undo_max_depth))?;
+    store_autosave_interval_secs_at(
+        path,
+        clamp_autosave_interval_secs(preferences.autosave_interval_secs),
+    )?;
+    store_rip_tail_index_at(
+        path,
+        clamp_tail_index(preferences.rip_tail_index, RIP_TAIL_INDEX_DEFAULT),
+    )?;
+    store_freeze_tail_index_at(
+        path,
+        clamp_tail_index(preferences.freeze_tail_index, FREEZE_TAIL_INDEX_DEFAULT),
+    )?;
+    Ok(())
 }
 
 /// Trims, drops empty/oversized/NUL-bearing entries, and de-duplicates
@@ -321,42 +372,33 @@ pub(crate) fn load_mixer_strip_width_percent() -> u32 {
     clamp_mixer_strip_width_percent(load().mixer_strip_width_percent)
 }
 
-/// Persist-first toggles: each store loads the current document first so
-/// writing one key never clobbers the other (the mirror in the app moves
-/// only when the store reports success — see `toggle_focus_mode_action`).
+/// Persist-first toggles: each store merges only its own key into the
+/// current document (no snapshot load, so a concurrent writer's newer
+/// values for other keys survive), and the mirror in the app moves only
+/// when the store reports success — see `toggle_focus_mode_action`.
 pub(crate) fn store_focus_mode(focus_mode: bool) -> std::io::Result<()> {
-    let mut preferences = load();
-    preferences.focus_mode = focus_mode;
-    store(&preferences)
+    store_focus_mode_at(&settings_path_required()?, focus_mode)
 }
 
 pub(crate) fn store_mixer_show_hidden(mixer_show_hidden: bool) -> std::io::Result<()> {
-    let mut preferences = load();
-    preferences.mixer_show_hidden = mixer_show_hidden;
-    store(&preferences)
+    store_mixer_show_hidden_at(&settings_path_required()?, mixer_show_hidden)
 }
 
 /// Persist-first twin of [`store_undo_max_depth`] for the strip width;
 /// reports the clamped value actually stored.
 pub(crate) fn store_mixer_strip_width_percent(percent: u32) -> std::io::Result<u32> {
-    let clamped = clamp_mixer_strip_width_percent(Some(u64::from(percent)));
-    let mut preferences = load();
-    preferences.mixer_strip_width_percent = Some(u64::from(clamped));
-    store(&preferences)?;
-    Ok(clamped)
+    store_mixer_strip_width_percent_at(&settings_path_required()?, percent)
 }
 
 pub(crate) fn load_plugin_scan_paths() -> Vec<String> {
     normalize_plugin_scan_paths(&load().plugin_scan_paths)
 }
 
-/// Persist-first like the toggles above: loads the current document,
-/// replaces only the scan-path list, and reports failure so the card
+/// Persist-first like the toggles above: merges only the scan-path
+/// list key (normalized at write), and reports failure so the card
 /// can keep its painted list untouched.
 pub(crate) fn store_plugin_scan_paths(paths: &[String]) -> std::io::Result<()> {
-    let mut preferences = load();
-    preferences.plugin_scan_paths = normalize_plugin_scan_paths(paths);
-    store(&preferences)
+    store_plugin_scan_paths_at(&settings_path_required()?, paths)
 }
 
 pub(crate) fn load_undo_max_depth() -> usize {
@@ -373,21 +415,13 @@ pub(crate) fn load_autosave_interval_secs() -> u64 {
 /// actually stored so the settings card mirrors (and applies live to
 /// the engine) exactly what a restart would read back.
 pub(crate) fn store_undo_max_depth(depth: usize) -> std::io::Result<usize> {
-    let clamped = clamp_undo_max_depth(Some(depth as u64));
-    let mut preferences = load();
-    preferences.undo_max_depth = Some(clamped as u64);
-    store(&preferences)?;
-    Ok(clamped)
+    store_undo_max_depth_at(&settings_path_required()?, depth)
 }
 
 /// Persist-first twin of [`store_undo_max_depth`] for the autosave
 /// interval (`0` = off); reports the clamped value actually stored.
 pub(crate) fn store_autosave_interval_secs(secs: u64) -> std::io::Result<u64> {
-    let clamped = clamp_autosave_interval_secs(Some(secs));
-    let mut preferences = load();
-    preferences.autosave_interval_secs = Some(clamped);
-    store(&preferences)?;
-    Ok(clamped)
+    store_autosave_interval_secs_at(&settings_path_required()?, secs)
 }
 
 /// Persisted Render-in-Place tail index (missing → default 1s).
@@ -403,19 +437,11 @@ pub(crate) fn load_freeze_tail_index() -> u32 {
 }
 
 pub(crate) fn store_rip_tail_index(index: u32) -> std::io::Result<u32> {
-    let clamped = clamp_tail_index(Some(u64::from(index)), RIP_TAIL_INDEX_DEFAULT);
-    let mut preferences = load();
-    preferences.rip_tail_index = Some(u64::from(clamped));
-    store(&preferences)?;
-    Ok(clamped)
+    store_rip_tail_index_at(&settings_path_required()?, index)
 }
 
 pub(crate) fn store_freeze_tail_index(index: u32) -> std::io::Result<u32> {
-    let clamped = clamp_tail_index(Some(u64::from(index)), FREEZE_TAIL_INDEX_DEFAULT);
-    let mut preferences = load();
-    preferences.freeze_tail_index = Some(u64::from(clamped));
-    store(&preferences)?;
-    Ok(clamped)
+    store_freeze_tail_index_at(&settings_path_required()?, index)
 }
 
 #[cfg(test)]
@@ -539,7 +565,7 @@ mod tests {
         );
 
         // Storing one key preserves the other, in both directions (the
-        // persist-first toggles load-then-store around exactly this).
+        // per-key persist-first toggles write only their own key).
         // The depth/interval keys persist normalized defaults alongside.
         store_at(
             &path,
@@ -801,6 +827,91 @@ mod tests {
         preferences.mixer_strip_width_percent = Some(0);
         store_at(&path, &preferences).unwrap();
         assert_eq!(load_at(&path).mixer_strip_width_percent, Some(60));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn single_key_store_preserves_concurrently_written_other_keys() {
+        let root = test_directory("concurrent-writers");
+        let path = root.join("hirari-ui").join("project-path.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            serde_json::json!({
+                "focus_mode": false,
+                "mixer_strip_width_percent": 100,
+                "recent_project_paths": ["/tmp/before.hirari"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Writer A takes its snapshot — the load point of the old
+        // load-then-store shape, after which a concurrent writer's
+        // changes were overwritten with these stale values.
+        let stale_snapshot = load_at(&path);
+        assert!(!stale_snapshot.focus_mode);
+        assert_eq!(stale_snapshot.mixer_strip_width_percent, Some(100));
+
+        // Concurrent writer B (a second instance sharing the config
+        // dir) changes other keys after A's load — including an
+        // out-of-range autosave value A would have normalized to 15
+        // had it rewritten its snapshot.
+        merge_key(&path, "focus_mode", &serde_json::json!(true)).unwrap();
+        merge_key(&path, "undo_max_depth", &serde_json::json!(256)).unwrap();
+        merge_key(&path, "autosave_interval_secs", &serde_json::json!(5)).unwrap();
+        merge_key(
+            &path,
+            "recent_project_paths",
+            &serde_json::json!(["/tmp/after.hirari"]),
+        )
+        .unwrap();
+
+        // A stores only its owned key: B's newer values survive, are
+        // not rewritten from A's stale snapshot, and keys A never
+        // owned stay absent instead of materializing defaults.
+        assert_eq!(store_mixer_strip_width_percent_at(&path, 140).unwrap(), 140);
+        let loaded = load_at(&path);
+        assert_eq!(loaded.mixer_strip_width_percent, Some(140));
+        assert!(loaded.focus_mode, "concurrent focus_mode must survive");
+        assert_eq!(loaded.undo_max_depth, Some(256));
+        let stored: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(stored["autosave_interval_secs"], 5);
+        assert_eq!(stored["recent_project_paths"][0], "/tmp/after.hirari");
+        assert!(stored.get("rip_tail_index").is_none());
+        assert!(stored.get("plugin_scan_paths").is_none());
+
+        // Reverse direction: B changes the width again, A stores only
+        // focus mode, and the newer width survives.
+        merge_key(&path, "mixer_strip_width_percent", &serde_json::json!(170)).unwrap();
+        store_focus_mode_at(&path, false).unwrap();
+        let loaded = load_at(&path);
+        assert!(!loaded.focus_mode);
+        assert_eq!(loaded.mixer_strip_width_percent, Some(170));
+        assert_eq!(loaded.undo_max_depth, Some(256));
+
+        // Clamp-at-write still applies on the owned key, and the
+        // reported value is the clamped one callers mirror.
+        assert_eq!(
+            store_mixer_strip_width_percent_at(&path, 9_999).unwrap(),
+            180
+        );
+        assert_eq!(load_at(&path).mixer_strip_width_percent, Some(180));
+        assert_eq!(load_at(&path).undo_max_depth, Some(256));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn single_key_store_rejects_non_object_document_without_replacing_it() {
+        let root = test_directory("concurrent-non-object");
+        let path = root.join("hirari-ui").join("project-path.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "[]").unwrap();
+
+        let error = store_mixer_strip_width_percent_at(&path, 140).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "[]");
         fs::remove_dir_all(root).unwrap();
     }
 }
