@@ -1380,10 +1380,12 @@ pub(crate) enum FreezeEditOutcome {
     /// The edit did not take effect: refused up front, failed, or
     /// rolled back after the history record failed.
     Rejected,
-    /// The edit applied but recording its history failed and rolling
-    /// it back failed too: the track is left in its post-edit state
-    /// with no undo entry, and `freeze_history_rejected` is set so the
-    /// UI poll surfaces the divergence.
+    /// The edit applied but stands without a history entry: either
+    /// recording failed and rolling back failed too, or the post-edit
+    /// history snapshot itself could not be captured. The track is
+    /// left in its post-edit state with no undo entry, and
+    /// `freeze_history_rejected` is set so the UI poll surfaces the
+    /// divergence.
     AppliedUnrecorded,
 }
 
@@ -1414,7 +1416,23 @@ pub(crate) fn edit_with_freeze_history_at_current_format(
         return FreezeEditOutcome::Rejected;
     }
     let Some(after) = snapshot() else {
-        return FreezeEditOutcome::Rejected;
+        // The edit applied (and may have published the freeze), but the
+        // post-edit history snapshot could not be captured — the track
+        // session vanished between the two snapshots. The post-edit
+        // state stands with no undo entry, exactly like the
+        // record-failed-and-rollback-failed branch below: reporting
+        // Rejected would claim the track is unchanged (and let sync
+        // callers bail + remove the render directory) while the freeze
+        // actually stands published. Flag it for the UI poll and keep
+        // the artifact, mirroring AppliedUnrecorded semantics.
+        engine
+            .freeze_history_rejected
+            .store(true, Ordering::Release);
+        log::warn!(
+            "Track {track_id} freeze edit applied but its post-edit history snapshot \
+             could not be captured; the edit stands without an undo entry"
+        );
+        return FreezeEditOutcome::AppliedUnrecorded;
     };
     if before.is_none() && after.is_none() {
         return FreezeEditOutcome::Recorded;

@@ -1,21 +1,85 @@
+/// Reclassifies the one host `Rejected` case that is not a rejection:
+/// the edit ran and applied, but the host's post-edit history snapshot
+/// failed, so it returns `Rejected` without attempting a record or a
+/// rollback — the track stands published in its post-edit state. Only
+/// that case upgrades to `AppliedUnrecorded`: the edit actually applied
+/// (`edit_applied`) and the probed post-edit frozen state is the
+/// intended one (`post_frozen == freezing`). Every other `Rejected`
+/// stays honest as-is — the edit never ran or returned false, a failed
+/// history record rolled back to the pre-edit state (probe differs,
+/// except the degenerate already-in-target-state rollback, where the
+/// track is frozen/unfrozen with no undo entry either way, so
+/// `AppliedUnrecorded` is still the honest surface), or no probe
+/// evidence exists. Pure so the classification table is testable
+/// without a fault seam that fails only the post-edit snapshot.
+fn classify_sync_freeze_outcome(
+    host_outcome: crate::track_freeze_host::FreezeEditOutcome,
+    edit_applied: bool,
+    freezing: bool,
+    post_frozen: Option<bool>,
+) -> crate::track_freeze_host::FreezeEditOutcome {
+    use crate::track_freeze_host::FreezeEditOutcome;
+    match host_outcome {
+        FreezeEditOutcome::Rejected if edit_applied && post_frozen == Some(freezing) => {
+            FreezeEditOutcome::AppliedUnrecorded
+        }
+        outcome => outcome,
+    }
+}
+
 /// Runs one synchronous freeze edit under the same non-blocking format
 /// exclusion the boolean `edit_with_freeze_history` wrapper used, but
 /// returns the honest outcome: a busy format lock means the edit never
 /// applied (`Rejected`), while `AppliedUnrecorded` (history record and
 /// rollback both failed) must not be collapsed into a plain failure by
-/// synchronous callers — the track stands in its post-edit state.
+/// synchronous callers — the track stands in its post-edit state. The
+/// host's post-edit-snapshot failure collapses into `Rejected` the
+/// same way; `classify_sync_freeze_outcome` reclassifies it here,
+/// in the synchronous wrapper, since the host itself is shared with
+/// the batch worker.
 fn edit_with_freeze_history_sync(
     engine: &crate::HirariUnifiedEngine,
     track_id: u32,
     freezing: bool,
     edit: impl FnOnce() -> bool,
 ) -> crate::track_freeze_host::FreezeEditOutcome {
+    use crate::track_freeze_host::FreezeEditOutcome;
     let Some(_format) = engine.freeze_format.try_lock() else {
-        return crate::track_freeze_host::FreezeEditOutcome::Rejected;
+        return FreezeEditOutcome::Rejected;
     };
-    crate::track_freeze_host::edit_with_freeze_history_at_current_format(
-        engine, track_id, freezing, edit,
-    )
+    let edit_applied = std::cell::Cell::new(false);
+    let host_outcome = crate::track_freeze_host::edit_with_freeze_history_at_current_format(
+        engine,
+        track_id,
+        freezing,
+        || {
+            let applied = edit();
+            edit_applied.set(applied);
+            applied
+        },
+    );
+    // Probe the published state only where the classification turns on
+    // it — host `Rejected` after the edit applied — still under the
+    // format lock, so no other freeze can interleave the verdict.
+    let post_frozen = (host_outcome == FreezeEditOutcome::Rejected && edit_applied.get())
+        .then(|| unsafe {
+            crate::track_freeze_host::hirari_track_is_frozen(engine.host(), track_id)
+        });
+    let outcome = classify_sync_freeze_outcome(
+        host_outcome,
+        edit_applied.get(),
+        freezing,
+        post_frozen,
+    );
+    if outcome == FreezeEditOutcome::AppliedUnrecorded {
+        // The host sets this for its own `AppliedUnrecorded`; the
+        // reclassified post-edit-snapshot case returns before any host
+        // store, so set it here either way (idempotent) for the UI poll.
+        engine
+            .freeze_history_rejected
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+    outcome
 }
 
 /// Routes a synchronous cache freeze outcome to its caller result. Only
@@ -1438,6 +1502,131 @@ mod sync_freeze_outcome_tests {
     }
 
     #[test]
+    fn sync_freeze_classification_reclassifies_only_applied_and_standing() {
+        // No in-process seam stages the host's post-edit-snapshot
+        // failure with the track still standing frozen: that snapshot
+        // fails only when the track session itself is gone, which any
+        // probe sees too. The pure classifier is therefore pinned by
+        // table; the wrapper wiring (applied tracking, probe, flag) is
+        // exercised end-to-end by the rollback test below, and the
+        // reclassified outcome feeds the same caller branches the
+        // AppliedUnrecorded routing test pins.
+        use super::classify_sync_freeze_outcome;
+        use crate::track_freeze_host::FreezeEditOutcome;
+        // (host, edit_applied, freezing, post_frozen) -> expected
+        let cases: [(
+            FreezeEditOutcome,
+            bool,
+            bool,
+            Option<bool>,
+            FreezeEditOutcome,
+        ); 12] = [
+            // Host verdicts pass through untouched whatever applied.
+            (
+                FreezeEditOutcome::Recorded,
+                true,
+                true,
+                Some(true),
+                FreezeEditOutcome::Recorded,
+            ),
+            (
+                FreezeEditOutcome::Recorded,
+                false,
+                false,
+                None,
+                FreezeEditOutcome::Recorded,
+            ),
+            (
+                FreezeEditOutcome::AppliedUnrecorded,
+                true,
+                true,
+                Some(true),
+                FreezeEditOutcome::AppliedUnrecorded,
+            ),
+            (
+                FreezeEditOutcome::AppliedUnrecorded,
+                true,
+                false,
+                Some(false),
+                FreezeEditOutcome::AppliedUnrecorded,
+            ),
+            // Edit never ran / returned false: plain rejection, even
+            // when the pre-existing state already matches the intent
+            // (a failed re-freeze of a frozen track applied nothing).
+            (
+                FreezeEditOutcome::Rejected,
+                false,
+                true,
+                Some(true),
+                FreezeEditOutcome::Rejected,
+            ),
+            (
+                FreezeEditOutcome::Rejected,
+                false,
+                false,
+                Some(false),
+                FreezeEditOutcome::Rejected,
+            ),
+            // Post-edit snapshot failed after the edit applied and the
+            // intended state stands: published but unrecorded.
+            (
+                FreezeEditOutcome::Rejected,
+                true,
+                true,
+                Some(true),
+                FreezeEditOutcome::AppliedUnrecorded,
+            ),
+            (
+                FreezeEditOutcome::Rejected,
+                true,
+                false,
+                Some(false),
+                FreezeEditOutcome::AppliedUnrecorded,
+            ),
+            // Record failed and rollback restored the pre-edit state:
+            // the rejection is honest and stays.
+            (
+                FreezeEditOutcome::Rejected,
+                true,
+                true,
+                Some(false),
+                FreezeEditOutcome::Rejected,
+            ),
+            (
+                FreezeEditOutcome::Rejected,
+                true,
+                false,
+                Some(true),
+                FreezeEditOutcome::Rejected,
+            ),
+            // No probe evidence: never upgrade on a guess.
+            (
+                FreezeEditOutcome::Rejected,
+                true,
+                true,
+                None,
+                FreezeEditOutcome::Rejected,
+            ),
+            (
+                FreezeEditOutcome::Rejected,
+                true,
+                false,
+                None,
+                FreezeEditOutcome::Rejected,
+            ),
+        ];
+        for (index, (host, applied, freezing, post_frozen, expected)) in
+            cases.into_iter().enumerate()
+        {
+            assert_eq!(
+                classify_sync_freeze_outcome(host, applied, freezing, post_frozen),
+                expected,
+                "case {index}: host={host:?} applied={applied} freezing={freezing} post={post_frozen:?}"
+            );
+        }
+    }
+
+    #[test]
     fn freeze_with_cache_applied_unrecorded_is_ok_and_keeps_artifact() {
         // A checked undo replay is the only in-process record-failure
         // seam (`checked_replay_active`), and replay holds the MIDI
@@ -1586,6 +1775,78 @@ mod sync_freeze_outcome_tests {
             depth_before_probe,
             "the nested unfreeze recorded no undo entry"
         );
+
+        std::fs::remove_dir_all(&parent).unwrap();
+    }
+
+    #[test]
+    fn sync_unfreeze_record_failure_with_successful_rollback_stays_rejected() {
+        // The negative half of the post-edit classification: history
+        // recording fails (checked-replay seam, as in the mirror test
+        // above) but the cache file is intact, so the host rolls the
+        // unfreeze back and returns a genuine `Rejected`. The sync
+        // wrapper's probe must keep it rejected — the track stands
+        // frozen again — and a plain retry afterwards records normally.
+        let _guard = crate::tests::native_engine_test_guard();
+        let (core, track, parent) = seeded_core();
+        let project = parent.join("Session.hirari").to_string_lossy().into_owned();
+        core.freeze_track_with_cache(track, Some(&project))
+            .expect("recorded sync freeze must succeed");
+        assert!(core.is_track_frozen(track));
+        assert!(!core.take_freeze_history_rejection(), "clear baseline flag");
+
+        let nested = std::sync::Arc::new(std::sync::Mutex::new(None::<bool>));
+        let probe_result = std::sync::Arc::clone(&nested);
+        let core_addr = &core as *const crate::HirariCore as usize;
+        let depth_before_probe = core.undo_depth();
+        let registered = {
+            let engine = core.engine_opt().unwrap().get_core();
+            let undo_state = engine.handle(crate::engine_session::H_UNDO);
+            crate::undo_transaction::record_checked_action(
+                undo_state,
+                "Sync unfreeze rollback probe",
+                move || {
+                    // SAFETY: same scope discipline as the mirror test
+                    // above — synchronous inside `core.undo()` below.
+                    let core_ref =
+                        unsafe { &*(core_addr as *const crate::HirariCore) };
+                    let unfrozen = core_ref.unfreeze_track(track);
+                    *probe_result.lock().unwrap() = Some(unfrozen);
+                    unfrozen
+                },
+                || true,
+            )
+        };
+        assert!(registered, "probe entry must record outside replay");
+
+        core.undo();
+
+        assert_eq!(
+            *nested.lock().unwrap(),
+            Some(false),
+            "a rolled-back unfreeze must stay an honest rejection"
+        );
+        assert!(
+            core.is_track_frozen(track),
+            "rollback restored the pre-edit frozen state"
+        );
+        assert!(
+            !core.take_freeze_history_rejection(),
+            "no divergence flag for a cleanly rolled-back edit"
+        );
+        // The nested unfreeze recorded no undo entry of its own. (The
+        // probe entry itself also survives: its replay action returned
+        // false, so the undo machinery restores it — hence depths are
+        // pinned relative to the post-undo value, not the pre-probe one.)
+        let depth_after_undo = core.undo_depth();
+        assert_eq!(depth_after_undo, depth_before_probe + 1);
+
+        // Retry is sane: outside replay the same unfreeze applies and
+        // records exactly one undo entry.
+        assert!(core.unfreeze_track(track), "retry must unfreeze");
+        assert!(!core.is_track_frozen(track));
+        assert!(!core.take_freeze_history_rejection());
+        assert_eq!(core.undo_depth(), depth_after_undo + 1);
 
         std::fs::remove_dir_all(&parent).unwrap();
     }
