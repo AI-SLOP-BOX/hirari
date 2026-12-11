@@ -251,6 +251,23 @@ fn freeze_all_targets(tracks: &[ArrangeTrack], is_frozen: &dyn Fn(u32) -> bool) 
         .collect()
 }
 
+/// Completion caption for a freeze that finished `Ok`. When a cancel
+/// was latched (`freeze_cancelling` set by the cancel press), the
+/// bare "Froze …" would whiplash against the "Cancelling…" overlay:
+/// an `Ok` under a latched cancel means the cancel arrived too late
+/// to stop this freeze — latched during the final segment's publish
+/// (the declared publish-completes semantics: that segment completes
+/// and records), or after the worker had already finished but before
+/// the poll took its slot. Say so instead of pretending the cancel
+/// never happened.
+fn freeze_completed_caption(name: &str, was_cancelling: bool) -> String {
+    if was_cancelling {
+        format!("Froze {name} (cancel arrived too late to stop it)")
+    } else {
+        format!("Froze {name}")
+    }
+}
+
 fn rip_options_for(core_key: usize) -> RenderInPlaceOptions {
     let hit = RIP_OPTIONS.with(|slot| match slot.borrow().as_ref() {
         Some((key, options)) if *key == core_key => Some(*options),
@@ -600,10 +617,16 @@ impl HirariAmeApp {
         };
         if let Some(result) = core.poll_track_freeze() {
             self.refresh_arrange_state(core);
+            // Capture the latched cancel before clearing it: an `Ok`
+            // that races a cancel completed its publish anyway (see
+            // `freeze_completed_caption`), so the caption must
+            // acknowledge the cancel instead of a bare "Froze …".
+            let was_cancelling = self.freeze_cancelling.get();
             self.set_transport_feedback(match result {
-                Ok(()) => format!("Froze {name}"),
+                Ok(()) => freeze_completed_caption(&name, was_cancelling),
                 Err(error) => error.to_string(),
             });
+            self.freeze_cancelling.set(false);
             self.freeze_track_name.set(None);
         } else if let Some(progress) = core.track_freeze_progress() {
             self.freeze_progress.set(progress);
@@ -1536,6 +1559,105 @@ mod tests {
         assert!(!freeze_wet_for(key.wrapping_add(1)));
         // Leave no residue for later tests on this thread.
         clear_freeze_wet();
+    }
+
+    #[test]
+    fn freeze_completed_caption_acknowledges_a_late_cancel() {
+        // No cancel: the historical bare caption, byte-identical.
+        assert_eq!(freeze_completed_caption("Track 1", false), "Froze Track 1");
+        // Cancel latched but the freeze still completed (publish
+        // in flight, or worker already finished before the poll):
+        // the caption acknowledges the cancel arrived too late
+        // instead of whiplashing "Cancelling…" into a bare "Froze …".
+        assert_eq!(
+            freeze_completed_caption("Track 1", true),
+            "Froze Track 1 (cancel arrived too late to stop it)"
+        );
+    }
+
+    #[test]
+    fn freeze_cancel_with_no_job_still_reports_failed() {
+        let context = StateContext::default();
+        let app = create_app(&context, None, None);
+        let core = app.core.clone().expect("offline engine");
+        // No freeze was started: the slot is empty, so the core
+        // honestly refuses and the UI takes its FAILED path.
+        assert!(!core.cancel_track_freeze());
+        app.freeze_track_name.set(Some("No Job".to_owned()));
+        app.cancel_freeze();
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Freeze cancel FAILED")
+        );
+        assert!(!app.freeze_cancelling.get());
+    }
+
+    #[test]
+    fn freeze_cancel_after_finish_before_poll_is_noop_success_not_failed() {
+        let context = StateContext::default();
+        let app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        let core = app.core.clone().expect("offline engine");
+        let track = core.add_midi_track();
+        assert_ne!(track, 0);
+        core.set_midi_note(track, 69, 100, 0, 4096);
+        let directory =
+            std::env::temp_dir().join(format!("hirari-ui-freeze-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let project = directory.join("Session.hirari");
+        let project_path = project.to_str().unwrap().to_owned();
+
+        core.start_track_freeze(track, Some(project_path), 2, false)
+            .unwrap();
+        // Mirror the UI start arm (toggle's freeze branch).
+        app.freeze_progress.set(0);
+        app.freeze_cancelling.set(false);
+        app.freeze_track_name.set(Some("Cancel Race".to_owned()));
+
+        // Wait for publication WITHOUT polling the freeze result:
+        // polling is what takes the worker slot, and leaving the
+        // finished job in the slot is the state under test.
+        let deadline = std::time::Instant::now() + Duration::from_secs(12);
+        while !core.is_track_frozen(track) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "freeze did not publish"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Publication precedes thread exit by a small tail (history
+        // record + return); give the worker time to actually finish
+        // while its job stays unpolled in the slot.
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(
+            core.track_freeze_progress().is_some(),
+            "finished job must still occupy the slot until polled"
+        );
+
+        // Cancel on the finished-but-unpolled worker: success-noop,
+        // never the FAILED caption, and the next poll surfaces the
+        // real (completed) result with the late cancel acknowledged.
+        app.cancel_freeze();
+        assert!(app.freeze_cancelling.get());
+        assert_ne!(
+            app.transport_feedback.get().as_deref(),
+            Some("Freeze cancel FAILED")
+        );
+        app.poll_freeze(&core);
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Froze Cancel Race (cancel arrived too late to stop it)")
+        );
+        assert!(app.freeze_track_name.get().is_none());
+        assert!(
+            !app.freeze_cancelling.get(),
+            "completion consumes the latched cancel"
+        );
+        assert!(core.is_track_frozen(track));
+        // Poll took the slot, so a further cancel is honestly refused.
+        assert!(!core.cancel_track_freeze());
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
