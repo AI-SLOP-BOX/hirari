@@ -19,6 +19,8 @@ pub(crate) struct ProjectLoadRollbackState {
     comping_redo_history: Vec<CompingHistoryEntry>,
     chord_history: Vec<ChordHistoryEntry>,
     chord_redo_history: Vec<ChordHistoryEntry>,
+    marker_history: Vec<MarkerHistoryEntry>,
+    marker_redo_history: Vec<MarkerHistoryEntry>,
     track_stack_base_volumes: HashMap<u32, f32>,
     midi_pickup_acquired: std::collections::HashSet<String>,
     tonal_root: i32,
@@ -100,6 +102,16 @@ impl HirariCore {
                 .chord_redo_history
                 .lock()
                 .map_err(|_| anyhow::anyhow!("chord redo history lock poisoned"))?
+                .clone();
+            let marker_history = self
+                .marker_history
+                .lock()
+                .map_err(|_| anyhow::anyhow!("marker history lock poisoned"))?
+                .clone();
+            let marker_redo_history = self
+                .marker_redo_history
+                .lock()
+                .map_err(|_| anyhow::anyhow!("marker redo history lock poisoned"))?
                 .clone();
             let track_stack_base_volumes = self
                 .track_stack_base_volumes
@@ -236,6 +248,8 @@ impl HirariCore {
                 comping_redo_history,
                 chord_history,
                 chord_redo_history,
+                marker_history,
+                marker_redo_history,
                 track_stack_base_volumes,
                 midi_pickup_acquired,
                 tonal_root,
@@ -516,6 +530,16 @@ impl HirariCore {
             .map_err(|_| anyhow::anyhow!("chord redo history lock poisoned"))? =
             state.chord_redo_history.clone();
         *self
+            .marker_history
+            .lock()
+            .map_err(|_| anyhow::anyhow!("marker history lock poisoned"))? =
+            state.marker_history.clone();
+        *self
+            .marker_redo_history
+            .lock()
+            .map_err(|_| anyhow::anyhow!("marker redo history lock poisoned"))? =
+            state.marker_redo_history.clone();
+        *self
             .midi_events
             .lock()
             .map_err(|_| anyhow::anyhow!("MIDI event lock poisoned"))? =
@@ -708,6 +732,12 @@ impl HirariCore {
             anyhow::bail!("failed to resume transport after project rollback");
         }
         std::fs::remove_file(&state.native_snapshot)?;
+        // The native snapshot reload above recreated the sandbox
+        // workers detached, so the pre-load project content is back
+        // but its editors are not attached. Bump the load generation
+        // so the editor-open envelope differs from the pre-load one
+        // and the UI published set resets, re-attaching them.
+        self.bump_load_generation();
         Ok(())
     }
 }
