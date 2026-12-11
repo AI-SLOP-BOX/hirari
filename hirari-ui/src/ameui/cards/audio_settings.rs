@@ -125,6 +125,35 @@ fn external_sync_candidate(protocol: u32, source: u32, enabled: bool) -> Option<
     external_sync_candidate_from(stored_external_sync_settings(), protocol, source, enabled)
 }
 
+/// Cycler index → source value, mirroring `EXT_SYNC_SOURCES`.
+fn sync_source_from_index(source: u32) -> Option<hirari_core_bridge::sync_transport::SyncSource> {
+    use hirari_core_bridge::sync_transport::SyncSource;
+    Some(match source {
+        0 => SyncSource::Internal,
+        1 => SyncSource::MidiPort(1),
+        2 => SyncSource::MidiPort(2),
+        3 => SyncSource::AudioDevice(1),
+        4 => SyncSource::AudioDevice(2),
+        5 => SyncSource::Network(8000),
+        _ => return None,
+    })
+}
+
+/// Source value → cycler index (the inverse mapping); `None` for
+/// off-table values, which have no cycler position.
+fn sync_source_cycler_index(source: hirari_core_bridge::sync_transport::SyncSource) -> Option<u32> {
+    use hirari_core_bridge::sync_transport::SyncSource;
+    Some(match source {
+        SyncSource::Internal => 0,
+        SyncSource::MidiPort(1) => 1,
+        SyncSource::MidiPort(2) => 2,
+        SyncSource::AudioDevice(1) => 3,
+        SyncSource::AudioDevice(2) => 4,
+        SyncSource::Network(8000) => 5,
+        _ => return None,
+    })
+}
+
 /// Applies the cycler positions to one already-read stored-settings
 /// snapshot (see [`external_sync_candidate`]). Split out so the FPS
 /// cycler can advance from the exact file snapshot it just re-read
@@ -135,7 +164,23 @@ fn external_sync_candidate_from(
     source: u32,
     enabled: bool,
 ) -> Option<SyncSettings> {
-    use hirari_core_bridge::sync_transport::{SyncProtocol, SyncSource};
+    external_sync_candidate_with_source(stored, protocol, sync_source_from_index(source)?, enabled)
+}
+
+/// Like [`external_sync_candidate_from`] but takes the source VALUE
+/// directly instead of a cycler index. Press handlers that change
+/// only protocol/FPS/enabled build their candidate from the engine
+/// truth re-read at press time (see `ext_sync_press_base`), so an
+/// off-table stored source (e.g. `MidiPort(99)`) is preserved
+/// verbatim instead of being overwritten by the stale painted index
+/// the poll keeps for sources outside the cycler table.
+fn external_sync_candidate_with_source(
+    stored: SyncSettings,
+    protocol: u32,
+    source: hirari_core_bridge::sync_transport::SyncSource,
+    enabled: bool,
+) -> Option<SyncSettings> {
+    use hirari_core_bridge::sync_transport::SyncProtocol;
     let mut settings = stored;
     settings.protocol = match protocol {
         0 => SyncProtocol::MidiClock,
@@ -143,20 +188,56 @@ fn external_sync_candidate_from(
         2 => SyncProtocol::Ltc,
         _ => return None,
     };
-    settings.source = match source {
-        0 => SyncSource::Internal,
-        1 => SyncSource::MidiPort(1),
-        2 => SyncSource::MidiPort(2),
-        3 => SyncSource::AudioDevice(1),
-        4 => SyncSource::AudioDevice(2),
-        5 => SyncSource::Network(8000),
-        _ => return None,
-    };
+    settings.source = source;
     settings.enabled = enabled;
     // The settings' own validation is the candidate gate, so an
     // invalid combination never reaches the engine or the store.
     settings.to_json().ok()?;
     Some(settings)
+}
+
+/// The `(protocol index, source value, enabled)` a press handler
+/// other than the source cycler builds from: the engine truth
+/// re-read right now (`external_sync_status_json` via
+/// `HirariAmeApp::engine_ext_sync_state`), falling back to the
+/// painted cycler states only when the engine read fails. Re-reading
+/// the engine — not the painted index, which keeps its previous
+/// value for off-table sources — is what preserves an off-table
+/// stored source across protocol/FPS/enable presses.
+fn ext_sync_press_base(
+    core: &HirariCore,
+    protocol_state: &ame_ui::app::State<u32>,
+    source_state: &ame_ui::app::State<u32>,
+    enabled_state: &ame_ui::app::State<bool>,
+) -> (u32, hirari_core_bridge::sync_transport::SyncSource, bool) {
+    use hirari_core_bridge::sync_transport::SyncSource;
+    if let Some(state) = HirariAmeApp::engine_ext_sync_state(core) {
+        return state;
+    }
+    (
+        protocol_state.get(),
+        sync_source_from_index(source_state.get()).unwrap_or(SyncSource::Internal),
+        enabled_state.get(),
+    )
+}
+
+/// Replaces the source segment of a mirrored readout line with a new
+/// source's engine spelling, so the SRC paint (which derives its
+/// label from the readout for off-table sources) stays truthful
+/// immediately after a source-cycler press, before the next poll
+/// re-mirrors the readout. Malformed readouts pass through unchanged
+/// (the next poll rewrites them).
+fn readout_with_source(
+    readout: &str,
+    source: hirari_core_bridge::sync_transport::SyncSource,
+) -> String {
+    let mut parts: Vec<String> = readout.split(" · ").map(str::to_owned).collect();
+    if parts.len() >= 2 {
+        parts[1] = format!("{source:?}");
+        parts.join(" · ")
+    } else {
+        readout.to_owned()
+    }
 }
 
 /// Applies one candidate settings document through the prefs-aware
@@ -227,6 +308,33 @@ fn apply_external_sync(
     feedback: &ame_ui::app::State<Option<String>>,
 ) -> bool {
     let Some(candidate) = external_sync_candidate(protocol, source, enabled) else {
+        feedback.set(Some(
+            "External sync rejected: invalid_sync_configuration".to_owned(),
+        ));
+        return false;
+    };
+    apply_external_sync_settings(core, &candidate, status, feedback)
+}
+
+/// Applies a candidate built from an explicit source VALUE (see
+/// [`external_sync_candidate_with_source`]) instead of a cycler
+/// index, so presses that only change protocol/FPS/enabled preserve
+/// an off-table source in the engine and the settings file.
+fn apply_external_sync_with_source(
+    core: &HirariCore,
+    protocol: u32,
+    source: hirari_core_bridge::sync_transport::SyncSource,
+    enabled: bool,
+    status: &ame_ui::app::State<String>,
+    feedback: &ame_ui::app::State<Option<String>>,
+) -> bool {
+    let candidate = external_sync_candidate_with_source(
+        stored_external_sync_settings(),
+        protocol,
+        source,
+        enabled,
+    );
+    let Some(candidate) = candidate else {
         feedback.set(Some(
             "External sync rejected: invalid_sync_configuration".to_owned(),
         ));
@@ -650,9 +758,21 @@ impl HirariAmeApp {
         // settings (and persisted on acceptance, restored at
         // startup). All labels mirror engine state each poll, so a
         // rejected combination (e.g. enabled Internal + MTC) never
-        // sticks.
+        // sticks. An off-table stored source paints its raw label
+        // from the readout (see `ext_sync_source_paint_label`), and
+        // presses that only change other fields rebuild their
+        // candidate from the engine re-read (`ext_sync_press_base`),
+        // so it is never clobbered by the stale painted index.
         let sync_protocol_index = self.ext_sync_protocol.get().min(2) as usize;
         let sync_source_index = self.ext_sync_source.get().min(5) as usize;
+        // Paint truth: the readout's raw source segment wins over the
+        // cycler index for off-table sources (the index state keeps
+        // its previous value there), so a stored `MidiPort(99)`
+        // paints `SRC: MIDI 99`, never the stale table label.
+        let sync_source_label = HirariAmeApp::ext_sync_source_paint_label(
+            &self.ext_sync_readout.get(),
+            sync_source_index as u32,
+        );
         let sync_enabled_now = self.ext_sync_enabled.get();
         let sync_proto_core = self.core.clone();
         let sync_proto_state = self.ext_sync_protocol.clone();
@@ -671,12 +791,21 @@ impl HirariAmeApp {
             let Some(core) = &sync_proto_core else {
                 return;
             };
-            let next = (sync_proto_state.get() + 1) % 3;
-            if apply_external_sync(
+            // Only the protocol changes here: source/enabled come
+            // from the engine re-read, so an off-table source is
+            // preserved instead of overwritten by the painted index.
+            let (engine_protocol, engine_source, engine_enabled) = ext_sync_press_base(
+                core,
+                &sync_proto_state,
+                &sync_proto_source,
+                &sync_proto_enabled,
+            );
+            let next = (engine_protocol + 1) % 3;
+            if apply_external_sync_with_source(
                 core,
                 next,
-                sync_proto_source.get(),
-                sync_proto_enabled.get(),
+                engine_source,
+                engine_enabled,
                 &sync_proto_status,
                 &sync_proto_feedback,
             ) {
@@ -687,29 +816,47 @@ impl HirariAmeApp {
         let sync_source_state = self.ext_sync_source.clone();
         let sync_source_protocol = self.ext_sync_protocol.clone();
         let sync_source_enabled = self.ext_sync_enabled.clone();
+        let sync_source_readout = self.ext_sync_readout.clone();
         let sync_source_status = self.status.clone();
         let sync_source_feedback = self.transport_feedback.clone();
-        let sync_source_button =
-            ButtonView::new(format!("SRC: {}", EXT_SYNC_SOURCES[sync_source_index].1))
-                .action_id("audio.external_sync_source")
-                .tooltip("Cycle external sync source: internal, MIDI/audio port, network")
-                .secondary()
-                .on_press(move |_| {
-                    let Some(core) = &sync_source_core else {
-                        return;
-                    };
-                    let next = (sync_source_state.get() + 1) % 6;
-                    if apply_external_sync(
-                        core,
-                        sync_source_protocol.get(),
-                        next,
-                        sync_source_enabled.get(),
-                        &sync_source_status,
-                        &sync_source_feedback,
-                    ) {
-                        sync_source_state.set(next);
+        let sync_source_button = ButtonView::new(format!("SRC: {sync_source_label}"))
+            .action_id("audio.external_sync_source")
+            .tooltip("Cycle external sync source: internal, MIDI/audio port, network")
+            .secondary()
+            .on_press(move |_| {
+                let Some(core) = &sync_source_core else {
+                    return;
+                };
+                // The one press that deliberately CHANGES the
+                // source. Protocol/enabled come from the engine
+                // re-read; the next source advances one table
+                // entry from the engine source's table position,
+                // and an off-table source (no cycler position)
+                // enters the table at its first entry, INTERNAL.
+                let (engine_protocol, engine_source, engine_enabled) = ext_sync_press_base(
+                    core,
+                    &sync_source_protocol,
+                    &sync_source_state,
+                    &sync_source_enabled,
+                );
+                let next = sync_source_cycler_index(engine_source)
+                    .map(|index| (index + 1) % 6)
+                    .unwrap_or(0);
+                if apply_external_sync(
+                    core,
+                    engine_protocol,
+                    next,
+                    engine_enabled,
+                    &sync_source_status,
+                    &sync_source_feedback,
+                ) {
+                    sync_source_state.set(next);
+                    if let Some(next_source) = sync_source_from_index(next) {
+                        sync_source_readout
+                            .set(readout_with_source(&sync_source_readout.get(), next_source));
                     }
-                });
+                }
+            });
         let sync_enable_core = self.core.clone();
         let sync_enable_state = self.ext_sync_enabled.clone();
         let sync_enable_protocol = self.ext_sync_protocol.clone();
@@ -723,11 +870,21 @@ impl HirariAmeApp {
                 let Some(core) = &sync_enable_core else {
                     return;
                 };
-                let next = !sync_enable_state.get();
-                if apply_external_sync(
+                // Only `enabled` flips here: protocol/source come from
+                // the engine re-read, so toggling preserves an
+                // off-table source instead of overwriting it with the
+                // painted index.
+                let (engine_protocol, engine_source, engine_enabled) = ext_sync_press_base(
                     core,
-                    sync_enable_protocol.get(),
-                    sync_enable_source.get(),
+                    &sync_enable_protocol,
+                    &sync_enable_source,
+                    &sync_enable_state,
+                );
+                let next = !engine_enabled;
+                if apply_external_sync_with_source(
+                    core,
+                    engine_protocol,
+                    engine_source,
                     next,
                     &sync_enable_status,
                     &sync_enable_feedback,
@@ -775,11 +932,22 @@ impl HirariAmeApp {
                     return;
                 };
                 let stored = reread_stored_external_sync_settings();
-                let Some(mut candidate) = external_sync_candidate_from(
+                // Only the frame rate changes here: protocol/source/
+                // enabled come from the engine re-read (the stored
+                // snapshot above still supplies the timecode/MMC/MIDI
+                // preferences), so an off-table source survives the
+                // FPS press in the engine and the file.
+                let (engine_protocol, engine_source, engine_enabled) = ext_sync_press_base(
+                    core,
+                    &sync_fps_protocol,
+                    &sync_fps_source,
+                    &sync_fps_enabled,
+                );
+                let Some(mut candidate) = external_sync_candidate_with_source(
                     stored,
-                    sync_fps_protocol.get(),
-                    sync_fps_source.get(),
-                    sync_fps_enabled.get(),
+                    engine_protocol,
+                    engine_source,
+                    engine_enabled,
                 ) else {
                     sync_fps_feedback.set(Some(
                         "External sync rejected: invalid_sync_configuration".to_owned(),
@@ -1323,6 +1491,246 @@ mod tests {
         // Restore the previously stored block (or the disabled
         // defaults when none was valid), mirroring the enabled
         // restore test above.
+        match &previous {
+            Some(previous) => {
+                assert!(crate::settings::save_external_sync(previous));
+                set_sync_fps_value(
+                    previous.timecode.project_fps,
+                    previous.timecode.auto_detect_frame_rate,
+                );
+            }
+            None => {
+                assert!(crate::settings::save_external_sync(
+                    &crate::settings::default_external_sync_settings()
+                ));
+                set_sync_fps_value(30, true);
+            }
+        }
+    }
+
+    #[test]
+    fn sync_source_index_mapping_roundtrips_table_and_rejects_off_table() {
+        use hirari_core_bridge::sync_transport::SyncSource;
+        for index in 0..6u32 {
+            let source = sync_source_from_index(index).expect("table index maps");
+            assert_eq!(
+                sync_source_cycler_index(source),
+                Some(index),
+                "index {index}"
+            );
+        }
+        assert_eq!(sync_source_from_index(6), None);
+        // Off-table values have no cycler position: the painted index
+        // state must never be derived from them.
+        assert_eq!(sync_source_cycler_index(SyncSource::MidiPort(99)), None);
+        assert_eq!(sync_source_cycler_index(SyncSource::AudioDevice(3)), None);
+        assert_eq!(sync_source_cycler_index(SyncSource::Network(1234)), None);
+        // The readout source segment follows a source-cycler press
+        // immediately (the paint derives off-table labels from it).
+        assert_eq!(
+            readout_with_source("MTC · MidiPort(99) · OFF · beat 0.0", SyncSource::Internal),
+            "MTC · Internal · OFF · beat 0.0"
+        );
+        assert_eq!(
+            readout_with_source("EXTERNAL SYNC OFF", SyncSource::MidiPort(1)),
+            "EXTERNAL SYNC OFF",
+            "segment-less default readouts pass through for the next poll"
+        );
+    }
+
+    #[test]
+    fn off_table_stored_source_paints_raw_and_other_presses_preserve_it() {
+        use hirari_core_bridge::sync_transport::{
+            SyncProtocol, SyncSource, TimecodeLockPreferences,
+        };
+        let previous = crate::settings::load_external_sync();
+        let timecode = |project_fps: u8| TimecodeLockPreferences {
+            lock_frames: 3,
+            drop_out_frames: 10,
+            inhibit_restart_ms: 500,
+            auto_detect_frame_rate: false,
+            project_fps,
+        };
+        let viewport = ame_ui::app::Viewport {
+            width: 1586,
+            height: 1500,
+        };
+        let engine_status = |core: &hirari_core_bridge::HirariCore| {
+            serde_json::from_str::<serde_json::Value>(&core.external_sync_status_json())
+                .expect("sync status JSON")
+        };
+
+        // Seed a disabled stored block whose source is OFF the cycler
+        // table (MidiPort(99)): startup restores it into the engine,
+        // the poll keeps the previous (startup 0) index state, and
+        // the readout honestly names MidiPort(99).
+        let mut seeded = crate::settings::default_external_sync_settings();
+        seeded.source = SyncSource::MidiPort(99);
+        seeded.protocol = SyncProtocol::Mtc;
+        seeded.enabled = false;
+        seeded.timecode = timecode(25);
+        seeded.mmc_device_id = 9;
+        assert!(crate::settings::save_external_sync(&seeded));
+        set_sync_fps_value(25, false);
+
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.workspace_screen.set("PROJECT".to_owned());
+        app.show_genesis.set(false);
+        for _ in 0..25 {
+            app.poll_engine();
+        }
+        assert!(!app.ext_sync_enabled.get(), "stored sync stays disabled");
+        assert_eq!(app.ext_sync_protocol.get(), 1);
+        assert!(
+            app.ext_sync_readout.get().contains("MidiPort(99)"),
+            "readout honestly names the off-table source: {}",
+            app.ext_sync_readout.get()
+        );
+        let core = app.core.clone().expect("headless core must exist");
+
+        let mut harness = ame_ui::testing::UiTestHarness::new(app, viewport).unwrap();
+        harness.set_full_bleed(true).unwrap();
+        harness.resize(viewport).unwrap();
+        assert!(
+            harness.find_button("SRC: MIDI 99").is_some(),
+            "off-table source paints its raw label, not the stale index"
+        );
+        assert!(
+            harness.find_button("SRC: INTERNAL").is_none(),
+            "stale painted INTERNAL must not show for MidiPort(99)"
+        );
+        assert!(harness.find_button("SYNC: MTC").is_some());
+
+        // FPS press: only the frame rate changes (25 strict → 29);
+        // MidiPort(99) must survive in the engine AND the file.
+        let fps_button = harness.find_button("FPS: 25").expect("FPS paints 25");
+        assert!(harness.click_button(fps_button).unwrap());
+        let stored = crate::settings::load_external_sync().expect("FPS press persists");
+        assert_eq!(
+            stored.source,
+            SyncSource::MidiPort(99),
+            "FPS press preserves source"
+        );
+        assert_eq!(stored.protocol, SyncProtocol::Mtc);
+        assert!(!stored.enabled);
+        assert_eq!(stored.timecode.project_fps, 29);
+        assert_eq!(stored.mmc_device_id, 9, "stored MMC id preserved");
+        assert_eq!(engine_status(&core)["source"], "MidiPort(99)");
+
+        // Protocol press: MTC → LTC, source still MidiPort(99).
+        harness.refresh().unwrap();
+        let proto_button = harness
+            .find_button("SYNC: MTC")
+            .expect("protocol paints MTC");
+        assert!(harness.click_button(proto_button).unwrap());
+        let stored = crate::settings::load_external_sync().expect("protocol press persists");
+        assert_eq!(stored.protocol, SyncProtocol::Ltc);
+        assert_eq!(
+            stored.source,
+            SyncSource::MidiPort(99),
+            "protocol press preserves off-table source"
+        );
+        assert!(!stored.enabled);
+        assert_eq!(
+            stored.timecode.project_fps, 29,
+            "FPS prefs survive protocol press"
+        );
+        assert_eq!(engine_status(&core)["source"], "MidiPort(99)");
+
+        // Enable press: only `enabled` flips, source preserved.
+        harness.refresh().unwrap();
+        let toggle = harness.find_button("EXTERNAL SYNC").expect("toggle paints");
+        assert!(harness.click_button(toggle).unwrap());
+        let stored = crate::settings::load_external_sync().expect("enable persists");
+        assert!(stored.enabled);
+        assert_eq!(
+            stored.source,
+            SyncSource::MidiPort(99),
+            "enable preserves source"
+        );
+        assert_eq!(stored.protocol, SyncProtocol::Ltc);
+        assert_eq!(engine_status(&core)["source"], "MidiPort(99)");
+        assert_eq!(engine_status(&core)["enabled"], true);
+
+        // Disable again, then the SRC press — the one handler that
+        // deliberately changes the source — enters the table at its
+        // first entry (INTERNAL) from the off-table value.
+        harness.refresh().unwrap();
+        let toggle = harness
+            .find_button("EXTERNAL SYNC")
+            .expect("toggle repaints");
+        assert!(harness.click_button(toggle).unwrap());
+        harness.refresh().unwrap();
+        let src_button = harness
+            .find_button("SRC: MIDI 99")
+            .expect("SRC still paints raw");
+        assert!(harness.click_button(src_button).unwrap());
+        let stored = crate::settings::load_external_sync().expect("SRC press persists");
+        assert_eq!(
+            stored.source,
+            SyncSource::Internal,
+            "SRC press enters table at INTERNAL"
+        );
+        assert_eq!(engine_status(&core)["source"], "Internal");
+        harness.refresh().unwrap();
+        assert!(
+            harness.find_button("SRC: INTERNAL").is_some(),
+            "SRC paint follows the deliberate source change immediately"
+        );
+        drop(harness);
+
+        // The other off-table variants paint raw and survive an FPS
+        // press (30 strict → AUTO) in engine and file alike.
+        for (source, label, raw) in [
+            (SyncSource::AudioDevice(3), "SRC: AUDIO 3", "AudioDevice(3)"),
+            (SyncSource::Network(1234), "SRC: NET 1234", "Network(1234)"),
+        ] {
+            seeded.source = source;
+            seeded.protocol = SyncProtocol::MidiClock;
+            seeded.enabled = false;
+            seeded.timecode = timecode(30);
+            seeded.mmc_device_id = 3;
+            assert!(crate::settings::save_external_sync(&seeded));
+            set_sync_fps_value(30, false);
+
+            let context = ame_ui::app::StateContext::default();
+            let mut app = create_app(&context, None, None);
+            app.workspace_screen.set("PROJECT".to_owned());
+            app.show_genesis.set(false);
+            for _ in 0..25 {
+                app.poll_engine();
+            }
+            assert!(
+                app.ext_sync_readout.get().contains(raw),
+                "readout names {raw}: {}",
+                app.ext_sync_readout.get()
+            );
+            let core = app.core.clone().expect("headless core must exist");
+            let mut harness = ame_ui::testing::UiTestHarness::new(app, viewport).unwrap();
+            harness.set_full_bleed(true).unwrap();
+            harness.resize(viewport).unwrap();
+            assert!(
+                harness.find_button(label).is_some(),
+                "{label} must paint for the off-table source"
+            );
+            assert!(harness.find_button("SRC: INTERNAL").is_none());
+            let fps_button = harness.find_button("FPS: 30").expect("FPS paints 30");
+            assert!(harness.click_button(fps_button).unwrap());
+            let stored = crate::settings::load_external_sync().expect("FPS press persists");
+            assert_eq!(stored.source, source, "FPS press preserves {raw}");
+            assert_eq!(stored.protocol, SyncProtocol::MidiClock);
+            assert!(!stored.enabled);
+            assert!(
+                stored.timecode.auto_detect_frame_rate,
+                "30 strict cycles to AUTO"
+            );
+            assert_eq!(engine_status(&core)["source"], raw);
+            drop(harness);
+        }
+
+        // Restore the previously stored block (or the disabled
+        // defaults when none was valid), mirroring the tests above.
         match &previous {
             Some(previous) => {
                 assert!(crate::settings::save_external_sync(previous));

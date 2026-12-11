@@ -1347,9 +1347,52 @@ fn parse_export_queue_snapshot(json: &str) -> Option<(u32, String)> {
     Some((count, readout))
 }
 
+impl HirariAmeApp {
+    /// SRC-button paint label derived from the mirrored readout, not
+    /// solely from the cycler index state. The index state only ever
+    /// holds on-table positions: an off-table stored source (e.g.
+    /// `MidiPort(99)` restored at startup) leaves it at its previous
+    /// value, which would paint a stale table label such as INTERNAL.
+    /// The readout carries the engine's raw source name as its second
+    /// ` · `-separated segment, so an off-table source paints its raw
+    /// label (`MIDI 99` / `AUDIO 3` / `NET 1234`) here; on-table
+    /// sources (and the pre-first-poll default readout, which has no
+    /// source segment) fall back to the table label for the index.
+    pub(in crate::ameui) fn ext_sync_source_paint_label(
+        readout: &str,
+        source_index: u32,
+    ) -> String {
+        if let Some(label) = readout
+            .split(" · ")
+            .nth(1)
+            .and_then(ext_sync_source_off_table_label)
+        {
+            return label;
+        }
+        EXT_SYNC_SOURCES[source_index.min(5) as usize].1.to_owned()
+    }
+
+    /// The engine's external-sync truth `(protocol index, source,
+    /// enabled)` re-read right now from `external_sync_status_json`.
+    /// Press handlers that change only OTHER fields (protocol, FPS,
+    /// enable) rebuild their candidate from this instead of the
+    /// painted cycler indexes, so an off-table source survives those
+    /// presses in the engine and the settings file instead of being
+    /// silently overwritten by the stale painted index.
+    pub(in crate::ameui) fn engine_ext_sync_state(
+        core: &HirariCore,
+    ) -> Option<(u32, hirari_core_bridge::sync_transport::SyncSource, bool)> {
+        parse_ext_sync_engine_state(&core.external_sync_status_json())
+    }
+}
+
 /// Parses `external_sync_status_json` into the AUDIO card's cycler
-/// indexes plus a readout line. Unknown sources keep the current cycler
-/// position (`None`) while still updating protocol/enabled/readout.
+/// indexes plus a readout line. Unknown (off-table) sources keep the
+/// current cycler position (`None`) while still updating
+/// protocol/enabled/readout; the readout's raw source segment is the
+/// paint/press truth for those sources (see
+/// `HirariAmeApp::ext_sync_source_paint_label` and
+/// `HirariAmeApp::engine_ext_sync_state`).
 fn parse_external_sync_status(json: &str) -> Option<(u32, Option<u32>, bool, String)> {
     let value: serde_json::Value = serde_json::from_str(json).ok()?;
     if value["ok"].as_bool() != Some(true) {
@@ -1395,31 +1438,84 @@ fn parse_external_sync_status(json: &str) -> Option<(u32, Option<u32>, bool, Str
     ))
 }
 
-fn parse_ext_sync_source_index(name: &str) -> Option<u32> {
-    let candidate = if name == "Internal" {
-        "internal".to_owned()
+/// Parses an engine sync-source debug name (`Internal`,
+/// `MidiPort(n)`, `AudioDevice(n)`, `Network(port)` — the
+/// `format!("{:?}", source)` spelling in `external_sync_status_json`)
+/// back into its `SyncSource` value, on- or off-table alike.
+fn parse_ext_sync_source(name: &str) -> Option<hirari_core_bridge::sync_transport::SyncSource> {
+    use hirari_core_bridge::sync_transport::SyncSource;
+    if name == "Internal" {
+        Some(SyncSource::Internal)
     } else if let Some(id) = name
         .strip_prefix("MidiPort(")
         .and_then(|rest| rest.strip_suffix(')'))
     {
-        format!("midi:{id}")
+        id.parse().ok().map(SyncSource::MidiPort)
     } else if let Some(id) = name
         .strip_prefix("AudioDevice(")
         .and_then(|rest| rest.strip_suffix(')'))
     {
-        format!("audio:{id}")
+        id.parse().ok().map(SyncSource::AudioDevice)
     } else if let Some(id) = name
         .strip_prefix("Network(")
         .and_then(|rest| rest.strip_suffix(')'))
     {
-        format!("network:{id}")
+        id.parse().ok().map(SyncSource::Network)
     } else {
-        return None;
+        None
+    }
+}
+
+fn parse_ext_sync_source_index(name: &str) -> Option<u32> {
+    use hirari_core_bridge::sync_transport::SyncSource;
+    let candidate = match parse_ext_sync_source(name)? {
+        SyncSource::Internal => "internal".to_owned(),
+        SyncSource::MidiPort(id) => format!("midi:{id}"),
+        SyncSource::AudioDevice(id) => format!("audio:{id}"),
+        SyncSource::Network(port) => format!("network:{port}"),
     };
     EXT_SYNC_SOURCES
         .iter()
         .position(|(source, _)| *source == candidate)
         .map(|index| index as u32)
+}
+
+/// The raw button label for an off-table engine source name
+/// (`MidiPort(99)` → `MIDI 99`, `AudioDevice(3)` → `AUDIO 3`,
+/// `Network(1234)` → `NET 1234`), or `None` for on-table and
+/// unparseable names (those paint from the cycler table).
+fn ext_sync_source_off_table_label(name: &str) -> Option<String> {
+    use hirari_core_bridge::sync_transport::SyncSource;
+    if parse_ext_sync_source_index(name).is_some() {
+        return None;
+    }
+    match parse_ext_sync_source(name)? {
+        SyncSource::MidiPort(id) => Some(format!("MIDI {id}")),
+        SyncSource::AudioDevice(id) => Some(format!("AUDIO {id}")),
+        SyncSource::Network(port) => Some(format!("NET {port}")),
+        SyncSource::Internal => None,
+    }
+}
+
+/// Parses `external_sync_status_json` into the engine truth
+/// `(protocol index, source value, enabled)`, preserving off-table
+/// source values the cycler index parse above cannot represent.
+fn parse_ext_sync_engine_state(
+    json: &str,
+) -> Option<(u32, hirari_core_bridge::sync_transport::SyncSource, bool)> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    if value["ok"].as_bool() != Some(true) {
+        return None;
+    }
+    let protocol = match value["protocol"].as_str()? {
+        "MidiClock" => 0,
+        "Mtc" => 1,
+        "Ltc" => 2,
+        _ => return None,
+    };
+    let source = parse_ext_sync_source(value["source"].as_str()?)?;
+    let enabled = value["enabled"].as_bool().unwrap_or(false);
+    Some((protocol, source, enabled))
 }
 
 #[cfg(test)]
@@ -1478,6 +1574,83 @@ mod peak_hold_tests {
     }
 
     #[test]
+    fn off_table_external_sync_source_paints_raw_label_and_reads_engine_truth() {
+        use super::{
+            ext_sync_source_off_table_label, parse_ext_sync_engine_state, parse_ext_sync_source,
+        };
+        use hirari_core_bridge::sync_transport::SyncSource;
+
+        // The raw engine spelling parses back to its value, on- or
+        // off-table alike.
+        assert_eq!(
+            parse_ext_sync_source("Internal"),
+            Some(SyncSource::Internal)
+        );
+        assert_eq!(
+            parse_ext_sync_source("MidiPort(99)"),
+            Some(SyncSource::MidiPort(99))
+        );
+        assert_eq!(
+            parse_ext_sync_source("AudioDevice(3)"),
+            Some(SyncSource::AudioDevice(3))
+        );
+        assert_eq!(
+            parse_ext_sync_source("Network(1234)"),
+            Some(SyncSource::Network(1234))
+        );
+        assert_eq!(parse_ext_sync_source("MidiPort(x)"), None);
+        assert_eq!(parse_ext_sync_source(""), None);
+
+        // Off-table values get a raw paint label; on-table values
+        // defer to the cycler table (`None`).
+        assert_eq!(
+            ext_sync_source_off_table_label("MidiPort(99)").as_deref(),
+            Some("MIDI 99")
+        );
+        assert_eq!(
+            ext_sync_source_off_table_label("AudioDevice(3)").as_deref(),
+            Some("AUDIO 3")
+        );
+        assert_eq!(
+            ext_sync_source_off_table_label("Network(1234)").as_deref(),
+            Some("NET 1234")
+        );
+        assert_eq!(ext_sync_source_off_table_label("MidiPort(2)"), None);
+        assert_eq!(ext_sync_source_off_table_label("Network(8000)"), None);
+        assert_eq!(ext_sync_source_off_table_label("Internal"), None);
+
+        // Paint: with the stale startup index 0, an off-table readout
+        // must NOT paint INTERNAL — the raw label wins. On-table
+        // readouts and the pre-first-poll default fall back to the
+        // table label for the index state.
+        let paint = crate::ameui::HirariAmeApp::ext_sync_source_paint_label;
+        assert_eq!(
+            paint("MIDI CLOCK · MidiPort(99) · OFF · beat 0.0", 0),
+            "MIDI 99"
+        );
+        assert_eq!(paint("LTC · AudioDevice(3) · OFF · beat 0.0", 0), "AUDIO 3");
+        assert_eq!(
+            paint("MIDI CLOCK · Network(1234) · ARMED · beat 2.0", 0),
+            "NET 1234"
+        );
+        assert_eq!(paint("MTC · MidiPort(2) · ARMED · beat 1.0", 2), "MIDI 2");
+        assert_eq!(paint("EXTERNAL SYNC OFF", 0), "INTERNAL");
+
+        // Engine-truth re-read preserves the off-table enum value.
+        let state = parse_ext_sync_engine_state(
+            r#"{"ok":true,"enabled":false,"protocol":"Mtc","source":"MidiPort(99)","running":false,"beat":0.0,"timecode":null}"#,
+        )
+        .expect("off-table engine state must parse");
+        assert_eq!(state, (1, SyncSource::MidiPort(99), false));
+        let state = parse_ext_sync_engine_state(
+            r#"{"ok":true,"enabled":true,"protocol":"MidiClock","source":"Network(1234)","running":false,"beat":0.0,"timecode":null}"#,
+        )
+        .expect("network engine state must parse");
+        assert_eq!(state, (0, SyncSource::Network(1234), true));
+        assert!(parse_ext_sync_engine_state(r#"{"ok":false}"#).is_none());
+    }
+
+    #[test]
     fn locked_host_clock_chases_playhead_on_poll_and_disabled_poll_is_noop() {
         let context = ame_ui::app::StateContext::default();
         let mut app = crate::ameui::create_app(&context, None, None);
@@ -1496,8 +1669,8 @@ mod peak_hold_tests {
         // locked position onto the playhead without writing tempo.
         // Feed timestamps ride the real monotonic epoch (the poll
         // evaluates timeouts against it), ending ~1s ago.
-        let base = hirari_core_bridge::sync_transport::host_monotonic_now_us()
-            .saturating_sub(2_500_000);
+        let base =
+            hirari_core_bridge::sync_transport::host_monotonic_now_us().saturating_sub(2_500_000);
         hirari_core_bridge::sync_transport::feed_external_sync_from_host(&[0xfa], base);
         for index in 1..=48u64 {
             hirari_core_bridge::sync_transport::feed_external_sync_from_host(
