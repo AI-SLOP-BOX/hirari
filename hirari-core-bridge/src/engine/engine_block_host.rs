@@ -560,8 +560,9 @@ pub(crate) struct FreezePlayback<'a> {
     /// fanout after that participant processes a sub-chunk.
     outbound: std::collections::HashMap<u32, Vec<FreezeRoutedEdge>>,
     /// Freeze-local send-PDC kernels keyed by `(source, destination)`,
-    /// seeded settled from the live links' requested delays when the
-    /// playback is built and advanced only by the offline fanout. A link
+    /// seeded settled from the live links' requested delays plus each
+    /// source's manual delay evaluated at render position 0 when the
+    /// playback is built, and advanced only by the offline fanout. A link
     /// with no live kernel slot has no entry (direct-sum fallback, exactly
     /// as the live fanout treats it). Discarded with the playback; live
     /// delay histories are never touched.
@@ -714,6 +715,69 @@ fn sidechain_render_order(
     target: u32,
 ) -> Vec<u32> {
     dependency_order(discovery, edges, &[target])
+}
+
+/// Automation-store lane kind for the manual track-delay curve, the same
+/// lane `TrackRuntime::update_delay_automation` reads per block.
+const TRACK_DELAY_AUTOMATION_KIND: u32 = crate::track_automation_store::KIND_TRACK_DELAY;
+/// The normalization span of that lane: a value of 1.0 is this many samples
+/// of manual delay, matching `update_delay_automation`'s scaling exactly.
+const MAX_MANUAL_DELAY_SAMPLES: u32 = 8192;
+
+/// Maps a normalized manual-delay lane value to samples exactly as
+/// `TrackRuntime::update_delay_automation` does (clamp, scale, round,
+/// bound), so a value evaluated here equals the value the same lane
+/// stores into the runtime atomic at that playhead.
+fn delay_samples_from_normalized(normalized: f32) -> u32 {
+    let requested = (normalized.clamp(0.0, 1.0) * MAX_MANUAL_DELAY_SAMPLES as f32).round() as u32;
+    requested.min(MAX_MANUAL_DELAY_SAMPLES)
+}
+
+/// The manual delay a freeze render starts from for one source track:
+/// its delay-automation lane evaluated at render position 0, or
+/// `base_delay_samples` (the runtime's current atomic) when the lane is
+/// empty or absent.
+///
+/// This is the same sampling the offline fanout applies per sub-chunk —
+/// `process_accumulated` at playhead 0 runs `update_delay_automation(0)`
+/// into the atomic, and the fanout then passes that atomic as the send
+/// kernel's additional delay — evaluated here at build time so the
+/// settled seed total matches the first sub-chunk's requested total.
+/// The live atomic instead holds the lane value at the last live
+/// playhead (or the base manual delay when no lane exists), which
+/// differs from the value at 0 whenever automation moved the delay
+/// between position 0 and the current playhead; seeding from it made
+/// the first sub-chunk run a spurious ≤64-sample crossfade from the
+/// stale total to the render-start total. The evaluation uses a local
+/// hint cursor, never the store's live hint, so seeding does not move
+/// the live automation scan position (the evaluator's binary-search
+/// fallback would make either cursor correct, but the live one is not
+/// this render's to move).
+fn manual_delay_at_render_start(base_delay_samples: u32, automation: *mut c_void) -> u32 {
+    if automation.is_null() {
+        return base_delay_samples;
+    }
+    let mut count = 0usize;
+    let points = unsafe {
+        crate::track_automation_store::hirari_track_automation_store_points(
+            automation,
+            TRACK_DELAY_AUTOMATION_KIND,
+            &mut count,
+        )
+    };
+    if points.is_null() || count == 0 {
+        return base_delay_samples;
+    }
+    let mut hint = 0usize;
+    let normalized = unsafe {
+        crate::realtime_automation::hirari_realtime_automation_evaluate(
+            points.cast(),
+            count,
+            0.0,
+            &mut hint,
+        )
+    };
+    delay_samples_from_normalized(normalized)
 }
 
 impl FreezePlayback<'_> {
@@ -909,23 +973,29 @@ impl FreezePlayback<'_> {
         self.seed_freeze_send_pdc_kernels();
     }
 
-    /// The source track's manual delay at freeze-build time (0 when the
-    /// source cannot be opened; it then renders nothing anyway). Automation
-    /// may move this during the render — the fanout passes the post-process
+    /// The source track's manual delay at render position 0 (0 when the
+    /// source cannot be opened; it then renders nothing anyway). The
+    /// runtime atomic alone would be the value at the current live
+    /// playhead, so the delay lane is evaluated at 0 instead (see
+    /// `manual_delay_at_render_start`); automation may still move the
+    /// delay during the render — the fanout passes the post-process
     /// value per sub-chunk, so only the settled seed total uses this read.
-    fn source_track_delay(&self, source: u32) -> u32 {
+    fn source_track_delay_at_render_start(&self, source: u32) -> u32 {
         let Some(session) = crate::track_session::TrackSession::open(self.host, source) else {
             return 0;
         };
-        track_runtime::runtime(session.runtime()).map_or(0, |runtime| runtime.delay_samples())
+        let Some(runtime) = track_runtime::runtime(session.runtime()) else {
+            return 0;
+        };
+        manual_delay_at_render_start(runtime.delay_samples(), session.automation())
     }
 
     /// Seeds one freeze-local send-PDC kernel per outbound send link that
-    /// has a live kernel slot, settled at the live link's total delay
-    /// (`requested` PDC + the source's manual track delay at build time).
-    /// Links without a live slot get no kernel: the live fanout sums their
-    /// taps uncompensated (manual delay included), and the freeze fanout
-    /// keeps that fallback byte-for-byte.
+    /// has a live kernel slot, settled at the render-start total delay
+    /// (`requested` PDC + the source's manual track delay evaluated at
+    /// render position 0). Links without a live slot get no kernel: the
+    /// live fanout sums their taps uncompensated (manual delay
+    /// included), and the freeze fanout keeps that fallback byte-for-byte.
     ///
     /// Seeding settles instead of cloning ring contents, deliberately: the
     /// live rings hold audio from whatever the transport played before the
@@ -934,11 +1004,17 @@ impl FreezePlayback<'_> {
     /// `delay` samples — the stale-tap class this render exists to avoid —
     /// and tie the capture to pre-freeze playback history. Zero-history
     /// settled kernels match the freeze-from-playhead-zero reset every
-    /// participant already gets. The one behavioural approximation: a live
-    /// kernel caught mid-64-sample-transition at pin time is seeded at its
-    /// target delay, skipping the remainder of that crossfade (bounded to
-    /// the ≤64 samples of that link); delay changes during the render
-    /// still transition in the freeze-local kernel exactly as live.
+    /// participant already gets, which is also why the manual-delay half
+    /// of the seed is the lane value at position 0 rather than the atomic
+    /// at build time: the first sub-chunk's fanout passes exactly that
+    /// position-0 value, so the kernel starts settled instead of running
+    /// a spurious crossfade from wherever the live playhead had moved
+    /// the delay. The one behavioural approximation: a live kernel caught
+    /// mid-64-sample-transition at pin time is seeded settled at the
+    /// render-start total, skipping the remainder of that crossfade
+    /// (bounded to the ≤64 samples of that link); delay changes during
+    /// the render still transition in the freeze-local kernel exactly as
+    /// live.
     fn seed_freeze_send_pdc_kernels(&mut self) {
         let mut send_links: Vec<(u32, u32)> = Vec::new();
         for (source, edges) in &self.outbound {
@@ -966,7 +1042,7 @@ impl FreezePlayback<'_> {
                 crate::routing_graph_pdc::send_pdc_seed_settled(
                     handle,
                     snapshot.requested,
-                    self.source_track_delay(source),
+                    self.source_track_delay_at_render_start(source),
                 )
             };
             kernels.insert((source, destination), FreezeSendPdcKernel { handle });
@@ -1107,11 +1183,13 @@ impl FreezePlayback<'_> {
     ///   contribution samples sum as silence.
     /// - Routes fan out as a stateless gain/tap sum. Sends into a bus run
     ///   through freeze-local send-PDC kernels (`seed_freeze_send_pdc_kernels`):
-    ///   real kernel instances seeded settled from the live links at build
-    ///   time, advanced only by this walk and discarded at render end, so
-    ///   live delay histories stay byte-identical and no freeze audio leaks
-    ///   into later live sends. Links without a live kernel slot keep the
-    ///   direct uncompensated sum, mirroring the live fanout fallback.
+    ///   real kernel instances seeded settled at build time from the live
+    ///   links' requested PDC plus each source's manual delay evaluated at
+    ///   render position 0, advanced only by this walk and discarded at
+    ///   render end, so live delay histories stay byte-identical and no
+    ///   freeze audio leaks into later live sends. Links without a live
+    ///   kernel slot keep the direct uncompensated sum, mirroring the live
+    ///   fanout fallback.
     ///   Feedback edges, plugin aux outputs and monitor input remain
     ///   outside this walk (declared exclusions — the live walk's
     ///   one-block-delayed and device-input paths have no offline
@@ -1584,6 +1662,232 @@ mod freeze_sidechain_order_tests {
             &[],
         );
         assert_eq!(order, vec![30, 20, 10]);
+    }
+}
+
+#[cfg(test)]
+mod freeze_send_pdc_seed_tests {
+    use super::{delay_samples_from_normalized, manual_delay_at_render_start};
+    use crate::track_automation_store::{
+        hirari_track_automation_store_create, hirari_track_automation_store_destroy,
+        hirari_track_automation_store_hint, hirari_track_automation_store_set_points,
+        AutomationPoint, KIND_TRACK_DELAY,
+    };
+
+    /// A real automation store carrying `points` on the delay lane.
+    /// The caller destroys it with [`destroy_store`].
+    fn store_with_delay_lane(points: &[(f64, f32)]) -> *mut std::ffi::c_void {
+        let store = hirari_track_automation_store_create();
+        assert!(!store.is_null());
+        let lane: Vec<AutomationPoint> = points
+            .iter()
+            .map(|&(time, value)| AutomationPoint {
+                time,
+                value,
+                curve: 0.0,
+            })
+            .collect();
+        unsafe {
+            hirari_track_automation_store_set_points(
+                store,
+                KIND_TRACK_DELAY,
+                lane.as_ptr(),
+                lane.len(),
+            )
+        };
+        store
+    }
+
+    fn destroy_store(store: *mut std::ffi::c_void) {
+        unsafe { hirari_track_automation_store_destroy(store) };
+    }
+
+    /// The normalized lane value that maps to exactly `samples` manual
+    /// delay samples under `delay_samples_from_normalized` (an exact
+    /// binary fraction for the small counts used here).
+    fn normalized(samples: u32) -> f32 {
+        samples as f32 / 8192.0
+    }
+
+    #[test]
+    fn render_start_delay_uses_lane_value_at_zero_not_the_live_atomic() {
+        // Lane: 3 samples at position 0, 11 samples by sample 8192. The
+        // live atomic at freeze-build time holds the value at the current
+        // playhead (11 here); the seed must use the position-0 value (3),
+        // which is what the first freeze sub-chunk's fanout will pass.
+        let store = store_with_delay_lane(&[(0.0, normalized(3)), (8192.0, normalized(11))]);
+        // The live hint cursor must not move: seeding evaluates with a
+        // local cursor, never the store's.
+        let hint = unsafe { hirari_track_automation_store_hint(store, KIND_TRACK_DELAY) };
+        assert!(!hint.is_null());
+        unsafe { *hint = 1 };
+        let at_start = manual_delay_at_render_start(11, store);
+        let live_hint_after = unsafe { *hint };
+        destroy_store(store);
+        assert_eq!(at_start, 3, "seed delay is the lane value at position 0");
+        assert_eq!(live_hint_after, 1, "seeding must not move the live hint");
+    }
+
+    #[test]
+    fn render_start_delay_holds_first_point_before_the_lane_starts() {
+        // A lane whose first point sits after 0 evaluates at 0 to that
+        // first value — exactly what update_delay_automation(0) stores
+        // on the first freeze block.
+        let store = store_with_delay_lane(&[(1000.0, normalized(5)), (2000.0, normalized(9))]);
+        let at_start = manual_delay_at_render_start(9, store);
+        destroy_store(store);
+        assert_eq!(at_start, 5);
+    }
+
+    #[test]
+    fn render_start_delay_without_a_lane_is_the_base_delay_unchanged() {
+        // No-automation case: the seed read is byte-identical to the old
+        // live-atomic read, for an empty lane and for a missing store.
+        let store = hirari_track_automation_store_create();
+        assert!(!store.is_null());
+        let from_empty_lane = manual_delay_at_render_start(7, store);
+        destroy_store(store);
+        assert_eq!(from_empty_lane, 7);
+        assert_eq!(
+            manual_delay_at_render_start(7, std::ptr::null_mut()),
+            7,
+            "a missing automation store falls back to the base delay"
+        );
+    }
+
+    #[test]
+    fn normalized_delay_mapping_matches_the_runtime_scaling() {
+        assert_eq!(delay_samples_from_normalized(0.0), 0);
+        assert_eq!(delay_samples_from_normalized(normalized(3)), 3);
+        assert_eq!(delay_samples_from_normalized(1.0), 8192);
+        assert_eq!(delay_samples_from_normalized(2.0), 8192, "clamped above 1");
+        assert_eq!(delay_samples_from_normalized(-1.0), 0, "clamped below 0");
+    }
+
+    /// Processes one block through a send-PDC kernel and returns its
+    /// output planes (mirrors the freeze fanout's kernel call).
+    fn process_block(
+        handle: *mut std::ffi::c_void,
+        input_left: &[f32],
+        input_right: &[f32],
+        additional_delay: u32,
+    ) -> (Vec<f32>, Vec<f32>) {
+        let mut output_left = vec![0.0; input_left.len()];
+        let mut output_right = vec![0.0; input_right.len()];
+        assert!(unsafe {
+            crate::routing_graph_pdc::hirari_send_pdc_process(
+                handle,
+                input_left.as_ptr(),
+                input_right.as_ptr(),
+                output_left.as_mut_ptr(),
+                output_right.as_mut_ptr(),
+                input_left.len() as u32,
+                additional_delay,
+                1.0,
+            )
+        });
+        (output_left, output_right)
+    }
+
+    #[test]
+    fn first_freeze_sub_chunk_runs_settled_when_live_delay_moved_since_zero() {
+        // Round-34 P3-8: the source's delay lane reads 11 samples at the
+        // live playhead but 3 at render position 0. Seeding the
+        // freeze-local kernel with the render-start manual delay (3)
+        // settles it at requested 5 + 3 = 8, so the first sub-chunk —
+        // whose fanout passes the post-process position-0 delay (3) —
+        // runs with no crossfade and sample-equals a settled reference.
+        let store = store_with_delay_lane(&[(0.0, normalized(3)), (8192.0, normalized(11))]);
+        let manual_at_start = manual_delay_at_render_start(11, store);
+        destroy_store(store);
+        assert_eq!(manual_at_start, 3);
+
+        let input_left: Vec<f32> = (0..64).map(|t| t as f32 * 0.01 - 0.3).collect();
+        let input_right: Vec<f32> = (0..64).map(|t| 0.25 - t as f32 * 0.005).collect();
+
+        // Reference: a kernel seeded settled at the same render-start
+        // total, driven with the same first-block additional delay.
+        let reference = crate::routing_graph_pdc::hirari_send_pdc_create();
+        assert!(!reference.is_null());
+        unsafe {
+            crate::routing_graph_pdc::send_pdc_seed_settled(reference, 5, manual_at_start);
+        }
+        let (expected_left, expected_right) =
+            process_block(reference, &input_left, &input_right, manual_at_start);
+        // The settled reference is the plain 8-sample delay: silence
+        // before sample 8, no dry crossfade leak in the head.
+        for t in 0..64 {
+            let expected = if t >= 8 { input_left[t - 8] } else { 0.0 };
+            assert_eq!(expected_left[t], expected, "reference left at {t}");
+            assert_eq!(
+                expected_right[t],
+                if t >= 8 { input_right[t - 8] } else { 0.0 },
+                "reference right at {t}"
+            );
+        }
+        unsafe { crate::routing_graph_pdc::hirari_send_pdc_destroy(reference) };
+
+        // The freeze seed under test: same settle, then the first
+        // sub-chunk exactly as the fanout drives it (additional delay =
+        // the source's post-process delay at position 0).
+        let seeded = crate::routing_graph_pdc::hirari_send_pdc_create();
+        assert!(!seeded.is_null());
+        unsafe {
+            crate::routing_graph_pdc::send_pdc_seed_settled(seeded, 5, manual_at_start);
+        }
+        let snapshot_before = unsafe {
+            crate::routing_graph_pdc::send_pdc_kernel_snapshot(seeded)
+        }
+        .expect("fresh kernel snapshot");
+        assert_eq!(snapshot_before.active, 8, "seeded active == requested total");
+        assert_eq!(snapshot_before.previous, 8);
+        assert_eq!(snapshot_before.transition_remaining, 0);
+
+        let (left, right) = process_block(seeded, &input_left, &input_right, manual_at_start);
+        assert_eq!(left, expected_left, "first sub-chunk equals the settled reference");
+        assert_eq!(right, expected_right);
+        let snapshot_after = unsafe {
+            crate::routing_graph_pdc::send_pdc_kernel_snapshot(seeded)
+        }
+        .expect("kernel snapshot after the first block");
+        assert_eq!(snapshot_after.active, 8, "no transition was triggered");
+        assert_eq!(snapshot_after.previous, 8);
+        assert_eq!(snapshot_after.transition_remaining, 0);
+        unsafe { crate::routing_graph_pdc::hirari_send_pdc_destroy(seeded) };
+
+        // Contrast: the old build-time atomic seed (11) settles at 16, so
+        // the same first sub-chunk (additional 3, total 8) would see
+        // requested != active and run the spurious 64-sample crossfade —
+        // its head differs from the settled reference. This pins why the
+        // render-start value matters, not just that settled kernels work.
+        let stale = crate::routing_graph_pdc::hirari_send_pdc_create();
+        assert!(!stale.is_null());
+        unsafe { crate::routing_graph_pdc::send_pdc_seed_settled(stale, 5, 11) };
+        // A 32-sample head keeps the 64-sample crossfade still in flight
+        // when the snapshot is taken.
+        let (stale_left, _) = process_block(
+            stale,
+            &input_left[..32],
+            &input_right[..32],
+            manual_at_start,
+        );
+        let stale_snapshot = unsafe {
+            crate::routing_graph_pdc::send_pdc_kernel_snapshot(stale)
+        }
+        .expect("kernel snapshot after the stale-seeded block");
+        assert_ne!(snapshot_after.active, stale_snapshot.previous);
+        assert_eq!(stale_snapshot.previous, 16, "stale seed settled at the live total");
+        assert_eq!(stale_snapshot.active, 8, "first block retargets to the render total");
+        assert!(
+            stale_snapshot.transition_remaining > 0,
+            "the stale seed leaves a crossfade running at the head"
+        );
+        assert_ne!(
+            stale_left.as_slice(),
+            &expected_left[..32],
+            "the stale-seeded head is not the settled output"
+        );
+        unsafe { crate::routing_graph_pdc::hirari_send_pdc_destroy(stale) };
     }
 }
 
