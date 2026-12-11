@@ -905,6 +905,74 @@
     }
 
     #[test]
+    fn chord_move_retimes_event_in_one_undo_step() {
+        let _guard = native_engine_test_guard();
+        let core = crate::HirariCore::new().expect("core must initialize");
+        assert!(core.upsert_chord_event(960, 62, vec![0, 3, 7], "Dm"));
+        assert!(core.upsert_chord_event(3840, 67, vec![0, 4, 7], "G"));
+
+        // Moving preserves root/intervals/name and re-sorts; the old
+        // tick is gone.
+        assert!(core.move_chord_event(960, 1920));
+        assert_eq!(
+            core.chord_track_json(),
+            r#"[{"tick":1920,"root":62,"intervals":[0,3,7],"name":"Dm"},{"tick":3840,"root":67,"intervals":[0,4,7],"name":"G"}]"#
+        );
+
+        // One undo restores the pre-move track exactly; redo reapplies.
+        core.undo();
+        assert_eq!(
+            core.chord_track_json(),
+            r#"[{"tick":960,"root":62,"intervals":[0,3,7],"name":"Dm"},{"tick":3840,"root":67,"intervals":[0,4,7],"name":"G"}]"#
+        );
+        core.redo();
+        assert_eq!(
+            core.chord_track_json(),
+            r#"[{"tick":1920,"root":62,"intervals":[0,3,7],"name":"Dm"},{"tick":3840,"root":67,"intervals":[0,4,7],"name":"G"}]"#
+        );
+
+        // Moving onto an occupied tick replaces the occupant (upsert
+        // replace-at-tick semantics) in the same single undo step.
+        assert!(core.move_chord_event(1920, 3840));
+        assert_eq!(
+            core.chord_track_json(),
+            r#"[{"tick":3840,"root":62,"intervals":[0,3,7],"name":"Dm"}]"#,
+            "collision must replace the event at the target tick"
+        );
+        core.undo();
+        assert_eq!(
+            core.chord_track_json(),
+            r#"[{"tick":1920,"root":62,"intervals":[0,3,7],"name":"Dm"},{"tick":3840,"root":67,"intervals":[0,4,7],"name":"G"}]"#,
+            "one undo must restore both the moved and the replaced event"
+        );
+        core.redo();
+        assert_eq!(
+            core.chord_track_json(),
+            r#"[{"tick":3840,"root":62,"intervals":[0,3,7],"name":"Dm"}]"#
+        );
+    }
+
+    #[test]
+    fn chord_move_refuses_missing_source_and_same_tick_is_noop() {
+        let _guard = native_engine_test_guard();
+        let core = crate::HirariCore::new().expect("core must initialize");
+        assert!(core.upsert_chord_event(960, 60, vec![0, 4, 7], "C"));
+        let before = core.chord_track_json();
+
+        // No event at the source tick: refusal leaves track and history
+        // untouched (undo still reaches the seed upsert, not a move).
+        assert!(!core.move_chord_event(2880, 3840));
+        assert_eq!(core.chord_track_json(), before);
+
+        // Same-tick move is accepted as a no-op and records no history:
+        // the next undo must undo the seed, not a phantom move entry.
+        assert!(core.move_chord_event(960, 960));
+        assert_eq!(core.chord_track_json(), before);
+        core.undo();
+        assert_eq!(core.chord_track_json(), "[]");
+    }
+
+    #[test]
     fn chord_follow_survives_project_round_trip_and_legacy_documents_stay_false() {
         let _guard = native_engine_test_guard();
         let path = std::env::temp_dir().join(format!(

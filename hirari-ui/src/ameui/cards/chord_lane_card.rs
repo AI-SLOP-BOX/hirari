@@ -4,7 +4,9 @@ impl HirariAmeApp {
     pub(crate) fn chord_lane_card_view(&self) -> View {
         // CHORD LANE card (chord track display): the engine's chord_track is
         // populated by the CHORD piano-roll insert; this card lists the
-        // persisted events with per-event delete and a clear-all.
+        // persisted events with per-event delete and a clear-all, shows a
+        // lane strip (beat axis with event chips) over the list, and each
+        // row's beat slider retimes its symbol on release (one undo step).
         let chord_lane_card = {
             let clear_core = self.core.clone();
             let clear_feedback = self.transport_feedback.clone();
@@ -153,6 +155,59 @@ impl HirariAmeApp {
                     ));
                 } else {
                     const TICKS_PER_BEAT: f64 = 960.0;
+                    // Lane strip: beat axis with one chip per event. The
+                    // strip itself is display-only (TimelineView marker
+                    // drags report continuous moves with no release or
+                    // cancel callback, so they cannot commit as one undo
+                    // step); retiming happens on each row's beat slider
+                    // below, whose thumb x is the event's beat position.
+                    let max_beat = events
+                        .iter()
+                        .map(|event| {
+                            event
+                                .get("tick")
+                                .and_then(serde_json::Value::as_u64)
+                                .unwrap_or(0) as f64
+                                / TICKS_PER_BEAT
+                        })
+                        .fold(0.0f64, f64::max);
+                    // One bar past the bar holding the last event (at
+                    // least one bar), so the last chip can always be
+                    // dragged further right.
+                    let lane_end_beats = ((max_beat / 4.0).ceil() * 4.0 + 4.0) as f32;
+                    let lane_markers: Vec<TimelineMarker> = events
+                        .iter()
+                        .map(|event| {
+                            TimelineMarker::new(
+                                event
+                                    .get("tick")
+                                    .and_then(serde_json::Value::as_u64)
+                                    .unwrap_or(0) as f64
+                                    / TICKS_PER_BEAT,
+                                event
+                                    .get("name")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or("?")
+                                    .to_owned(),
+                            )
+                        })
+                        .collect();
+                    let lane_strip = TimelineView::new(
+                        self.playhead_beats
+                            .get()
+                            .clamp(0.0, f64::from(lane_end_beats)),
+                        f64::from(lane_end_beats),
+                        36,
+                    )
+                    .beats_domain(4, 4)
+                    .disabled(true)
+                    .action_id("chords.lane")
+                    .markers(lane_markers);
+                    rows.push(View::from(lane_strip));
+                    rows.push(View::Caption(
+                        "Drag a row's beat slider to retime its symbol — release commits one undo, Esc cancels."
+                            .to_owned(),
+                    ));
                     for event in events {
                         let tick = event
                             .get("tick")
@@ -213,10 +268,71 @@ impl HirariAmeApp {
                                     );
                                 }
                             });
+                        // Retime slider: thumb x is this event's beat on
+                        // the lane axis above (0..lane_end_beats).
+                        // on_change is preview-only (names the snapped
+                        // target in the feedback line, core untouched);
+                        // on_release commits the move as one chord-history
+                        // step. Cancel (Esc / pointer-cancel) restores the
+                        // slider to this beat and fires on_change with the
+                        // origin value, never on_release, so a cancelled
+                        // drag leaves the track exactly as it was. Landing
+                        // on an occupied tick replaces that event, mirroring
+                        // upsert_chord_event.
+                        let retime_core = self.core.clone();
+                        let retime_feedback = self.transport_feedback.clone();
+                        let retime_preview_feedback = self.transport_feedback.clone();
+                        let retime_snap_preview = self.arrange_snap_division.clone();
+                        let retime_snap_commit = self.arrange_snap_division.clone();
+                        let retime_name_preview = name.clone();
+                        let retime_name_commit = name.clone();
+                        let retime_tick = tick;
+                        let retime_slider = SliderView::new(
+                            (tick as f64 / TICKS_PER_BEAT) as f32,
+                            0.0,
+                            lane_end_beats,
+                        )
+                        .action_id(format!("chords.retime.{tick}"))
+                        .on_change(move |value| {
+                            if !value.is_finite() {
+                                return;
+                            }
+                            let target_beat = chord_retime_tick(value, retime_snap_preview.get())
+                                as f64
+                                / TICKS_PER_BEAT;
+                            let msg = format!("CHORD {retime_name_preview} → {target_beat:.1}");
+                            if retime_preview_feedback.get().as_deref() != Some(msg.as_str()) {
+                                retime_preview_feedback.set(Some(msg));
+                            }
+                        })
+                        .on_release(move |value| {
+                            if !value.is_finite() {
+                                return;
+                            }
+                            let Some(core) = &retime_core else {
+                                return;
+                            };
+                            let new_tick = chord_retime_tick(value, retime_snap_commit.get());
+                            if new_tick == retime_tick {
+                                return;
+                            }
+                            let report = retime_feedback.clone();
+                            if engine_checked(
+                                core.move_chord_event(retime_tick, new_tick),
+                                "Move chord event",
+                                |msg| report.set(Some(msg)),
+                            ) {
+                                report.set(Some(format!(
+                                    "CHORD {retime_name_commit} @ {:.1}",
+                                    new_tick as f64 / TICKS_PER_BEAT
+                                )));
+                            }
+                        });
                         rows.push(View::HStack(vec![
                             View::Caption(format!("{:+.1}", tick as f64 / TICKS_PER_BEAT)),
                             View::Text(name),
                             View::Caption(intervals),
+                            View::from(retime_slider).frame(Some(168), Some(20)),
                             View::Spacer,
                             delete_button.into(),
                         ]));
@@ -228,6 +344,17 @@ impl HirariAmeApp {
 
         chord_lane_card
     }
+}
+
+/// Snapped tick for a retime drag value, using the same snap settings as
+/// ADD CHORD (step = 4 / division). The live preview (`on_change`) and
+/// the release commit (`on_release`) both go through this helper, so the
+/// beat the preview names is exactly the tick the release writes.
+/// Callers guard finiteness; negative values clamp to tick 0.
+fn chord_retime_tick(value_beats: f32, snap_division: f32) -> u64 {
+    let step = 4.0 / snap_division.max(1.0);
+    let beat = snap_beats(value_beats.max(0.0), step);
+    (f64::from(beat) * 960.0).round().max(0.0) as u64
 }
 
 #[cfg(test)]
@@ -320,6 +447,183 @@ mod tests {
                     r#"[{"tick":4080,"root":62,"intervals":[0,4,7],"name":"D"}]"#,
                     "second add at the same tick must replace Dm with D, feedback={:?}",
                     harness.app().transport_feedback.get(),
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn find_slider_by_action(
+        tree: &ame_ui::view::ViewTree,
+        action: &str,
+    ) -> Option<ame_ui::view::ViewId> {
+        let mut nodes = vec![&tree.root];
+        while let Some(node) = nodes.pop() {
+            if let ame_ui::view::ViewKind::Slider { action_id, .. } = &node.kind {
+                if action_id.as_deref() == Some(action) {
+                    return Some(node.id);
+                }
+            }
+            nodes.extend(&node.children);
+        }
+        None
+    }
+
+    /// Snap arithmetic shared by preview and commit. The preview half of
+    /// a drag is exactly this computation with no core call: AmeUI's
+    /// cancel path (Esc / pointer-cancel) restores the slider and fires
+    /// `on_change` with the origin value, never `on_release`, so a
+    /// cancelled drag never reaches `move_chord_event` and the track is
+    /// left byte-identical — pinned here against a real core.
+    #[test]
+    fn chord_retime_preview_snaps_without_touching_the_track() {
+        assert_eq!(chord_retime_tick(4.13, 16.0), 4080, "matches ADD CHORD");
+        assert_eq!(chord_retime_tick(3.4, 4.0), 2880, "1-beat division");
+        assert_eq!(chord_retime_tick(3.9, 1.0), 3840, "whole-bar division");
+        assert_eq!(chord_retime_tick(0.0, 16.0), 0);
+        assert_eq!(chord_retime_tick(-2.0, 16.0), 0);
+
+        let context = ame_ui::app::StateContext::default();
+        let app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.upsert_chord_event(0, 60, vec![0, 4, 7], "C"));
+        let before = core.chord_track_json();
+        // Preview computation only — the cancel path stops here.
+        let _preview_tick = chord_retime_tick(3.4, 16.0);
+        assert_eq!(core.chord_track_json(), before);
+    }
+
+    #[test]
+    fn chord_row_slider_drag_retimes_in_one_undo_step() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                assert!(core.upsert_chord_event(0, 60, vec![0, 4, 7], "C"));
+                assert!(core.upsert_chord_event(1920, 67, vec![0, 4, 7], "G"));
+                let original = core.chord_track_json();
+
+                app.workspace_screen.set("MIDI".to_owned());
+                app.show_genesis.set(false);
+                app.show_chords.set(true);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1800,
+                    },
+                )
+                .unwrap();
+                // Lane end for events at beats 0 and 2 is 8 beats, so the
+                // fraction 0.5 aims at beat 4.0 (tick 3840) at the default
+                // 1/16 snap. The begin-of-drag preview jump is part of the
+                // gesture: if on_change committed, the single undo below
+                // would land on an intermediate preview position instead
+                // of the exact original track.
+                let slider = find_slider_by_action(harness.tree(), "chords.retime.0")
+                    .expect("C row must paint a retime slider");
+                assert!(
+                    harness.drag_slider_to(slider, 0.5).unwrap(),
+                    "retime drag must engage"
+                );
+                let moved =
+                    r#"[{"tick":1920,"root":67,"intervals":[0,4,7],"name":"G"},{"tick":3840,"root":60,"intervals":[0,4,7],"name":"C"}]"#;
+                assert_eq!(
+                    core.chord_track_json(),
+                    moved,
+                    "symbol must follow to the released tick, feedback={:?}",
+                    harness.app().transport_feedback.get(),
+                );
+                let feedback = harness.app().transport_feedback.get().unwrap_or_default();
+                assert!(
+                    feedback.starts_with("CHORD C @"),
+                    "unexpected feedback: {feedback:?}"
+                );
+
+                core.undo();
+                assert_eq!(
+                    core.chord_track_json(),
+                    original,
+                    "one undo must restore the pre-drag track exactly"
+                );
+                core.redo();
+                assert_eq!(core.chord_track_json(), moved);
+
+                // The moved event lists under its new tick.
+                harness.refresh().unwrap();
+                assert!(
+                    find_slider_by_action(harness.tree(), "chords.retime.3840").is_some(),
+                    "moved chord must list with its retime slider at the new tick"
+                );
+                assert!(
+                    find_slider_by_action(harness.tree(), "chords.retime.0").is_none(),
+                    "retime slider at the old tick must be gone"
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn chord_row_slider_drag_respects_snap_division_and_replaces_on_collision() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                assert!(core.upsert_chord_event(0, 60, vec![0, 4, 7], "C"));
+                assert!(core.upsert_chord_event(3840, 67, vec![0, 4, 7], "G"));
+                let original = core.chord_track_json();
+
+                app.workspace_screen.set("MIDI".to_owned());
+                app.show_genesis.set(false);
+                app.show_chords.set(true);
+                // Quarter-beat division 4 => step is one whole beat.
+                app.arrange_snap_division.set(4.0);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1800,
+                    },
+                )
+                .unwrap();
+                // Lane end for events at beats 0 and 4 is 8 beats; fraction
+                // 0.425 aims at 3.4 beats, which snaps to beat 3.0.
+                let slider = find_slider_by_action(harness.tree(), "chords.retime.0")
+                    .expect("C row must paint a retime slider");
+                assert!(harness.drag_slider_to(slider, 0.425).unwrap());
+                assert_eq!(
+                    core.chord_track_json(),
+                    r#"[{"tick":2880,"root":60,"intervals":[0,4,7],"name":"C"},{"tick":3840,"root":67,"intervals":[0,4,7],"name":"G"}]"#,
+                    "drag must land on the division grid, feedback={:?}",
+                    harness.app().transport_feedback.get(),
+                );
+                core.undo();
+                assert_eq!(core.chord_track_json(), original);
+
+                // Collision: drag C onto G's tick (fraction 0.5 of the
+                // 8-beat lane). Upsert semantics replace the occupant.
+                harness.refresh().unwrap();
+                let slider = find_slider_by_action(harness.tree(), "chords.retime.0")
+                    .expect("C row must repaint after undo");
+                assert!(harness.drag_slider_to(slider, 0.5).unwrap());
+                assert_eq!(
+                    core.chord_track_json(),
+                    r#"[{"tick":3840,"root":60,"intervals":[0,4,7],"name":"C"}]"#,
+                    "collision must replace G, feedback={:?}",
+                    harness.app().transport_feedback.get(),
+                );
+                core.undo();
+                assert_eq!(
+                    core.chord_track_json(),
+                    original,
+                    "one undo must restore both events after a collision replace"
                 );
             })
             .unwrap()

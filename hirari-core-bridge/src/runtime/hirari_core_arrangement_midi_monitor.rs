@@ -108,6 +108,31 @@ impl HirariCore {
         true
     }
 
+    /// Moves the chord event at `old_tick` to `new_tick`, preserving its
+    /// root/intervals/name, as one chord-history entry (one undo step).
+    /// Moving onto an occupied tick replaces that event, mirroring
+    /// `upsert_chord_event` replace-at-tick semantics. Returns false —
+    /// without touching the track or history — when no event sits at
+    /// `old_tick`; moving to the same tick is a true no-op.
+    pub fn move_chord_event(&self, old_tick: u64, new_tick: u64) -> bool {
+        let Ok(mut track) = self.chord_track.lock() else {
+            return false;
+        };
+        let before = track.clone();
+        let Some(position) = track.iter().position(|event| event.tick == old_tick) else {
+            return false;
+        };
+        let mut moved = track.remove(position);
+        moved.tick = new_tick;
+        track.retain(|event| event.tick != new_tick);
+        track.push(moved);
+        track.sort_by_key(|event| event.tick);
+        let after = track.clone();
+        drop(track);
+        self.record_chord_snapshot(before, after);
+        true
+    }
+
     pub fn chord_track_json(&self) -> String {
         let track = self
             .chord_track
