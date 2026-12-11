@@ -384,6 +384,47 @@ fn freeze_all_freezes_each_target_once_with_per_track_undo_and_persists() {
 }
 
 #[test]
+fn freeze_applied_unrecorded_wording_claims_undo_only_for_recorded_tracks() {
+    // Pure wording pin (no engine): the applied-unrecorded track has
+    // no undo entry, so the batch suffix may claim undoability only
+    // for previously frozen (recorded) tracks, while the frozen count
+    // still includes the unrecorded one.
+    let batch = crate::track_freeze_host::freeze_applied_unrecorded_message(7, 1, 3);
+    assert_eq!(
+        batch,
+        "Track 7 was frozen but its freeze history could not be recorded \
+         (2 of 3 tracks frozen; each previously frozen track can be \
+         unfrozen or undone individually, but track 7 stands frozen \
+         without an undo entry (unfreeze it individually))"
+    );
+    assert!(
+        !batch.contains("each frozen track can be unfrozen or undone individually"),
+        "batch suffix must not claim undoability for the unrecorded track: {batch}"
+    );
+    let single = crate::track_freeze_host::freeze_applied_unrecorded_message(7, 0, 1);
+    assert_eq!(
+        single,
+        "Track 7 was frozen but its freeze history could not be recorded; \
+         it stands frozen without an undo entry (unfreeze it individually)"
+    );
+    assert!(
+        !single.contains("undone"),
+        "single unrecorded freeze must not claim undoability: {single}"
+    );
+    // Recorded-only batch wording is byte-identical to before.
+    assert_eq!(
+        crate::track_freeze_host::freeze_cancelled_message(1, 3),
+        "Track freeze cancelled (1 of 3 tracks frozen before the \
+         cancellation; each frozen track can be unfrozen or undone individually)"
+    );
+    assert_eq!(
+        crate::track_freeze_host::freeze_batch_failure_message(7, 1, 3),
+        "The engine could not freeze track 7 (1 of 3 tracks frozen before \
+         the failure; each frozen track can be unfrozen or undone individually)"
+    );
+}
+
+#[test]
 fn freeze_all_cancel_message_carries_the_frozen_count() {
     let _guard = native_engine_test_guard();
     let core = crate::HirariCore::new_offline().unwrap();

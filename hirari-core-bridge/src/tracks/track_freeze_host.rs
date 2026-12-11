@@ -288,7 +288,9 @@ pub(crate) fn freeze_batch_failure_message(track_id: u32, frozen: usize, total: 
 /// the track was left published/frozen without an undo entry, so the
 /// count includes it (`frozen_before + 1`) instead of reporting it as
 /// not frozen. The `freeze_history_rejected` flag is set alongside for
-/// the UI poll.
+/// the UI poll. Undoability is claimed only for the previously frozen
+/// (recorded) tracks; this track stands frozen without an undo entry
+/// and can only be unfrozen individually.
 pub(crate) fn freeze_applied_unrecorded_message(
     track_id: u32,
     frozen_before: usize,
@@ -298,13 +300,23 @@ pub(crate) fn freeze_applied_unrecorded_message(
     if total <= 1 {
         return format!(
             "Track {track_id} was frozen but its freeze history could not be \
-             recorded; it can be unfrozen individually"
+             recorded; it stands frozen without an undo entry \
+             (unfreeze it individually)"
+        );
+    }
+    if frozen_before == 0 {
+        return format!(
+            "Track {track_id} was frozen but its freeze history could not be \
+             recorded ({frozen} of {total} tracks frozen; \
+             it stands frozen without an undo entry (unfreeze it individually))"
         );
     }
     format!(
         "Track {track_id} was frozen but its freeze history could not be \
          recorded ({frozen} of {total} tracks frozen; \
-         each frozen track can be unfrozen or undone individually)"
+         each previously frozen track can be unfrozen or undone individually, \
+         but track {track_id} stands frozen without an undo entry \
+         (unfreeze it individually))"
     )
 }
 
@@ -1854,17 +1866,45 @@ mod freeze_message_tests {
     #[test]
     fn applied_unrecorded_message_counts_the_published_track_as_frozen() {
         // History record and rollback both failed: the track stands
-        // frozen, so the count includes it (frozen_before + 1).
+        // frozen, so the count includes it (frozen_before + 1). The
+        // batch suffix claims undoability only for the previously
+        // frozen (recorded) tracks; track 7 has no undo entry.
+        let batch = freeze_applied_unrecorded_message(7, 1, 3);
         assert_eq!(
-            freeze_applied_unrecorded_message(7, 1, 3),
+            batch,
             "Track 7 was frozen but its freeze history could not be recorded \
-             (2 of 3 tracks frozen; each frozen track can be unfrozen or undone \
-             individually)"
+             (2 of 3 tracks frozen; each previously frozen track can be \
+             unfrozen or undone individually, but track 7 stands frozen \
+             without an undo entry (unfreeze it individually))"
         );
+        assert!(
+            !batch.contains("each frozen track can be unfrozen or undone individually"),
+            "batch suffix must not claim undoability for the unrecorded track: {batch}"
+        );
+        // First track of a batch unrecorded: no recorded track exists,
+        // so nothing may be described as undoable.
+        let first = freeze_applied_unrecorded_message(7, 0, 3);
         assert_eq!(
-            freeze_applied_unrecorded_message(7, 0, 1),
+            first,
+            "Track 7 was frozen but its freeze history could not be recorded \
+             (1 of 3 tracks frozen; it stands frozen without an undo entry \
+             (unfreeze it individually))"
+        );
+        assert!(
+            !first.contains("undone"),
+            "no recorded track to undo in a first-track failure: {first}"
+        );
+        // Single-track (the sync diagnostic callers pass 0/1): honest
+        // about the missing undo entry, with no undo claim at all.
+        let single = freeze_applied_unrecorded_message(7, 0, 1);
+        assert_eq!(
+            single,
             "Track 7 was frozen but its freeze history could not be recorded; \
-             it can be unfrozen individually"
+             it stands frozen without an undo entry (unfreeze it individually)"
+        );
+        assert!(
+            !single.contains("undone"),
+            "single unrecorded freeze must not claim undoability: {single}"
         );
     }
 }
