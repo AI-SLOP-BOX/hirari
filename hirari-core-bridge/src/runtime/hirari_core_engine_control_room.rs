@@ -641,9 +641,18 @@ impl HirariCore {
     // conventions live in `support::templates` next to `TrackDef`.
     //
     // Capture scope truth: sandbox (third-party) slots ride the document
-    // as `u32::MAX` plugin types with separate state paths, so they are
-    // recorded as-is but cannot be recreated by `add_plugin` — applying
-    // such a preset fails by code and rolls back (see below). Sends,
+    // as `SANDBOX_KIND` (`u32::MAX`) plugin types with their bundle paths
+    // in a parallel list, so the preset plugin records the kind as-is and
+    // this module adds the path back as a `sandbox_plugin_path` field on
+    // that plugin's JSON object (see
+    // `inject_sandbox_plugin_paths`). The `TrackPresetFile` struct itself
+    // has no path field and ignores the extra key, so version-1 readers
+    // are unaffected; apply copies here read it back and insert the slot
+    // through `add_sandboxed_plugin` after the same admission pre-check a
+    // normal insert performs. A preset whose sandbox slot carries no
+    // admissible path (a file/clipboard written before the sidecar
+    // existed, a missing bundle, a quarantined one) is refused by name
+    // before any mutation instead of failing mid-transaction. Sends,
     // automation, regions, and the track name are not captured; the
     // target keeps its own name and routing.
     // ------------------------------------------------------------------
@@ -682,6 +691,185 @@ impl HirariCore {
                 })
                 .collect(),
         }
+    }
+
+    /// JSON key under which a sandbox preset slot carries its bundle
+    /// path. `TrackPresetPlugin` has no path field (its shape lives in
+    /// `support::templates`), so capture in this module injects the key
+    /// into the serialized plugin object and apply reads it back;
+    /// readers that only know the struct ignore the unknown key.
+    const SANDBOX_PRESET_PATH_KEY: &str = "sandbox_plugin_path";
+
+    /// Returns `preset_json` with every sandbox slot's bundle path
+    /// injected under [`Self::SANDBOX_PRESET_PATH_KEY`], taken from
+    /// `track.sandbox_plugin_paths` in sandbox-slot order (the same
+    /// ordinal pairing project validation enforces). A preset without
+    /// sandbox slots is returned byte-identical. A slot whose path the
+    /// document does not carry stays without the key, so the apply-side
+    /// planning refuses it by name instead of guessing a bundle.
+    fn inject_sandbox_plugin_paths(
+        preset_json: &str,
+        preset: &crate::templates::TrackPresetFile,
+        track: &crate::project::ProjectTrack,
+    ) -> Result<String, String> {
+        if !preset.plugins.iter().any(|plugin| {
+            plugin.plugin_type == crate::effect_chain_nodes::SANDBOX_KIND
+        }) {
+            return Ok(preset_json.to_owned());
+        }
+        let mut value: serde_json::Value =
+            serde_json::from_str(preset_json).map_err(|error| error.to_string())?;
+        let Some(plugins) = value
+            .get_mut("plugins")
+            .and_then(serde_json::Value::as_array_mut)
+        else {
+            return Err("track preset json carries no plugins array".to_owned());
+        };
+        let mut sandbox_ordinal = 0usize;
+        for (index, plugin) in preset.plugins.iter().enumerate() {
+            if plugin.plugin_type != crate::effect_chain_nodes::SANDBOX_KIND {
+                continue;
+            }
+            let path = track.sandbox_plugin_paths.get(sandbox_ordinal).cloned();
+            sandbox_ordinal += 1;
+            if let (Some(path), Some(slot)) = (path, plugins.get_mut(index)) {
+                slot[Self::SANDBOX_PRESET_PATH_KEY] = serde_json::json!(path);
+            }
+        }
+        serde_json::to_string_pretty(&value).map_err(|error| error.to_string())
+    }
+
+    /// Rewrites a just-saved preset file so its sandbox slots carry
+    /// their bundle paths (the file counterpart of the strip capture
+    /// injection). Presets without sandbox slots are left untouched.
+    fn persist_sandbox_plugin_paths_in_preset_file(
+        path: &std::path::Path,
+        preset: &crate::templates::TrackPresetFile,
+        track: &crate::project::ProjectTrack,
+    ) -> bool {
+        if !preset.plugins.iter().any(|plugin| {
+            plugin.plugin_type == crate::effect_chain_nodes::SANDBOX_KIND
+        }) {
+            return true;
+        }
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return false;
+        };
+        let Ok(injected) = Self::inject_sandbox_plugin_paths(&text, preset, track) else {
+            return false;
+        };
+        std::fs::write(path, injected).is_ok()
+    }
+
+    /// Reads the per-plugin sandbox paths back out of preset JSON (a
+    /// file's raw text or a strip clipboard): one entry per preset
+    /// plugin, `Some(path)` only for sandbox slots whose object carries
+    /// the sidecar key. Unparseable JSON or a plugin count that does not
+    /// match the validated preset yields no paths, so sandbox slots are
+    /// refused by name at planning time.
+    fn sandbox_plugin_paths_from_preset_json(
+        preset_json: &str,
+        preset: &crate::templates::TrackPresetFile,
+    ) -> Vec<Option<String>> {
+        let mut paths = vec![None; preset.plugins.len()];
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(preset_json) else {
+            return paths;
+        };
+        let Some(plugins) = value.get("plugins").and_then(serde_json::Value::as_array) else {
+            return paths;
+        };
+        if plugins.len() != preset.plugins.len() {
+            return paths;
+        }
+        for (index, plugin) in preset.plugins.iter().enumerate() {
+            if plugin.plugin_type == crate::effect_chain_nodes::SANDBOX_KIND {
+                paths[index] = plugins[index]
+                    .get(Self::SANDBOX_PRESET_PATH_KEY)
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+            }
+        }
+        paths
+    }
+
+    /// The first preset sandbox slot the interactive insert would refuse
+    /// for a reason planning can see, as `(plugin_index, code, path,
+    /// admission)`: no recorded path, or the same admission outcome
+    /// `add_sandboxed_plugin_impl` refuses on (missing/invalid path,
+    /// unsupported extension, quarantined, unadmitted, or a non-builtin
+    /// path that is not an existing regular file/bundle directory).
+    /// `None` when every sandbox slot can be inserted as recorded.
+    /// Checking here, before any transaction opens, is what turns a
+    /// would-be mid-apply `add_plugin` failure into a named per-target
+    /// skip; a slot that only fails at insert time still aborts the
+    /// caller's transaction exactly as a refused built-in step does.
+    fn preset_sandbox_refusal(
+        preset: &crate::templates::TrackPresetFile,
+        sandbox_paths: &[Option<String>],
+    ) -> Option<(usize, &'static str, Option<String>, &'static str)> {
+        for (index, plugin) in preset.plugins.iter().enumerate() {
+            if plugin.plugin_type != crate::effect_chain_nodes::SANDBOX_KIND {
+                continue;
+            }
+            let Some(Some(path)) = sandbox_paths.get(index) else {
+                return Some((
+                    index,
+                    "track_preset_sandbox_plugin_path_missing",
+                    None,
+                    "missing-path",
+                ));
+            };
+            let admission = Self::plugin_path_admission(path);
+            if matches!(
+                admission,
+                "missing-path"
+                    | "invalid-path"
+                    | "unsupported-extension"
+                    | "quarantined"
+                    | "unadmitted-plugin"
+            ) {
+                return Some((
+                    index,
+                    "track_preset_sandbox_plugin_not_admitted",
+                    Some(path.clone()),
+                    admission,
+                ));
+            }
+            if admission == "builtin" {
+                continue;
+            }
+            if crate::plugin_catalog::is_quarantined_path(path) {
+                return Some((
+                    index,
+                    "track_preset_sandbox_plugin_not_admitted",
+                    Some(path.clone()),
+                    "quarantined",
+                ));
+            }
+            match std::fs::symlink_metadata(path) {
+                Err(_) => {
+                    return Some((
+                        index,
+                        "track_preset_sandbox_plugin_not_admitted",
+                        Some(path.clone()),
+                        "missing-path",
+                    ));
+                }
+                Ok(metadata)
+                    if metadata.file_type().is_symlink()
+                        || (!metadata.is_file() && !metadata.is_dir()) =>
+                {
+                    return Some((
+                        index,
+                        "track_preset_sandbox_plugin_not_admitted",
+                        Some(path.clone()),
+                        "invalid-path",
+                    ));
+                }
+                Ok(_) => {}
+            }
+        }
+        None
     }
 
     /// Saves the current chain + strip settings of `track_id` as a named
@@ -743,17 +931,32 @@ impl HirariCore {
         let preset_name = preset.name.clone();
         let source_track_name = preset.source_track_name.clone();
         match crate::templates::save_track_preset_file(std::path::Path::new(dir), &preset) {
-            Ok(path) => serde_json::json!({
-                "ok": true,
-                "operation": "save_track_preset",
-                "track_id": track_id,
-                "name": preset_name,
-                "kind": kind,
-                "path": path.to_string_lossy(),
-                "plugin_count": plugin_count,
-                "source_track_name": source_track_name,
-            })
-            .to_string(),
+            Ok(path) => {
+                // The saved struct json has no sandbox path field; record
+                // the paths in the file now or a later apply could only
+                // refuse the slots by name. On failure the half-written
+                // preset is removed rather than left unloadable-by-name.
+                if !Self::persist_sandbox_plugin_paths_in_preset_file(&path, &preset, track) {
+                    let _ = std::fs::remove_file(&path);
+                    return serde_json::json!({
+                        "code": "track_preset_save_failed",
+                        "retryable": false,
+                        "message": "the preset file could not record its sandbox plugin paths",
+                    })
+                    .to_string();
+                }
+                serde_json::json!({
+                    "ok": true,
+                    "operation": "save_track_preset",
+                    "track_id": track_id,
+                    "name": preset_name,
+                    "kind": kind,
+                    "path": path.to_string_lossy(),
+                    "plugin_count": plugin_count,
+                    "source_track_name": source_track_name,
+                })
+                .to_string()
+            }
             Err(error) => serde_json::json!({
                 "code": "track_preset_save_failed",
                 "retryable": false,
@@ -804,7 +1007,13 @@ impl HirariCore {
     /// and its strip settings are set from the preset, as ONE native undo
     /// transaction (`Apply Track Preset`). A preset whose kind does not
     /// match the target track's kind is refused by code before anything
-    /// is mutated.
+    /// is mutated, and so is a transaction that cannot be opened (one
+    /// is already active, or the begin silently opened none): that
+    /// refusal names that nothing was applied. Sandbox slots insert
+    /// through the sandboxed path with
+    /// their recorded bundle path; a slot with no admissible recorded
+    /// path is likewise refused by code before the transaction opens,
+    /// matching the strip paste's per-target planning.
     pub fn apply_track_preset_json(&self, track_id: u32, name_or_path: &str) -> String {
         self.apply_track_preset_in_dir(
             track_id,
@@ -898,34 +1107,102 @@ impl HirariCore {
             })
             .to_string();
         }
+        // Sandbox slots are planned before the transaction opens, with
+        // the same named refusal the strip paste reports per target: a
+        // preset file written before the path sidecar existed (or naming
+        // a bundle this machine cannot admit) must not fail halfway
+        // through replacing the chain.
+        let raw_preset_json = std::fs::read_to_string(&path).unwrap_or_default();
+        let sandbox_paths =
+            Self::sandbox_plugin_paths_from_preset_json(&raw_preset_json, &preset);
+        if let Some((plugin_index, code, sandbox_path, admission)) =
+            Self::preset_sandbox_refusal(&preset, &sandbox_paths)
+        {
+            return serde_json::json!({
+                "code": code,
+                "retryable": false,
+                "track_id": track_id,
+                "name": preset.name,
+                "plugin_index": plugin_index,
+                "sandbox_plugin_path": sandbox_path,
+                "admission": admission,
+            })
+            .to_string();
+        }
         let existing_count = target.plugin_types.len();
         let plugin_count = preset.plugins.len();
         // One native undo transaction around the whole replacement: the
         // native manager groups every recorded op between begin/end into
-        // a single `Apply Track Preset` step (the dynamics-assistant
-        // precedent above), and abort rolls the chain back. Core-side
-        // mapping remaps from remove_plugin are not part of the native
-        // rollback; they follow the slots the remove actually performed.
+        // a single `Apply Track Preset` step, and abort rolls the chain
+        // back. Core-side mapping remaps from remove_plugin are not part
+        // of the native rollback; they follow the slots the remove
+        // actually performed. Availability is verified the established
+        // way (regions/render-in-place precedent): an already-active
+        // transaction belongs to another edit, and
+        // `begin_undo_transaction` silently opens nothing on a poisoned
+        // authoring lock or after a failed prior-transaction abort, so
+        // both refusals land before any mutation, naming that nothing
+        // was applied.
+        if self
+            .engine_opt()
+            .is_some_and(|engine| engine.is_undo_transaction_active())
+        {
+            return serde_json::json!({
+                "code": "track_preset_apply_transaction_unavailable",
+                "retryable": true,
+                "track_id": track_id,
+                "name": preset.name,
+                "message": "an undo transaction is already active; nothing was applied",
+            })
+            .to_string();
+        }
         self.begin_undo_transaction("Apply Track Preset");
-        let applied = self.apply_track_preset_to_track(&preset, track_id, existing_count);
+        if !self
+            .engine_opt()
+            .is_some_and(|engine| engine.is_undo_transaction_active())
+        {
+            return serde_json::json!({
+                "code": "track_preset_apply_transaction_unavailable",
+                "retryable": true,
+                "track_id": track_id,
+                "name": preset.name,
+                "message": "the apply undo transaction could not be opened; nothing was applied",
+            })
+            .to_string();
+        }
+        let applied =
+            self.apply_track_preset_to_track(&preset, &sandbox_paths, track_id, existing_count);
         if !applied {
-            let _ = self.abort_undo_transaction();
+            let rolled_back = self.abort_undo_transaction();
+            let message = if rolled_back {
+                "a preset apply step was refused; the apply was rolled back"
+            } else {
+                "a preset apply step was refused and the apply undo transaction could not be aborted; mutations may be partially applied without undo grouping"
+            };
             return serde_json::json!({
                 "code": "track_preset_apply_failed",
                 "retryable": false,
                 "track_id": track_id,
                 "name": preset.name,
+                "rolled_back": rolled_back,
+                "message": message,
             })
             .to_string();
         }
         if !self.end_undo_transaction() {
-            let _ = self.abort_undo_transaction();
+            let rolled_back = self.abort_undo_transaction();
+            let message = if rolled_back {
+                "the apply undo transaction could not be committed; the change was rolled back"
+            } else {
+                "the apply undo transaction could not be committed and could not be aborted; mutations may be partially applied without undo grouping"
+            };
             return serde_json::json!({
                 "code": "track_preset_apply_failed",
                 "retryable": true,
                 "track_id": track_id,
                 "name": preset.name,
-                "message": "the apply undo transaction could not be committed; the change was rolled back",
+                "rolled_back": rolled_back,
+                "message": message,
             })
             .to_string();
         }
@@ -946,11 +1223,19 @@ impl HirariCore {
     /// the single-track preset apply and the multi-track strip paste
     /// share this exact mutation sequence (remove the old chain, add
     /// the preset chain with bypasses + parameters, then fader/pan/
-    /// mute/solo). Returns false at the first refused step; the caller
-    /// aborts its transaction, rolling every track it touched back.
+    /// mute/solo). Built-in slots go through `add_plugin`; a sandbox
+    /// slot (`SANDBOX_KIND`) goes through `add_sandboxed_plugin` with its
+    /// recorded bundle path from `sandbox_paths` (parallel to
+    /// `preset.plugins`) — `add_plugin` refuses that kind by design,
+    /// which is what used to abort a whole paste mid-transaction.
+    /// Callers plan admission first (`preset_sandbox_refusal`), so a
+    /// missing path here is a planning bug turned safe refusal. Returns
+    /// false at the first refused step; the caller aborts its
+    /// transaction (and reports honestly when that abort fails).
     fn apply_track_preset_to_track(
         &self,
         preset: &crate::templates::TrackPresetFile,
+        sandbox_paths: &[Option<String>],
         track_id: u32,
         existing_count: usize,
     ) -> bool {
@@ -959,9 +1244,17 @@ impl HirariCore {
                 return false;
             }
         }
-        for (index, plugin) in preset.plugins.iter().enumerate() {
-            let index = index as u32;
-            if !self.add_plugin(track_id, plugin.plugin_type) {
+        for (slot, plugin) in preset.plugins.iter().enumerate() {
+            let index = slot as u32;
+            let added = if plugin.plugin_type == crate::effect_chain_nodes::SANDBOX_KIND {
+                match sandbox_paths.get(slot).and_then(|path| path.as_deref()) {
+                    Some(path) => self.add_sandboxed_plugin(track_id, path),
+                    None => return false,
+                }
+            } else {
+                self.add_plugin(track_id, plugin.plugin_type)
+            };
+            if !added {
                 return false;
             }
             let parameter_ids = self.get_plugin_parameter_ids(track_id, index);
@@ -1030,7 +1323,13 @@ impl HirariCore {
         let kind = preset.track_kind.clone();
         let plugin_count = preset.plugins.len();
         let source_track_name = preset.source_track_name.clone();
-        match preset.to_json() {
+        // Sandbox slots keep their bundle path in the clipboard JSON so
+        // the paste can re-insert the same plugin; without it the slot
+        // would arrive as a bare `SANDBOX_KIND` marker with no bundle.
+        let preset_json = preset
+            .to_json()
+            .and_then(|json| Self::inject_sandbox_plugin_paths(&json, &preset, track));
+        match preset_json {
             Ok(preset_json) => serde_json::json!({
                 "ok": true,
                 "operation": "capture_track_strip_preset",
@@ -1057,9 +1356,21 @@ impl HirariCore {
     /// restores every pasted track. Kind mismatches and unknown ids are
     /// refused per track BEFORE the transaction opens and reported in
     /// `skipped` (with both kinds for a mismatch); the matching tracks
-    /// still paste. A refused mutation step aborts the whole
-    /// transaction, so a failed paste changes nothing. When no target
-    /// is applicable no transaction is opened at all.
+    /// still paste. Sandbox slots are planned the same way: a slot with
+    /// no recorded bundle path, or one the normal insert admission
+    /// would refuse (missing file, quarantined, unadmitted), skips its
+    /// targets by name (`plugin_index` + admission) before anything is
+    /// mutated, while an admissible sandbox slot pastes through
+    /// `add_sandboxed_plugin` like any other slot. A refused mutation
+    /// step aborts the whole transaction, so a failed paste changes
+    /// nothing. When no target is applicable no transaction is opened
+    /// at all. Transaction availability is verified before any mutation
+    /// (a pre-existing transaction, or a begin that silently opened
+    /// none, refuses with `track_strip_paste_transaction_unavailable`
+    /// naming that nothing was applied); when an abort cannot roll a
+    /// failed paste back, `rolled_back` is false and the message says
+    /// mutations may be partially applied instead of claiming a
+    /// rollback.
     pub fn paste_track_strip_preset_json(&self, preset_json: &str, target_track_ids: &[u32]) -> String {
         let preset = match crate::templates::TrackPresetFile::from_json(preset_json) {
             Ok(preset) => preset,
@@ -1095,6 +1406,13 @@ impl HirariCore {
                 }
             };
         let preset_kind = crate::templates::normalize_track_preset_kind(&preset.track_kind);
+        // Sandbox admission is a property of the preset, planned once
+        // here: every kind-matching target carries the same refusal (or
+        // none), so a sandbox slot can no longer surface mid-transaction
+        // as an `add_plugin` failure that rolls back targets already
+        // pasted. Admissible slots insert via `add_sandboxed_plugin`.
+        let sandbox_paths = Self::sandbox_plugin_paths_from_preset_json(preset_json, &preset);
+        let sandbox_refusal = Self::preset_sandbox_refusal(&preset, &sandbox_paths);
         let mut planned: Vec<(u32, String, usize)> = Vec::new();
         let mut skipped: Vec<serde_json::Value> = Vec::new();
         let mut seen: Vec<u32> = Vec::new();
@@ -1130,6 +1448,17 @@ impl HirariCore {
                 }));
                 continue;
             }
+            if let Some((plugin_index, code, sandbox_path, admission)) = &sandbox_refusal {
+                skipped.push(serde_json::json!({
+                    "track_id": target_id,
+                    "track_name": target.name,
+                    "code": code,
+                    "plugin_index": plugin_index,
+                    "sandbox_plugin_path": sandbox_path,
+                    "admission": admission,
+                }));
+                continue;
+            }
             planned.push((target_id, target.name.clone(), target.plugin_types.len()));
         }
         if planned.is_empty() {
@@ -1149,16 +1478,60 @@ impl HirariCore {
         // `Paste Strip Settings` step. The per-track apply helper opens
         // no transaction of its own (a nested begin would roll this one
         // back), so the whole paste is exactly one undo step.
+        // Availability is verified the established way (regions/
+        // render-in-place precedent): an already-active transaction
+        // belongs to another edit, and `begin_undo_transaction`
+        // silently opens nothing on a poisoned authoring lock or after
+        // a failed prior-transaction abort, so both refusals land
+        // before any mutation, naming that nothing was applied.
+        if self
+            .engine_opt()
+            .is_some_and(|engine| engine.is_undo_transaction_active())
+        {
+            return serde_json::json!({
+                "ok": false,
+                "code": "track_strip_paste_transaction_unavailable",
+                "retryable": true,
+                "source_track_name": preset.source_track_name,
+                "kind": preset_kind,
+                "applied": [],
+                "skipped": skipped,
+                "message": "an undo transaction is already active; nothing was applied",
+            })
+            .to_string();
+        }
         self.begin_undo_transaction("Paste Strip Settings");
+        if !self
+            .engine_opt()
+            .is_some_and(|engine| engine.is_undo_transaction_active())
+        {
+            return serde_json::json!({
+                "ok": false,
+                "code": "track_strip_paste_transaction_unavailable",
+                "retryable": true,
+                "source_track_name": preset.source_track_name,
+                "kind": preset_kind,
+                "applied": [],
+                "skipped": skipped,
+                "message": "the paste undo transaction could not be opened; nothing was applied",
+            })
+            .to_string();
+        }
         let mut failed_track_id = 0u32;
         for (target_id, _, existing_count) in &planned {
-            if !self.apply_track_preset_to_track(&preset, *target_id, *existing_count) {
+            if !self.apply_track_preset_to_track(&preset, &sandbox_paths, *target_id, *existing_count)
+            {
                 failed_track_id = *target_id;
                 break;
             }
         }
         if failed_track_id != 0 {
-            let _ = self.abort_undo_transaction();
+            let rolled_back = self.abort_undo_transaction();
+            let message = if rolled_back {
+                "a paste step was refused; the whole paste was rolled back"
+            } else {
+                "a paste step was refused and the paste undo transaction could not be aborted; mutations may be partially applied without undo grouping"
+            };
             return serde_json::json!({
                 "ok": false,
                 "code": "track_strip_paste_failed",
@@ -1168,12 +1541,18 @@ impl HirariCore {
                 "kind": preset_kind,
                 "applied": [],
                 "skipped": skipped,
-                "message": "a paste step was refused; the whole paste was rolled back",
+                "rolled_back": rolled_back,
+                "message": message,
             })
             .to_string();
         }
         if !self.end_undo_transaction() {
-            let _ = self.abort_undo_transaction();
+            let rolled_back = self.abort_undo_transaction();
+            let message = if rolled_back {
+                "the paste undo transaction could not be committed; the change was rolled back"
+            } else {
+                "the paste undo transaction could not be committed and could not be aborted; mutations may be partially applied without undo grouping"
+            };
             return serde_json::json!({
                 "ok": false,
                 "code": "track_strip_paste_failed",
@@ -1183,7 +1562,8 @@ impl HirariCore {
                 "kind": preset_kind,
                 "applied": [],
                 "skipped": skipped,
-                "message": "the paste undo transaction could not be committed; the change was rolled back",
+                "rolled_back": rolled_back,
+                "message": message,
             })
             .to_string();
         }
@@ -1589,5 +1969,486 @@ mod track_preset_tests {
             document_track(&core, instrument).plugin_types.is_empty(),
             "the refused paste must leave the instrument untouched"
         );
+    }
+
+    /// Seeds a source audio track with a built-in plus a sandbox
+    /// passthrough slot (bypassed) and captures it in memory. The
+    /// passthrough URI is the sandbox insert CI can exercise without a
+    /// third-party bundle; its recorded path must ride the capture.
+    fn seed_and_capture_sandbox_strip(core: &crate::HirariCore) -> (u32, String) {
+        let source = core.add_audio_track();
+        assert_ne!(source, 0);
+        assert!(core.set_track_name(source, "Sandbox Source"));
+        assert!(core.add_plugin(source, 1), "compressor must add");
+        assert!(
+            core.add_sandboxed_plugin(source, "builtin://passthrough"),
+            "sandbox passthrough must add"
+        );
+        assert!(core.set_plugin_bypass(source, 1, true));
+        core.set_track_fader(source, 0.42);
+        core.set_mute(source, true);
+
+        let captured = parse(&core.capture_track_strip_preset_json(source));
+        assert_eq!(captured["ok"], true, "capture must succeed: {captured}");
+        assert_eq!(captured["plugin_count"], 2);
+        let preset_json = captured["preset_json"]
+            .as_str()
+            .expect("capture must carry the preset json")
+            .to_owned();
+        let preset_value: serde_json::Value =
+            serde_json::from_str(&preset_json).expect("preset json must parse");
+        assert_eq!(
+            preset_value["plugins"][1]["plugin_type"],
+            crate::effect_chain_nodes::SANDBOX_KIND,
+            "the sandbox slot must record as SANDBOX_KIND: {preset_value}"
+        );
+        assert_eq!(
+            preset_value["plugins"][1]["sandbox_plugin_path"],
+            "builtin://passthrough",
+            "the sandbox bundle path must ride the capture: {preset_value}"
+        );
+        (source, preset_json)
+    }
+
+    #[test]
+    fn strip_paste_with_sandbox_slot_applies_to_two_tracks_as_one_undo() {
+        let core = crate::HirariCore::new_offline().expect("offline core");
+        let (_source, preset_json) = seed_and_capture_sandbox_strip(&core);
+
+        let target_a = core.add_audio_track();
+        assert_ne!(target_a, 0);
+        assert!(core.set_track_name(target_a, "Target A"));
+        assert!(core.add_plugin(target_a, 2), "gate must add as the old chain");
+        let target_b = core.add_audio_track();
+        assert_ne!(target_b, 0);
+        assert!(core.set_track_name(target_b, "Target B"));
+        let instrument = core.add_instrument_track();
+        assert_ne!(instrument, 0);
+        assert!(core.set_track_name(instrument, "Keys Inst"));
+
+        let depth_before = core.undo_depth();
+        let pasted = parse(&core.paste_track_strip_preset_json(
+            &preset_json,
+            &[target_a, target_b, instrument],
+        ));
+        assert_eq!(pasted["ok"], true, "paste must succeed: {pasted}");
+        assert_eq!(pasted["plugin_count"], 2);
+        let applied = pasted["applied"].as_array().expect("applied array");
+        assert_eq!(applied.len(), 2, "both audio targets paste: {pasted}");
+        let skipped = pasted["skipped"].as_array().expect("skipped array");
+        assert_eq!(skipped.len(), 1, "only the instrument is refused: {pasted}");
+        assert_eq!(skipped[0]["track_id"], instrument);
+        assert_eq!(skipped[0]["code"], "track_preset_kind_mismatch");
+
+        for target in [target_a, target_b] {
+            let after = document_track(&core, target);
+            assert_eq!(
+                after.plugin_types,
+                vec![1, crate::effect_chain_nodes::SANDBOX_KIND],
+                "the sandbox slot must paste through the sandbox insert: {:?}",
+                after.plugin_types
+            );
+            assert_eq!(
+                after.sandbox_plugin_paths,
+                vec!["builtin://passthrough".to_owned()],
+                "the pasted sandbox slot must carry its bundle path"
+            );
+            assert_eq!(after.plugin_bypasses, vec![false, true]);
+            assert!(
+                (after.volume - 0.42).abs() < 1e-4,
+                "fader must paste: {}",
+                after.volume
+            );
+            assert!(after.muted, "mute is part of the copied strip");
+        }
+        assert!(
+            document_track(&core, instrument)
+                .sandbox_plugin_paths
+                .is_empty(),
+            "the refused instrument must stay untouched"
+        );
+
+        // Exactly one undo step covers the whole multi-track paste,
+        // sandbox slots included, and one undo restores every target.
+        assert_eq!(
+            core.undo_depth(),
+            depth_before + 1,
+            "paste must record exactly one undo step"
+        );
+        core.undo();
+        assert_eq!(
+            document_track(&core, target_a).plugin_types,
+            vec![2],
+            "one undo must restore target A's pre-paste chain"
+        );
+        assert!(
+            document_track(&core, target_a)
+                .sandbox_plugin_paths
+                .is_empty(),
+            "one undo must remove target A's pasted sandbox slot"
+        );
+        assert!(
+            document_track(&core, target_b).plugin_types.is_empty(),
+            "one undo must restore target B's pre-paste chain"
+        );
+        assert!(
+            document_track(&core, target_b)
+                .sandbox_plugin_paths
+                .is_empty(),
+            "one undo must remove target B's pasted sandbox slot"
+        );
+    }
+
+    #[test]
+    fn sandbox_preset_single_apply_matches_paste_as_one_undo() {
+        let dir = preset_temp_dir("sandbox-single");
+        let core = crate::HirariCore::new_offline().expect("offline core");
+        let (source, _preset_json) = seed_and_capture_sandbox_strip(&core);
+
+        let saved = parse(&core.save_track_preset_json_in_dir(
+            source,
+            "SandboxChain",
+            &dir.to_string_lossy(),
+        ));
+        assert_eq!(saved["ok"], true, "save must succeed: {saved}");
+        let file_text = std::fs::read_to_string(dir.join("SandboxChain.trackpreset"))
+            .expect("the preset file must be readable");
+        assert!(
+            file_text.contains("\"sandbox_plugin_path\": \"builtin://passthrough\""),
+            "the preset file must record the sandbox path: {file_text}"
+        );
+
+        let target = core.add_audio_track();
+        assert_ne!(target, 0);
+        assert!(core.add_plugin(target, 2), "gate must add as the old chain");
+        let depth_before = core.undo_depth();
+        let applied = parse(&core.apply_track_preset_json_in_dir(
+            target,
+            "SandboxChain",
+            &dir.to_string_lossy(),
+        ));
+        assert_eq!(applied["ok"], true, "single apply must succeed: {applied}");
+        assert_eq!(applied["plugin_count"], 2);
+
+        let after = document_track(&core, target);
+        assert_eq!(
+            after.plugin_types,
+            vec![1, crate::effect_chain_nodes::SANDBOX_KIND],
+            "single apply must insert the sandbox slot like the paste: {:?}",
+            after.plugin_types
+        );
+        assert_eq!(
+            after.sandbox_plugin_paths,
+            vec!["builtin://passthrough".to_owned()]
+        );
+        assert_eq!(after.plugin_bypasses, vec![false, true]);
+        assert_eq!(
+            core.undo_depth(),
+            depth_before + 1,
+            "single apply must record exactly one undo step"
+        );
+        core.undo();
+        let undone = document_track(&core, target);
+        assert_eq!(undone.plugin_types, vec![2], "one undo restores the old chain");
+        assert!(
+            undone.sandbox_plugin_paths.is_empty(),
+            "one undo must remove the applied sandbox slot"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sandbox_preset_without_admitted_path_is_named_skip_not_mid_transaction_failure() {
+        let core = crate::HirariCore::new_offline().expect("offline core");
+        let (_source, preset_json) = seed_and_capture_sandbox_strip(&core);
+
+        // A clipboard written before sandbox paths were recorded: the
+        // slot is a bare SANDBOX_KIND marker with no sidecar path.
+        let mut legacy: serde_json::Value =
+            serde_json::from_str(&preset_json).expect("preset json must parse");
+        legacy["plugins"][1]
+            .as_object_mut()
+            .expect("plugin object")
+            .remove("sandbox_plugin_path");
+        let legacy_json = serde_json::to_string(&legacy).expect("legacy preset serializes");
+
+        let target_a = core.add_audio_track();
+        assert_ne!(target_a, 0);
+        assert!(core.add_plugin(target_a, 2), "gate must add as the old chain");
+        let target_b = core.add_audio_track();
+        assert_ne!(target_b, 0);
+
+        let depth_before = core.undo_depth();
+        let refused = parse(&core.paste_track_strip_preset_json(
+            &legacy_json,
+            &[target_a, target_b],
+        ));
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert_eq!(
+            refused["code"], "track_strip_paste_no_applicable_tracks",
+            "{refused}"
+        );
+        let skipped = refused["skipped"].as_array().expect("skipped array");
+        assert_eq!(skipped.len(), 2, "both targets are skipped by name: {refused}");
+        for (index, target) in [target_a, target_b].iter().enumerate() {
+            assert_eq!(skipped[index]["track_id"], *target);
+            assert_eq!(
+                skipped[index]["code"],
+                "track_preset_sandbox_plugin_path_missing",
+                "{refused}"
+            );
+            assert_eq!(skipped[index]["plugin_index"], 1);
+        }
+        assert_eq!(
+            core.undo_depth(),
+            depth_before,
+            "a fully refused paste must record no undo entry"
+        );
+        assert_eq!(
+            document_track(&core, target_a).plugin_types,
+            vec![2],
+            "the refused paste must leave target A untouched (no rollback needed)"
+        );
+        assert!(
+            document_track(&core, target_b).plugin_types.is_empty(),
+            "the refused paste must leave target B untouched"
+        );
+
+        // A recorded path the insert admission refuses (missing bundle)
+        // is likewise a planned skip, naming the admission outcome.
+        let mut missing: serde_json::Value =
+            serde_json::from_str(&preset_json).expect("preset json must parse");
+        missing["plugins"][1]["sandbox_plugin_path"] =
+            serde_json::json!("/definitely/missing/hirari-plugin.clap");
+        let missing_json = serde_json::to_string(&missing).expect("preset serializes");
+        let refused = parse(&core.paste_track_strip_preset_json(&missing_json, &[target_a]));
+        assert_eq!(refused["ok"], false, "{refused}");
+        let skipped = refused["skipped"].as_array().expect("skipped array");
+        assert_eq!(skipped.len(), 1, "{refused}");
+        assert_eq!(
+            skipped[0]["code"],
+            "track_preset_sandbox_plugin_not_admitted",
+            "{refused}"
+        );
+        assert_eq!(skipped[0]["admission"], "missing-path", "{refused}");
+        assert_eq!(skipped[0]["plugin_index"], 1);
+        assert_eq!(
+            core.undo_depth(),
+            depth_before,
+            "the admission refusal must not open a transaction"
+        );
+
+        // Single apply parity: the same legacy file shape is refused by
+        // the same code before any mutation, not by a rolled-back apply.
+        let dir = preset_temp_dir("sandbox-legacy");
+        std::fs::write(dir.join("LegacySandbox.trackpreset"), &legacy_json).unwrap();
+        let refused = parse(&core.apply_track_preset_json_in_dir(
+            target_a,
+            "LegacySandbox",
+            &dir.to_string_lossy(),
+        ));
+        assert_eq!(
+            refused["code"], "track_preset_sandbox_plugin_path_missing",
+            "{refused}"
+        );
+        assert_eq!(refused["plugin_index"], 1);
+        assert_eq!(refused["track_id"], target_a);
+        assert_eq!(
+            core.undo_depth(),
+            depth_before,
+            "a refused single apply must record no undo entry"
+        );
+        assert_eq!(
+            document_track(&core, target_a).plugin_types,
+            vec![2],
+            "the refused single apply must leave the chain untouched"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A poisoned MIDI authoring lock makes `begin_undo_transaction`
+    /// return without opening anything; both the strip paste and the
+    /// single-track preset apply must verify that and refuse BEFORE
+    /// any mutation (no track change, no undo entry), instead of
+    /// mutating ungrouped while claiming one undo step.
+    #[test]
+    fn strip_paste_and_preset_apply_refuse_when_authoring_lock_poisoned() {
+        let dir = preset_temp_dir("poisoned-authoring-lock");
+        let core = crate::HirariCore::new_offline().expect("offline core");
+        seed_and_save(&core, &dir);
+        let (_source, preset_json) = seed_and_capture_strip(&core);
+
+        let target = core.add_audio_track();
+        assert_ne!(target, 0);
+        assert!(core.set_track_name(target, "Target Vox"));
+        assert!(core.add_plugin(target, 2), "gate must add as the old chain");
+        core.set_track_fader(target, 0.8);
+
+        let depth_before = core.undo_depth();
+
+        // Poison the authoring-transaction mutex by panicking while
+        // holding it (the abort-poison seam in arrangement_history).
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = core
+                .midi_note_transaction_before
+                .lock()
+                .expect("pending lock before poisoning");
+            panic!("poison midi_note_transaction_before for paste test");
+        }));
+        assert!(poisoned.is_err());
+
+        let refused = parse(&core.paste_track_strip_preset_json(&preset_json, &[target]));
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert_eq!(
+            refused["code"], "track_strip_paste_transaction_unavailable",
+            "{refused}"
+        );
+        assert_eq!(
+            refused["message"],
+            "the paste undo transaction could not be opened; nothing was applied",
+            "{refused}"
+        );
+        assert_eq!(
+            refused["applied"].as_array().expect("applied array").len(),
+            0,
+            "{refused}"
+        );
+        assert_eq!(
+            core.undo_depth(),
+            depth_before,
+            "a paste refused before mutation must record no undo entry"
+        );
+        let after = document_track(&core, target);
+        assert_eq!(
+            after.plugin_types,
+            vec![2],
+            "the refused paste must leave the chain untouched: {:?}",
+            after.plugin_types
+        );
+        assert!(
+            (after.volume - 0.8).abs() < 1e-4,
+            "the refused paste must leave the fader untouched: {}",
+            after.volume
+        );
+        assert!(!after.muted, "the refused paste must not copy the source mute");
+
+        // Single-track preset apply opens its own transaction the same
+        // way, so it must verify and refuse by its own code too.
+        let refused = parse(&core.apply_track_preset_json_in_dir(
+            target,
+            "VocalChain",
+            &dir.to_string_lossy(),
+        ));
+        assert_eq!(
+            refused["code"], "track_preset_apply_transaction_unavailable",
+            "{refused}"
+        );
+        assert_eq!(
+            refused["message"],
+            "the apply undo transaction could not be opened; nothing was applied",
+            "{refused}"
+        );
+        assert_eq!(
+            core.undo_depth(),
+            depth_before,
+            "a refused single apply must record no undo entry"
+        );
+        let after = document_track(&core, target);
+        assert_eq!(
+            after.plugin_types,
+            vec![2],
+            "the refused single apply must leave the chain untouched"
+        );
+        assert!(
+            (after.volume - 0.8).abs() < 1e-4,
+            "the refused single apply must leave the fader untouched: {}",
+            after.volume
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A transaction owned by another edit belongs to that edit: the
+    /// paste and the single apply refuse before mutation by their
+    /// transaction-unavailable codes and leave the owner's transaction
+    /// active (a nested begin would abort and roll it back).
+    #[test]
+    fn strip_paste_and_preset_apply_refuse_while_transaction_already_active() {
+        use crate::engine_edit_ext::TrackEditExt;
+
+        let dir = preset_temp_dir("transaction-already-active");
+        let core = crate::HirariCore::new_offline().expect("offline core");
+        seed_and_save(&core, &dir);
+        let (_source, preset_json) = seed_and_capture_strip(&core);
+
+        let target = core.add_audio_track();
+        assert_ne!(target, 0);
+        assert!(core.set_track_name(target, "Target Vox"));
+        assert!(core.add_plugin(target, 2), "gate must add as the old chain");
+        core.set_track_fader(target, 0.8);
+
+        let depth_before = core.undo_depth();
+
+        core.begin_undo_transaction("Edit MIDI Notes");
+        assert!(core.engine_opt().unwrap().is_undo_transaction_active());
+
+        let refused = parse(&core.paste_track_strip_preset_json(&preset_json, &[target]));
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert_eq!(
+            refused["code"], "track_strip_paste_transaction_unavailable",
+            "{refused}"
+        );
+        assert_eq!(
+            refused["message"],
+            "an undo transaction is already active; nothing was applied",
+            "{refused}"
+        );
+        assert!(
+            core.engine_opt().unwrap().is_undo_transaction_active(),
+            "the refused paste must not disturb the owner's transaction"
+        );
+
+        let refused = parse(&core.apply_track_preset_json_in_dir(
+            target,
+            "VocalChain",
+            &dir.to_string_lossy(),
+        ));
+        assert_eq!(
+            refused["code"], "track_preset_apply_transaction_unavailable",
+            "{refused}"
+        );
+        assert_eq!(
+            refused["message"],
+            "an undo transaction is already active; nothing was applied",
+            "{refused}"
+        );
+        assert!(
+            core.engine_opt().unwrap().is_undo_transaction_active(),
+            "the refused apply must not disturb the owner's transaction"
+        );
+
+        assert!(core.abort_undo_transaction());
+        assert!(!core.engine_opt().unwrap().is_undo_transaction_active());
+        assert_eq!(
+            core.undo_depth(),
+            depth_before,
+            "refusals before mutation must record no undo entry"
+        );
+        let after = document_track(&core, target);
+        assert_eq!(
+            after.plugin_types,
+            vec![2],
+            "the refusals must leave the chain untouched"
+        );
+        assert!(
+            (after.volume - 0.8).abs() < 1e-4,
+            "the refusals must leave the fader untouched: {}",
+            after.volume
+        );
+        assert!(!after.muted, "the refusals must not copy the source mute");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
