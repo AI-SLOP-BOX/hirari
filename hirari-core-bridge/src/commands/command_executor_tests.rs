@@ -1,5 +1,5 @@
 use super::execute;
-use crate::command_api::{validate, CommandAction, CommandDocument, Permission};
+use crate::command_api::{validate, CommandAction, CommandDocument, Permission, ValidatedCommand};
 use crate::HirariCore;
 
 #[test]
@@ -216,4 +216,241 @@ fn vocal_pitch_preview_is_read_only_and_bounded() {
     );
     assert_eq!(report.results[0]["timing_ratio"], 2.0);
     assert_eq!(report.results[0]["samples"].as_array().unwrap().len(), 8);
+}
+
+fn rollback_test_command(
+    core: &HirariCore,
+    transaction: &str,
+    actions: Vec<CommandAction>,
+) -> ValidatedCommand {
+    validate(CommandDocument {
+        schema_version: 1,
+        command_version: 1,
+        transaction: transaction.into(),
+        permission: Permission::ProjectWrite,
+        expected_generation: Some(core.project_generation()),
+        expected_audio_generation: Some(core.audio_config_generation()),
+        actions,
+    })
+    .expect("rollback test command must validate")
+}
+
+/// (marker_history, marker_redo, chord_history, chord_redo) lengths.
+fn history_lens(core: &HirariCore) -> (usize, usize, usize, usize) {
+    (
+        core.marker_history.lock().unwrap().len(),
+        core.marker_redo_history.lock().unwrap().len(),
+        core.chord_history.lock().unwrap().len(),
+        core.chord_redo_history.lock().unwrap().len(),
+    )
+}
+
+/// Seed one marker and one chord through the recording mutators, then
+/// mirror their top history entries onto the redo stacks (the state an
+/// undo leaves behind). Returns the pre-command table snapshots.
+fn seed_marker_and_chord(core: &HirariCore) -> (String, String) {
+    assert!(core.upsert_marker(10, "SEED", 2.0, "#112233"));
+    assert!(core.add_chord_event(0, 0, vec![0, 4, 7], "C"));
+    let marker_entry = core
+        .marker_history
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .expect("seed marker history entry");
+    core.marker_redo_history.lock().unwrap().push(marker_entry);
+    let chord_entry = core
+        .chord_history
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .expect("seed chord history entry");
+    core.chord_redo_history.lock().unwrap().push(chord_entry);
+    (core.markers_json(), core.chord_track_json())
+}
+
+fn marker_beat(core: &HirariCore, marker_id: u64) -> Option<f64> {
+    let markers: serde_json::Value = serde_json::from_str(&core.markers_json()).unwrap();
+    markers
+        .as_array()
+        .expect("markers array")
+        .iter()
+        .find(|marker| marker["id"].as_u64() == Some(marker_id))
+        .and_then(|marker| marker["beat"].as_f64())
+}
+
+fn chord_names(core: &HirariCore) -> Vec<String> {
+    let chords: serde_json::Value = serde_json::from_str(&core.chord_track_json()).unwrap();
+    chords
+        .as_array()
+        .expect("chords array")
+        .iter()
+        .filter_map(|chord| chord["name"].as_str().map(str::to_owned))
+        .collect()
+}
+
+fn attempt_actions() -> Vec<CommandAction> {
+    vec![
+        // Upsert, then re-upsert the same id at a new beat (the command
+        // surface's move), then a chord add — all recorded before the
+        // final action fails at dispatch.
+        CommandAction::UpsertMarker {
+            marker_id: 77,
+            label: "TRY".into(),
+            beat: 4.0,
+            color: "#445566".into(),
+            end_beat: None,
+        },
+        CommandAction::UpsertMarker {
+            marker_id: 77,
+            label: "TRY".into(),
+            beat: 8.0,
+            color: "#445566".into(),
+            end_beat: None,
+        },
+        CommandAction::AddChordEvent {
+            tick: 480,
+            root: 2,
+            intervals: vec![0, 3, 7],
+            name: "Dm".into(),
+        },
+        CommandAction::DeleteMarker { marker_id: 999_999 },
+    ]
+}
+
+#[test]
+fn failed_command_rolls_back_marker_chord_tables_and_histories() {
+    let core = HirariCore::new().expect("core must initialize");
+    let (markers_before, chords_before) = seed_marker_and_chord(&core);
+    let lens_before = history_lens(&core);
+    assert_eq!(lens_before, (1, 1, 1, 1));
+    let undo_before = core.undo_depth();
+
+    let command = rollback_test_command(&core, "rollback-marker-chord", attempt_actions());
+    let error =
+        execute(&core, &command).expect_err("command with a missing-marker delete must fail");
+    assert_eq!(error.code, "transaction_apply_failed");
+    assert!(
+        error.message.contains("marker_restore=true"),
+        "{}",
+        error.message
+    );
+    assert!(
+        error.message.contains("chord_restore=true"),
+        "{}",
+        error.message
+    );
+    assert!(
+        error.message.contains("history_restore=true"),
+        "{}",
+        error.message
+    );
+
+    // Tables and all four history stacks are exactly as pre-command: the
+    // attempt entries are gone and the pre-command redo stacks survived
+    // (recording during the attempt had cleared them).
+    assert_eq!(core.markers_json(), markers_before);
+    assert_eq!(core.chord_track_json(), chords_before);
+    assert_eq!(history_lens(&core), lens_before);
+    assert_eq!(core.undo_depth(), undo_before);
+    {
+        let history = core.marker_history.lock().unwrap();
+        let top = history.last().expect("seed marker entry survives");
+        assert_eq!(serde_json::to_string(&top.after).unwrap(), markers_before);
+        assert_eq!(top.after.iter().filter(|marker| marker.id == 77).count(), 0);
+    }
+    {
+        let history = core.chord_history.lock().unwrap();
+        let top = history.last().expect("seed chord entry survives");
+        assert_eq!(serde_json::to_string(&top.after).unwrap(), chords_before);
+    }
+
+    // A later undo/redo cycle replays only the seed edits; the rolled-back
+    // upsert/move and chord add must not be resurrected.
+    core.undo();
+    core.redo();
+    assert_eq!(core.markers_json(), markers_before);
+    assert_eq!(core.chord_track_json(), chords_before);
+    assert_eq!(marker_beat(&core, 77), None);
+    assert_eq!(chord_names(&core), vec!["C".to_owned()]);
+}
+
+#[test]
+fn successful_command_keeps_marker_chord_histories_and_undo_redo() {
+    let core = HirariCore::new().expect("core must initialize");
+    let (markers_before, chords_before) = seed_marker_and_chord(&core);
+    assert_eq!(history_lens(&core), (1, 1, 1, 1));
+
+    let mut actions = attempt_actions();
+    actions.pop(); // drop the failing delete: the rest must commit as-is
+    let command = rollback_test_command(&core, "commit-marker-chord", actions);
+    let report = execute(&core, &command).expect("marker/chord command must execute");
+    assert_eq!(report.applied, 3);
+    assert_ne!(core.markers_json(), markers_before);
+    assert_eq!(marker_beat(&core, 77), Some(8.0));
+    assert_eq!(chord_names(&core), vec!["C".to_owned(), "Dm".to_owned()]);
+    // Attempt entries are retained; recording cleared both redo stacks.
+    assert_eq!(history_lens(&core), (3, 0, 2, 0));
+
+    // Native depth is 0, so undo/redo replay the snapshot stacks: undo
+    // steps the marker move back to beat 4 and drops the added chord,
+    // redo restores both attempt results.
+    core.undo();
+    assert_eq!(marker_beat(&core, 77), Some(4.0));
+    assert_eq!(core.chord_track_json(), chords_before);
+    core.redo();
+    assert_eq!(marker_beat(&core, 77), Some(8.0));
+    assert_eq!(chord_names(&core), vec!["C".to_owned(), "Dm".to_owned()]);
+}
+
+#[test]
+fn failed_command_with_mid_attempt_undo_restores_tables_and_histories() {
+    let core = HirariCore::new().expect("core must initialize");
+    let (markers_before, chords_before) = seed_marker_and_chord(&core);
+    let lens_before = history_lens(&core);
+    assert_eq!(lens_before, (1, 1, 1, 1));
+
+    // The Undo action pops the seed chord entry onto the chord redo stack
+    // mid-attempt; the later chord add clears that redo stack again.
+    // Rollback must still restore the exact entry-time stacks.
+    let command = rollback_test_command(
+        &core,
+        "rollback-mid-attempt-undo",
+        vec![
+            CommandAction::UpsertMarker {
+                marker_id: 77,
+                label: "TRY".into(),
+                beat: 4.0,
+                color: "#445566".into(),
+                end_beat: None,
+            },
+            CommandAction::Undo,
+            CommandAction::AddChordEvent {
+                tick: 480,
+                root: 2,
+                intervals: vec![0, 3, 7],
+                name: "Dm".into(),
+            },
+            CommandAction::DeleteMarker { marker_id: 999_999 },
+        ],
+    );
+    let error =
+        execute(&core, &command).expect_err("command with a missing-marker delete must fail");
+    assert_eq!(error.code, "transaction_apply_failed");
+    assert!(
+        error.message.contains("history_restore=true"),
+        "{}",
+        error.message
+    );
+    assert_eq!(core.markers_json(), markers_before);
+    assert_eq!(core.chord_track_json(), chords_before);
+    assert_eq!(history_lens(&core), lens_before);
+
+    core.undo();
+    core.redo();
+    assert_eq!(core.markers_json(), markers_before);
+    assert_eq!(core.chord_track_json(), chords_before);
+    assert_eq!(marker_beat(&core, 77), None);
+    assert_eq!(chord_names(&core), vec!["C".to_owned()]);
 }

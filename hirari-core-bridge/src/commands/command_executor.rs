@@ -44,6 +44,45 @@ fn native_result(raw: String) -> Result<Value, BridgeError> {
     ))
 }
 
+/// Clone one marker/chord snapshot-history stack for rollback capture.
+/// Full clones (mirroring project-load rollback capture), not lengths:
+/// recording during an attempt can clear the redo stack and trim the
+/// oldest history entries at the undo-depth cap, so a length alone
+/// cannot reconstruct the pre-command stacks.
+fn capture_history<T: Clone>(stack: &std::sync::Mutex<Vec<T>>) -> Option<Vec<T>> {
+    stack.lock().ok().map(|history| history.clone())
+}
+
+fn restore_history<T: Clone>(stack: &std::sync::Mutex<Vec<T>>, captured: &Option<Vec<T>>) -> bool {
+    let Some(entries) = captured else {
+        return false;
+    };
+    match stack.lock() {
+        Ok(mut history) => {
+            *history = entries.clone();
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Restore the chord table from the `chord_track_json` snapshot taken at
+/// command start. There is no `restore_chord_track_json` on the core, so
+/// the parsed snapshot is installed directly, like the project-load
+/// rollback installs its captured chord table.
+fn restore_chord_track(core: &HirariCore, snapshot: &str) -> bool {
+    let Ok(candidate) = serde_json::from_str::<Vec<crate::harmonic::ChordEvent>>(snapshot) else {
+        return false;
+    };
+    match core.chord_track.lock() {
+        Ok(mut track) => {
+            *track = candidate;
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 fn search_snapshot(value: &Value, needle: &str, path: &str, hits: &mut Vec<Value>) {
     if hits.len() >= 512 {
         return;
@@ -83,6 +122,13 @@ fn search_snapshot(value: &Value, needle: &str, path: &str, hits: &mut Vec<Value
 /// compensates reversible mutations with the engine's undo stack if a later
 /// action fails.  External side effects are intentionally accepted only as a
 /// single-action transaction because they cannot be rolled back reliably.
+/// On rollback the track-stack, marker, chord-track and arranger tables are
+/// restored from the snapshots taken at entry, and the marker/chord
+/// snapshot-history stacks (history and redo) are restored verbatim from
+/// full clones captured at entry — after the compensating native-undo loop,
+/// which itself moves marker-history groups onto the redo stack — so no
+/// entry recorded during the failed attempt survives to be replayed (and
+/// resurrect the attempt's table) by a later undo/redo.
 pub fn execute(
     core: &HirariCore,
     command: &ValidatedCommand,
@@ -97,7 +143,12 @@ pub fn execute(
     let undo_before = core.undo_depth();
     let stack_snapshot_before = core.track_stacks_json();
     let marker_snapshot_before = core.markers_json();
+    let chord_snapshot_before = core.chord_track_json();
     let arranger_snapshot_before = core.arranger_sections_json();
+    let marker_history_before = capture_history(&core.marker_history);
+    let marker_redo_before = capture_history(&core.marker_redo_history);
+    let chord_history_before = capture_history(&core.chord_history);
+    let chord_redo_before = capture_history(&core.chord_redo_history);
     let extension_activation_before = command
         .actions
         .iter()
@@ -122,8 +173,28 @@ pub fn execute(
                 }
                 let stack_rolled_back = core.restore_track_stacks_json(&stack_snapshot_before);
                 let markers_rolled_back = core.restore_markers_json(&marker_snapshot_before);
+                let chords_rolled_back = restore_chord_track(core, &chord_snapshot_before);
                 let arranger_rolled_back =
                     core.restore_arranger_sections_json(&arranger_snapshot_before);
+                // Restored last, after the undo loop above: the loop's
+                // `core.undo()` calls consume/move marker-history groups
+                // (and an Undo/Redo action inside the failed attempt may
+                // have moved entries too), and recording during the
+                // attempt may have trimmed history heads and cleared the
+                // redo stacks. Verbatim clones of the entry-time stacks
+                // supersede all of that.
+                let marker_history_restored =
+                    restore_history(&core.marker_history, &marker_history_before);
+                let marker_redo_restored =
+                    restore_history(&core.marker_redo_history, &marker_redo_before);
+                let chord_history_restored =
+                    restore_history(&core.chord_history, &chord_history_before);
+                let chord_redo_restored =
+                    restore_history(&core.chord_redo_history, &chord_redo_before);
+                let histories_rolled_back = marker_history_restored
+                    && marker_redo_restored
+                    && chord_history_restored
+                    && chord_redo_restored;
                 let mut extensions_rolled_back = true;
                 for (root, extension_id, enabled) in &extension_activation_before {
                     if crate::extensions::set_enabled(root, extension_id, *enabled).is_err() {
@@ -132,7 +203,7 @@ pub fn execute(
                 }
                 return Err(BridgeError::new(
                     "transaction_apply_failed",
-                    format!("{}; compensating rollback attempted={} stack_restore={stack_rolled_back} marker_restore={markers_rolled_back} arranger_restore={arranger_rolled_back} extension_restore={extensions_rolled_back}", error.message, rolled_back),
+                    format!("{}; compensating rollback attempted={} stack_restore={stack_rolled_back} marker_restore={markers_rolled_back} arranger_restore={arranger_rolled_back} extension_restore={extensions_rolled_back} chord_restore={chords_rolled_back} history_restore={histories_rolled_back}", error.message, rolled_back),
                 ));
             }
         }
