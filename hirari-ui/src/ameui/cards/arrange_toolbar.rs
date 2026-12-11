@@ -78,6 +78,86 @@ impl HirariAmeApp {
         committed
     }
 
+    /// Clears every point from the active automation lane (the
+    /// `auto_track` / `auto_lane` pair DEL PT and CURVE already scope
+    /// to) in ONE undo transaction: an empty pack through
+    /// `set_automation_data` / `set_plugin_automation` is the core's
+    /// lane-clear form, so no point selection is required. The lock
+    /// refusal is honest like the keyboard Delete and piano SPLIT
+    /// precedents — the CLEAR button stays clickable while locked and
+    /// this handler reports `Arrange is locked` without mutating or
+    /// consuming the selection — while an already-empty lane refuses
+    /// before any transaction, minting no undo entry. After a
+    /// transaction attempt the point selection is cleared (DEL PT
+    /// parity), since every index into the lane is stale once it is
+    /// empty or the commit failed. Returns true only when the clear
+    /// applied and its undo commit ended.
+    pub(in crate::ameui) fn clear_active_auto_lane(
+        core: &HirariCore,
+        tracks_state: &State<Vec<ArrangeTrack>>,
+        point_state: &State<Option<usize>>,
+        points_state: &State<Vec<usize>>,
+        track_state: &State<u32>,
+        lane_state: &State<u32>,
+        locked_state: &State<bool>,
+        feedback: &State<Option<String>>,
+    ) -> bool {
+        if locked_state.get() {
+            feedback.set(Some("Arrange is locked".to_owned()));
+            return false;
+        }
+        let tracks = tracks_state.get();
+        let track_id = track_state.get();
+        let lane = lane_state.get();
+        let Some(track) = tracks.iter().find(|track| track.id == track_id) else {
+            feedback.set(Some("No automation lane to clear".to_owned()));
+            return false;
+        };
+        let mut plugin_lane: Option<(u32, u32)> = None;
+        let points_len = match lane {
+            0 => track.volume_automation.len(),
+            1 => track.pan_automation.len(),
+            lane_index => {
+                let Some(plugin_lane_data) = track.plugin_automation.get((lane_index - 2) as usize)
+                else {
+                    feedback.set(Some("No automation lane to clear".to_owned()));
+                    return false;
+                };
+                plugin_lane = Some((plugin_lane_data.plugin_index, plugin_lane_data.parameter_id));
+                plugin_lane_data.points.len()
+            }
+        };
+        if points_len == 0 {
+            feedback.set(Some("Automation lane is already empty".to_owned()));
+            return false;
+        }
+        core.begin_undo_transaction("Edit Automation");
+        let accepted = if let Some((plugin_index, parameter_id)) = plugin_lane {
+            core.set_plugin_automation(track_id, plugin_index, parameter_id, Vec::new())
+        } else {
+            core.set_automation_data(track_id, lane, Vec::new())
+        };
+        let mut committed = false;
+        if engine_checked(accepted, "Automation edit", |msg| feedback.set(Some(msg))) {
+            committed = end_undo_checked(core, "Automation edit", |msg| feedback.set(Some(msg)));
+            tracks_state.set(HirariAmeApp::read_arrange_tracks(core));
+            if committed {
+                feedback.set(Some("Automation lane cleared".to_owned()));
+            }
+        } else {
+            abort_undo_checked(core, "Automation edit", |msg| {
+                let current = feedback.get();
+                feedback.set(Some(match current {
+                    Some(existing) => format!("{existing} · UNDO ABORT FAILED"),
+                    None => msg,
+                }));
+            });
+        }
+        point_state.set(None);
+        points_state.set(Vec::new());
+        committed
+    }
+
     pub(crate) fn arrange_toolbar_view(&self, width: u32) -> View {
         let snap_state = self.arrange_snap_division.clone();
         let snap_layout = self.dirty_layout.clone();
@@ -253,6 +333,53 @@ impl HirariAmeApp {
                         }));
                     });
                 }
+            });
+        let auto_clear_core = self.core.clone();
+        let auto_clear_tracks = self.tracks.clone();
+        let auto_clear_point = self.auto_point.clone();
+        let auto_clear_points = self.auto_points.clone();
+        let auto_clear_track = self.auto_track.clone();
+        let auto_clear_lane = self.auto_lane.clone();
+        let auto_clear_locked = self.arrange_locked.clone();
+        let auto_clear_feedback = self.transport_feedback.clone();
+        // Disabled only when the active lane (auto_track / auto_lane,
+        // the DEL PT scope) holds no points; while locked it stays
+        // clickable so the handler can refuse honestly with feedback
+        // (the piano SPLIT precedent) instead of a dead click.
+        let auto_clear_lane_empty = self
+            .tracks
+            .get()
+            .iter()
+            .find(|track| track.id == self.auto_track.get())
+            .map(|track| match self.auto_lane.get() {
+                0 => track.volume_automation.is_empty(),
+                1 => track.pan_automation.is_empty(),
+                lane_index => track
+                    .plugin_automation
+                    .get((lane_index - 2) as usize)
+                    .map(|lane| lane.points.is_empty())
+                    .unwrap_or(true),
+            })
+            .unwrap_or(true);
+        let auto_clear_button = ButtonView::new("CLEAR")
+            .content(View::Text("CLEAR".to_owned()).font_size(10))
+            .small()
+            .tooltip("Clear all points from the active automation lane (one undo entry)")
+            .action_id("arrange.auto_clear_lane")
+            .secondary()
+            .disabled(auto_clear_lane_empty)
+            .on_press(move |_| {
+                let Some(core) = &auto_clear_core else { return };
+                let _ = HirariAmeApp::clear_active_auto_lane(
+                    core,
+                    &auto_clear_tracks,
+                    &auto_clear_point,
+                    &auto_clear_points,
+                    &auto_clear_track,
+                    &auto_clear_lane,
+                    &auto_clear_locked,
+                    &auto_clear_feedback,
+                );
             });
         let mut toolbar_items = Vec::new();
         let active_tool = self.arrange_tool.get();
@@ -431,6 +558,7 @@ impl HirariAmeApp {
                 View::from(auto_curve_button.disabled(self.auto_point.get().is_none() || locked))
                     .frame(Some(39), Some(32)),
             );
+            toolbar_items.push(View::from(auto_clear_button).frame(Some(44), Some(32)));
         }
         toolbar_items.push(View::from(delete).frame(Some(27), Some(32)));
         let overview_width = width.saturating_sub(608).min(280);
@@ -450,5 +578,81 @@ impl HirariAmeApp {
             bottom: 4,
             left: 6,
         })
+    }
+}
+
+#[cfg(test)]
+mod clear_lane_button_tests {
+    use super::*;
+
+    /// One audio track with two volume points, in AUTO mode on lane 0
+    /// with the first point selected — the locked-click fixture for
+    /// the CLEAR button (the unlocked click-through lives in
+    /// `canvas_impl`'s automation gesture tests).
+    fn locked_clear_fixture() -> (HirariAmeApp, std::rc::Rc<HirariCore>, u32) {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("offline engine");
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        let mut native = Vec::new();
+        for (beat, value) in [(0.0, 0.75), (2.0, 1.0)] {
+            native.extend_from_slice(&[core.beats_to_samples(beat) as f64, value, 0.0]);
+        }
+        assert!(core.set_automation_data(track, 0, native));
+        app.workspace_screen.set("ARRANGE".to_owned());
+        app.show_genesis.set(false);
+        app.auto_mode.set(true);
+        app.auto_lane.set(0);
+        app.refresh_arrange_state(&core);
+        app.auto_track.set(track);
+        app.auto_point.set(Some(0));
+        (app, core, track)
+    }
+
+    fn volume_len(core: &HirariCore, track: u32) -> usize {
+        HirariAmeApp::read_arrange_tracks(core)
+            .iter()
+            .find(|item| item.id == track)
+            .expect("seeded track must mirror")
+            .volume_automation
+            .len()
+    }
+
+    #[test]
+    fn clear_lane_button_click_while_locked_refuses_honestly() {
+        let (app, core, track) = locked_clear_fixture();
+        assert_eq!(volume_len(&core, track), 2);
+        app.arrange_locked.set(true);
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1586,
+                height: 984,
+            },
+        )
+        .unwrap();
+        // The button stays enabled while locked (disabled only on an
+        // empty lane), so the click must reach the handler and be
+        // refused there with feedback — never a silent dead click or
+        // a false success.
+        let clear = harness
+            .find_button_by_action("arrange.auto_clear_lane")
+            .expect("clear-lane button must paint in AUTO mode");
+        assert!(harness.click_button(clear).unwrap());
+        assert_eq!(
+            harness.app().transport_feedback.get().as_deref(),
+            Some("Arrange is locked")
+        );
+        assert_eq!(
+            volume_len(&core, track),
+            2,
+            "a locked clear must not touch the lane"
+        );
+        assert_eq!(
+            harness.app().auto_point.get(),
+            Some(0),
+            "a lock refusal must retain the selection"
+        );
     }
 }

@@ -2525,4 +2525,119 @@ mod auto_group_gesture_tests {
         assert!((point_at(&restored, 0.0).value - 0.75).abs() < 0.001);
         assert!((point_at(&restored, 2.0).value - 1.0).abs() < 0.001);
     }
+
+    #[test]
+    fn auto_clear_lane_button_clears_active_lane_in_one_undo() {
+        let (app, core, track, _lane, _geometry) = app_with_auto_points();
+        app.workspace_screen.set("ARRANGE".to_owned());
+        app.show_genesis.set(false);
+        app.auto_track.set(track);
+        app.auto_lane.set(0);
+        app.refresh_arrange_state(&core);
+        // Re-arm a selection after the refresh (the view-test precedent);
+        // clearing needs none, but the stale indexes must not survive it.
+        app.auto_point.set(Some(0));
+        app.auto_points.set(vec![1]);
+        assert_eq!(volume_points(&core, track).len(), 4);
+
+        // Real handler: click the toolbar CLEAR button in AUTO mode.
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1586,
+                height: 984,
+            },
+        )
+        .unwrap();
+        let clear = harness
+            .find_button("CLEAR")
+            .expect("clear-lane button must paint in AUTO mode");
+        assert!(harness.click_button(clear).unwrap());
+        assert!(
+            volume_points(&core, track).is_empty(),
+            "CLEAR must empty the active volume lane"
+        );
+        assert_eq!(
+            harness.app().transport_feedback.get().as_deref(),
+            Some("Automation lane cleared")
+        );
+        assert_eq!(harness.app().auto_point.get(), None);
+        assert!(harness.app().auto_points.get().is_empty());
+
+        // The whole lane restores in a single undo step.
+        core.undo();
+        let restored = volume_points(&core, track);
+        assert_eq!(restored.len(), 4, "one undo must restore the cleared lane");
+        assert!((point_at(&restored, 0.0).value - 0.75).abs() < 0.001);
+        assert_eq!(point_at(&restored, 0.0).curve, Curve::Shortcut(0.5));
+    }
+
+    #[test]
+    fn auto_clear_lane_refuses_locked_and_empty_without_undo_entry() {
+        let (app, core, track, _lane, _geometry) = app_with_auto_points();
+        app.auto_track.set(track);
+        app.auto_lane.set(0);
+        app.auto_point.set(Some(0));
+
+        // Locked: honest refusal — feedback, lane intact, selection kept.
+        app.arrange_locked.set(true);
+        assert!(!HirariAmeApp::clear_active_auto_lane(
+            &core,
+            &app.tracks,
+            &app.auto_point,
+            &app.auto_points,
+            &app.auto_track,
+            &app.auto_lane,
+            &app.arrange_locked,
+            &app.transport_feedback,
+        ));
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Arrange is locked")
+        );
+        assert_eq!(volume_points(&core, track).len(), 4);
+        assert_eq!(
+            app.auto_point.get(),
+            Some(0),
+            "a lock refusal must retain the selection"
+        );
+
+        // Unlocked: the clear lands (no selection needed for it).
+        app.arrange_locked.set(false);
+        app.auto_point.set(None);
+        assert!(HirariAmeApp::clear_active_auto_lane(
+            &core,
+            &app.tracks,
+            &app.auto_point,
+            &app.auto_points,
+            &app.auto_track,
+            &app.auto_lane,
+            &app.arrange_locked,
+            &app.transport_feedback,
+        ));
+        assert!(volume_points(&core, track).is_empty());
+
+        // Already empty: refuses before any transaction, so the next
+        // undo still belongs to the real clear above.
+        assert!(!HirariAmeApp::clear_active_auto_lane(
+            &core,
+            &app.tracks,
+            &app.auto_point,
+            &app.auto_points,
+            &app.auto_track,
+            &app.auto_lane,
+            &app.arrange_locked,
+            &app.transport_feedback,
+        ));
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Automation lane is already empty")
+        );
+        core.undo();
+        assert_eq!(
+            volume_points(&core, track).len(),
+            4,
+            "one undo must restore the cleared lane (the empty refusal minted none)"
+        );
+    }
 }
