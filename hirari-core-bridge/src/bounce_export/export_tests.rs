@@ -1067,6 +1067,145 @@ mod tests {
     }
 
     #[test]
+    fn measure_only_loudness_outcome_matches_prepare_outcome() {
+        // Round-35 P2-2: the poll-thread measure-only recompute must
+        // report the prepare path's outcome field-for-field (applied
+        // gain, achieved estimate, capped/fallback flags) without
+        // materializing the gained copy. Table over the reached,
+        // ceiling-capped, short-fallback and multichannel-fallback
+        // classes plus the silent refusal.
+        // Reached target (turn-down, ceiling not binding).
+        let reached_source = sine_programme(0.5);
+        let (_, prepared) = prepare_loudness_normalized_export_buffer_with_outcome(
+            &reached_source,
+            16,
+            48_000,
+            2,
+            -23.0,
+            false,
+        )
+        .unwrap();
+        let measured = measure_loudness_normalized_export_outcome(
+            &reached_source,
+            16,
+            48_000,
+            2,
+            -23.0,
+        )
+        .unwrap();
+        assert_eq!(measured, prepared, "reached outcome must match prepare");
+        assert!(!measured.ceiling_capped && !measured.peak_normalized_fallback);
+
+        // Ceiling-capped (quiet body, one hot peak).
+        let mut capped_source = sine_programme(0.05);
+        capped_source[2_000] = 0.9;
+        capped_source[2_001] = 0.9;
+        let (_, prepared) = prepare_loudness_normalized_export_buffer_with_outcome(
+            &capped_source,
+            16,
+            48_000,
+            2,
+            -14.0,
+            false,
+        )
+        .unwrap();
+        let measured =
+            measure_loudness_normalized_export_outcome(&capped_source, 16, 48_000, 2, -14.0)
+                .unwrap();
+        assert_eq!(measured, prepared, "capped outcome must match prepare");
+        assert!(measured.ceiling_capped, "outcome: {measured:?}");
+
+        // Explicit-ceiling form matches its prepare counterpart too.
+        let (_, prepared) =
+            prepare_loudness_normalized_export_buffer_with_ceiling_and_outcome(
+                &capped_source,
+                16,
+                48_000,
+                2,
+                -14.0,
+                -2.0,
+                false,
+            )
+            .unwrap();
+        let measured =
+            measure_loudness_normalized_export_outcome_with_ceiling(
+                &capped_source,
+                16,
+                48_000,
+                2,
+                -14.0,
+                -2.0,
+            )
+            .unwrap();
+        assert_eq!(measured, prepared, "ceiling form must match prepare");
+        assert_eq!(measured.ceiling_dbtp, -2.0);
+
+        // Short-programme fallback (< one 400 ms gate block).
+        let mut short_source = Vec::with_capacity(4_800 * 2);
+        for frame in 0..4_800usize {
+            let sample =
+                0.05 * (2.0 * std::f32::consts::PI * 1000.0 * frame as f32 / 48_000.0).sin();
+            short_source.push(sample);
+            short_source.push(sample);
+        }
+        let (_, prepared) = prepare_loudness_normalized_export_buffer_with_outcome(
+            &short_source,
+            16,
+            48_000,
+            2,
+            -14.0,
+            false,
+        )
+        .unwrap();
+        let measured =
+            measure_loudness_normalized_export_outcome(&short_source, 16, 48_000, 2, -14.0)
+                .unwrap();
+        assert_eq!(measured, prepared, "fallback outcome must match prepare");
+        assert!(measured.peak_normalized_fallback && measured.achieved_lufs.is_none());
+
+        // Multichannel fallback (>2 channels are unmeasurable).
+        let mut multi_source = Vec::with_capacity(4_800 * 4);
+        for frame in 0..4_800usize {
+            let sample =
+                0.05 * (2.0 * std::f32::consts::PI * 1000.0 * frame as f32 / 48_000.0).sin();
+            multi_source.extend_from_slice(&[sample, sample, sample, sample]);
+        }
+        let (_, prepared) = prepare_loudness_normalized_export_buffer_with_outcome(
+            &multi_source,
+            16,
+            48_000,
+            4,
+            -14.0,
+            false,
+        )
+        .unwrap();
+        let measured =
+            measure_loudness_normalized_export_outcome(&multi_source, 16, 48_000, 4, -14.0)
+                .unwrap();
+        assert_eq!(measured, prepared, "multichannel outcome must match prepare");
+        assert!(measured.peak_normalized_fallback);
+
+        // Silent refusal class is identical on both paths.
+        let silence = vec![0.0f32; 48_000 * 2];
+        assert_eq!(
+            measure_loudness_normalized_export_outcome(&silence, 16, 48_000, 2, -14.0),
+            Err(WavExportError::SilentBuffer)
+        );
+        assert_eq!(
+            prepare_loudness_normalized_export_buffer_with_outcome(
+                &silence,
+                16,
+                48_000,
+                2,
+                -14.0,
+                false,
+            )
+            .map(|(_, outcome)| outcome),
+            Err(WavExportError::SilentBuffer)
+        );
+    }
+
+    #[test]
     fn single_wav_measured_achieved_matches_remeasure_on_gate_straddle() {
         // Gate-straddle programme (all 1 kHz dual-mono): loud body
         // (2 s), medium body (2 s, 15 LU below), and a long quiet

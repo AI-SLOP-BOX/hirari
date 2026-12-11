@@ -294,11 +294,77 @@ fn loudness_normalized_caption(
     )
 }
 
+/// Skipped-normalize suffix for the queue captions, wording-matched
+/// to the single-WAV settle's non-silent error caption
+/// ("Audio exported (loudness normalize skipped: {detail})"): the
+/// published file was kept and exported unnormalized, so the queue
+/// suffix names exactly that skip and the core refusal detail.
+fn loudness_normalize_skipped_suffix(error: &hirari_core_bridge::export::WavExportError) -> String {
+    format!(
+        "loudness normalize skipped: {}",
+        loudness_normalize_refusal(error)
+    )
+}
+
+/// What a WAV queue job's post-publish normalize decided (round-35
+/// P2-3). Error-class map, mirroring the single-WAV settle exactly:
+/// * `SilentBuffer` — the true refusal (no programme to normalize):
+///   the unnormalized file is removed and the job settles `failed`;
+/// * every other `WavExportError` — decode-capacity (`Io` carrying
+///   the decoder's 512 MiB / 134,217,728-sample limit message),
+///   plain IO, unsupported format, invalid rate/channels, empty or
+///   non-finite decoded samples: the successfully bounced file is
+///   KEPT, the job settles `completed`, and the completion caption
+///   carries the skipped-loudness suffix instead of a loudness claim.
+/// Deleting the bounce for those classes was data loss: a long
+/// programme (>~23 min stereo/48k) bounces and publishes fine, then
+/// the normalize decode refuses it past the core sample cap.
+#[derive(Debug, PartialEq)]
+enum QueueWavLoudnessSettle {
+    Normalized(hirari_core_bridge::export::LoudnessNormalizeOutcome),
+    Refused { message: String },
+    Skipped { suffix: String },
+}
+
+impl QueueWavLoudnessSettle {
+    fn removes_published_file(&self) -> bool {
+        matches!(self, Self::Refused { .. })
+    }
+
+    fn fails_job(&self) -> bool {
+        matches!(self, Self::Refused { .. })
+    }
+}
+
+/// Pure queue-WAV settle decision over one normalize result.
+fn queue_wav_loudness_settle(
+    name: &str,
+    result: Result<
+        hirari_core_bridge::export::LoudnessNormalizeOutcome,
+        hirari_core_bridge::export::WavExportError,
+    >,
+) -> QueueWavLoudnessSettle {
+    use hirari_core_bridge::export::WavExportError;
+    match result {
+        Ok(outcome) => QueueWavLoudnessSettle::Normalized(outcome),
+        Err(WavExportError::SilentBuffer) => QueueWavLoudnessSettle::Refused {
+            message: format!(
+                "loudness normalize refused for {name}: {}",
+                loudness_normalize_refusal(&WavExportError::SilentBuffer)
+            ),
+        },
+        Err(error) => QueueWavLoudnessSettle::Skipped {
+            suffix: loudness_normalize_skipped_suffix(&error),
+        },
+    }
+}
+
 /// Completion caption for one settled queue job. `suffix` is the
-/// job's loudness outcome wording when the job normalized (and the
-/// bridge confirmed completion); `None` (normalize off, unreadable
-/// job, or a refused/failed settle) leaves the caption byte-identical
-/// to the pre-outcome wording.
+/// job's loudness outcome wording when the job normalized — or the
+/// skipped-normalize wording when its published file was kept
+/// unnormalized (and the bridge confirmed completion); `None`
+/// (normalize off, unreadable job, or a refused/failed settle)
+/// leaves the caption byte-identical to the pre-outcome wording.
 fn queue_job_completed_caption(
     index: usize,
     total: usize,
@@ -377,61 +443,142 @@ fn export_queue_job_loudness(core: &HirariCore, name: &str) -> Option<ExportQueu
     })
 }
 
-/// Minimal PCM16 RIFF reader for the queue's encoder scratch WAVs
-/// (the bridge bounce publishes PCM16 there). Anything else (float,
-/// 24-bit, extensible fmt, truncated) returns `None` so the caller
-/// captions no loudness outcome rather than guessing one.
-fn decode_pcm16_wav_file(path: &std::path::Path) -> Option<(Vec<f32>, u16, u32)> {
-    let bytes = std::fs::read(path).ok()?;
-    if bytes.len() < 44 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+/// Interleaved-sample cap of the core decoders the queue settle
+/// re-runs (`preview_audio_runtime_decode.rs`: both the Symphonia
+/// loop and the WAV fallback refuse past 134,217,728 samples — total
+/// interleaved samples, not frames). The encoder measure-only poll
+/// recomputes an outcome core will only refuse past this cap, so it
+/// must not read the scratch body at all for over-cap programmes
+/// (round-35 P2-2): on the UI poll thread that was several GB of
+/// allocation and minutes of stall for a caption-only recompute.
+const QUEUE_MEASURE_MAX_SAMPLES: u64 = 134_217_728;
+
+/// PCM16 RIFF header facts the measure-only reader needs before it
+/// touches the data body: format plus claimed data-chunk location.
+struct Pcm16WavHeader {
+    channels: u16,
+    sample_rate: u32,
+    data_start: u64,
+    data_size: u64,
+}
+
+/// Pure accept/reject over one parsed header against the real file
+/// length: the claimed data chunk must fit inside the file (a
+/// truncated chunk is refused, never clamped to a partial programme
+/// — round-35 P3), must hold complete PCM16 frames, and must stay
+/// within the core decoders' interleaved-sample cap measured above.
+fn pcm16_wav_header_is_measurable(header: &Pcm16WavHeader, file_len: u64) -> bool {
+    if header.channels == 0 {
+        return false;
+    }
+    let frame_bytes = 2 * u64::from(header.channels);
+    if header.data_size % frame_bytes != 0 {
+        return false;
+    }
+    if header.data_size / 2 > QUEUE_MEASURE_MAX_SAMPLES {
+        return false;
+    }
+    match header.data_start.checked_add(header.data_size) {
+        Some(end) => end <= file_len,
+        None => false,
+    }
+}
+
+/// Header-only walk of a PCM16 scratch WAV: reads the RIFF/fmt
+/// headers and seeks over every other chunk payload (never reading
+/// bodies), returning the first post-fmt `data` chunk's location
+/// only when [`pcm16_wav_header_is_measurable`] accepts it. Any
+/// truncated chunk (claimed end past the file) refuses the header.
+fn read_pcm16_wav_header(file: &mut std::fs::File, file_len: u64) -> Option<Pcm16WavHeader> {
+    use std::io::{Read, Seek, SeekFrom};
+    if file_len < 12 {
         return None;
     }
-    let mut format: Option<(u16, u16, u32)> = None;
-    let mut samples: Option<Vec<f32>> = None;
-    let mut offset = 12usize;
-    while offset + 8 <= bytes.len() {
-        let id = &bytes[offset..offset + 4];
-        let size = u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().ok()?) as usize;
-        let start = offset + 8;
-        let end = start.checked_add(size)?.min(bytes.len());
+    let mut riff = [0u8; 12];
+    file.seek(SeekFrom::Start(0)).ok()?;
+    file.read_exact(&mut riff).ok()?;
+    if &riff[0..4] != b"RIFF" || &riff[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut format: Option<(u16, u32)> = None;
+    let mut offset = 12u64;
+    loop {
+        if offset.checked_add(8)? > file_len {
+            return None;
+        }
+        let mut chunk_header = [0u8; 8];
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        file.read_exact(&mut chunk_header).ok()?;
+        let id = &chunk_header[0..4];
+        let size = u64::from(u32::from_le_bytes(chunk_header[4..8].try_into().ok()?));
+        let chunk_start = offset.checked_add(8)?;
+        let chunk_end = chunk_start.checked_add(size)?;
+        // Truncated chunk (data included): refuse rather than
+        // measuring the partial programme a clamped read would give.
+        if chunk_end > file_len {
+            return None;
+        }
         match id {
             b"fmt " => {
-                if size >= 16 && end - start >= 16 {
-                    let audio_format = u16::from_le_bytes([bytes[start], bytes[start + 1]]);
-                    let channels = u16::from_le_bytes([bytes[start + 2], bytes[start + 3]]);
-                    let sample_rate = u32::from_le_bytes([
-                        bytes[start + 4],
-                        bytes[start + 5],
-                        bytes[start + 6],
-                        bytes[start + 7],
-                    ]);
-                    let bits = u16::from_le_bytes([bytes[start + 14], bytes[start + 15]]);
-                    if audio_format == 1 && bits == 16 && channels > 0 && sample_rate > 0 {
-                        format = Some((audio_format, channels, sample_rate));
-                    } else {
+                if size >= 16 {
+                    let mut fmt = [0u8; 16];
+                    file.seek(SeekFrom::Start(chunk_start)).ok()?;
+                    file.read_exact(&mut fmt).ok()?;
+                    let audio_format = u16::from_le_bytes([fmt[0], fmt[1]]);
+                    let channels = u16::from_le_bytes([fmt[2], fmt[3]]);
+                    let sample_rate = u32::from_le_bytes([fmt[4], fmt[5], fmt[6], fmt[7]]);
+                    let bits = u16::from_le_bytes([fmt[14], fmt[15]]);
+                    if audio_format != 1 || bits != 16 || channels == 0 || sample_rate == 0 {
                         return None;
                     }
+                    format = Some((channels, sample_rate));
                 }
             }
             b"data" => {
-                if format.is_some() {
-                    let frames = bytes[start..end]
-                        .chunks_exact(2)
-                        .map(|chunk| f32::from(i16::from_le_bytes([chunk[0], chunk[1]])) / 32768.0)
-                        .collect();
-                    samples = Some(frames);
+                if let Some((channels, sample_rate)) = format {
+                    let header = Pcm16WavHeader {
+                        channels,
+                        sample_rate,
+                        data_start: chunk_start,
+                        data_size: size,
+                    };
+                    // Over-cap / truncated / unaligned: caption no
+                    // outcome and read no body (the core settle
+                    // proceeds to its own honest refusal).
+                    return pcm16_wav_header_is_measurable(&header, file_len).then_some(header);
                 }
+                // Data before fmt carries no samples (legacy reader
+                // semantics); keep walking for a post-fmt data chunk.
             }
             _ => {}
         }
         // RIFF chunks are word-aligned: odd sizes carry one pad byte.
-        offset = end + (size % 2);
-        if end == bytes.len() {
-            break;
-        }
+        // Seeking (not reading) skips payloads, however large.
+        offset = chunk_end.checked_add(size % 2)?;
     }
-    let (_, channels, sample_rate) = format?;
-    Some((samples?, channels, sample_rate))
+}
+
+/// Minimal PCM16 RIFF reader for the queue's encoder scratch WAVs
+/// (the bridge bounce publishes PCM16 there). Anything else (float,
+/// 24-bit, extensible fmt, truncated, over the core sample cap)
+/// returns `None` so the caller captions no loudness outcome rather
+/// than guessing one. The header walk seeks over chunk bodies and
+/// the body is read only after the cap/truncation checks pass, so an
+/// over-cap scratch costs a bounded header read, never its body.
+fn decode_pcm16_wav_file(path: &std::path::Path) -> Option<(Vec<f32>, u16, u32)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    let header = read_pcm16_wav_header(&mut file, file_len)?;
+    let data_size = usize::try_from(header.data_size).ok()?;
+    let mut bytes = vec![0u8; data_size];
+    file.seek(SeekFrom::Start(header.data_start)).ok()?;
+    file.read_exact(&mut bytes).ok()?;
+    let samples = bytes
+        .chunks_exact(2)
+        .map(|chunk| f32::from(i16::from_le_bytes([chunk[0], chunk[1]])) / 32768.0)
+        .collect();
+    Some((samples, header.channels, header.sample_rate))
 }
 
 /// The in-flight encoder queue job's scratch WAV in `output_dir`:
@@ -463,13 +610,16 @@ fn queue_encoder_scratch(output_dir: &std::path::Path) -> Option<std::path::Path
 }
 
 /// Measure-only loudness outcome for an encoder queue job about to
-/// settle: decode its PCM16 scratch and run the same
-/// outcome-returning prepare the core settle encode runs (same
-/// samples, bit depth, target, derived ceiling), discarding the
-/// prepared buffer — the gain lands exactly once, inside the core
-/// encode. `None` (no scratch, unreadable scratch, refused
-/// normalization) captions no outcome; a refusal still fails the
-/// encode in core exactly as before.
+/// settle: decode its PCM16 scratch (header-capped before any body
+/// read — see [`decode_pcm16_wav_file`]) and run the core's
+/// measure-only outcome computation (same samples, bit depth,
+/// target, derived ceiling and flags as the outcome-returning
+/// prepare the core settle encode runs, but no gained copy is
+/// materialized for a caption-only recompute) — the gain lands
+/// exactly once, inside the core encode. `None` (no scratch,
+/// unreadable/over-cap/truncated scratch, refused normalization)
+/// captions no outcome; a refusal still fails the encode in core
+/// exactly as before.
 fn queue_encoder_loudness_outcome(
     output_dir: &std::path::Path,
     target_lufs: f32,
@@ -477,16 +627,14 @@ fn queue_encoder_loudness_outcome(
 ) -> Option<hirari_core_bridge::export::LoudnessNormalizeOutcome> {
     let scratch = queue_encoder_scratch(output_dir)?;
     let (samples, channels, sample_rate) = decode_pcm16_wav_file(&scratch)?;
-    hirari_core_bridge::export::prepare_loudness_normalized_export_buffer_with_outcome(
+    hirari_core_bridge::export::measure_loudness_normalized_export_outcome(
         &samples,
         bit_depth,
         sample_rate,
         channels,
         target_lufs,
-        false,
     )
     .ok()
-    .map(|(_, outcome)| outcome)
 }
 
 /// Scratch WAV for one single (non-queue) FLAC/AIFF/MP3/AAC export:
@@ -1242,12 +1390,16 @@ impl HirariAmeApp {
                 // next one.
                 // WAV queue jobs bounce straight to their destination;
                 // a normalize job takes its loudness gain on that
-                // published file now, before the job is confirmed. A
-                // refusal removes the unnormalized file and settles
-                // the job as failed instead of confirming audio that
-                // never took the requested gain. Non-WAV jobs
-                // normalize inside their settle encode (core); the
-                // core returns no outcome there, so the poll
+                // published file now, before the job is confirmed.
+                // Only the true silence refusal removes the
+                // unnormalized file and settles the job as failed
+                // (see `queue_wav_loudness_settle`); decode-capacity /
+                // IO / format errors keep the published file, settle
+                // the job completed, and caption the honest
+                // skipped-normalize suffix — single-WAV parity, no
+                // deleting a successfully bounced programme. Non-WAV
+                // jobs normalize inside their settle encode (core);
+                // the core returns no outcome there, so the poll
                 // recomputes it measure-only from the encoder scratch
                 // before the settle consumes it. Either way a
                 // successful normalize's outcome is captioned on the
@@ -1260,6 +1412,7 @@ impl HirariAmeApp {
                     hirari_core_bridge::export::LoudnessNormalizeOutcome,
                     f32,
                 )> = None;
+                let mut queue_normalize_skipped: Option<String> = None;
                 if !self.audio_export_cancelling.get() {
                     if let Some((name, Some(destination))) = export_queue_current_run(core_ptr) {
                         if let Some(job) = export_queue_job_loudness(&core, &name) {
@@ -1267,18 +1420,23 @@ impl HirariAmeApp {
                             if job.codec == "WAV" {
                                 let ceiling =
                                     hirari_core_bridge::export::loudness_ceiling_for_target(target);
-                                match normalize_published_wav_loudness(
-                                    &destination,
-                                    target,
-                                    ceiling,
+                                match queue_wav_loudness_settle(
+                                    &name,
+                                    normalize_published_wav_loudness(&destination, target, ceiling),
                                 ) {
-                                    Ok(outcome) => queue_loudness = Some((outcome, target)),
-                                    Err(error) => {
+                                    QueueWavLoudnessSettle::Normalized(outcome) => {
+                                        queue_loudness = Some((outcome, target))
+                                    }
+                                    QueueWavLoudnessSettle::Refused { message } => {
                                         let _ = std::fs::remove_file(&destination);
-                                        queue_normalize_failure = Some(format!(
-                                            "loudness normalize refused for {name}: {}",
-                                            loudness_normalize_refusal(&error)
-                                        ));
+                                        queue_normalize_failure = Some(message);
+                                    }
+                                    QueueWavLoudnessSettle::Skipped { suffix } => {
+                                        // Keep the published file and
+                                        // settle completed below; the
+                                        // skipped suffix is captioned
+                                        // only on a confirmed completion.
+                                        queue_normalize_skipped = Some(suffix);
                                     }
                                 }
                             } else if let Some(output_dir) = destination.parent() {
@@ -1320,6 +1478,7 @@ impl HirariAmeApp {
                             queue_loudness
                                 .as_ref()
                                 .map(|(outcome, target)| loudness_outcome_suffix(outcome, *target))
+                                .or_else(|| queue_normalize_skipped.clone())
                         } else {
                             None
                         };
@@ -2596,6 +2755,188 @@ mod tests {
         assert!(
             decode_pcm16_wav_file(&path).is_none(),
             "non-PCM16 scratch must caption no outcome"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn queue_wav_loudness_settle_decision_table() {
+        use hirari_core_bridge::export::WavExportError;
+        // Round-35 P2-3: only the true silence refusal deletes the
+        // published file and fails the job.
+        let silent = queue_wav_loudness_settle("queue-a", Err(WavExportError::SilentBuffer));
+        assert_eq!(
+            silent,
+            QueueWavLoudnessSettle::Refused {
+                message: "loudness normalize refused for queue-a: silent programme — no loudness to normalize"
+                    .to_owned(),
+            }
+        );
+        assert!(silent.removes_published_file() && silent.fails_job());
+
+        // Decode-capacity refusal (the core decoder's sample-cap
+        // message rides `Io`): keep the file, complete the job, and
+        // caption the honest skipped suffix.
+        let decode_cap = queue_wav_loudness_settle(
+            "queue-a",
+            Err(WavExportError::Io(
+                "decoded audio exceeds the 512 MiB PCM limit".to_owned(),
+            )),
+        );
+        assert_eq!(
+            decode_cap,
+            QueueWavLoudnessSettle::Skipped {
+                suffix: "loudness normalize skipped: decoded audio exceeds the 512 MiB PCM limit"
+                    .to_owned(),
+            }
+        );
+        assert!(!decode_cap.removes_published_file() && !decode_cap.fails_job());
+        let QueueWavLoudnessSettle::Skipped { suffix } = &decode_cap else {
+            panic!("decode-cap must skip, not refuse: {decode_cap:?}");
+        };
+        assert_eq!(
+            queue_job_completed_caption(1, 2, "queue-a", Some(suffix)),
+            "Exported queue job 1/2: queue-a · loudness normalize skipped: decoded audio exceeds the 512 MiB PCM limit"
+        );
+        assert_eq!(
+            queue_finished_caption(2, std::path::Path::new("/tmp/q"), Some(suffix)),
+            "Export queue finished: 2 file(s) in /tmp/q · loudness normalize skipped: decoded audio exceeds the 512 MiB PCM limit"
+        );
+
+        // Plain IO and the remaining error classes keep the file too
+        // (single-WAV parity): every non-silent variant skips.
+        for (error, detail) in [
+            (
+                WavExportError::Io("disk went away".to_owned()),
+                "disk went away",
+            ),
+            (WavExportError::FileTooLarge, "FileTooLarge"),
+            (WavExportError::UnsupportedFormat, "UnsupportedFormat"),
+            (WavExportError::InvalidSampleRate, "InvalidSampleRate"),
+            (WavExportError::InvalidChannelCount, "InvalidChannelCount"),
+            (WavExportError::EmptyBuffer, "EmptyBuffer"),
+            (WavExportError::NonFiniteSample, "NonFiniteSample"),
+            (WavExportError::IncompleteFrame, "IncompleteFrame"),
+        ] {
+            let decision = queue_wav_loudness_settle("queue-a", Err(error));
+            assert_eq!(
+                decision,
+                QueueWavLoudnessSettle::Skipped {
+                    suffix: format!("loudness normalize skipped: {detail}"),
+                }
+            );
+            assert!(!decision.removes_published_file() && !decision.fails_job());
+        }
+
+        // Success keeps the normalized path untouched.
+        let outcome = hirari_core_bridge::export::LoudnessNormalizeOutcome {
+            applied_db: 3.5,
+            achieved_lufs: Some(-23.0),
+            ceiling_capped: false,
+            peak_normalized_fallback: false,
+            ceiling_dbtp: -1.0,
+        };
+        let normalized = queue_wav_loudness_settle("queue-a", Ok(outcome));
+        assert_eq!(normalized, QueueWavLoudnessSettle::Normalized(outcome));
+        assert!(!normalized.removes_published_file() && !normalized.fails_job());
+    }
+
+    #[test]
+    fn pcm16_header_measurable_checks_cap_truncation_and_alignment() {
+        // Pure header decision (round-35 P2-2/P3): the cap is the
+        // core decoders' interleaved-sample limit, so a stereo
+        // programme at exactly the cap is measurable and one frame
+        // past it is not — decided from the header alone.
+        fn header(data_size: u64) -> Pcm16WavHeader {
+            Pcm16WavHeader {
+                channels: 2,
+                sample_rate: 48_000,
+                data_start: 44,
+                data_size,
+            }
+        }
+        assert!(pcm16_wav_header_is_measurable(&header(8), 52));
+        let at_cap = QUEUE_MEASURE_MAX_SAMPLES * 2;
+        assert!(pcm16_wav_header_is_measurable(&header(at_cap), 44 + at_cap));
+        assert!(!pcm16_wav_header_is_measurable(
+            &header(at_cap + 4),
+            44 + at_cap + 4
+        ));
+        // Truncated: claimed data runs past the real file length.
+        assert!(!pcm16_wav_header_is_measurable(&header(8), 48));
+        // Unaligned: half a stereo frame is not a complete frame.
+        assert!(!pcm16_wav_header_is_measurable(&header(6), 52));
+    }
+
+    #[test]
+    fn pcm16_scratch_reader_rejects_truncated_and_over_cap_without_body() {
+        fn chunk_with_claimed(id: &[u8; 4], payload: &[u8], claimed: u32) -> Vec<u8> {
+            let mut out = id.to_vec();
+            out.extend_from_slice(&claimed.to_le_bytes());
+            out.extend_from_slice(payload);
+            out
+        }
+        fn header_only(data_size: u32) -> Vec<u8> {
+            let mut fmt = Vec::new();
+            fmt.extend_from_slice(&1u16.to_le_bytes());
+            fmt.extend_from_slice(&2u16.to_le_bytes());
+            fmt.extend_from_slice(&48_000u32.to_le_bytes());
+            fmt.extend_from_slice(&192_000u32.to_le_bytes());
+            fmt.extend_from_slice(&4u16.to_le_bytes());
+            fmt.extend_from_slice(&16u16.to_le_bytes());
+            let mut wav = b"RIFF".to_vec();
+            wav.extend_from_slice(&0u32.to_le_bytes());
+            wav.extend_from_slice(b"WAVE");
+            wav.extend_from_slice(&chunk_with_claimed(b"fmt ", &fmt, fmt.len() as u32));
+            wav.extend_from_slice(&chunk_with_claimed(b"data", &[], data_size));
+            wav
+        }
+        let dir = destination();
+        let path = dir.join("scratch.wav");
+
+        // Truncated data chunk: header claims 8 bytes, file holds 2.
+        // The legacy reader clamped to the file and measured the
+        // partial programme; the header must refuse it instead.
+        let mut truncated = header_only(8);
+        truncated.extend_from_slice(&[0u8, 0]);
+        std::fs::write(&path, &truncated).unwrap();
+        assert!(
+            decode_pcm16_wav_file(&path).is_none(),
+            "truncated data chunk must caption no outcome"
+        );
+
+        // Over-cap data chunk on a sparse file of the claimed size:
+        // the file really is that long, so only the header cap (not
+        // truncation) can refuse it — and the body must not be read
+        // to decide (sparse body would cost a full allocation/read).
+        let over_cap_bytes = (QUEUE_MEASURE_MAX_SAMPLES + 1_000_000) * 2;
+        let scratch = dir.join(".hirari-queue-over.wav");
+        {
+            let mut sparse = header_only(over_cap_bytes as u32);
+            sparse.resize(44, 0);
+            std::fs::write(&scratch, &sparse).unwrap();
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&scratch)
+                .unwrap();
+            file.set_len(44 + over_cap_bytes).unwrap();
+        }
+        let started = Instant::now();
+        assert!(
+            decode_pcm16_wav_file(&scratch).is_none(),
+            "over-cap scratch must caption no outcome"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "over-cap header decision must not read the body"
+        );
+        // The encoder measure-only entry point over the same scratch
+        // is likewise `None` (no suffix; core settle refuses honestly).
+        let started = Instant::now();
+        assert!(queue_encoder_loudness_outcome(&dir, -23.0, 16).is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "encoder measure-only over-cap must return promptly"
         );
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -342,6 +342,61 @@ pub fn prepare_loudness_normalized_export_buffer_with_ceiling_and_outcome(
     )
 }
 
+/// Measure-only loudness outcome for one export buffer: the exact
+/// [`LoudnessNormalizeOutcome`] (applied gain, achieved estimate,
+/// ceiling-capped and peak-fallback flags, ceiling) that
+/// [`prepare_loudness_normalized_export_buffer_with_ceiling_and_outcome`]
+/// would return for the same samples, WITHOUT materializing the
+/// gained copy. The outcome fields depend only on the original
+/// buffer's gated integrated loudness and cumulative true peak (or,
+/// on the unmeasurable fallback, its oversampled peak), so the
+/// shared plan computes them identically and the caller — a
+/// caption-only recompute on a poll thread — never pays for a
+/// second full-buffer gain copy that the settle then discards.
+/// Validation and refusal (`SilentBuffer`, unsupported, …) match
+/// the prepare path exactly; the estimate-form achieved loudness
+/// (`integrated + applied_db`) is reported, never a remeasure.
+pub fn measure_loudness_normalized_export_outcome_with_ceiling(
+    samples: &[f32],
+    bit_depth: u32,
+    sample_rate: u32,
+    channels: u16,
+    target_lufs: f32,
+    ceiling_dbtp: f32,
+) -> Result<LoudnessNormalizeOutcome, WavExportError> {
+    loudness_normalized_export_plan(
+        samples,
+        bit_depth,
+        sample_rate,
+        channels,
+        target_lufs,
+        ceiling_dbtp,
+    )
+    .map(|(_gain, outcome)| outcome)
+}
+
+/// [`measure_loudness_normalized_export_outcome_with_ceiling`] with
+/// the ceiling derived from the target via
+/// [`loudness_ceiling_for_target`] — the measure-only counterpart
+/// of [`prepare_loudness_normalized_export_buffer_with_outcome`]
+/// (same ceiling, same flags, no gained buffer).
+pub fn measure_loudness_normalized_export_outcome(
+    samples: &[f32],
+    bit_depth: u32,
+    sample_rate: u32,
+    channels: u16,
+    target_lufs: f32,
+) -> Result<LoudnessNormalizeOutcome, WavExportError> {
+    measure_loudness_normalized_export_outcome_with_ceiling(
+        samples,
+        bit_depth,
+        sample_rate,
+        channels,
+        target_lufs,
+        loudness_ceiling_for_target(target_lufs),
+    )
+}
+
 /// [`prepare_loudness_normalized_export_buffer`] plus the
 /// [`LoudnessNormalizeOutcome`], with the ceiling derived from the
 /// target via [`loudness_ceiling_for_target`].
@@ -389,16 +444,23 @@ pub fn prepare_loudness_normalized_export_buffer(
     )
 }
 
-fn prepare_loudness_normalized_export_buffer_inner(
+/// Shared loudness plan: validates the buffer exactly as the
+/// prepare path always has, then returns the linear gain to apply
+/// together with the estimate-form outcome. Both the prepare inner
+/// (which multiplies the gain into a copy, optionally remeasuring
+/// the achieved loudness on that copy) and the measure-only entry
+/// points (which discard the gain) go through this one computation,
+/// so their applied gain / flags / achieved estimate cannot drift.
+/// Bit depth and dither affect only the copy a caller makes, never
+/// the plan, so they are not parameters here beyond validation.
+fn loudness_normalized_export_plan(
     samples: &[f32],
     bit_depth: u32,
     sample_rate: u32,
     channels: u16,
     target_lufs: f32,
     ceiling_dbtp: f32,
-    dither: bool,
-    remeasure_achieved: bool,
-) -> Result<(Vec<f32>, LoudnessNormalizeOutcome), WavExportError> {
+) -> Result<(f32, LoudnessNormalizeOutcome), WavExportError> {
     if samples.is_empty() {
         return Err(WavExportError::EmptyBuffer);
     }
@@ -446,36 +508,23 @@ fn prepare_loudness_normalized_export_buffer_inner(
                 // `applied_db != requested_db` is exactly "the
                 // requested delta did not fully apply": `min` picked
                 // the ceiling headroom, or the clamp bound the
-                // result. By default the achieved loudness is the
-                // estimate `integrated + applied_db` — exact only
-                // while the gain leaves gated-block membership
-                // unchanged (blocks crossing the −70 LUFS absolute
-                // gate change the survivor set, and thus the gated
-                // mean, by more than the gain). The measured variant
-                // (single-WAV settle only) pays one extra analyzer
-                // pass over the gained samples and reports the
-                // remeasured value instead; flags are unaffected.
-                let prepared = apply_gain_and_dither(samples, bit_depth, gain, dither);
-                let achieved_lufs = if remeasure_achieved {
-                    match measure_export_loudness(&prepared, channels, sample_rate) {
-                        Some((remeasured, _true_peak_db)) => remeasured,
-                        // Unreachable by construction (the gained
-                        // buffer satisfies every precondition the
-                        // first measure just met); keep the estimate
-                        // rather than inventing a reading.
-                        None => integrated + applied_db,
-                    }
-                } else {
-                    integrated + applied_db
-                };
+                // result. The achieved loudness here is the estimate
+                // `integrated + applied_db` — exact only while the
+                // gain leaves gated-block membership unchanged
+                // (blocks crossing the −70 LUFS absolute gate change
+                // the survivor set, and thus the gated mean, by more
+                // than the gain). The measured variant (single-WAV
+                // settle only) pays one extra analyzer pass over the
+                // gained samples and reports the remeasured value
+                // instead; flags are unaffected.
                 let outcome = LoudnessNormalizeOutcome {
                     applied_db,
-                    achieved_lufs: Some(achieved_lufs),
+                    achieved_lufs: Some(integrated + applied_db),
                     ceiling_capped: (applied_db - requested_db).abs() > 1e-6,
                     peak_normalized_fallback: false,
                     ceiling_dbtp,
                 };
-                return Ok((prepared, outcome));
+                return Ok((gain, outcome));
             }
         }
     }
@@ -508,10 +557,39 @@ fn prepare_loudness_normalized_export_buffer_inner(
         peak_normalized_fallback: true,
         ceiling_dbtp,
     };
-    Ok((
-        apply_gain_and_dither(samples, bit_depth, gain, dither),
-        outcome,
-    ))
+    Ok((gain, outcome))
+}
+
+fn prepare_loudness_normalized_export_buffer_inner(
+    samples: &[f32],
+    bit_depth: u32,
+    sample_rate: u32,
+    channels: u16,
+    target_lufs: f32,
+    ceiling_dbtp: f32,
+    dither: bool,
+    remeasure_achieved: bool,
+) -> Result<(Vec<f32>, LoudnessNormalizeOutcome), WavExportError> {
+    let (gain, mut outcome) = loudness_normalized_export_plan(
+        samples,
+        bit_depth,
+        sample_rate,
+        channels,
+        target_lufs,
+        ceiling_dbtp,
+    )?;
+    let prepared = apply_gain_and_dither(samples, bit_depth, gain, dither);
+    if remeasure_achieved && !outcome.peak_normalized_fallback {
+        if let Some((remeasured, _true_peak_db)) =
+            measure_export_loudness(&prepared, channels, sample_rate)
+        {
+            outcome.achieved_lufs = Some(remeasured);
+        }
+        // Unreachable by construction (the gained buffer satisfies
+        // every precondition the first measure just met); keep the
+        // estimate rather than inventing a reading.
+    }
+    Ok((prepared, outcome))
 }
 
 /// Loudness-normalizes an already-published WAV file in place and
