@@ -156,7 +156,7 @@ pub(in crate::ameui) fn mixer_send_chip_local_x(slot: usize) -> (f64, f64) {
     }
 }
 
-/// Gain-link (LK) chip geometry shared by the channel paint here and
+/// Link (LK) chip geometry shared by the channel paint here and
 /// the toggle hit-test in `mixer_pointer`, so the drawn chip and its
 /// target cannot diverge. The chip sits at the right edge of the pan
 /// label row (full y40 / dock y32, 13px tall): the M/S/R row is full
@@ -968,9 +968,10 @@ impl HirariAmeApp {
                 9.2,
                 secondary,
             );
-            // Gain-link chip at the pan label row's right edge: lit
-            // while the track is in the link set, so a fader drag on
-            // any linked strip moves every linked strip by the delta.
+            // Link chip at the pan label row's right edge: lit while
+            // the track is in the link set, so a gain or pan drag on
+            // any linked strip moves every linked strip by the same
+            // delta.
             let link_top = y0 + mixer_link_chip_top(full_mixer);
             let link_left = x + MIXER_LINK_CHIP_LEFT * scale_x;
             let link_chip = RoundedRect::new(
