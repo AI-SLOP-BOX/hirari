@@ -646,6 +646,16 @@ impl HirariCore {
             .map_err(|_| rollback_error(anyhow::anyhow!("chord redo history lock poisoned")))? =
             Vec::new();
         *self
+            .marker_history
+            .lock()
+            .map_err(|_| rollback_error(anyhow::anyhow!("marker history lock poisoned")))? =
+            Vec::new();
+        *self
+            .marker_redo_history
+            .lock()
+            .map_err(|_| rollback_error(anyhow::anyhow!("marker redo history lock poisoned")))? =
+            Vec::new();
+        *self
             .comping_history
             .lock()
             .map_err(|_| rollback_error(anyhow::anyhow!("comping history lock poisoned")))? =
