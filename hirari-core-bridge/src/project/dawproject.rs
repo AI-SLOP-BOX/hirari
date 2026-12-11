@@ -16,7 +16,7 @@ use anyhow::{bail, Context, Result};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
@@ -41,6 +41,69 @@ pub struct DawProjectImportReport {
     pub unsupported_plugin_count: usize,
 }
 
+/// Canonical-equivalent spelling of `path`, mirroring the vendkey
+/// canonical-key logic in
+/// `project_contracts::normalized_plugin_probe_registry_key`: a path
+/// that canonicalizes yields its canonical form; otherwise the
+/// nearest existing ancestor is canonicalized and the remainder is
+/// appended with lexical `.`/`..` resolution (no filesystem access
+/// for the remainder, so a missing intermediate cancelled by a later
+/// `..` still resolves); only when no ancestor canonicalizes does
+/// the result fall back to a purely lexical absolute form. The
+/// archive seam (`project_archive_io::resolve_path_checked`) carries
+/// a local copy of this helper; keep the two in step.
+fn canonical_equivalent_path(path: &Path) -> PathBuf {
+    if let Ok(canonical) = fs::canonicalize(path) {
+        return canonical;
+    }
+    for ancestor in path.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        let Ok(canonical) = fs::canonicalize(ancestor) else {
+            continue;
+        };
+        let Ok(remainder) = path.strip_prefix(ancestor) else {
+            continue;
+        };
+        let mut resolved = canonical;
+        for component in remainder.components() {
+            match component {
+                Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+                Component::ParentDir => {
+                    resolved.pop();
+                }
+                Component::Normal(part) => resolved.push(part),
+            }
+        }
+        return resolved;
+    }
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut resolved = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::Prefix(prefix) => resolved.push(prefix.as_os_str()),
+            Component::RootDir => resolved.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(part) => resolved.push(part),
+        }
+    }
+    if resolved.as_os_str().is_empty() {
+        path.to_path_buf()
+    } else {
+        resolved
+    }
+}
+
 /// Resolves a region's stored media path the way native load/save does
 /// (`validate_region_asset_files` in `project_validation.rs`):
 /// followed metadata is accepted (a final-component symlink to a regular
@@ -55,6 +118,20 @@ pub struct DawProjectImportReport {
 /// of the embedded archive filename in `dawproject_export.rs` all
 /// describe the target's bytes rather than a link name that may lie
 /// (`link.wav` -> `real.flac` embeds as `.flac`, never as `.wav`).
+///
+/// Root-spelling fallback, aligned with the archive seam
+/// (`resolve_path_checked` in `project_archive_io.rs`): when the
+/// source-root spelling contains a missing intermediate that a later
+/// `..` cancels lexically (e.g. root `ghost/../proj` with no
+/// `ghost`), kernel `stat`/`realpath` fail on both the root and the
+/// resolved spelling even though the lexical target exists. That
+/// alone must not refuse: containment is then decided between
+/// canonical-equivalent spellings (see [`canonical_equivalent_path`],
+/// mirroring the vendkey logic in
+/// `project_contracts::normalized_plugin_probe_registry_key`), and
+/// the equivalent target's own canonical form is returned. A
+/// genuinely missing target is still refused by name as missing
+/// media, and an absolute stored path keeps its existing behavior.
 fn resolve_region_path(source_root: &Path, region: &ProjectRegion) -> Result<PathBuf> {
     let path = Path::new(&region.path);
     let resolved = if path.is_absolute() {
@@ -62,36 +139,52 @@ fn resolve_region_path(source_root: &Path, region: &ProjectRegion) -> Result<Pat
     } else {
         source_root.join(path)
     };
-    if !resolved.is_file() {
-        bail!(
-            "audio media is missing for region {}: {}",
-            region.id,
-            resolved.display()
-        );
-    }
-    let canonical = fs::canonicalize(&resolved).with_context(|| {
-        format!(
-            "could not resolve region {} asset {}",
-            region.id,
-            resolved.display()
-        )
-    })?;
-    if !path.is_absolute() {
-        let canonical_root = fs::canonicalize(source_root).with_context(|| {
-            format!(
-                "could not resolve project directory for region {} asset {}",
-                region.id,
-                source_root.display()
-            )
-        })?;
-        if !canonical.starts_with(&canonical_root) {
+    if path.is_absolute() {
+        if !resolved.is_file() {
             bail!(
-                "region {} asset escapes the project directory: {} (resolved to {})",
+                "audio media is missing for region {}: {}",
                 region.id,
-                region.path,
-                canonical.display()
+                resolved.display()
             );
         }
+        let canonical = fs::canonicalize(&resolved).with_context(|| {
+            format!(
+                "could not resolve region {} asset {}",
+                region.id,
+                resolved.display()
+            )
+        })?;
+        supported_audio_extension(canonical.to_string_lossy().as_ref())
+            .context("DAWproject audio format is unsupported")?;
+        return Ok(canonical);
+    }
+    let canonical = if resolved.is_file() {
+        fs::canonicalize(&resolved).with_context(|| {
+            format!(
+                "could not resolve region {} asset {}",
+                region.id,
+                resolved.display()
+            )
+        })?
+    } else {
+        let equivalent = canonical_equivalent_path(&resolved);
+        if !equivalent.is_file() {
+            bail!(
+                "audio media is missing for region {}: {}",
+                region.id,
+                resolved.display()
+            );
+        }
+        fs::canonicalize(&equivalent).unwrap_or(equivalent)
+    };
+    let canonical_root = canonical_equivalent_path(source_root);
+    if !canonical.starts_with(&canonical_root) {
+        bail!(
+            "region {} asset escapes the project directory: {} (resolved to {})",
+            region.id,
+            region.path,
+            canonical.display()
+        );
     }
     supported_audio_extension(canonical.to_string_lossy().as_ref())
         .context("DAWproject audio format is unsupported")?;
@@ -830,6 +923,103 @@ mod tests {
             fs::read(&media_path).unwrap(),
             fs::read(&real_wav).unwrap(),
             "imported media must hold the symlink target's bytes"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_intermediate_root_spelling_accepts_inside_and_refuses_outside() {
+        // Mirrors the archive seam: root spelling `ghost/../proj`
+        // (no `ghost`) makes kernel stat/realpath fail on both the
+        // root and the resolved spelling, even though the lexical
+        // targets exist. Containment must be decided on
+        // canonical-equivalent spellings instead of refusing.
+        let root = dawproject_fixture_dir("rootspell");
+        let project_dir = root.join("proj");
+        fs::create_dir_all(&project_dir).unwrap();
+        fs::write(project_dir.join("tone.wav"), wav_bytes(4_800)).unwrap();
+        fs::write(root.join("outside.wav"), wav_bytes(4_800)).unwrap();
+        let ghost_source_project = root
+            .join("ghost")
+            .join("..")
+            .join("proj")
+            .join("song.hirari");
+        let ghost_root = root.join("ghost").join("..").join("proj");
+
+        // Export level (document validation blanket-refuses relative
+        // `..` stored paths, so the exportable spelling is plain):
+        // a plain in-project path under a missing-intermediate root
+        // exports instead of refusing.
+        let document = document_with_region_path("tone.wav".to_string());
+        let report = export_dawproject_file(
+            &document,
+            &ghost_source_project,
+            &root.join("inside.dawproject"),
+        )
+        .expect("export via a missing-intermediate root must succeed in-project");
+        assert_eq!(report.embedded_media_count, 1);
+
+        // Export level, genuinely missing target under the same root
+        // spelling: still refused as named missing media.
+        let document = document_with_region_path("gone.wav".to_string());
+        let error = export_dawproject_file(
+            &document,
+            &ghost_source_project,
+            &root.join("gone.dawproject"),
+        )
+        .expect_err("export of missing media must refuse");
+        let message = error.to_string();
+        assert!(
+            message.contains("missing") && message.contains("gone.wav"),
+            "the refusal must name the missing asset: {message}"
+        );
+
+        // Export level, absolute stored path: unchanged, allowed
+        // wherever it points under any root spelling.
+        let document = document_with_region_path(
+            root.join("outside.wav").to_string_lossy().into_owned(),
+        );
+        let report = export_dawproject_file(
+            &document,
+            &ghost_source_project,
+            &root.join("absolute.dawproject"),
+        )
+        .expect("absolute media must export under any root spelling");
+        assert_eq!(report.embedded_media_count, 1);
+
+        // Seam level, `..` in the stored path (unreachable through
+        // export's document validation): resolving back inside the
+        // canonical-equivalent root is accepted and returns the
+        // canonical target.
+        let mut region = document_with_region_path("tone.wav".to_string()).regions[0].clone();
+        region.path = "../proj/tone.wav".to_string();
+        let resolved = resolve_region_path(&ghost_root, &region)
+            .expect("in-project `..` path via a missing-intermediate root must resolve");
+        assert_eq!(
+            resolved,
+            fs::canonicalize(project_dir.join("tone.wav")).unwrap()
+        );
+
+        // Seam level, `..` resolving outside the canonical-equivalent
+        // root: refused by name.
+        region.path = "../outside.wav".to_string();
+        let error = resolve_region_path(&ghost_root, &region)
+            .expect_err("escaping `..` path via a missing-intermediate root must refuse");
+        let message = error.to_string();
+        assert!(
+            message.contains("escapes the project directory") && message.contains("outside.wav"),
+            "the refusal must name the escaping asset: {message}"
+        );
+
+        // Seam level, genuinely missing target: still named missing.
+        region.path = "../proj/gone.wav".to_string();
+        let error = resolve_region_path(&ghost_root, &region)
+            .expect_err("missing `..` path via a missing-intermediate root must refuse");
+        let message = error.to_string();
+        assert!(
+            message.contains("missing") && message.contains("gone.wav"),
+            "the refusal must name the missing asset: {message}"
         );
 
         let _ = fs::remove_dir_all(&root);

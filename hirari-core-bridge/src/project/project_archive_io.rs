@@ -16,10 +16,18 @@ pub(crate) fn rewrite_packaged_project_paths(
         let Some(raw) = path.as_str() else {
             return;
         };
-        let source = resolve_path(project_root, raw)
+        let resolved = resolve_path(project_root, raw);
+        let source = resolved.to_string_lossy().into_owned();
+        // `resolve_path_checked` may return the canonical-equivalent
+        // spelling when the root spelling contains a missing
+        // intermediate (see there); match that spelling too.
+        let equivalent = canonical_equivalent_path(&resolved)
             .to_string_lossy()
             .into_owned();
-        if let Some(package_path) = replacements.get(&source) {
+        if let Some(package_path) = replacements
+            .get(&source)
+            .or_else(|| replacements.get(&equivalent))
+        {
             *path = serde_json::Value::String((*package_path).to_owned());
         }
     };
@@ -166,6 +174,70 @@ pub(crate) fn resolve_path(root: &Path, raw: &str) -> PathBuf {
     }
 }
 
+/// Canonical-equivalent spelling of `path`, mirroring the vendkey
+/// canonical-key logic in
+/// `project_contracts::normalized_plugin_probe_registry_key`: a path
+/// that canonicalizes yields its canonical form; otherwise the
+/// nearest existing ancestor is canonicalized and the remainder is
+/// appended with lexical `.`/`..` resolution (no filesystem access
+/// for the remainder, so a missing intermediate cancelled by a later
+/// `..` still resolves); only when no ancestor canonicalizes does
+/// the result fall back to a purely lexical absolute form (relative
+/// paths joined onto the current directory, components normalized
+/// lexically). DAWproject's `resolve_region_path` carries a local
+/// copy of this helper; keep the two in step.
+fn canonical_equivalent_path(path: &Path) -> PathBuf {
+    if let Ok(canonical) = fs::canonicalize(path) {
+        return canonical;
+    }
+    for ancestor in path.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        let Ok(canonical) = fs::canonicalize(ancestor) else {
+            continue;
+        };
+        let Ok(remainder) = path.strip_prefix(ancestor) else {
+            continue;
+        };
+        let mut resolved = canonical;
+        for component in remainder.components() {
+            match component {
+                Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+                Component::ParentDir => {
+                    resolved.pop();
+                }
+                Component::Normal(part) => resolved.push(part),
+            }
+        }
+        return resolved;
+    }
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut resolved = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::Prefix(prefix) => resolved.push(prefix.as_os_str()),
+            Component::RootDir => resolved.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(part) => resolved.push(part),
+        }
+    }
+    if resolved.as_os_str().is_empty() {
+        path.to_path_buf()
+    } else {
+        resolved
+    }
+}
+
 /// [`resolve_path`] plus the canonical containment rule native load/save
 /// applies (`validate_region_asset_files`): followed metadata is
 /// accepted — a symlink to a regular file packages by content — but a
@@ -180,25 +252,76 @@ pub(crate) fn resolve_path(root: &Path, raw: &str) -> PathBuf {
 /// on that spelling) keeps working unchanged. A path that does not
 /// resolve to a regular file (missing, or a broken symlink) passes
 /// through untouched so `plan` can report it as named missing media.
+///
+/// Root-spelling fallback: when the root spelling contains a missing
+/// intermediate that a later `..` cancels lexically (e.g. root
+/// `ghost/../proj` with no `ghost`), kernel `stat`/`realpath` fail on
+/// both the root and the resolved spelling even though the lexical
+/// target exists. That alone must not refuse: containment is then
+/// decided between canonical-equivalent spellings (see
+/// [`canonical_equivalent_path`], mirroring the vendkey logic in
+/// `project_contracts::normalized_plugin_probe_registry_key`), the
+/// equivalent target's own canonical form (so a final symlink to an
+/// external file still refuses) is checked against the equivalent
+/// root, and the equivalent — kernel-openable — spelling is returned
+/// so `plan` can actually read the file. A genuinely missing target
+/// keeps the pass-through above and is still reported by name.
 pub(crate) fn resolve_path_checked(root: &Path, raw: &str) -> Result<PathBuf> {
     let resolved = resolve_path(root, raw);
-    let Ok(metadata) = fs::metadata(&resolved) else {
-        return Ok(resolved);
-    };
-    if !metadata.is_file() || Path::new(raw).is_absolute() {
+    if Path::new(raw).is_absolute() {
         return Ok(resolved);
     }
-    let canonical = fs::canonicalize(&resolved)
-        .with_context(|| format!("could not resolve project dependency {raw}"))?;
-    let canonical_root = fs::canonicalize(root)
-        .with_context(|| format!("could not resolve project directory for dependency {raw}"))?;
-    if !canonical.starts_with(&canonical_root) {
-        bail!(
-            "project dependency escapes the project directory: {raw} (resolved to {})",
-            canonical.display()
-        );
+    if let Ok(metadata) = fs::metadata(&resolved) {
+        if !metadata.is_file() {
+            return Ok(resolved);
+        }
+        let canonical = fs::canonicalize(&resolved)
+            .with_context(|| format!("could not resolve project dependency {raw}"))?;
+        let canonical_root = canonical_equivalent_path(root);
+        if !canonical.starts_with(&canonical_root) {
+            bail!(
+                "project dependency escapes the project directory: {raw} (resolved to {})",
+                canonical.display()
+            );
+        }
+        return Ok(resolved);
+    }
+    let equivalent = canonical_equivalent_path(&resolved);
+    if equivalent != resolved
+        && fs::metadata(&equivalent).is_ok_and(|metadata| metadata.is_file())
+    {
+        let canonical =
+            fs::canonicalize(&equivalent).unwrap_or_else(|_| equivalent.clone());
+        let canonical_root = canonical_equivalent_path(root);
+        if !canonical.starts_with(&canonical_root) {
+            bail!(
+                "project dependency escapes the project directory: {raw} (resolved to {})",
+                canonical.display()
+            );
+        }
+        return Ok(equivalent);
     }
     Ok(resolved)
+}
+
+/// Crate-visible seam for the *live* archive path
+/// (`HirariCore::archive_project` in the runtime export module), which
+/// must apply the same containment and hashing rules as `plan`/`create`
+/// without duplicating them. This module (`io_`) is private to
+/// `project_archive`, so a plain `crate::project_archive::…` path to
+/// [`resolve_path_checked`]/[`sha256_file`] is not reachable from the
+/// runtime module; the two helpers are therefore also exposed as
+/// associated functions on [`ProjectArchive`] (the inherent impl is
+/// reachable through the public type). Both delegate unchanged to the
+/// helpers above — there is no second copy of the rule.
+impl ProjectArchive {
+    pub(crate) fn checked_dependency_path(root: &Path, raw: &str) -> Result<PathBuf> {
+        resolve_path_checked(root, raw)
+    }
+
+    pub(crate) fn dependency_sha256(path: &Path) -> Result<String> {
+        sha256_file(path)
+    }
 }
 
 pub(crate) fn unique_package_path(
@@ -301,4 +424,99 @@ pub(crate) fn sync_directory_tree(root: &Path) -> Result<()> {
         sync_directory(&directory)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod root_spelling_tests {
+    use super::*;
+    use crate::project::ProjectDocument;
+    use crate::project_archive::ProjectArchive;
+
+    fn fixture_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "hirari-archive-rootspell-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn document_for(region_path: &str) -> ProjectDocument {
+        // Build with a validation-clean placeholder, then swap the
+        // stored path: document validation blanket-refuses relative
+        // `..` paths, but `plan` does not validate and must still
+        // handle such spellings at the seam under test.
+        let layout = r#"[{"id":7,"name":"Keys","regions":[{"id":3,"name":"Take","start":0,"len":2048,"path":"audio.wav"}]}]"#;
+        let mut document =
+            ProjectDocument::from_layout_json("Demo", 120.0, 48_000.0, layout).unwrap();
+        document.regions[0].path = region_path.to_owned();
+        document
+    }
+
+    #[test]
+    fn missing_intermediate_root_spelling_accepts_inside_and_refuses_outside() {
+        // Root spelling `ghost/../proj` (no `ghost`): kernel stat and
+        // realpath fail on both the root and the resolved spelling,
+        // even though the lexical targets exist. Containment must be
+        // decided on canonical-equivalent spellings instead of
+        // refusing outright.
+        let root = fixture_dir("inside-outside");
+        let project_dir = root.join("proj");
+        fs::create_dir_all(&project_dir).unwrap();
+        fs::write(project_dir.join("audio.wav"), b"audio").unwrap();
+        fs::write(root.join("outside.wav"), b"outside").unwrap();
+        let ghost_project_file = root
+            .join("ghost")
+            .join("..")
+            .join("proj")
+            .join("session.hirari");
+
+        // `..` in the stored path resolving back inside the project:
+        // accepted at plan, as a present entry (not missing).
+        let manifest =
+            ProjectArchive::plan(&ghost_project_file, &document_for("../proj/audio.wav"))
+                .expect("in-project dependency via a missing-intermediate root must plan");
+        assert_eq!(manifest.entries.len(), 1, "entries: {:?}", manifest.entries);
+        assert!(manifest.missing.is_empty(), "missing: {:?}", manifest.missing);
+        assert_eq!(manifest.entries[0].package_path, "Media/audio.wav");
+
+        // `..` in the stored path resolving outside the project (the
+        // canonical-equivalent root): refused by name.
+        let error = ProjectArchive::plan(&ghost_project_file, &document_for("../outside.wav"))
+            .expect_err("dependency escaping via a missing-intermediate root must refuse");
+        let message = error.to_string();
+        assert!(
+            message.contains("escapes the project directory") && message.contains("outside.wav"),
+            "the refusal must name the escaping asset: {message}"
+        );
+
+        // A genuinely missing target under the same root spelling is
+        // still reported as named missing media, not a refusal.
+        let manifest =
+            ProjectArchive::plan(&ghost_project_file, &document_for("../proj/gone.wav"))
+                .expect("missing media must be reported, not refuse the plan");
+        assert!(manifest.entries.is_empty(), "entries: {:?}", manifest.entries);
+        assert_eq!(manifest.missing.len(), 1, "missing: {:?}", manifest.missing);
+        assert!(
+            manifest.missing[0].contains("gone.wav"),
+            "the missing report must name the asset: {:?}", manifest.missing
+        );
+
+        // Absolute stored paths are unchanged: allowed wherever they
+        // point, even under a missing-intermediate root spelling.
+        let manifest = ProjectArchive::plan(
+            &ghost_project_file,
+            &document_for(&root.join("outside.wav").to_string_lossy()),
+        )
+        .expect("absolute dependency must plan under any root spelling");
+        assert_eq!(manifest.entries.len(), 1);
+        assert!(manifest.missing.is_empty(), "missing: {:?}", manifest.missing);
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
