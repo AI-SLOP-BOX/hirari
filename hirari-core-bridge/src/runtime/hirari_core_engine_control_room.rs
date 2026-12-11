@@ -700,6 +700,52 @@ impl HirariCore {
     /// readers that only know the struct ignore the unknown key.
     const SANDBOX_PRESET_PATH_KEY: &str = "sandbox_plugin_path";
 
+    /// JSON key under which a strip-settings clipboard capture carries
+    /// the source track id at the preset document's top level. Additive
+    /// like [`Self::SANDBOX_PRESET_PATH_KEY`]: `TrackPresetFile` has no
+    /// source-id field (that shape lives in `support::templates`) and
+    /// ignores the unknown key, so version-1 readers are unaffected.
+    /// The core paste reads it back to refuse a paste onto the source
+    /// track itself before any mutation (a self-paste would otherwise
+    /// remove and re-add the whole chain, restarting sandbox workers
+    /// and reverting live tweaks made after the copy). Only the
+    /// in-memory clipboard capture injects it; a saved preset file
+    /// applied to its source track stays a deliberate apply.
+    const SOURCE_TRACK_ID_PRESET_KEY: &str = "source_track_id";
+
+    /// Returns `preset_json` with `source_track_id` injected at the top
+    /// level, for the strip-settings clipboard capture in
+    /// [`Self::capture_track_strip_preset_json`].
+    fn inject_source_track_id(
+        preset_json: &str,
+        source_track_id: u32,
+    ) -> Result<String, String> {
+        let mut value: serde_json::Value =
+            serde_json::from_str(preset_json).map_err(|error| error.to_string())?;
+        let Some(object) = value.as_object_mut() else {
+            return Err("track preset json is not an object".to_owned());
+        };
+        object.insert(
+            Self::SOURCE_TRACK_ID_PRESET_KEY.to_owned(),
+            serde_json::json!(source_track_id),
+        );
+        serde_json::to_string_pretty(&value).map_err(|error| error.to_string())
+    }
+
+    /// Reads the additive `source_track_id` back out of preset JSON
+    /// (see [`Self::SOURCE_TRACK_ID_PRESET_KEY`]). `None` when the key
+    /// is absent (a preset file, or a clipboard captured before the key
+    /// existed), malformed, or zero: no source is known, so the paste
+    /// plans every target as before.
+    fn source_track_id_from_preset_json(preset_json: &str) -> Option<u32> {
+        let value: serde_json::Value = serde_json::from_str(preset_json).ok()?;
+        value
+            .get(Self::SOURCE_TRACK_ID_PRESET_KEY)?
+            .as_u64()
+            .and_then(|track_id| u32::try_from(track_id).ok())
+            .filter(|track_id| *track_id != 0)
+    }
+
     /// Returns `preset_json` with every sandbox slot's bundle path
     /// injected under [`Self::SANDBOX_PRESET_PATH_KEY`], taken from
     /// `track.sandbox_plugin_paths` in sandbox-slot order (the same
@@ -742,23 +788,92 @@ impl HirariCore {
     /// Rewrites a just-saved preset file so its sandbox slots carry
     /// their bundle paths (the file counterpart of the strip capture
     /// injection). Presets without sandbox slots are left untouched.
+    ///
+    /// The rewrite is atomic: the injected JSON goes to a temp sibling
+    /// in the same directory, is flushed+synced, and is renamed over
+    /// the preset file (see [`Self::atomic_replace_preset_file_text`]).
+    /// On ANY failure here — read, injection, temp write/fsync, or
+    /// rename — the just-published preset file stays byte-identical
+    /// (valid version-1 JSON without the sidecar; its sandbox slots
+    /// are then refused by name at apply instead of guessing a
+    /// bundle) and the error is returned for the caller to report.
+    /// The preset file itself is never deleted or truncated in place:
+    /// a crash, power loss, or full disk mid-injection can no longer
+    /// corrupt a previously-good preset.
     fn persist_sandbox_plugin_paths_in_preset_file(
         path: &std::path::Path,
         preset: &crate::templates::TrackPresetFile,
         track: &crate::project::ProjectTrack,
-    ) -> bool {
+    ) -> Result<(), String> {
         if !preset.plugins.iter().any(|plugin| {
             plugin.plugin_type == crate::effect_chain_nodes::SANDBOX_KIND
         }) {
-            return true;
+            return Ok(());
         }
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return false;
-        };
-        let Ok(injected) = Self::inject_sandbox_plugin_paths(&text, preset, track) else {
-            return false;
-        };
-        std::fs::write(path, injected).is_ok()
+        let text =
+            std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+        let injected = Self::inject_sandbox_plugin_paths(&text, preset, track)?;
+        Self::atomic_replace_preset_file_text(path, &injected)
+    }
+
+    /// Atomically replaces the contents of the preset file at `path`
+    /// with `text`, mirroring `save_track_preset_file` in
+    /// `support::templates` exactly: the temp sibling is named
+    /// `<path>.tmp-<pid>-<sequence>` in the SAME directory as `path`,
+    /// written via create+truncate+write with flush+`sync_all`, then
+    /// renamed over `path`. (Local mirror, deliberately not a shared
+    /// helper: `templates.rs` owns the preset-file writer and stays
+    /// untouched; the only divergence is the sequence counter living
+    /// in this function instead of a module static.)
+    ///
+    /// On any failure the temp sibling is removed and `path` is left
+    /// exactly as it was — rename is the only step that touches it,
+    /// and it either fully replaces it or leaves it intact.
+    fn atomic_replace_preset_file_text(
+        path: &std::path::Path,
+        text: &str,
+    ) -> Result<(), String> {
+        // Test fault seam: simulates a temp write/fsync/rename failure
+        // in the injection window, which a read-only directory cannot
+        // reproduce through the full save (the initial publish needs
+        // the same directory writable). Armed only by this module's
+        // tests, on their own thread.
+        #[cfg(test)]
+        if SANDBOX_PRESET_INJECTION_FAULT.with(|fault| fault.get()) {
+            return Err(
+                "injected sandbox preset atomic-replace failure (test fault seam)"
+                    .to_owned(),
+            );
+        }
+        static SANDBOX_PRESET_TEMP_SEQUENCE: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let mut temporary = path.as_os_str().to_os_string();
+        temporary.push(format!(
+            ".tmp-{}-{}",
+            std::process::id(),
+            SANDBOX_PRESET_TEMP_SEQUENCE
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let temporary = std::path::PathBuf::from(temporary);
+        let written = (|| -> std::io::Result<()> {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&temporary)?;
+            file.write_all(text.as_bytes())?;
+            file.write_all(b"\n")?;
+            file.flush()?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&temporary, path)?;
+            Ok(())
+        })();
+        if written.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+        }
+        written.map_err(|error| error.to_string())
     }
 
     /// Reads the per-plugin sandbox paths back out of preset JSON (a
@@ -934,14 +1049,40 @@ impl HirariCore {
             Ok(path) => {
                 // The saved struct json has no sandbox path field; record
                 // the paths in the file now or a later apply could only
-                // refuse the slots by name. On failure the half-written
-                // preset is removed rather than left unloadable-by-name.
-                if !Self::persist_sandbox_plugin_paths_in_preset_file(&path, &preset, track) {
-                    let _ = std::fs::remove_file(&path);
+                // refuse the slots by name. The injection is atomic
+                // (temp sibling + sync + rename), so on failure the
+                // just-published preset file is KEPT byte-identical:
+                // valid version-1 JSON without the sidecar, still
+                // usable for its built-in slots, with sandbox slots
+                // refused by name at apply.
+                //
+                // Response honesty — failure-with-preset-kept: this
+                // keeps the `track_preset_save_failed` code and the
+                // no-`ok` failure shape this branch returned before,
+                // rather than `ok:true` plus a warning field. The UI
+                // save path only branches on `ok` (success clears the
+                // draft; anything else shows the message), so a
+                // success-with-warning would be painted as a plain
+                // SAVED and the degraded sandbox slots would go
+                // unmentioned. The failure `message` says the file was
+                // kept and where, and `preset_kept`/`path` say it
+                // machine-readably.
+                if let Err(error) =
+                    Self::persist_sandbox_plugin_paths_in_preset_file(&path, &preset, track)
+                {
                     return serde_json::json!({
                         "code": "track_preset_save_failed",
                         "retryable": false,
-                        "message": "the preset file could not record its sandbox plugin paths",
+                        "message": format!(
+                            "the preset file was saved and kept at {} without its sandbox plugin paths ({error}); sandbox slots will be refused by name on apply",
+                            path.to_string_lossy()
+                        ),
+                        "preset_kept": true,
+                        "path": path.to_string_lossy(),
+                        "name": preset_name,
+                        "kind": kind,
+                        "plugin_count": plugin_count,
+                        "source_track_name": source_track_name,
                     })
                     .to_string();
                 }
@@ -1286,6 +1427,9 @@ impl HirariCore {
     /// preset name is the source track's name when that is a valid
     /// preset name, else a fixed fallback (the clipboard needs a name
     /// that validates; the source name still rides along separately).
+    /// The source track id rides inside `preset_json` as the additive
+    /// `source_track_id` key so the paste can refuse a paste onto the
+    /// source track itself (see [`Self::paste_track_strip_preset_json`]).
     pub fn capture_track_strip_preset_json(&self, track_id: u32) -> String {
         if track_id == 0 {
             return serde_json::json!({"code":"invalid_track_preset_target","retryable":false})
@@ -1326,9 +1470,12 @@ impl HirariCore {
         // Sandbox slots keep their bundle path in the clipboard JSON so
         // the paste can re-insert the same plugin; without it the slot
         // would arrive as a bare `SANDBOX_KIND` marker with no bundle.
+        // The source track id rides along the same way, so a paste back
+        // onto the source track itself can be refused before mutation.
         let preset_json = preset
             .to_json()
-            .and_then(|json| Self::inject_sandbox_plugin_paths(&json, &preset, track));
+            .and_then(|json| Self::inject_sandbox_plugin_paths(&json, &preset, track))
+            .and_then(|json| Self::inject_source_track_id(&json, track_id));
         match preset_json {
             Ok(preset_json) => serde_json::json!({
                 "ok": true,
@@ -1356,7 +1503,16 @@ impl HirariCore {
     /// restores every pasted track. Kind mismatches and unknown ids are
     /// refused per track BEFORE the transaction opens and reported in
     /// `skipped` (with both kinds for a mismatch); the matching tracks
-    /// still paste. Sandbox slots are planned the same way: a slot with
+    /// still paste. A target equal to the clipboard's source track
+    /// (the additive `source_track_id` the capture injected) is
+    /// likewise skipped by name (`track_strip_paste_to_source_track`)
+    /// before any mutation: pasting a track onto itself would remove
+    /// and re-add its whole chain — restarting sandbox workers,
+    /// losing plugin state beyond the captured parameters, and
+    /// reverting tweaks made after the copy — for no change. The
+    /// source check runs after the existence check, so a source track
+    /// deleted since the copy still reports `track_not_found`. Other
+    /// targets in the same call still paste as one transaction. Sandbox slots are planned the same way: a slot with
     /// no recorded bundle path, or one the normal insert admission
     /// would refuse (missing file, quarantined, unadmitted), skips its
     /// targets by name (`plugin_index` + admission) before anything is
@@ -1413,6 +1569,10 @@ impl HirariCore {
         // pasted. Admissible slots insert via `add_sandboxed_plugin`.
         let sandbox_paths = Self::sandbox_plugin_paths_from_preset_json(preset_json, &preset);
         let sandbox_refusal = Self::preset_sandbox_refusal(&preset, &sandbox_paths);
+        // The clipboard's source track, when the capture recorded one:
+        // pasting onto it is refused in the planning loop below, before
+        // any transaction opens.
+        let source_track_id = Self::source_track_id_from_preset_json(preset_json);
         let mut planned: Vec<(u32, String, usize)> = Vec::new();
         let mut skipped: Vec<serde_json::Value> = Vec::new();
         let mut seen: Vec<u32> = Vec::new();
@@ -1437,6 +1597,20 @@ impl HirariCore {
                 }));
                 continue;
             };
+            // Paste-to-self is a chain rebuild, not a no-op: refuse it
+            // here, before the transaction, leaving the source chain
+            // (and any post-copy tweaks) exactly as it is. Runs after
+            // the existence check above so a source deleted since the
+            // copy reports `track_not_found` instead.
+            if source_track_id == Some(target_id) {
+                skipped.push(serde_json::json!({
+                    "track_id": target_id,
+                    "track_name": target.name,
+                    "code": "track_strip_paste_to_source_track",
+                    "source_track_id": target_id,
+                }));
+                continue;
+            }
             let track_kind = crate::templates::normalize_track_preset_kind(&target.track_type);
             if !preset_kind.eq_ignore_ascii_case(&track_kind) {
                 skipped.push(serde_json::json!({
@@ -1584,6 +1758,21 @@ impl HirariCore {
         })
         .to_string()
     }
+}
+
+/// Test fault seam for the sandbox sidecar injection in
+/// `save_track_preset_json_in_dir`: when armed on the calling thread,
+/// `atomic_replace_preset_file_text` fails as if its temp
+/// write/fsync/rename had failed, so a test can drive the full save
+/// through the injection-failure branch (which a read-only directory
+/// cannot reach — the initial atomic publish needs the directory
+/// writable). Thread-local so parallel tests never arm each other;
+/// production builds do not carry it.
+#[cfg(test)]
+thread_local! {
+    static SANDBOX_PRESET_INJECTION_FAULT: std::cell::Cell<bool> = const {
+        std::cell::Cell::new(false)
+    };
 }
 
 #[cfg(test)]
@@ -1971,6 +2160,193 @@ mod track_preset_tests {
         );
     }
 
+    /// Paste-to-self must refuse BEFORE any mutation: the clipboard
+    /// carries the source track id, so pasting onto the source track
+    /// itself is skipped by name instead of removing and re-adding the
+    /// whole chain (which would restart sandbox workers, drop plugin
+    /// state beyond the captured parameters, and revert tweaks made
+    /// after the copy) and minting an undo entry for a no-change paste.
+    #[test]
+    fn strip_paste_to_source_track_refuses_before_mutation_preserving_live_tweaks() {
+        let core = crate::HirariCore::new_offline().expect("offline core");
+        let (source, preset_json) = seed_and_capture_strip(&core);
+
+        // The capture records the source track id inside the preset
+        // JSON itself, so the core paste (not just the UI clipboard)
+        // knows which track is the source.
+        let preset_value: serde_json::Value =
+            serde_json::from_str(&preset_json).expect("preset json must parse");
+        assert_eq!(
+            preset_value["source_track_id"], source,
+            "the clipboard preset must carry its source track id: {preset_value}"
+        );
+
+        // Live tweaks made AFTER the copy: a self-paste rebuild would
+        // revert every one of these to the captured values.
+        assert!(core.set_plugin_parameter(source, 0, 0, 0.9));
+        assert!(core.set_plugin_bypass(source, 1, false));
+        core.set_track_fader(source, 0.11);
+        core.set_mute(source, false);
+
+        let other = core.add_audio_track();
+        assert_ne!(other, 0);
+        assert!(core.set_track_name(other, "Other Vox"));
+
+        let depth_before = core.undo_depth();
+        let refused = parse(&core.paste_track_strip_preset_json(&preset_json, &[source]));
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert_eq!(
+            refused["code"], "track_strip_paste_no_applicable_tracks",
+            "{refused}"
+        );
+        let skipped = refused["skipped"].as_array().expect("skipped array");
+        assert_eq!(skipped.len(), 1, "{refused}");
+        assert_eq!(skipped[0]["track_id"], source);
+        assert_eq!(skipped[0]["track_name"], "Source Vox");
+        assert_eq!(skipped[0]["code"], "track_strip_paste_to_source_track");
+        assert_eq!(skipped[0]["source_track_id"], source);
+        assert_eq!(
+            refused["applied"].as_array().expect("applied array").len(),
+            0,
+            "{refused}"
+        );
+        assert_eq!(
+            core.undo_depth(),
+            depth_before,
+            "a refused self-paste must record no undo entry"
+        );
+
+        // The chain is untouched: post-copy tweaks survive verbatim
+        // (a remove + re-add rebuild would have restored the captured
+        // 0.25 / bypassed / 0.42 / muted chain).
+        let after = document_track(&core, source);
+        assert_eq!(after.plugin_types, vec![1, 7]);
+        assert_eq!(
+            after.plugin_bypasses,
+            vec![false, false],
+            "the post-copy unbypass must survive the refused self-paste"
+        );
+        let parameter = after
+            .plugin_parameter_values
+            .first()
+            .and_then(|values| values.first())
+            .copied();
+        assert!(
+            parameter.is_some_and(|value| (value - 0.9).abs() < 1e-4),
+            "the post-copy parameter tweak must survive: {parameter:?}"
+        );
+        assert!(
+            (after.volume - 0.11).abs() < 1e-4,
+            "the post-copy fader tweak must survive: {}",
+            after.volume
+        );
+        assert!(
+            !after.muted,
+            "the post-copy unmute must survive the refused self-paste"
+        );
+
+        // Mixed targets: the source is still skipped by name while the
+        // other track pastes the captured values as one undo step.
+        let pasted = parse(&core.paste_track_strip_preset_json(
+            &preset_json,
+            &[source, other],
+        ));
+        assert_eq!(pasted["ok"], true, "paste to the other track: {pasted}");
+        let applied = pasted["applied"].as_array().expect("applied array");
+        assert_eq!(applied.len(), 1, "{pasted}");
+        assert_eq!(applied[0]["track_id"], other);
+        let skipped = pasted["skipped"].as_array().expect("skipped array");
+        assert_eq!(skipped.len(), 1, "{pasted}");
+        assert_eq!(skipped[0]["track_id"], source);
+        assert_eq!(skipped[0]["code"], "track_strip_paste_to_source_track");
+        assert_eq!(
+            core.undo_depth(),
+            depth_before + 1,
+            "the mixed paste is still exactly one undo step"
+        );
+        let other_after = document_track(&core, other);
+        assert_eq!(other_after.plugin_types, vec![1, 7]);
+        assert_eq!(other_after.plugin_bypasses, vec![false, true]);
+        assert!(
+            (other_after.volume - 0.42).abs() < 1e-4,
+            "the other track receives the captured (pre-tweak) fader: {}",
+            other_after.volume
+        );
+        assert!(other_after.muted, "the other track receives the captured mute");
+        let source_after = document_track(&core, source);
+        assert!(
+            (source_after.volume - 0.11).abs() < 1e-4,
+            "the source stays tweaked after the mixed paste: {}",
+            source_after.volume
+        );
+
+        // Source deleted since the copy: the target slot no longer
+        // exists, so the existing not-found refusal covers it (the
+        // source check runs after the existence check).
+        assert!(core.remove_track(source), "source track must delete");
+        let depth_after_delete = core.undo_depth();
+        let refused = parse(&core.paste_track_strip_preset_json(&preset_json, &[source]));
+        assert_eq!(refused["ok"], false, "{refused}");
+        let skipped = refused["skipped"].as_array().expect("skipped array");
+        assert_eq!(skipped.len(), 1, "{refused}");
+        assert_eq!(skipped[0]["track_id"], source);
+        assert_eq!(
+            skipped[0]["code"], "track_not_found",
+            "a deleted source must report not-found, not the source refusal: {refused}"
+        );
+        assert_eq!(
+            core.undo_depth(),
+            depth_after_delete,
+            "the not-found refusal must record no undo entry"
+        );
+    }
+
+    /// The same refusal protects a sandbox chain: a self-paste would
+    /// remove and re-insert the sandbox slot (restarting its worker),
+    /// so post-copy tweaks to the slot and strip must survive and the
+    /// recorded bundle path must stay put.
+    #[test]
+    fn strip_paste_to_source_track_leaves_sandbox_chain_untouched() {
+        let core = crate::HirariCore::new_offline().expect("offline core");
+        let (source, preset_json) = seed_and_capture_sandbox_strip(&core);
+
+        assert!(core.set_plugin_bypass(source, 1, false));
+        core.set_track_fader(source, 0.13);
+
+        let depth_before = core.undo_depth();
+        let refused = parse(&core.paste_track_strip_preset_json(&preset_json, &[source]));
+        assert_eq!(refused["ok"], false, "{refused}");
+        let skipped = refused["skipped"].as_array().expect("skipped array");
+        assert_eq!(skipped.len(), 1, "{refused}");
+        assert_eq!(skipped[0]["code"], "track_strip_paste_to_source_track");
+        assert_eq!(
+            core.undo_depth(),
+            depth_before,
+            "a refused sandbox self-paste must record no undo entry"
+        );
+        let after = document_track(&core, source);
+        assert_eq!(
+            after.plugin_types,
+            vec![1, crate::effect_chain_nodes::SANDBOX_KIND],
+            "the sandbox chain must not be rebuilt: {:?}",
+            after.plugin_types
+        );
+        assert_eq!(
+            after.sandbox_plugin_paths,
+            vec!["builtin://passthrough".to_owned()]
+        );
+        assert_eq!(
+            after.plugin_bypasses,
+            vec![false, false],
+            "the post-copy unbypass of the sandbox slot must survive"
+        );
+        assert!(
+            (after.volume - 0.13).abs() < 1e-4,
+            "the post-copy fader tweak must survive: {}",
+            after.volume
+        );
+    }
+
     /// Seeds a source audio track with a built-in plus a sandbox
     /// passthrough slot (bypassed) and captures it in memory. The
     /// passthrough URI is the sandbox insert CI can exercise without a
@@ -2153,6 +2529,245 @@ mod track_preset_tests {
         assert!(
             undone.sandbox_plugin_paths.is_empty(),
             "one undo must remove the applied sandbox slot"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Injection failure must leave the just-published preset
+    /// byte-identical: the atomic temp+sync+rename either replaces
+    /// the file wholesale or leaves it untouched, and only the temp
+    /// sibling is cleaned up. The kept file still loads sandboxless
+    /// (its sandbox slot is then a named skip at apply, covered by
+    /// the caller-level test below).
+    #[test]
+    fn sandbox_injection_failure_keeps_published_preset_byte_identical_and_loadable() {
+        let dir = preset_temp_dir("sandbox-injection-kept");
+        let core = crate::HirariCore::new_offline().expect("offline core");
+        let (source, _preset_json) = seed_and_capture_sandbox_strip(&core);
+        let track = document_track(&core, source);
+        assert_eq!(
+            track.sandbox_plugin_paths,
+            vec!["builtin://passthrough".to_owned()]
+        );
+
+        let preset =
+            crate::HirariCore::track_preset_file_for_track(&track, "KeptChain".to_owned());
+        let path = crate::templates::save_track_preset_file(&dir, &preset)
+            .expect("preset must publish");
+        let published = std::fs::read(&path).expect("published preset must be readable");
+        assert!(
+            !String::from_utf8_lossy(&published).contains("sandbox_plugin_path"),
+            "the published struct json carries no sidecar yet"
+        );
+
+        SANDBOX_PRESET_INJECTION_FAULT.with(|fault| fault.set(true));
+        let injected = crate::HirariCore::persist_sandbox_plugin_paths_in_preset_file(
+            &path, &preset, &track,
+        );
+        SANDBOX_PRESET_INJECTION_FAULT.with(|fault| fault.set(false));
+        assert!(
+            injected.is_err(),
+            "the armed fault must fail the injection: {injected:?}"
+        );
+
+        assert_eq!(
+            std::fs::read(&path).expect("kept preset must be readable"),
+            published,
+            "a failed injection must leave the published preset byte-identical"
+        );
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .expect("preset dir must list")
+            .map(|entry| {
+                entry
+                    .expect("dir entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(
+            names,
+            vec!["KeptChain.trackpreset".to_owned()],
+            "no temp sibling may remain: {names:?}"
+        );
+
+        let loaded = crate::templates::load_track_preset_file(&path)
+            .expect("kept preset must still load");
+        assert_eq!(
+            loaded.plugins[1].plugin_type,
+            crate::effect_chain_nodes::SANDBOX_KIND
+        );
+
+        // Disarmed, the same injection succeeds (the rename path).
+        crate::HirariCore::persist_sandbox_plugin_paths_in_preset_file(&path, &preset, &track)
+            .expect("injection must succeed once disarmed");
+        let injected_text = std::fs::read_to_string(&path).expect("preset must be readable");
+        assert!(
+            injected_text.contains("\"sandbox_plugin_path\": \"builtin://passthrough\""),
+            "the injected preset must record the sandbox path: {injected_text}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Caller contract for an injection failure during save:
+    /// failure-with-preset-kept. The response is NOT `ok:true` (the
+    /// UI branches only on `ok`, so a success-with-warning would
+    /// paint as a plain SAVED and hide the degraded slots), it
+    /// reports the same `track_preset_save_failed` code as before,
+    /// and it says machine-readably (`preset_kept`) that the
+    /// published sandboxless preset file remains on disk, loadable
+    /// for its built-in slots and refused by name for its sandbox
+    /// slot at apply. A later save with the fault disarmed succeeds
+    /// cleanly and records the sidecar.
+    #[test]
+    fn sandbox_save_injection_failure_reports_failure_but_keeps_sandboxless_preset() {
+        let dir = preset_temp_dir("sandbox-save-injection-kept");
+        let core = crate::HirariCore::new_offline().expect("offline core");
+        let (source, _preset_json) = seed_and_capture_sandbox_strip(&core);
+
+        SANDBOX_PRESET_INJECTION_FAULT.with(|fault| fault.set(true));
+        let saved = parse(&core.save_track_preset_json_in_dir(
+            source,
+            "KeptChain",
+            &dir.to_string_lossy(),
+        ));
+        SANDBOX_PRESET_INJECTION_FAULT.with(|fault| fault.set(false));
+
+        assert_ne!(
+            saved["ok"], true,
+            "injection failure is a failure, not success-with-warning: {saved}"
+        );
+        assert_eq!(saved["code"], "track_preset_save_failed", "{saved}");
+        assert_eq!(saved["preset_kept"], true, "{saved}");
+        assert_eq!(saved["name"], "KeptChain");
+        assert!(
+            saved["path"]
+                .as_str()
+                .is_some_and(|path| path.ends_with("KeptChain.trackpreset")),
+            "{saved}"
+        );
+        assert!(
+            saved["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("kept")),
+            "the message must say the preset was kept: {saved}"
+        );
+
+        let path = dir.join("KeptChain.trackpreset");
+        assert!(
+            path.is_file(),
+            "the published preset must be kept, not deleted"
+        );
+        let text = std::fs::read_to_string(&path).expect("kept preset must be readable");
+        assert!(
+            !text.contains("sandbox_plugin_path"),
+            "the kept preset is sandboxless: {text}"
+        );
+        let loaded = crate::templates::load_track_preset_file(&path)
+            .expect("kept preset must still load");
+        assert_eq!(loaded.plugins.len(), 2);
+        assert_eq!(
+            loaded.plugins[1].plugin_type,
+            crate::effect_chain_nodes::SANDBOX_KIND
+        );
+
+        // Sandboxless at apply: the sandbox slot is a named skip
+        // before any mutation (built-in slots alone would apply).
+        let target = core.add_audio_track();
+        assert_ne!(target, 0);
+        assert!(core.add_plugin(target, 2), "gate must add as the old chain");
+        let depth_before = core.undo_depth();
+        let refused = parse(&core.apply_track_preset_json_in_dir(
+            target,
+            "KeptChain",
+            &dir.to_string_lossy(),
+        ));
+        assert_eq!(
+            refused["code"], "track_preset_sandbox_plugin_path_missing",
+            "{refused}"
+        );
+        assert_eq!(refused["plugin_index"], 1);
+        assert_eq!(core.undo_depth(), depth_before);
+        assert_eq!(
+            document_track(&core, target).plugin_types,
+            vec![2],
+            "the refused apply must leave the chain untouched"
+        );
+
+        // Recovery: a clean save succeeds and records the sidecar.
+        let saved = parse(&core.save_track_preset_json_in_dir(
+            source,
+            "KeptChain",
+            &dir.to_string_lossy(),
+        ));
+        assert_eq!(saved["ok"], true, "{saved}");
+        assert_ne!(
+            saved["preset_kept"], true,
+            "a clean success carries no kept-degraded marker: {saved}"
+        );
+        let text = std::fs::read_to_string(&path).expect("preset must be readable");
+        assert!(
+            text.contains("\"sandbox_plugin_path\": \"builtin://passthrough\""),
+            "the recovered save must record the sandbox path: {text}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Real-filesystem failure of the atomic replace itself: with
+    /// the preset directory read-only, temp creation fails, the
+    /// original file stays byte-identical, and no temp sibling is
+    /// left behind. (Skipped where directory permissions are not
+    /// enforced for this user, e.g. root: the probe write detects
+    /// that and the fault-seam tests above cover the semantics.)
+    #[cfg(unix)]
+    #[test]
+    fn atomic_preset_replace_in_readonly_dir_preserves_original_bytes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = preset_temp_dir("atomic-replace-readonly");
+        let target = dir.join("AtomicChain.trackpreset");
+        let original: Vec<u8> = b"ORIGINAL-PRESET-BYTES\n".to_vec();
+        std::fs::write(&target, &original).expect("original preset must write");
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555))
+            .expect("dir must be made read-only");
+        if std::fs::write(dir.join(".probe"), b"x").is_ok() {
+            let _ = std::fs::remove_file(dir.join(".probe"));
+            let _ =
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755));
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let replaced =
+            crate::HirariCore::atomic_replace_preset_file_text(&target, "REPLACED");
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755));
+
+        assert!(
+            replaced.is_err(),
+            "temp creation in a read-only dir must fail: {replaced:?}"
+        );
+        assert_eq!(
+            std::fs::read(&target).expect("original preset must be readable"),
+            original,
+            "a failed atomic replace must preserve the original bytes"
+        );
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .expect("preset dir must list")
+            .map(|entry| {
+                entry
+                    .expect("dir entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(
+            names,
+            vec!["AtomicChain.trackpreset".to_owned()],
+            "no temp sibling may remain: {names:?}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

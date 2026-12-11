@@ -318,16 +318,183 @@ fn strip_paste_skipped_sentence(entry: &serde_json::Value) -> String {
         }
         "track_not_found" => format!("{label} refused: track not found"),
         "invalid_track_id" => format!("{label} refused: invalid track id"),
+        // The core refuses a paste onto the clipboard's own source
+        // track before mutating (a self-paste would rebuild the whole
+        // chain); the feedback says so plainly instead of echoing the
+        // code.
+        "track_strip_paste_to_source_track" => {
+            format!("{label} refused: already the source track — nothing pasted")
+        }
         other => format!("{label} refused: {other}"),
     }
+}
+
+/// The core failure detail of a paste response: its `message` when
+/// present, else its `code`. `None` when the response carries neither.
+fn strip_paste_core_detail(value: &serde_json::Value) -> Option<String> {
+    value
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .filter(|message| !message.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            value
+                .get("code")
+                .and_then(serde_json::Value::as_str)
+                .filter(|code| !code.trim().is_empty())
+                .map(str::to_owned)
+        })
+}
+
+/// Feedback line for a refused paste (`ok == false`). The core detail
+/// (message, else code) always leads, in addition to any per-track
+/// skipped sentences, so a failure that also skipped targets —
+/// `track_strip_paste_transaction_unavailable` refused before any
+/// mutation, or a mid-paste abort failure with `rolled_back == false`
+/// whose mutations may be partially applied without undo grouping —
+/// never reads as a plain kind-mismatch skip. When the core detail
+/// does not already say so, a `rolled_back == false` refusal appends
+/// the partial-application warning explicitly.
+fn strip_paste_failure_feedback(
+    value: &serde_json::Value,
+    skipped: &[serde_json::Value],
+) -> String {
+    let detail =
+        strip_paste_core_detail(value).unwrap_or_else(|| "the engine refused the paste".to_owned());
+    let mut feedback = format!("Paste strip settings failed: {detail}");
+    if !skipped.is_empty() {
+        let sentences: Vec<String> = skipped.iter().map(strip_paste_skipped_sentence).collect();
+        feedback.push_str("; ");
+        feedback.push_str(&sentences.join("; "));
+    }
+    if value
+        .get("rolled_back")
+        .and_then(serde_json::Value::as_bool)
+        == Some(false)
+        && !detail.contains("partially applied")
+    {
+        feedback.push_str("; mutations may be partially applied without undo grouping");
+    }
+    feedback
+}
+
+/// Whether a refused paste may have mutated tracks in the core, so the
+/// arrangement mirror must be re-read even though the paste failed:
+/// an abort that could not roll back (`rolled_back == false`, the
+/// core's applied list is empty on that path despite possible partial
+/// mutations), or any reported applied tracks on a failure.
+fn strip_paste_failure_needs_mirror_refresh(
+    value: &serde_json::Value,
+    applied: &[serde_json::Value],
+) -> bool {
+    value
+        .get("rolled_back")
+        .and_then(serde_json::Value::as_bool)
+        == Some(false)
+        || !applied.is_empty()
+}
+
+/// Formats one `paste_track_strip_preset_json` response into the
+/// status/feedback lines and mirror refresh. Split from
+/// [`paste_strip_settings`] so the failure honesty paths (core
+/// message/code surfaced alongside skipped sentences, mirror refresh
+/// after a partially applied abort failure) are testable with
+/// synthetic core responses. Success and honest partial-success
+/// captions are unchanged.
+#[allow(clippy::too_many_arguments)]
+fn apply_strip_paste_response(
+    core: &HirariCore,
+    source_track_name: &str,
+    response: &str,
+    tracks: &State<Vec<ArrangeTrack>>,
+    status: &State<String>,
+    feedback: &State<Option<String>>,
+) -> bool {
+    let value: serde_json::Value = match serde_json::from_str(response) {
+        Ok(value) => value,
+        Err(_) => {
+            status.set("STRIP PASTE FAILED".to_owned());
+            feedback.set(Some(
+                "Paste strip settings failed: the engine response was unreadable".to_owned(),
+            ));
+            return false;
+        }
+    };
+    let applied = value
+        .get("applied")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let skipped = value
+        .get("skipped")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    // A refusal is `ok == false` (the core's failure responses always
+    // carry it, with an empty applied list — even when an abort that
+    // could not roll back may have left partial mutations behind), or,
+    // for legacy responses without the flag, an empty applied list.
+    let failed =
+        value.get("ok").and_then(serde_json::Value::as_bool) == Some(false) || applied.is_empty();
+    if failed {
+        if strip_paste_failure_needs_mirror_refresh(&value, &applied) {
+            tracks.set(HirariAmeApp::read_arrange_tracks(core));
+        }
+        status.set("STRIP PASTE FAILED".to_owned());
+        feedback.set(Some(strip_paste_failure_feedback(&value, &skipped)));
+        return false;
+    }
+    tracks.set(HirariAmeApp::read_arrange_tracks(core));
+    if skipped.is_empty() {
+        let names: Vec<String> = applied
+            .iter()
+            .map(|entry| {
+                let track_id = entry
+                    .get("track_id")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                let track_name = entry
+                    .get("track_name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                if track_name.trim().is_empty() {
+                    format!("Track {track_id}")
+                } else {
+                    track_name.to_owned()
+                }
+            })
+            .collect();
+        status.set(format!(
+            "STRIP SETTINGS PASTED · {source_track_name} → {}",
+            names.join(", ")
+        ));
+        feedback.set(None);
+    } else {
+        status.set(format!(
+            "STRIP SETTINGS PASTED · {} of {} track(s)",
+            applied.len(),
+            applied.len() + skipped.len()
+        ));
+        let sentences: Vec<String> = skipped.iter().map(strip_paste_skipped_sentence).collect();
+        feedback.set(Some(sentences.join("; ")));
+    }
+    true
 }
 
 /// PASTE commit for the strip-settings clipboard: applies the copied
 /// preset to every target through `paste_track_strip_preset_json`,
 /// which opens ONE undo transaction for the whole paste and refuses
-/// kind mismatches per track before mutating. Applied tracks refresh
+/// kind mismatches per track before mutating — including a target
+/// that is the clipboard's own source track, which the core refuses
+/// by name (`track_strip_paste_to_source_track`) leaving its chain
+/// untouched, so this helper needs no source pre-filter of its own.
+/// Applied tracks refresh
 /// the arrangement mirror; skipped tracks are named in the feedback
-/// line (a partial paste is still one undo step). The edit lock gates
+/// line (a partial paste is still one undo step). A refused paste
+/// surfaces the core message/code alongside the skipped sentences,
+/// and a failure that may have partially applied (`rolled_back ==
+/// false`) refreshes the mirror too, so the partial mutations are
+/// neither hidden nor stale. The edit lock gates
 /// the paste, like the clip clipboard paste.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paste_strip_settings(
@@ -359,74 +526,14 @@ pub(crate) fn paste_strip_settings(
         return false;
     }
     let response = core.paste_track_strip_preset_json(&snapshot.preset_json, target_track_ids);
-    let value: serde_json::Value = match serde_json::from_str(&response) {
-        Ok(value) => value,
-        Err(_) => {
-            status.set("STRIP PASTE FAILED".to_owned());
-            feedback.set(Some(
-                "Paste strip settings failed: the engine response was unreadable".to_owned(),
-            ));
-            return false;
-        }
-    };
-    let applied = value
-        .get("applied")
-        .and_then(serde_json::Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let skipped = value
-        .get("skipped")
-        .and_then(serde_json::Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    if applied.is_empty() {
-        status.set("STRIP PASTE FAILED".to_owned());
-        if skipped.is_empty() {
-            let message = diagnostic_message(&response)
-                .unwrap_or_else(|| "the engine refused the paste".to_owned());
-            feedback.set(Some(format!("Paste strip settings failed: {message}")));
-        } else {
-            let sentences: Vec<String> = skipped.iter().map(strip_paste_skipped_sentence).collect();
-            feedback.set(Some(sentences.join("; ")));
-        }
-        return false;
-    }
-    tracks.set(HirariAmeApp::read_arrange_tracks(core));
-    if skipped.is_empty() {
-        let names: Vec<String> = applied
-            .iter()
-            .map(|entry| {
-                let track_id = entry
-                    .get("track_id")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0);
-                let track_name = entry
-                    .get("track_name")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default();
-                if track_name.trim().is_empty() {
-                    format!("Track {track_id}")
-                } else {
-                    track_name.to_owned()
-                }
-            })
-            .collect();
-        status.set(format!(
-            "STRIP SETTINGS PASTED · {} → {}",
-            snapshot.source_track_name,
-            names.join(", ")
-        ));
-        feedback.set(None);
-    } else {
-        status.set(format!(
-            "STRIP SETTINGS PASTED · {} of {} track(s)",
-            applied.len(),
-            applied.len() + skipped.len()
-        ));
-        let sentences: Vec<String> = skipped.iter().map(strip_paste_skipped_sentence).collect();
-        feedback.set(Some(sentences.join("; ")));
-    }
-    true
+    apply_strip_paste_response(
+        core,
+        &snapshot.source_track_name,
+        &response,
+        tracks,
+        status,
+        feedback,
+    )
 }
 
 impl HirariAmeApp {
@@ -903,6 +1010,371 @@ mod tests {
 
                 restore_env_var("HIRARI_TRACK_PRESETS_DIR", previous_dir);
                 let _ = std::fs::remove_dir_all(&dir);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// Paste-to-self through the real clipboard paths: the helper the
+    /// track-header context menu calls, and the mixer PASTE STRIP
+    /// button on the source strip itself, both refuse by name (the
+    /// core's source-track refusal surfaced in feedback), record no
+    /// undo entry, and leave post-copy tweaks in place — a chain
+    /// rebuild would have reverted them to the captured values.
+    #[test]
+    fn strip_paste_to_source_track_refuses_by_name_via_helper_and_mixer_button() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let source = core.add_audio_track();
+                assert_ne!(source, 0);
+                assert!(core.set_track_name(source, "Source Vox"));
+                assert!(core.add_plugin(source, 1), "compressor must add");
+                assert!(core.set_plugin_parameter(source, 0, 0, 0.25));
+                core.set_track_fader(source, 0.42);
+
+                // Context-menu path: copy, tweak after the copy, then
+                // paste back onto the same track through the helper.
+                assert!(copy_strip_settings(
+                    &core,
+                    source,
+                    &app.strip_settings_clipboard,
+                    &app.status,
+                    &app.transport_feedback,
+                ));
+                assert!(core.set_plugin_parameter(source, 0, 0, 0.9));
+                core.set_track_fader(source, 0.11);
+                let depth_before = core.undo_depth();
+                assert!(!paste_strip_settings(
+                    &core,
+                    &app.strip_settings_clipboard,
+                    &[source],
+                    false,
+                    &app.tracks,
+                    &app.status,
+                    &app.transport_feedback,
+                ));
+                assert_eq!(app.status.get(), "STRIP PASTE FAILED");
+                let feedback = app.transport_feedback.get();
+                assert!(
+                    feedback.as_deref().is_some_and(|message| message
+                        .contains("Source Vox refused: already the source track — nothing pasted")),
+                    "the self-paste refusal must name the source track: {feedback:?}"
+                );
+                assert_eq!(
+                    core.undo_depth(),
+                    depth_before,
+                    "a refused self-paste must record no undo entry"
+                );
+                let document = core
+                    .project_document_snapshot_v2("Strip Paste Self Test", core.get_tempo())
+                    .expect("document snapshot must succeed");
+                let source_track = document
+                    .tracks
+                    .iter()
+                    .find(|track| track.id == source)
+                    .expect("source must be in the document snapshot");
+                let parameter = source_track
+                    .plugin_parameter_values
+                    .first()
+                    .and_then(|values| values.first())
+                    .copied();
+                assert!(
+                    parameter.is_some_and(|value| (value - 0.9).abs() < 1e-4),
+                    "the post-copy parameter tweak must survive: {parameter:?}"
+                );
+                assert!(
+                    (source_track.volume - 0.11).abs() < 1e-4,
+                    "the post-copy fader tweak must survive: {}",
+                    source_track.volume
+                );
+
+                // Mixer path: real COPY STRIP / PASTE STRIP clicks on
+                // the source strip itself.
+                app.workspace_screen.set("MIXER".to_owned());
+                app.show_native_mixer_controls.set(true);
+                app.show_genesis.set(false);
+                app.viewport_height.set(12000);
+                app.tracks.set(HirariAmeApp::read_arrange_tracks(&core));
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 12000,
+                    },
+                )
+                .unwrap();
+                let _ = harness.refresh();
+                let copy = harness
+                    .find_button_by_action(&format!("mixer.strip_copy.{source}"))
+                    .expect("COPY STRIP must paint on the source strip");
+                let bounds = harness.button_bounds(copy);
+                assert!(
+                    matches!(harness.click_button(copy), Ok(true)),
+                    "COPY STRIP click must land (bounds={bounds:?})"
+                );
+                assert!(
+                    harness
+                        .app()
+                        .status
+                        .get()
+                        .starts_with("STRIP SETTINGS COPIED"),
+                    "copy must report: {}",
+                    harness.app().status.get()
+                );
+                core.set_track_fader(source, 0.23);
+                let depth_before = core.undo_depth();
+                let _ = harness.refresh();
+                let paste = harness
+                    .find_button_by_action(&format!("mixer.strip_paste.{source}"))
+                    .expect("PASTE STRIP must paint on the source strip");
+                let bounds = harness.button_bounds(paste);
+                assert!(
+                    matches!(harness.click_button(paste), Ok(true)),
+                    "PASTE STRIP click must land (bounds={bounds:?})"
+                );
+                assert_eq!(harness.app().status.get(), "STRIP PASTE FAILED");
+                let feedback = harness.app().transport_feedback.get();
+                assert!(
+                    feedback.as_deref().is_some_and(|message| message
+                        .contains("Source Vox refused: already the source track — nothing pasted")),
+                    "the mixer self-paste must refuse by name: {feedback:?}"
+                );
+                assert_eq!(
+                    core.undo_depth(),
+                    depth_before,
+                    "the mixer self-paste must record no undo entry"
+                );
+                let document = core
+                    .project_document_snapshot_v2("Strip Paste Self Test", core.get_tempo())
+                    .expect("document snapshot must succeed");
+                let source_track = document
+                    .tracks
+                    .iter()
+                    .find(|track| track.id == source)
+                    .expect("source must be in the document snapshot");
+                assert!(
+                    (source_track.volume - 0.23).abs() < 1e-4,
+                    "the post-copy fader tweak must survive the mixer self-paste: {}",
+                    source_track.volume
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// Failure feedback leads with the core detail (message, else
+    /// code) beside the skipped sentences, and a `rolled_back ==
+    /// false` refusal whose detail does not already say so gains the
+    /// partial-application warning explicitly.
+    #[test]
+    fn strip_paste_failure_feedback_surfaces_core_detail_beside_skips() {
+        let skipped = vec![serde_json::json!({
+            "track_id": 9,
+            "track_name": "Keys Inst",
+            "code": "track_preset_kind_mismatch",
+            "preset_kind": "Audio",
+            "track_kind": "Instrument",
+        })];
+        let refused_sentence =
+            "Keys Inst refused: kind mismatch (Audio settings do not fit a Instrument track)";
+
+        let unavailable = serde_json::json!({
+            "ok": false,
+            "code": "track_strip_paste_transaction_unavailable",
+            "skipped": skipped,
+            "message": "an undo transaction is already active; nothing was applied",
+        });
+        let feedback = strip_paste_failure_feedback(&unavailable, &skipped);
+        assert!(
+            feedback.contains("an undo transaction is already active; nothing was applied"),
+            "the core message must surface beside the skip: {feedback}"
+        );
+        assert!(feedback.contains(refused_sentence), "{feedback}");
+
+        let code_only = serde_json::json!({
+            "ok": false,
+            "code": "track_strip_paste_no_applicable_tracks",
+            "skipped": skipped,
+        });
+        let feedback = strip_paste_failure_feedback(&code_only, &skipped);
+        assert!(
+            feedback.contains("track_strip_paste_no_applicable_tracks"),
+            "the core code must surface when there is no message: {feedback}"
+        );
+        assert!(feedback.contains(refused_sentence), "{feedback}");
+
+        let abort_failed = serde_json::json!({
+            "ok": false,
+            "code": "track_strip_paste_failed",
+            "rolled_back": false,
+            "skipped": skipped,
+        });
+        let feedback = strip_paste_failure_feedback(&abort_failed, &skipped);
+        assert!(
+            feedback.contains("track_strip_paste_failed"),
+            "the core code must surface: {feedback}"
+        );
+        assert!(
+            feedback.contains("partially applied without undo grouping"),
+            "rolled_back=false must state the partial-application risk: {feedback}"
+        );
+        assert!(feedback.contains(refused_sentence), "{feedback}");
+    }
+
+    /// A paste refused because another edit owns the undo transaction
+    /// (`track_strip_paste_transaction_unavailable`, refused before
+    /// mutation) must not read as a plain kind-mismatch skip: the
+    /// feedback carries the core transaction message in addition to
+    /// the skipped instrument target.
+    #[test]
+    fn strip_paste_transaction_unavailable_surfaces_core_message_beside_skip() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let source = core.add_audio_track();
+                assert_ne!(source, 0);
+                assert!(core.set_track_name(source, "Source Vox"));
+                assert!(core.add_plugin(source, 1), "compressor must add");
+                let target = core.add_audio_track();
+                assert_ne!(target, 0);
+                assert!(core.set_track_name(target, "Target Vox"));
+                let instrument = core.add_instrument_track();
+                assert_ne!(instrument, 0);
+                assert!(core.set_track_name(instrument, "Keys Inst"));
+
+                assert!(copy_strip_settings(
+                    &core,
+                    source,
+                    &app.strip_settings_clipboard,
+                    &app.status,
+                    &app.transport_feedback,
+                ));
+
+                // Another edit owns the undo transaction: the core
+                // refuses the paste before mutating any target.
+                core.begin_undo_transaction("Outer Edit");
+                let pasted = paste_strip_settings(
+                    &core,
+                    &app.strip_settings_clipboard,
+                    &[target, instrument],
+                    false,
+                    &app.tracks,
+                    &app.status,
+                    &app.transport_feedback,
+                );
+                assert!(
+                    core.abort_undo_transaction(),
+                    "outer transaction must abort"
+                );
+
+                assert!(!pasted);
+                assert_eq!(app.status.get(), "STRIP PASTE FAILED");
+                let feedback = app.transport_feedback.get();
+                assert!(
+                    feedback.as_deref().is_some_and(|message| message
+                        .contains("an undo transaction is already active; nothing was applied")),
+                    "the core transaction message must not be masked by the skip: {feedback:?}"
+                );
+                assert!(
+                    feedback.as_deref().is_some_and(|message| {
+                        message.contains("Keys Inst refused: kind mismatch")
+                    }),
+                    "the skipped target must still be named: {feedback:?}"
+                );
+                assert!(
+                    document_plugin_types(&core, target).is_empty(),
+                    "the refused paste must leave the audio target untouched"
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// A mid-paste abort failure (`rolled_back == false`): the core
+    /// reports an empty applied list even though mutations may be
+    /// partially applied in the engine. The feedback must carry the
+    /// core's partial-application message beside the skip, and the
+    /// arrangement mirror must be re-read so those partial mutations
+    /// are not stale-hidden.
+    #[test]
+    fn strip_paste_abort_failed_surfaces_partial_wording_and_refreshes_mirror() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let source = core.add_audio_track();
+                assert_ne!(source, 0);
+                assert!(core.set_track_name(source, "Source Vox"));
+                let target = core.add_audio_track();
+                assert_ne!(target, 0);
+                assert!(core.set_track_name(target, "Target Vox"));
+                let instrument = core.add_instrument_track();
+                assert_ne!(instrument, 0);
+                assert!(core.set_track_name(instrument, "Keys Inst"));
+
+                // Stale mirror taken before the simulated partial
+                // mutation lands in the core.
+                app.tracks.set(HirariAmeApp::read_arrange_tracks(&core));
+                assert!(core.set_track_name(target, "Partially Pasted"));
+                assert!(core.add_plugin(target, 1), "compressor must add");
+
+                let response = format!(
+                    "{{\"ok\":false,\"code\":\"track_strip_paste_failed\",\
+                     \"failed_track_id\":{target},\"applied\":[],\
+                     \"skipped\":[{{\"track_id\":{instrument},\"track_name\":\"Keys Inst\",\
+                     \"code\":\"track_preset_kind_mismatch\",\"preset_kind\":\"Audio\",\
+                     \"track_kind\":\"Instrument\"}}],\"rolled_back\":false,\
+                     \"message\":\"a paste step was refused and the paste undo transaction \
+                     could not be aborted; mutations may be partially applied without \
+                     undo grouping\"}}"
+                );
+                let pasted = apply_strip_paste_response(
+                    &core,
+                    "Source Vox",
+                    &response,
+                    &app.tracks,
+                    &app.status,
+                    &app.transport_feedback,
+                );
+
+                assert!(!pasted);
+                assert_eq!(app.status.get(), "STRIP PASTE FAILED");
+                let feedback = app.transport_feedback.get();
+                assert!(
+                    feedback.as_deref().is_some_and(|message| message
+                        .contains("mutations may be partially applied without undo grouping")),
+                    "the partial-application wording must surface: {feedback:?}"
+                );
+                assert!(
+                    feedback.as_deref().is_some_and(|message| {
+                        message.contains("Keys Inst refused: kind mismatch")
+                    }),
+                    "the skipped target must still be named: {feedback:?}"
+                );
+
+                // Mirror refreshed from the core despite the failure:
+                // the partially applied rename is now painted.
+                let mirrored = app.tracks.get();
+                let mirrored_target = mirrored
+                    .iter()
+                    .find(|track| track.id == target)
+                    .expect("target must be in the refreshed mirror");
+                assert_eq!(
+                    mirrored_target.name, "Partially Pasted",
+                    "rolled_back=false must refresh the arrangement mirror"
+                );
             })
             .unwrap()
             .join()
