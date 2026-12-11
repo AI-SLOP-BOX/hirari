@@ -126,6 +126,93 @@ impl HirariCore {
         true
     }
 
+    /// Marker analogue of `undo_comping_history_at_native_depth`: every
+    /// entry recorded at `depth` (the group of moves made while the
+    /// native stack sat at this depth) is popped from history as one
+    /// unit, the earliest entry's `before` table is installed, and the
+    /// group moves to the marker redo stack so one native redo can
+    /// restore the latest entry's `after`. Consuming the group —
+    /// rather than copying the first matching entry and leaving it
+    /// behind — is what stops a later undo at a reused depth from
+    /// resurrecting an undone move or wholesale-replacing the table
+    /// over edits marker history never recorded. Redo entries stamped
+    /// with this depth belong to a branched-away future at the same
+    /// depth (the native edit that replaced it cleared only the
+    /// native redo stack), so they are dropped before the group is
+    /// pushed; at most one group per depth is ever redoable.
+    fn undo_marker_history_at_native_depth(&self, depth: u32) -> bool {
+        let mut group = Vec::new();
+        if let Ok(mut history) = self.marker_history.lock() {
+            while history
+                .last()
+                .is_some_and(|entry| entry.depth_after == depth)
+            {
+                if let Some(entry) = history.pop() {
+                    group.push(entry);
+                }
+            }
+        }
+        if let Ok(mut redo) = self.marker_redo_history.lock() {
+            redo.retain(|entry| entry.depth_after != depth);
+        }
+        if group.is_empty() {
+            return true;
+        }
+        let target = &group
+            .last()
+            .expect("non-empty marker history group")
+            .before;
+        let installed = match self.markers.lock() {
+            Ok(mut markers) => {
+                *markers = target.clone();
+                true
+            }
+            Err(_) => false,
+        };
+        if !installed {
+            if let Ok(mut history) = self.marker_history.lock() {
+                history.extend(group.into_iter().rev());
+            }
+            return false;
+        }
+        if let Ok(mut redo) = self.marker_redo_history.lock() {
+            redo.extend(group);
+        }
+        true
+    }
+
+    fn redo_marker_history_at_native_depth(&self, depth: u32) -> bool {
+        let mut group = Vec::new();
+        if let Ok(mut redo) = self.marker_redo_history.lock() {
+            while redo.last().is_some_and(|entry| entry.depth_after == depth) {
+                if let Some(entry) = redo.pop() {
+                    group.push(entry);
+                }
+            }
+        }
+        if group.is_empty() {
+            return true;
+        }
+        let target = &group.last().expect("non-empty marker redo group").after;
+        let installed = match self.markers.lock() {
+            Ok(mut markers) => {
+                *markers = target.clone();
+                true
+            }
+            Err(_) => false,
+        };
+        if !installed {
+            if let Ok(mut redo) = self.marker_redo_history.lock() {
+                redo.extend(group.into_iter().rev());
+            }
+            return false;
+        }
+        if let Ok(mut history) = self.marker_history.lock() {
+            history.extend(group);
+        }
+        true
+    }
+
     pub fn undo(&self) {
         if let Some(e) = self.engine_opt() {
             if e.get_undo_count() == 0 {
@@ -189,16 +276,7 @@ impl HirariCore {
                     }
                 }
             }
-            if let Ok(history) = self.marker_history.lock() {
-                if let Some(entry) = history
-                    .iter()
-                    .find(|entry| entry.depth_after == depth_before)
-                {
-                    if let Ok(mut markers) = self.markers.lock() {
-                        *markers = entry.before.clone();
-                    }
-                }
-            }
+            let _ = self.undo_marker_history_at_native_depth(depth_before);
         }
     }
 
@@ -528,12 +606,14 @@ impl HirariCore {
                 }
             }
         }
-        if let Ok(history) = self.marker_history.lock() {
-            if let Some(entry) = history.iter().find(|entry| entry.depth_after == before) {
-                if let Ok(mut markers) = self.markers.lock() {
-                    *markers = entry.before.clone();
-                }
-            }
+        if !self.undo_marker_history_at_native_depth(before) {
+            return serde_json::json!({
+                "ok": false,
+                "code": "marker_undo_restore_failed",
+                "retryable": true,
+                "undo_depth": engine.get_undo_count(),
+            })
+            .to_string();
         }
         if !authoring_synced {
             return serde_json::json!({
@@ -607,16 +687,7 @@ impl HirariCore {
                     }
                 }
             }
-            if let Ok(history) = self.marker_history.lock() {
-                if let Some(entry) = history
-                    .iter()
-                    .find(|entry| entry.depth_after == depth_after)
-                {
-                    if let Ok(mut markers) = self.markers.lock() {
-                        *markers = entry.after.clone();
-                    }
-                }
-            }
+            let _ = self.redo_marker_history_at_native_depth(depth_after);
         }
     }
 
@@ -713,16 +784,14 @@ impl HirariCore {
                 }
             }
         }
-        if let Ok(history) = self.marker_history.lock() {
-            let depth_after = engine.get_undo_count();
-            if let Some(entry) = history
-                .iter()
-                .find(|entry| entry.depth_after == depth_after)
-            {
-                if let Ok(mut markers) = self.markers.lock() {
-                    *markers = entry.after.clone();
-                }
-            }
+        if !self.redo_marker_history_at_native_depth(depth_after_native) {
+            return serde_json::json!({
+                "ok": false,
+                "code": "marker_redo_restore_failed",
+                "retryable": true,
+                "undo_depth": depth_after_native,
+            })
+            .to_string();
         }
         if !authoring_synced {
             return serde_json::json!({

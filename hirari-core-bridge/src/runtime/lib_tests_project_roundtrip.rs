@@ -4950,6 +4950,361 @@ fn marker_rename_preserves_row_and_undoes_in_one_step() {
     assert_eq!(marker_json(&core, 8)["label"], "Chorus");
 }
 
+/// Drains any native steps a fresh core already holds so the marker
+/// depth assertions below are deterministic (markers are seeded after
+/// the drain, so the drain cannot consume marker history).
+fn drain_native_history(core: &crate::HirariCore) {
+    for _ in 0..64 {
+        if core.undo_depth() == 0 {
+            break;
+        }
+        core.undo();
+    }
+    assert_eq!(core.undo_depth(), 0, "drain must reach native depth 0");
+}
+
+/// Seeds the bundled-group baseline table (the fresh-core START and
+/// DEVELOPMENT rows plus markers 7 and 8) through the restore path,
+/// which records no marker history — the grouped-edit tests below then
+/// measure only the moves they make, exactly as a loaded project's
+/// table starts with cleared histories. Returns the seeded table.
+fn seed_marker_table_without_history(core: &crate::HirariCore) -> String {
+    assert!(core.restore_markers_json(
+        "[{\"id\":1,\"label\":\"START\",\"beat\":0.0,\"color\":\"#646496\"},\
+         {\"id\":2,\"label\":\"DEVELOPMENT\",\"beat\":32.0,\"color\":\"#966464\"},\
+         {\"id\":7,\"label\":\"Chorus\",\"beat\":4.0,\"color\":\"#646496\"},\
+         {\"id\":8,\"label\":\"Verse\",\"beat\":20.0,\"color\":\"#abcdef\"}]"
+    ));
+    assert!(
+        core.marker_history.lock().unwrap().is_empty(),
+        "restore seeding must record no marker history"
+    );
+    assert!(core.marker_redo_history.lock().unwrap().is_empty());
+    core.markers_json()
+}
+
+/// Commits exactly one native undo step (a tempo change inside a named
+/// transaction), so subsequent marker moves are stamped with the new
+/// depth.
+fn seed_one_native_step(core: &crate::HirariCore) {
+    let depth_before = core.undo_depth();
+    core.begin_undo_transaction("Marker Native Depth Seed");
+    assert!(
+        core.set_tempo(core.get_tempo() + 1.0),
+        "seed tempo change must apply"
+    );
+    assert!(
+        core.end_undo_transaction(),
+        "seed transaction must commit one entry"
+    );
+    assert_eq!(
+        core.undo_depth(),
+        depth_before + 1,
+        "seed must add exactly one native depth"
+    );
+}
+
+#[test]
+fn marker_moves_at_one_native_depth_undo_as_one_consumed_group() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core must initialize");
+    drain_native_history(&core);
+    let _ = seed_marker_table_without_history(&core);
+    seed_one_native_step(&core);
+    let before_moves = core.markers_json();
+
+    assert!(core.move_marker(7, 8.0, None));
+    assert!(core.move_marker(8, 24.0, None));
+    let after_moves = core.markers_json();
+    assert_ne!(after_moves, before_moves);
+
+    // One bundled undo reverts both moves and consumes the whole
+    // group: nothing stays in marker history to resurrect later.
+    core.undo();
+    assert_eq!(
+        core.markers_json(),
+        before_moves,
+        "one bundled undo must revert both moves"
+    );
+    assert!(
+        core.marker_history.lock().unwrap().is_empty(),
+        "bundled undo must consume the marker group"
+    );
+    assert_eq!(core.marker_redo_history.lock().unwrap().len(), 2);
+
+    // A further undo leaves the table exactly as the bundled undo left
+    // it (regression: the unconsumed first move used to resurrect here
+    // when its sibling was popped at depth 0).
+    core.undo();
+    assert_eq!(
+        core.markers_json(),
+        before_moves,
+        "second undo must not resurrect an undone move"
+    );
+
+    // One bundled redo restores the latest entry's table, i.e. both
+    // moves, and returns the group to history.
+    let redo: serde_json::Value = serde_json::from_str(&core.redo_diagnostic_json()).unwrap();
+    assert_eq!(redo["ok"], serde_json::json!(true), "redo twin must succeed: {redo}");
+    assert_eq!(
+        core.markers_json(),
+        after_moves,
+        "bundled redo must restore the second move too"
+    );
+    assert_eq!(core.marker_history.lock().unwrap().len(), 2);
+    assert!(core.marker_redo_history.lock().unwrap().is_empty());
+
+    // The diagnostic undo twin consumes the group the same way, and a
+    // following plain undo still does not resurrect anything.
+    let undo: serde_json::Value = serde_json::from_str(&core.undo_diagnostic_json()).unwrap();
+    assert_eq!(undo["ok"], serde_json::json!(true), "undo twin must succeed: {undo}");
+    assert_eq!(core.markers_json(), before_moves);
+    core.undo();
+    assert_eq!(
+        core.markers_json(),
+        before_moves,
+        "no resurrection after diagnostic bundled undo"
+    );
+}
+
+#[test]
+fn marker_single_move_at_native_depth_bundled_undo_redo_unchanged() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core must initialize");
+    drain_native_history(&core);
+    let _ = seed_marker_table_without_history(&core);
+    seed_one_native_step(&core);
+    let before = core.markers_json();
+
+    assert!(core.move_marker(7, 8.0, None));
+    let after = core.markers_json();
+    assert_ne!(after, before);
+
+    core.undo();
+    assert_eq!(core.markers_json(), before, "bundled undo must restore the pre-move table");
+    assert!(core.marker_history.lock().unwrap().is_empty());
+    assert_eq!(core.marker_redo_history.lock().unwrap().len(), 1);
+
+    core.redo();
+    assert_eq!(core.markers_json(), after, "bundled redo must reapply the move");
+    assert_eq!(core.marker_history.lock().unwrap().len(), 1);
+    assert!(core.marker_redo_history.lock().unwrap().is_empty());
+}
+
+#[test]
+fn marker_moves_at_depth_zero_undo_redo_sequentially() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core must initialize");
+    drain_native_history(&core);
+    let table0 = seed_marker_table_without_history(&core);
+
+    assert!(core.move_marker(7, 8.0, None));
+    let table1 = core.markers_json();
+    assert!(core.move_marker(8, 24.0, None));
+    let table2 = core.markers_json();
+    assert_eq!(core.undo_depth(), 0, "marker moves must not add native depth");
+
+    // Depth-0 entries keep the sequential pop semantics: one entry per
+    // undo/redo press, in reverse/forward order.
+    core.undo();
+    assert_eq!(core.markers_json(), table1);
+    core.undo();
+    assert_eq!(core.markers_json(), table0);
+    core.redo();
+    assert_eq!(core.markers_json(), table1);
+    core.redo();
+    assert_eq!(core.markers_json(), table2);
+}
+
+#[test]
+fn marker_new_native_edit_at_reused_depth_does_not_restore_stale_group() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core must initialize");
+    drain_native_history(&core);
+    let before_moves = seed_marker_table_without_history(&core);
+    seed_one_native_step(&core);
+    assert!(core.move_marker(7, 8.0, None));
+    assert!(core.move_marker(8, 24.0, None));
+
+    // Bundled undo consumes the group at this depth.
+    core.undo();
+    assert_eq!(core.markers_json(), before_moves);
+    assert!(core.marker_history.lock().unwrap().is_empty());
+    assert_eq!(core.marker_redo_history.lock().unwrap().len(), 2);
+
+    // A new native edit reuses the same numeric depth. The upsert that
+    // follows is a recorded marker edit at that depth (round-34 P2-1):
+    // recording it clears the stale redo group, and undoing the new
+    // native step undoes the upsert as its own one-entry bundled
+    // group — the consumed moves stay undone throughout.
+    seed_one_native_step(&core);
+    assert!(core.upsert_marker(9, "Bridge", 40.0, "#abcdef"));
+    let with_upsert = core.markers_json();
+    assert!(
+        core.marker_redo_history.lock().unwrap().is_empty(),
+        "the recorded upsert must drop the stale redo group"
+    );
+    core.undo();
+    assert_eq!(
+        core.markers_json(),
+        before_moves,
+        "undo at a reused depth must undo the upsert, not resurrect the stale moves"
+    );
+    assert!(core.marker_history.lock().unwrap().is_empty());
+    assert_eq!(core.marker_redo_history.lock().unwrap().len(), 1);
+    core.redo();
+    assert_eq!(
+        core.markers_json(),
+        with_upsert,
+        "redo at a reused depth must reapply only the upsert"
+    );
+}
+
+/// Round-34 P2-1: every marker mutator records one history entry, so
+/// at native depth 0 (sequential pops) undo/redo walk the edits in
+/// strict chronological order. Declared sequence from the seeded
+/// table t0: move 7 (t1) -> upsert 9 (t2) -> delete 8 (t3) ->
+/// set-range 7 (t4); four undos return t3, t2, t1, t0 and four redos
+/// replay t1..t4. Before this fix only the move recorded, so the
+/// first undo wholesale-installed its pre-move table and the upsert
+/// vanished (and the delete would have resurrected).
+#[test]
+fn marker_mutators_undo_redo_chronologically_at_depth_zero() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core must initialize");
+    drain_native_history(&core);
+    let t0 = seed_marker_table_without_history(&core);
+
+    assert!(core.move_marker(7, 8.0, None));
+    let t1 = core.markers_json();
+    assert!(core.upsert_marker(9, "Bridge", 40.0, "#abcdef"));
+    let t2 = core.markers_json();
+    assert!(core.delete_marker(8));
+    let t3 = core.markers_json();
+    assert!(core.set_marker_range(7, Some(16.0)));
+    let t4 = core.markers_json();
+    for (label, table) in [("t1", &t1), ("t2", &t2), ("t3", &t3), ("t4", &t4)] {
+        assert_ne!(*table, t0, "{label} must differ from the seeded table");
+    }
+    assert_eq!(core.marker_history.lock().unwrap().len(), 4);
+    assert!(core.marker_redo_history.lock().unwrap().is_empty());
+
+    // An identical rewrite mutates nothing and mints no phantom entry:
+    // the next undo still reaches the set-range step.
+    assert!(core.upsert_marker(9, "Bridge", 40.0, "#abcdef"));
+    assert_eq!(core.markers_json(), t4);
+    assert_eq!(core.marker_history.lock().unwrap().len(), 4);
+
+    core.undo();
+    assert_eq!(core.markers_json(), t3, "undo 1 must revert only the set-range");
+    core.undo();
+    assert_eq!(core.markers_json(), t2, "undo 2 must restore the deleted marker");
+    core.undo();
+    assert_eq!(core.markers_json(), t1, "undo 3 must remove the upserted marker");
+    core.undo();
+    assert_eq!(core.markers_json(), t0, "undo 4 must revert the move");
+
+    core.redo();
+    assert_eq!(core.markers_json(), t1, "redo 1 must reapply the move");
+    core.redo();
+    assert_eq!(core.markers_json(), t2, "redo 2 must reapply the upsert");
+    core.redo();
+    assert_eq!(core.markers_json(), t3, "redo 3 must reapply the delete");
+    core.redo();
+    assert_eq!(core.markers_json(), t4, "redo 4 must reapply the set-range");
+}
+
+/// Round-34 P2-1 (redo side): a recorded mutation after an undo
+/// branches away from the undone future — it clears marker redo, so
+/// the following redo neither resurrects the undone edit nor erases
+/// the new one. Exercised for upsert, delete and set-range in turn;
+/// refusals and identical rewrites are not mutations and keep the
+/// armed redo alive.
+#[test]
+fn marker_mutation_after_undo_clears_redo_without_resurrecting() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core must initialize");
+    drain_native_history(&core);
+    let t0 = seed_marker_table_without_history(&core);
+
+    assert!(core.move_marker(7, 8.0, None));
+    core.undo();
+    assert_eq!(core.markers_json(), t0);
+    assert_eq!(core.marker_redo_history.lock().unwrap().len(), 1);
+
+    // Upsert branch: redo cleared, redo is a no-op over the new table.
+    assert!(core.upsert_marker(9, "Bridge", 40.0, "#abcdef"));
+    let t_upsert = core.markers_json();
+    assert!(core.marker_redo_history.lock().unwrap().is_empty());
+    core.redo();
+    assert_eq!(
+        core.markers_json(),
+        t_upsert,
+        "redo must not resurrect the undone move or erase the upsert"
+    );
+
+    // A refused delete is not a mutation: the armed redo survives it.
+    core.undo();
+    assert_eq!(core.markers_json(), t0);
+    assert!(!core.delete_marker(999));
+    assert_eq!(core.marker_redo_history.lock().unwrap().len(), 1);
+    core.redo();
+    assert_eq!(core.markers_json(), t_upsert);
+
+    // Delete branch.
+    core.undo();
+    assert_eq!(core.markers_json(), t0);
+    assert!(core.delete_marker(8));
+    let t_delete = core.markers_json();
+    assert!(core.marker_redo_history.lock().unwrap().is_empty());
+    core.redo();
+    assert_eq!(core.markers_json(), t_delete);
+
+    // Set-range branch.
+    core.undo();
+    assert_eq!(core.markers_json(), t0);
+    assert!(core.set_marker_range(7, Some(12.0)));
+    let t_range = core.markers_json();
+    assert!(core.marker_redo_history.lock().unwrap().is_empty());
+    core.redo();
+    assert_eq!(core.markers_json(), t_range);
+
+    // An identical rewrite is not a mutation either: redo survives.
+    core.undo();
+    assert_eq!(core.markers_json(), t0);
+    assert!(core.upsert_marker(7, "Chorus", 4.0, "#646496"));
+    assert_eq!(core.marker_redo_history.lock().unwrap().len(), 1);
+    core.redo();
+    assert_eq!(core.markers_json(), t_range);
+}
+
+/// The restore path is the load/rollback boundary and must stay
+/// unrecorded (round-34 P2-1): `restore_markers_json` replaces the
+/// table without minting or clearing history — load finalize and
+/// `new_project` own clearing, and project rollback restores the
+/// captured histories around this call.
+#[test]
+fn marker_restore_json_records_no_history() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core must initialize");
+    drain_native_history(&core);
+    assert!(core.restore_markers_json(
+        "[{\"id\":7,\"label\":\"Chorus\",\"beat\":4.0,\"color\":\"#646496\"}]"
+    ));
+    assert!(core.marker_history.lock().unwrap().is_empty());
+    assert!(core.marker_redo_history.lock().unwrap().is_empty());
+
+    // The mutator boundary records from here on; a later restore
+    // still neither records nor clears that entry.
+    assert!(core.upsert_marker(8, "Verse", 20.0, "#abcdef"));
+    assert_eq!(core.marker_history.lock().unwrap().len(), 1);
+    assert!(core.restore_markers_json(
+        "[{\"id\":7,\"label\":\"Chorus\",\"beat\":4.0,\"color\":\"#646496\"}]"
+    ));
+    assert_eq!(core.marker_history.lock().unwrap().len(), 1);
+    assert!(core.marker_redo_history.lock().unwrap().is_empty());
+}
+
 fn groove_contract(id: u32) -> crate::project_contracts::GrooveMapContract {
     crate::project_contracts::GrooveMapContract {
         id,

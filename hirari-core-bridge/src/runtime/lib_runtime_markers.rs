@@ -135,7 +135,10 @@ impl HirariCore {
     /// Upserts a point marker. This is a whole-struct replace: calling it
     /// for an id that previously carried a range CLEARS any existing
     /// `end_beat`. Use [`Self::upsert_marker_with_end_beat`] to preserve or
-    /// set a range explicitly.
+    /// set a range explicitly. Like every marker mutator, a change is one
+    /// marker-history entry (and clears marker redo); an identical rewrite
+    /// records nothing. Bulk/load replacement stays on
+    /// [`Self::restore_markers_json`], which records nothing.
     pub fn upsert_marker(&self, id: u32, label: &str, beat: f64, color: &str) -> bool {
         self.upsert_marker_with_end_beat(id, label, beat, color, None)
     }
@@ -161,6 +164,7 @@ impl HirariCore {
         let Ok(mut markers) = self.markers.lock() else {
             return false;
         };
+        let before = markers.clone();
         if let Some(existing) = markers.iter_mut().find(|item| item.id == id) {
             *existing = marker;
         } else if markers.len() >= 65_536 {
@@ -169,7 +173,9 @@ impl HirariCore {
             markers.push(marker);
         }
         markers.sort_by(|a, b| a.beat.total_cmp(&b.beat).then_with(|| a.id.cmp(&b.id)));
+        let after = markers.clone();
         drop(markers);
+        self.record_marker_snapshot(before, after);
         self.publish_production_event(crate::production_events::ProductionEvent::MarkerChanged {
             marker_id: id,
         });
@@ -203,14 +209,17 @@ impl HirariCore {
         .to_string()
     }
 
-    /// Sets (or, with `None`, clears) the range end of an existing marker.
-    /// Returns false for an unknown id or an invalid end, leaving the
-    /// stored marker untouched. The start beat is unchanged, so no
-    /// re-sort is needed.
+    /// Sets (or, with `None`, clears) the range end of an existing marker,
+    /// as one marker-history entry (one undo step, clearing marker redo;
+    /// setting the end already stored records nothing). Returns false for
+    /// an unknown id or an invalid end, leaving the stored marker and
+    /// history untouched. The start beat is unchanged, so no re-sort is
+    /// needed.
     pub fn set_marker_range(&self, id: u32, end_beat: Option<f64>) -> bool {
         let Ok(mut markers) = self.markers.lock() else {
             return false;
         };
+        let before = markers.clone();
         let Some(existing) = markers.iter_mut().find(|item| item.id == id) else {
             return false;
         };
@@ -220,7 +229,9 @@ impl HirariCore {
             return false;
         }
         existing.end_beat = end_beat;
+        let after = markers.clone();
         drop(markers);
+        self.record_marker_snapshot(before, after);
         self.publish_production_event(crate::production_events::ProductionEvent::MarkerChanged {
             marker_id: id,
         });
@@ -339,10 +350,14 @@ impl HirariCore {
             return;
         }
         // depth_after is the native undo depth at record time so the
-        // find-by-depth restore in arrangement_history can match this
-        // entry when unwinding to exactly that depth. Hardcoding 0
-        // strands the entry whenever any native edit exists (the
-        // pop-at-depth-0 path never runs and find(>0) never matches).
+        // restore in arrangement_history can match this entry when
+        // unwinding to exactly that depth. Hardcoding 0 strands the
+        // entry whenever any native edit exists (the pop-at-depth-0
+        // path never runs and a depth match above 0 never hits).
+        // Entries recorded at the same depth form one bundled group:
+        // the native-depth undo/redo helpers consume the whole group
+        // together (earliest `before` on undo, latest `after` on
+        // redo) instead of replaying single entries.
         let depth_after = self.engine_opt().map_or(0, |e| e.get_undo_count());
         if let Ok(mut history) = self.marker_history.lock() {
             history.push(crate::MarkerHistoryEntry {
@@ -476,15 +491,20 @@ impl HirariCore {
         ranges
     }
 
+    /// Deletes the marker `id` as one marker-history entry (one undo
+    /// step, clearing marker redo). Returns false — without touching
+    /// the table or history — when no marker carries that id.
     pub fn delete_marker(&self, id: u32) -> bool {
         let Ok(mut markers) = self.markers.lock() else {
             return false;
         };
-        let before = markers.len();
+        let before = markers.clone();
         markers.retain(|marker| marker.id != id);
-        let changed = markers.len() != before;
+        let changed = markers.len() != before.len();
+        let after = markers.clone();
         drop(markers);
         if changed {
+            self.record_marker_snapshot(before, after);
             self.publish_production_event(
                 crate::production_events::ProductionEvent::MarkerChanged { marker_id: id },
             );
@@ -492,6 +512,9 @@ impl HirariCore {
         changed
     }
 
+    /// Seeds the fresh-project table only. `new_project` clears the
+    /// marker histories around this call, and like
+    /// `restore_markers_json` it records no history of its own.
     pub fn reset_markers(&self) {
         if let Ok(mut markers) = self.markers.lock() {
             markers.clear();
