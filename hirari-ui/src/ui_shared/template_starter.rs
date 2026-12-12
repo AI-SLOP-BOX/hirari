@@ -114,6 +114,29 @@ pub(crate) fn create_template_project(core: &HirariCore, template: &str) -> Resu
             Err(format!("could not load template {template}"))
         };
     }
+    // Transactional built-in starters (round-36 P3): capture the
+    // outgoing project before the starter's new_project() destroys
+    // it, and restore it verbatim if any build step fails — a
+    // half-built template (missing demo audio, failed EQ insert)
+    // must not leave the previous project abandoned. Capture
+    // failure (None) proceeds unprotected, as before.
+    let capture = core.capture_project_rollback();
+    let result = create_builtin_template(core, template);
+    if result.is_err() {
+        if let Some(capture) = &capture {
+            if core.restore_project_rollback(capture) {
+                return result;
+            }
+            return Err(format!(
+                "{}; project rollback also failed — partial template state may remain",
+                result.unwrap_err()
+            ));
+        }
+    }
+    result
+}
+
+fn create_builtin_template(core: &HirariCore, template: &str) -> Result<(), String> {
     if template == "ELECTRONIC" {
         return create_electronic_arrangement(core);
     }

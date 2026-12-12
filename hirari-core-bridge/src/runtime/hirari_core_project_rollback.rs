@@ -741,3 +741,57 @@ impl HirariCore {
         Ok(())
     }
 }
+
+/// Opaque full-project rollback capture for host-driven multi-step
+/// operations that mutate the project outside the loaders (template
+/// starters): snapshot the outgoing project (native snapshot + every
+/// Rust mirror the load rollback restores), run the operation, and
+/// restore verbatim on failure via `restore_project_rollback`.
+/// Restoring also bumps the load generation (editors re-attach
+/// through the normal publish reset) and deletes the temp native
+/// snapshot file.
+pub struct ProjectRollbackCapture {
+    state: ProjectLoadRollbackState,
+}
+
+impl HirariCore {
+    /// Captures the current project for a later
+    /// `restore_project_rollback`. `None` when no engine is attached
+    /// or the capture itself fails (poisoned mirror lock, snapshot
+    /// write failure — logged; callers proceed unprotected only if
+    /// they choose to).
+    pub fn capture_project_rollback(&self) -> Option<ProjectRollbackCapture> {
+        let engine = self.engine_opt()?;
+        let path = std::env::temp_dir().join(format!(
+            "hirari-starter-rollback-{}-{}.native",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or_default()
+        ));
+        match self.capture_project_load_rollback(engine, path) {
+            Ok(state) => Some(ProjectRollbackCapture { state }),
+            Err(error) => {
+                log::warn!("project rollback capture failed: {error}");
+                None
+            }
+        }
+    }
+
+    /// Restores a capture taken by `capture_project_rollback`,
+    /// discarding everything the project became since. `true` iff
+    /// the full rollback landed (native snapshot, mirrors, and
+    /// histories); on failure the temp snapshot is left in place
+    /// for diagnosis and the project may be partially restored —
+    /// callers must surface the failure, not claim success.
+    pub fn restore_project_rollback(&self, capture: &ProjectRollbackCapture) -> bool {
+        match self.restore_project_load_rollback(&capture.state) {
+            Ok(()) => true,
+            Err(error) => {
+                log::warn!("project rollback restore failed: {error}");
+                false
+            }
+        }
+    }
+}

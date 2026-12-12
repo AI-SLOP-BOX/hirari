@@ -5656,6 +5656,35 @@ fn marker_group_undo_with_poisoned_table_restores_group_and_purged_redo() {
 }
 
 #[test]
+#[test]
+fn project_rollback_capture_restores_seeded_project() {
+    // Round-36 P3: the public capture/restore pair (template starter
+    // transaction) snapshots the outgoing project and restores it
+    // verbatim after a destructive new_project.
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new_offline().expect("offline core must initialize");
+    let track = core.add_audio_track();
+    assert_ne!(track, 0);
+    assert!(core.set_track_name(track, "KeepMe"));
+    assert!(core.upsert_marker(7, "Chorus", 4.0, "#646496"));
+    let markers_before = core.markers_json();
+    let capture = core
+        .capture_project_rollback()
+        .expect("capture must succeed with an engine attached");
+    core.new_project();
+    assert_ne!(
+        core.markers_json(),
+        markers_before,
+        "new_project must clear the seeded markers before restore"
+    );
+    assert!(core.restore_project_rollback(&capture));
+    assert_eq!(core.markers_json(), markers_before);
+    assert!(
+        core.get_project_layout_json().contains("KeepMe"),
+        "restored project must carry the seeded track"
+    );
+}
+
 /// Round-35 P2-1 (integrated trigger): cap 8 with 20 moves at native
 /// depth 1 followed by one move at depth 2 keeps 8 entries (7 depth-1
 /// survivors + the depth-2 entry) instead of draining all 20 depth-1
