@@ -380,6 +380,11 @@ const NOTATION_BEAM_TERTIARY_OFFSET: f64 = 4.0;
 /// Width of a secondary/tertiary beam stub left by an isolated
 /// sixteenth/32nd between longer beamed notes, in px.
 const NOTATION_BEAM_STUB_WIDTH: f64 = 8.0;
+/// Maximum beam slope in px per px of horizontal span (batch 444,
+/// slanted beams): the slant a group's head-height span would need
+/// is clamped to this ratio, then the flat-tip min-stem guarantee is
+/// re-applied at each end.
+const NOTATION_BEAM_MAX_SLOPE: f64 = 0.25;
 /// Along-stem spacing of stacked flags (16th/32nd), in px.
 const NOTATION_FLAG_SPACING: f64 = 7.0;
 /// Onset/end abutment tolerance in beats for beams and ties, also the
@@ -768,10 +773,89 @@ fn notation_beam_groups(notes: &[NotationRenderNote], bar_starts: &[f64]) -> Vec
     groups
 }
 
+/// Slanted beam-tip line for one group (batch 444): tips at the
+/// first/last stems follow the head-height slope, clamped to
+/// [`NOTATION_BEAM_MAX_SLOPE`], then shifted so the farthest head
+/// keeps the full nominal stem (the flat case is slope 0). Returns
+/// the tip y at each end `(y_first, y_last)`; intermediate tips
+/// interpolate. A single-member group degenerates to the flat tip.
+fn notation_beam_tip_line(
+    group: &[usize],
+    notes: &[NotationRenderNote],
+    stem_up: bool,
+) -> (f64, f64) {
+    let (Some(&first), Some(&last)) = (group.first(), group.last()) else {
+        return (0.0, 0.0);
+    };
+    let first_note = &notes[first];
+    let last_note = &notes[last];
+    let span_x = (last_note.x - first_note.x).abs();
+    let mut slope = 0.0;
+    if span_x > 0.0 && (first_note.x.is_finite() && last_note.x.is_finite()) {
+        slope = (last_note.y - first_note.y) / (last_note.x - first_note.x);
+        slope = slope.clamp(-NOTATION_BEAM_MAX_SLOPE, NOTATION_BEAM_MAX_SLOPE);
+    }
+    if stem_up {
+        // Farthest (highest) head: min y. Flat anchor then slant.
+        let anchor = group
+            .iter()
+            .map(|&index| notes[index].y)
+            .fold(f64::INFINITY, f64::min)
+            - NOTATION_STEM_LENGTH;
+        // y_first on the line anchored so that min over the group of
+        // (interp_y(x_i)) == anchor... but interp depends on y_first;
+        // solve: y_first such that the line through (x_first, y_first)
+        // with this slope has its minimum over the group at anchor.
+        // The minimum over a linear segment is at an end the slope
+        // descends toward; shifting the whole line by anchor - min
+        // achieves it regardless.
+        let raw_first = first_note.y;
+        let raw_last = raw_first + slope * (last_note.x - first_note.x);
+        let min_raw = group
+            .iter()
+            .map(|&index| {
+                raw_first + slope * (notes[index].x - first_note.x)
+            })
+            .fold(f64::INFINITY, f64::min);
+        let shift = anchor - min_raw;
+        (raw_first + shift, raw_last + shift)
+    } else {
+        let anchor = group
+            .iter()
+            .map(|&index| notes[index].y)
+            .fold(f64::NEG_INFINITY, f64::max)
+            + NOTATION_STEM_LENGTH;
+        let raw_first = first_note.y;
+        let raw_last = raw_first + slope * (last_note.x - first_note.x);
+        let max_raw = group
+            .iter()
+            .map(|&index| {
+                raw_first + slope * (notes[index].x - first_note.x)
+            })
+            .fold(f64::NEG_INFINITY, f64::max);
+        let shift = anchor - max_raw;
+        (raw_first + shift, raw_last + shift)
+    }
+}
+
+fn notation_beam_tip_y_at(
+    x: f64,
+    first_x: f64,
+    y_first: f64,
+    y_last: f64,
+    last_x: f64,
+) -> f64 {
+    if (last_x - first_x).abs() < f64::EPSILON {
+        return y_first;
+    }
+    y_first + (y_last - y_first) * ((x - first_x) / (last_x - first_x))
+}
+
 /// Assign every note its stem: unbeamed notes keep the individual
 /// middle-line rule at nominal length; beamed notes take the group
-/// direction and a shared flat beam-tip y (the farthest head keeps the
-/// full nominal stem, nearer heads get longer stems to reach it).
+/// direction and a beam-tip line (batch 444 slanted: tips follow the
+/// head-height slope clamped to [`NOTATION_BEAM_MAX_SLOPE`], the
+/// farthest head keeping the full nominal stem).
 fn notation_layout_notes(
     notes: &[NotationRenderNote],
     bar_starts: &[f64],
@@ -803,45 +887,61 @@ fn notation_layout_notes(
     for group in &groups {
         let group_steps: Vec<i32> = group.iter().map(|&index| notes[index].steps).collect();
         let stem_up = notation_beam_group_stem_up(&group_steps);
-        let beam_y = if stem_up {
-            group
-                .iter()
-                .map(|&index| notes[index].y)
-                .fold(f64::INFINITY, f64::min)
-                - NOTATION_STEM_LENGTH
-        } else {
-            group
-                .iter()
-                .map(|&index| notes[index].y)
-                .fold(f64::NEG_INFINITY, f64::max)
-                + NOTATION_STEM_LENGTH
+        let (y_first, y_last) = notation_beam_tip_line(group, notes, stem_up);
+        let (Some(&first_index), Some(&last_index)) = (group.first(), group.last()) else {
+            continue;
         };
+        let first_x = notes[first_index].x;
+        let last_x = notes[last_index].x;
         for &index in group {
             layout[index].stem_up = stem_up;
             layout[index].stem_x = notation_stem_x(layout[index].x, stem_up);
-            layout[index].stem_tip_y = beam_y;
+            // Tip line is defined on head x (slope from head heights);
+            // evaluate at the head x, the stem inherits that tip.
+            layout[index].stem_tip_y = notation_beam_tip_y_at(
+                layout[index].x,
+                first_x,
+                y_first,
+                y_last,
+                last_x,
+            );
             layout[index].beamed = true;
         }
     }
     (layout, groups)
 }
 
-/// One filled beam span as a 4-point polygon (flat, axis-aligned).
+/// One filled beam span as a 4-point polygon. Flat beams are
+/// axis-aligned rectangles; slanted beams (batch 444) use each end's
+/// own tip y — the quad is (x0, y0_first), (x1, y0_last),
+/// (x1, y1_last), (x0, y1_first) where y0 is the tip edge and y1 the
+/// head-side edge (offset by the beam thickness toward the heads).
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct NotationBeamQuad {
     points: [(f64, f64); 4],
 }
 
-fn notation_beam_quad(x0: f64, x1: f64, tip_y: f64, stem_up: bool) -> NotationBeamQuad {
+fn notation_beam_quad(
+    x0: f64,
+    x1: f64,
+    tip_y_first: f64,
+    tip_y_last: f64,
+    stem_up: bool,
+) -> NotationBeamQuad {
     // The primary beam sits at the stem tips extending toward the heads;
     // a secondary beam is the same quad shifted toward the heads.
-    let (y0, y1) = if stem_up {
-        (tip_y, tip_y + NOTATION_BEAM_THICKNESS)
+    let (off_first, off_last) = if stem_up {
+        (NOTATION_BEAM_THICKNESS, NOTATION_BEAM_THICKNESS)
     } else {
-        (tip_y - NOTATION_BEAM_THICKNESS, tip_y)
+        (-NOTATION_BEAM_THICKNESS, -NOTATION_BEAM_THICKNESS)
     };
     NotationBeamQuad {
-        points: [(x0, y0), (x1, y0), (x1, y1), (x0, y1)],
+        points: [
+            (x0, tip_y_first),
+            (x1, tip_y_last),
+            (x1, tip_y_last + off_last),
+            (x0, tip_y_first + off_first),
+        ],
     }
 }
 
@@ -870,6 +970,7 @@ fn notation_beam_quads(
             first.stem_x,
             last.stem_x,
             first.stem_tip_y,
+            last.stem_tip_y,
             first.stem_up,
         ));
         // (minimum flag count, tip offset toward the heads from the
@@ -882,10 +983,17 @@ fn notation_beam_quads(
             ),
         ];
         for (min_flags, offset) in levels {
-            let level_tip_y = if first.stem_up {
+            // Level tips interpolate between the (offset) primary tips
+            // so stacked beams stay parallel to a slanted primary.
+            let level_tip_y_first = if first.stem_up {
                 first.stem_tip_y + offset
             } else {
                 first.stem_tip_y - offset
+            };
+            let level_tip_y_last = if first.stem_up {
+                last.stem_tip_y + offset
+            } else {
+                last.stem_tip_y - offset
             };
             let mut run_start: Option<usize> = None; // position within group
             for (position, &index) in group.iter().enumerate() {
@@ -900,7 +1008,8 @@ fn notation_beam_quads(
                         group,
                         start_position,
                         position - 1,
-                        level_tip_y,
+                        level_tip_y_first,
+                        level_tip_y_last,
                     );
                 }
             }
@@ -911,7 +1020,8 @@ fn notation_beam_quads(
                     group,
                     start_position,
                     group.len() - 1,
-                    level_tip_y,
+                    level_tip_y_first,
+                    level_tip_y_last,
                 );
             }
         }
@@ -925,10 +1035,21 @@ fn push_beam_level_span(
     group: &[usize],
     start_position: usize,
     end_position: usize,
-    level_tip_y: f64,
+    level_tip_y_first: f64,
+    level_tip_y_last: f64,
 ) {
     let start = &layout[group[start_position]];
     let end = &layout[group[end_position]];
+    let (Some(&first_index), Some(&last_index)) = (group.first(), group.last()) else {
+        return;
+    };
+    // Interpolate on the STEM x line (batch 444 fix): level tips are
+    // the primary tips offset at each end, and primary tips live at
+    // stem_x — interpolating on head x would shift every stacked
+    // beam off its stem tip by slope * stem offset.
+    let first_x = layout[first_index].stem_x;
+    let last_x = layout[last_index].stem_x;
+    let tip_at = |x: f64| notation_beam_tip_y_at(x, first_x, level_tip_y_first, level_tip_y_last, last_x);
     if start_position == end_position {
         // Isolated member at this level: stub toward the next stem when
         // there is one, else back toward the previous stem.
@@ -937,12 +1058,13 @@ fn push_beam_level_span(
         } else {
             (start.stem_x - NOTATION_BEAM_STUB_WIDTH, start.stem_x)
         };
-        quads.push(notation_beam_quad(x0, x1, level_tip_y, start.stem_up));
+        quads.push(notation_beam_quad(x0, x1, tip_at(x0), tip_at(x1), start.stem_up));
     } else {
         quads.push(notation_beam_quad(
             start.stem_x,
             end.stem_x,
-            level_tip_y,
+            tip_at(start.stem_x),
+            tip_at(end.stem_x),
             start.stem_up,
         ));
     }
@@ -954,7 +1076,8 @@ fn push_beam_level_span(
 /// full note list; this is the paint-side half of window-edge
 /// correctness, so a beam entering or leaving the window is cut flush
 /// at the canvas edge instead of being regrouped to the in-window
-/// stems. Y coordinates pass through untouched.
+/// stems. Slanted beams (batch 444) interpolate each edge's y at the
+/// clip boundaries; flat beams pass through with unchanged ys.
 fn notation_clip_beam_quad_to_x_range(
     quad: &NotationBeamQuad,
     x_min: f64,
@@ -970,13 +1093,27 @@ fn notation_clip_beam_quad_to_x_range(
     if !(clipped_hi > clipped_lo) {
         return None;
     }
-    let (y0, y1) = (quad.points[0].1, quad.points[2].1);
+    // Untouched when fully inside (byte-identical flat path).
+    if clipped_lo == lo && clipped_hi == hi {
+        return Some(*quad);
+    }
+    let y_at = |x: f64, y_a: f64, y_b: f64| -> f64 {
+        if (hi - lo).abs() < f64::EPSILON {
+            y_a
+        } else {
+            y_a + (y_b - y_a) * ((x - lo) / (hi - lo))
+        }
+    };
+    let top_lo = y_at(clipped_lo, quad.points[0].1, quad.points[1].1);
+    let top_hi = y_at(clipped_hi, quad.points[0].1, quad.points[1].1);
+    let bot_lo = y_at(clipped_lo, quad.points[3].1, quad.points[2].1);
+    let bot_hi = y_at(clipped_hi, quad.points[3].1, quad.points[2].1);
     Some(NotationBeamQuad {
         points: [
-            (clipped_lo, y0),
-            (clipped_hi, y0),
-            (clipped_hi, y1),
-            (clipped_lo, y1),
+            (clipped_lo, top_lo),
+            (clipped_hi, top_hi),
+            (clipped_hi, bot_hi),
+            (clipped_lo, bot_lo),
         ],
     })
 }
@@ -1814,10 +1951,12 @@ impl HirariAmeApp {
     /// their true grouping; only the painting is clipped to the window,
     /// heads included when their sounding interval intersects it).
     /// Still not shipped: voices/chord beaming (no
-    /// voice field exists; chord tones stay flagged), slanted beams,
+    /// voice field exists; chord tones stay flagged),
     /// tuplets/double dots, lyrics/note resizing and marquee selection;
     /// empty clicks always add the natural pitch of the clicked staff
-    /// step.
+    /// step. Beams slant since batch 444 (slope clamped to
+    /// [`NOTATION_BEAM_MAX_SLOPE`], farthest head keeps the nominal
+    /// stem, paint clipping interpolates the slanted edges).
     ///
     /// Score PNG export (batch 429): the AmeUI #124 gap closed
     /// upstream (`ame_ui::render_canvas_offscreen` + `save_png_rgba`
@@ -3628,9 +3767,12 @@ mod tests {
     }
 
     #[test]
-    fn beam_layout_shares_one_flat_tip_and_emits_secondary_quads() {
-        // Up-stem sixteenths E4-G4-B4: E4 is farthest below the treble
-        // middle line, so the group stems up with one flat tip line.
+    fn beam_layout_slants_tips_and_emits_secondary_quads() {
+        // Up-stem sixteenths E4-G4-B4 ascending: tips follow the
+        // head-height slope (batch 444) — the farthest (last, highest)
+        // head keeps the full nominal stem, earlier tips ride the
+        // slanted line. E4 is the first note here, so tip[0] is
+        // REcomputed: the anchor is the minimum tip over the group.
         let notes = vec![
             render_test_note(64, 0.0, 0.25),
             render_test_note(67, 0.25, 0.25),
@@ -3639,21 +3781,41 @@ mod tests {
         let (layout, groups) = notation_layout_notes(&notes, &[]);
         assert!(layout.iter().all(|note| note.beamed && note.stem_up));
         let tip = layout[0].stem_tip_y;
-        assert!(layout.iter().all(|note| note.stem_tip_y == tip));
+        // Ascending heads -> tips descend toward the heads' end:
+        // last tip strictly above (smaller y than) first tip.
+        assert!(
+            layout[2].stem_tip_y < tip,
+            "ascending run must slant: first {} last {}",
+            tip,
+            layout[2].stem_tip_y
+        );
         assert!(
             layout.iter().all(|note| note.stem_x > note.x),
             "up-stems ride the head's right edge"
         );
-        let top_head_y = notes
+        // Farthest head (minimum tip y for up-stems; here the last
+        // note) sits exactly one nominal stem from its head.
+        let min_tip = layout.iter().map(|n| n.stem_tip_y).fold(f64::INFINITY, f64::min);
+        let farthest_head_y = notes
             .iter()
             .map(|note| note.y)
             .fold(f64::INFINITY, f64::min);
-        assert_eq!(tip, top_head_y - NOTATION_STEM_LENGTH);
+        assert_eq!(min_tip, farthest_head_y - NOTATION_STEM_LENGTH);
         let quads = notation_beam_quads(&layout, &groups);
         assert_eq!(quads.len(), 2, "primary + one secondary across the run");
         assert_eq!(quads[0].points[0], (layout[0].stem_x, tip));
-        assert_eq!(quads[0].points[2].1, tip + NOTATION_BEAM_THICKNESS);
+        // Slanted (batch 444): the far edge follows the LAST tip, not
+        // the first — each end keeps thickness toward the heads.
+        assert_eq!(
+            quads[0].points[2].1,
+            layout[2].stem_tip_y + NOTATION_BEAM_THICKNESS
+        );
         assert_eq!(quads[1].points[0].1, tip + NOTATION_BEAM_SECONDARY_OFFSET);
+        assert_eq!(
+            quads[1].points[1].1,
+            layout[2].stem_tip_y + NOTATION_BEAM_SECONDARY_OFFSET,
+            "secondary runs parallel to the slanted primary"
+        );
 
         // Down-stem group above the middle line: tips below the heads.
         let high = vec![
@@ -3668,7 +3830,8 @@ mod tests {
         assert_eq!(quads.len(), 2);
         assert_eq!(
             quads[0].points[0].1,
-            layout[0].stem_tip_y - NOTATION_BEAM_THICKNESS
+            layout[0].stem_tip_y,
+            "down-stem primary tip edge sits at the (slanted) first tip"
         );
 
         // Mixed eighth-sixteenth-eighth: the isolated sixteenth leaves
@@ -3720,6 +3883,51 @@ mod tests {
     }
 
     #[test]
+    fn beam_slope_clamps_and_clip_interpolates_edges() {
+        // Batch 444: a steep ascending run clamps its beam slope to
+        // NOTATION_BEAM_MAX_SLOPE (tips still anchor the farthest
+        // head at one nominal stem), and paint clipping a slanted
+        // quad interpolates y at the clip edges.
+        let steep = vec![
+            render_test_note(64, 0.0, 0.25),
+            render_test_note(76, 0.25, 0.25),
+            render_test_note(88, 0.5, 0.25),
+        ];
+        let (layout, groups) = notation_layout_notes(&steep, &[]);
+        assert_eq!(groups.len(), 1);
+        let rise = layout[2].stem_tip_y - layout[0].stem_tip_y;
+        let run = layout[2].stem_x - layout[0].stem_x;
+        assert!(run > 0.0);
+        assert!(
+            (rise / run).abs() <= NOTATION_BEAM_MAX_SLOPE + 1.0e-9,
+            "beam slope {} must clamp to {}",
+            rise / run,
+            NOTATION_BEAM_MAX_SLOPE
+        );
+        // The farthest head keeps the nominal stem. This run stems
+        // DOWN (measured ups=[false,false,false]: the notes sit above
+        // the middle line), so the anchor is the MAXIMUM tip ==
+        // lowest head + stem length.
+        let max_tip = layout.iter().map(|n| n.stem_tip_y).fold(f64::NEG_INFINITY, f64::max);
+        let lowest_head_y = steep.iter().map(|n| n.y).fold(f64::NEG_INFINITY, f64::max);
+        assert_eq!(max_tip, lowest_head_y + NOTATION_STEM_LENGTH);
+        // Clip a slanted primary mid-span: edges interpolate.
+        let quads = notation_beam_quads(&layout, &groups);
+        let quad = quads[0];
+        let mid_x = (quad.points[0].0 + quad.points[1].0) / 2.0;
+        let clipped = notation_clip_beam_quad_to_x_range(&quad, mid_x, quad.points[1].0 + 10.0)
+            .expect("clip keeps right half");
+        let expected_top = (quad.points[0].1 + quad.points[1].1) / 2.0;
+        assert!(
+            (clipped.points[0].1 - expected_top).abs() < 1.0e-9,
+            "clip top edge must interpolate: got {} want {}",
+            clipped.points[0].1,
+            expected_top
+        );
+        assert_eq!(clipped.points[1], quad.points[1]);
+    }
+
+    #[test]
     fn tertiary_beams_complete_32nd_runs_and_stub_isolated_32nds() {
         // A pure 32nd run of four reads as three beams: primary at the
         // tips, secondary a further offset toward the heads, tertiary a
@@ -3743,6 +3951,11 @@ mod tests {
         assert_eq!(quads[0].points[0], (layout[0].stem_x, tip));
         assert_eq!(quads[0].points[1].0, layout[3].stem_x);
         assert_eq!(
+            quads[0].points[1].1,
+            layout[3].stem_tip_y,
+            "slanted primary reaches the last tip at the far end"
+        );
+        assert_eq!(
             quads[1].points[0].1,
             tip + NOTATION_BEAM_SECONDARY_OFFSET,
             "secondary sits toward the heads from the primary"
@@ -3754,9 +3967,14 @@ mod tests {
             tip + NOTATION_BEAM_SECONDARY_OFFSET + NOTATION_BEAM_TERTIARY_OFFSET,
             "tertiary sits 4px below (toward the heads from) secondary"
         );
+        // Tertiary far edge: last tip + tertiary offset + thickness
+        // (points[2] is the head-side corner at the FAR end).
         assert_eq!(
             quads[2].points[2].1,
-            quads[2].points[0].1 + NOTATION_BEAM_THICKNESS
+            layout[3].stem_tip_y
+                + NOTATION_BEAM_SECONDARY_OFFSET
+                + NOTATION_BEAM_TERTIARY_OFFSET
+                + NOTATION_BEAM_THICKNESS
         );
 
         // Down-stem runs mirror the tertiary offset upward.
@@ -3771,9 +3989,13 @@ mod tests {
         let tip = layout[0].stem_tip_y;
         let quads = notation_beam_quads(&layout, &groups);
         assert_eq!(quads.len(), 3);
+        // Down-stem far edge: last tip - tertiary offsets - thickness.
         assert_eq!(
             quads[2].points[2].1,
-            tip - NOTATION_BEAM_SECONDARY_OFFSET - NOTATION_BEAM_TERTIARY_OFFSET,
+            layout[3].stem_tip_y
+                - NOTATION_BEAM_SECONDARY_OFFSET
+                - NOTATION_BEAM_TERTIARY_OFFSET
+                - NOTATION_BEAM_THICKNESS,
             "down-stem tertiary mirrors toward the heads"
         );
 
@@ -3814,10 +4036,26 @@ mod tests {
                 "stub level {level} reaches toward the next stem"
             );
         }
-        assert_eq!(quads[1].points[0].1, tip + NOTATION_BEAM_SECONDARY_OFFSET);
+        // Slanted (batch 444): the stub's left edge interpolates the
+        // level line at the STEM x, not the flat tip+offset.
+        let first_stem_x = layout[groups[0][0]].stem_x;
+        let last_stem_x = layout[*groups[0].last().unwrap()].stem_x;
+        let stub_y = |offset: f64| {
+            notation_beam_tip_y_at(
+                layout[1].stem_x,
+                first_stem_x,
+                layout[0].stem_tip_y + offset,
+                layout[2].stem_tip_y + offset,
+                last_stem_x,
+            )
+        };
+        assert_eq!(
+            quads[1].points[0].1,
+            stub_y(NOTATION_BEAM_SECONDARY_OFFSET)
+        );
         assert_eq!(
             quads[2].points[0].1,
-            tip + NOTATION_BEAM_SECONDARY_OFFSET + NOTATION_BEAM_TERTIARY_OFFSET
+            stub_y(NOTATION_BEAM_SECONDARY_OFFSET + NOTATION_BEAM_TERTIARY_OFFSET)
         );
 
         // Run-final isolated 32nd: both stubs reach back toward the
