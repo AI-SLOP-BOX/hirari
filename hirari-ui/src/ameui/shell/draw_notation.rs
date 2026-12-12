@@ -2027,7 +2027,14 @@ fn notation_ties(layout: &[NotationLayoutNote]) -> Vec<NotationTie> {
 
     let mut ties = Vec::new();
     for (from, a) in layout.iter().enumerate() {
-        if !a.length_beats.is_finite() || a.length_beats <= 0.0 || !a.start_beat.is_finite() {
+        // Batch 469: grace notes never tie in either direction —
+        // an ornament slashes into its main note without a tie,
+        // and a main note never ties into a following grace.
+        if a.grace
+            || !a.length_beats.is_finite()
+            || a.length_beats <= 0.0
+            || !a.start_beat.is_finite()
+        {
             continue;
         }
         let end_beat = a.start_beat + a.length_beats;
@@ -2051,6 +2058,7 @@ fn notation_ties(layout: &[NotationLayoutNote]) -> Vec<NotationTie> {
             // First exact candidate in this bucket is its winner.
             let bucket_best = candidates[lo..hi].iter().copied().find(|&to| {
                 to != from
+                    && !layout[to].grace
                     && layout[to].start_beat > a.start_beat
                     && notation_abuts(a.start_beat, a.length_beats, layout[to].start_beat)
             });
@@ -5372,6 +5380,31 @@ mod tests {
             dynamics,
             vec![Some("mf"), None, None, Some("f"), None, Some("p")],
             "one marking per per-staff level run: {dynamics:?}"
+        );
+    }
+
+    #[test]
+    fn grace_notes_never_tie_in_either_direction() {
+        // Grace (0) abuts a same-pitch main (1): no tie grace->main.
+        // Plain pair (2,3) abutting same pitch: ties as before.
+        // Main (3) abuts grace (4) same pitch: no tie main->grace.
+        let mut grace_in = render_test_note(64, 0.0, 0.5);
+        grace_in.grace = true;
+        let mut grace_out = render_test_note(67, 3.0, 0.5);
+        grace_out.grace = true;
+        let notes = vec![
+            grace_in,
+            render_test_note(64, 0.5, 1.0),
+            render_test_note(67, 1.5, 1.0),
+            render_test_note(67, 2.5, 0.5),
+            grace_out,
+        ];
+        let (layout, _) = notation_layout_notes(&notes, &[0.0, 8.0]);
+        let ties = notation_ties(&layout);
+        assert_eq!(
+            ties.iter().map(|tie| (tie.from, tie.to)).collect::<Vec<_>>(),
+            vec![(2, 3)],
+            "only the plain abutting pair ties: {ties:?}"
         );
     }
 
