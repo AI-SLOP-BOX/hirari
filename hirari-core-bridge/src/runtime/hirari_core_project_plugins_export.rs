@@ -39,6 +39,7 @@ impl HirariCore {
                 velocity: note.velocity,
                 voice: note.midi_channel,
                 lyric: note.lyric.clone(),
+                grace: note.grace,
             });
         }
         let export_parts = grouped

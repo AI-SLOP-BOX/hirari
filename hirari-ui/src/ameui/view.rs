@@ -1833,6 +1833,39 @@ impl HirariAmeApp {
                                 .into(),
                         );
                     }
+                    // Grace toggle (batch 456): same button and
+                    // semantics as the piano-roll toolbar's GRACE.
+                    {
+                        let grace_core = self.core.clone();
+                        let grace_notes = self.piano_notes.clone();
+                        let grace_selected = self.selected_note.clone();
+                        let grace_multi = self.selected_notes.clone();
+                        let grace_track = self.piano_track.clone();
+                        let grace_locked = self.arrange_locked.clone();
+                        let grace_feedback = self.transport_feedback.clone();
+                        let grace_status = self.status.clone();
+                        notation_voice_views.push(
+                            ButtonView::new("GRACE")
+                                .small()
+                                .secondary()
+                                .tooltip("Mark the selected note(s) on this track as grace notes (press again to clear; one undo entry)")
+                                .action_id("notation.toggle_grace")
+                                .on_press(move |_| {
+                                    let Some(core) = &grace_core else { return };
+                                    crate::ameui::shell::draw_piano::toggle_grace_on_selected_notes(
+                                        core,
+                                        &grace_notes,
+                                        &grace_selected,
+                                        &grace_multi,
+                                        &grace_track,
+                                        &grace_locked,
+                                        &grace_feedback,
+                                        &grace_status,
+                                    );
+                                })
+                                .into(),
+                        );
+                    }
                     let score_export_status = self.status.clone();
                     let score_export_slot = self.pending_score_export.clone();
                     let score_export_open = self.score_export_dialog_open.clone();

@@ -1443,6 +1443,7 @@ fn an_expression_map_articulation_above_127_survives_a_project_reload() {
         repeat_count: 1,
         take_id: 0,
         voice: 0,
+        grace: false,
     });
     document.save_atomic(&fixture.path).unwrap();
 
@@ -8108,6 +8109,7 @@ fn note_voice_persists_and_validates() {
         repeat_count: 1,
         take_id: 0,
         voice: 0,
+        grace: false,
     };
     assert!(note.validate().is_ok());
     // Voice 1 (0) is skipped on serialize — legacy bytes unchanged.
@@ -8129,6 +8131,48 @@ fn note_voice_persists_and_validates() {
     let legacy_note: crate::project_contracts::MidiNoteContract =
         serde_json::from_str(&legacy).unwrap();
     assert_eq!(legacy_note.voice, 0);
+}
+
+// Batch 456: the grace flag persists on the note contract
+// (additive field): grace notes serialize with `"grace":true`,
+// plain notes (and legacy documents without the field) stay
+// byte-identical and load as non-grace.
+#[test]
+fn note_grace_persists_and_legacy_loads_plain() {
+    let mut note = crate::project_contracts::MidiNoteContract {
+        track_id: 1,
+        region_id: 0,
+        pitch: 64,
+        midi_channel: 0,
+        articulation: 0,
+        velocity: 100,
+        start_sample: 0,
+        length_samples: 600,
+        lyric: String::new(),
+        phoneme: String::new(),
+        pitch_curve_cents: Vec::new(),
+        vibrato_depth_cents: 0,
+        vibrato_rate_millihz: 5_000,
+        portamento_samples: 0,
+        probability: 100,
+        repeat_count: 1,
+        take_id: 0,
+        voice: 0,
+        grace: false,
+    };
+    let plain = serde_json::to_string(&note).unwrap();
+    assert!(!plain.contains("\"grace\""), "plain note must not serialize grace: {plain}");
+    note.grace = true;
+    let graced = serde_json::to_string(&note).unwrap();
+    assert!(graced.contains("\"grace\":true"), "grace must serialize: {graced}");
+    let back: crate::project_contracts::MidiNoteContract =
+        serde_json::from_str(&graced).unwrap();
+    assert!(back.grace);
+    // A legacy document without the field loads as non-grace.
+    let legacy = graced.replace(",\"grace\":true", "");
+    let legacy_note: crate::project_contracts::MidiNoteContract =
+        serde_json::from_str(&legacy).unwrap();
+    assert!(!legacy_note.grace);
 }
 
 // ARA2 region binding: the endpoint binds to a live engine region's

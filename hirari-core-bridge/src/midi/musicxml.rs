@@ -18,6 +18,10 @@ pub struct MusicXmlNote {
     pub velocity: u8,
     pub voice: u8,
     pub lyric: String,
+    /// `<grace/>` present on the source note (batch 456). Import
+    /// keeps absolute positions (the grace length still occupies
+    /// its authored span; no time is stolen from the next note).
+    pub grace: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -424,6 +428,7 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
                                     velocity: read_velocity(element, current_dynamic),
                                     voice,
                                     lyric: read_note_text(element),
+                                    grace: child(element, "grace").is_some(),
                                 });
                                 if tie_start {
                                     tied_notes.insert(key, notes.len() - 1);
@@ -620,6 +625,8 @@ pub struct MusicXmlExportNote {
     pub velocity: u8,
     pub voice: u8,
     pub lyric: String,
+    /// Emit `<grace/>` (batch 456).
+    pub grace: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -844,8 +851,9 @@ pub fn export_musicxml(
                     }
                     _ => String::new(),
                 };
+                let grace_xml = if note.grace { "<grace/>" } else { "" };
                 xml.push_str(&format!(
-                    "{dynamic_xml}<note><pitch><step>{step}</step>{alter}<octave>{octave}</octave></pitch><duration>{duration}</duration>{tie_stop_xml}<voice>{voice}</voice><type>{note_type}</type>{dots}<play><other-play type=\"velocity\">{}</other-play></play>{notations}{lyric}</note>",
+                    "{dynamic_xml}<note>{grace_xml}<pitch><step>{step}</step>{alter}<octave>{octave}</octave></pitch><duration>{duration}</duration>{tie_stop_xml}<voice>{voice}</voice><type>{note_type}</type>{dots}<play><other-play type=\"velocity\">{}</other-play></play>{notations}{lyric}</note>",
                     note.velocity,
                 ));
                 cursor = start_tick.saturating_add(duration);
@@ -927,6 +935,7 @@ mod tests {
                     velocity: 84,
                     voice: 0,
                     lyric: "la".to_owned(),
+                    grace: false,
                 },
                 MusicXmlExportNote {
                     start_beat: 1.0,
@@ -935,6 +944,7 @@ mod tests {
                     velocity: 100,
                     voice: 0,
                     lyric: String::new(),
+                    grace: false,
                 },
                 MusicXmlExportNote {
                     start_beat: 2.0,
@@ -943,6 +953,7 @@ mod tests {
                     velocity: 52,
                     voice: 0,
                     lyric: String::new(),
+                    grace: false,
                 },
             ],
         }]

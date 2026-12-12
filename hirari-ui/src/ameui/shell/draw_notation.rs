@@ -350,7 +350,9 @@ fn notation_note_spelling(pitch: u8, signature: KeySignatureContract) -> Notatio
 // Declared v1 cuts (documented at the painter too): a beam "voice group" is same-track + same-staff + same voice (batch 453: PianoNote.voice, 0 = v1) +
 // temporally consecutive eighth-or-shorter notes; chords (several
 // pitches at one onset) beam as single-stem events since batch 450;
-// beams are flat (no slant adjustment) and break at barlines; ties join
+// beams slant with the head heights since batch 444 and break at
+// barlines; grace notes (batch 456) paint small/slashed and never
+// beam, chord or tuplet; ties join
 // same-pitch notes whose end/start abut within tolerance. Beam/tie
 // grouping is computed over the FULL track note list (never truncated to
 // the visible window, so a run crossing a window edge keeps its true
@@ -367,6 +369,22 @@ fn notation_note_spelling(pitch: u8, signature: KeySignatureContract) -> Notatio
 const NOTATION_HEAD_RADIUS: f64 = 4.5;
 /// Nominal stem length in px, as shipped.
 const NOTATION_STEM_LENGTH: f64 = 22.0;
+/// Grace-note head scale (batch 456): ornament heads paint at
+/// roughly two-thirds size (and always filled) with a slash
+/// through the stem, the standard grace-note convention.
+const NOTATION_GRACE_HEAD_SCALE: f64 = 0.66;
+
+/// The diagonal slash through a grace note's stem (batch 456):
+/// a short stroke crossing the stem a quarter of the way from
+/// the tip toward the head. Pure geometry so the painter and
+/// tests share one definition.
+fn notation_grace_slash(stem_x: f64, head_y: f64, stem_tip_y: f64) -> ((f64, f64), (f64, f64)) {
+    let center_y = stem_tip_y + (head_y - stem_tip_y) * 0.25;
+    (
+        (stem_x - 3.0, center_y + 3.0),
+        (stem_x + 3.0, center_y - 3.0),
+    )
+}
 /// Beam thickness in px.
 const NOTATION_BEAM_THICKNESS: f64 = 4.0;
 /// Secondary (sixteenth) beam offset from the primary beam, toward the
@@ -677,6 +695,9 @@ struct NotationRenderNote {
     lyric: Option<String>,
     /// Notation voice (batch 453), 0 = voice 1.
     voice: u8,
+    /// Grace (ornament) flag (batch 456): paints small/slashed
+    /// and never beams, chords or tuplets.
+    grace: bool,
 }
 
 /// Printable lyric for paint (batch 449): trims authoring
@@ -736,6 +757,8 @@ struct NotationLayoutNote {
     chord_stem_shared: Option<usize>,
     /// Notation voice (batch 453), 0 = voice 1.
     voice: u8,
+    /// Grace (ornament) flag (batch 456).
+    grace: bool,
 }
 
 impl NotationLayoutNote {
@@ -900,7 +923,7 @@ fn notation_tuplets(
      for voice in 0..=3u8 {
         let mut order: Vec<usize> = (0..notes.len())
             .filter(|&index| {
-                (notes[index].steps >= 2) == on_treble && notes[index].voice == voice
+                (notes[index].steps >= 2) == on_treble && notes[index].voice == voice && !notes[index].grace
             })
             .collect();
         order.sort_by(|&a, &b| {
@@ -1018,7 +1041,7 @@ fn notation_chord_onsets(
         for voice in 0..=3u8 {
             let mut order: Vec<usize> = (0..notes.len())
                 .filter(|&index| {
-                    (notes[index].steps >= 2) == on_treble && notes[index].voice == voice
+                    (notes[index].steps >= 2) == on_treble && notes[index].voice == voice && !notes[index].grace
                 })
                 .collect();
         order.sort_by(|&a, &b| {
@@ -1121,7 +1144,9 @@ fn notation_beam_groups(notes: &[NotationRenderNote], bar_starts: &[f64]) -> Vec
             members: vec![index],
             start_beat: note.start_beat,
             length_beats: note.length_beats,
-            eligible: notation_flag_count(note.length_beats) > 0,
+            // Grace notes never beam (batch 456): they stand alone
+            // with their small slashed head and stem.
+            eligible: notation_flag_count(note.length_beats) > 0 && !note.grace,
         });
     }
     let event_on_treble = |event: &BeamEvent| notes[event.members[0]].steps >= 2;
@@ -1309,6 +1334,7 @@ fn notation_layout_notes(
                 lyric: note.lyric.clone(),
                 chord_stem_shared: None,
                 voice: note.voice,
+                grace: note.grace,
             }
         })
         .collect();
@@ -2467,13 +2493,23 @@ fn paint_notation_note_model(
         notation_duration_class(note.length_beats),
         NotationDurationClass::Whole
     );
-    let filled = notation_head_filled(note.length_beats);
+    // Grace notes (batch 456) always paint a small filled head,
+    // whatever their authored length class.
+    let filled = note.grace || notation_head_filled(note.length_beats);
     let note_color = themed(context.theme().text, 235);
     let staff_background = themed(context.theme().background, 255);
     let note_stroke = Stroke::new(1.0);
+    let head_scale = if note.grace {
+        NOTATION_GRACE_HEAD_SCALE
+    } else {
+        1.0
+    };
     let ellipse = vello::kurbo::Ellipse::new(
         (x, y),
-        vello::kurbo::Vec2::new(NOTATION_HEAD_RADIUS * 0.72, NOTATION_HEAD_RADIUS),
+        vello::kurbo::Vec2::new(
+            NOTATION_HEAD_RADIUS * 0.72 * head_scale,
+            NOTATION_HEAD_RADIUS * head_scale,
+        ),
         0.0,
     );
     if filled {
@@ -2499,6 +2535,17 @@ fn paint_notation_note_model(
             None,
             &Line::new((note.stem_x, y), (note.stem_x, note.stem_tip_y)),
         );
+        // Grace slash through the stem (batch 456).
+        if note.grace {
+            let (from, to) = notation_grace_slash(note.stem_x, y, note.stem_tip_y);
+            scene.stroke(
+                &note_stroke,
+                Affine::IDENTITY,
+                note_color,
+                None,
+                &Line::new(from, to),
+            );
+        }
     }
     // Augmentation dots for dotted/double-dotted lengths (batch 445),
     // right of the head; on a line note (even steps on both staves)
@@ -2566,6 +2613,7 @@ fn paint_notation_note(
         y: geometry.y_for_steps(spelling.steps),
         lyric: None,
         voice: 0,
+        grace: false,
     };
     let (layout, _) = notation_layout_notes(std::slice::from_ref(&render), &[]);
     let note = &layout[0];
@@ -2897,6 +2945,7 @@ impl HirariAmeApp {
                 y: geometry.y_for_steps(spelling.steps),
                 lyric: notation_lyric_for_paint(&note.lyric),
                 voice: note.voice.min(3),
+                grace: note.grace,
             });
             render_selected.push(selected);
         }
@@ -3478,6 +3527,7 @@ mod tests {
             repeat_count: 1,
             take_id: 0,
             voice: 0,
+            grace: false,
         }
     }
 
@@ -3755,6 +3805,7 @@ mod tests {
             repeat_count: 1,
             take_id: 0,
             voice: 0,
+            grace: false,
         };
         let (hx, hy) = head_at(&geometry, 64, 4.0);
         let end_x = geometry.x_for_beat(5.0) - geometry.x0;
@@ -4663,7 +4714,40 @@ mod tests {
             y: geometry.y_for_steps(spelling.steps),
             lyric: None,
             voice: 0,
+            grace: false,
         }
+    }
+
+    #[test]
+    fn grace_notes_stand_alone_from_beams_chords_and_tuplets() {
+        // A grace eighth at beat 0, a plain eighth sharing its
+        // onset (must NOT chord with the grace), then an abutting
+        // main run that beams normally.
+        let mut grace = render_test_note(62, 0.0, 0.5);
+        grace.grace = true;
+        let chord_mate = render_test_note(65, 0.0, 0.5);
+        let main1 = render_test_note(64, 0.5, 0.5);
+        let main2 = render_test_note(67, 1.0, 0.5);
+        let notes = vec![grace, chord_mate, main1, main2];
+        let (layout, groups) = notation_layout_notes(&notes, &[0.0, 4.0]);
+        assert!(layout[0].grace);
+        assert!(!layout[0].beamed, "grace notes never beam");
+        assert!(
+            groups.iter().all(|group| !group.contains(&0)),
+            "no beam group may claim the grace note: {groups:?}"
+        );
+        assert_eq!(
+            layout[0].chord_stem_shared, None,
+            "grace keeps its own stem (never a chord tone)"
+        );
+        assert!(
+            groups.iter().any(|group| group == &vec![1, 2, 3]),
+            "the plain abutting run still beams: {groups:?}"
+        );
+        // Slash geometry: crosses the stem a quarter from the tip.
+        let (from, to) = notation_grace_slash(100.0, 50.0, 28.0);
+        assert_eq!(from, (97.0, 36.5));
+        assert_eq!(to, (103.0, 30.5));
     }
 
     #[test]
@@ -5528,6 +5612,7 @@ mod tests {
                 y: geometry.y_for_steps(spelling.steps),
                 lyric: None,
                 voice: 0,
+                grace: false,
             }
         };
         let notes = vec![

@@ -327,6 +327,7 @@ impl HirariAmeApp {
                                         repeat_count: 1,
                                         take_id: 0,
                                         voice: 0,
+                                        grace: false,
                                     });
                                 }
                                 if let Some(core) = &cell_core {

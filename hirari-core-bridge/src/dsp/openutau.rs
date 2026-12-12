@@ -135,6 +135,7 @@ pub fn notes_as_midi(
             repeat_count: 1,
             take_id: 0,
             voice: 0,
+            grace: false,
         };
         contract.validate().map_err(|error| error.to_string())?;
         result.push(contract);

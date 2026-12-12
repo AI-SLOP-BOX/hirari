@@ -926,6 +926,38 @@ impl HirariAmeApp {
                 });
             piano_tool_buttons.push(button.into());
         }
+        // Grace toggle (batch 456): marks the effective selection
+        // as grace notes (small slashed heads in notation, never
+        // beamed); pressing again with all-grace selected clears.
+        // One undo entry, same selection semantics as V1..V4.
+        {
+            let grace_core = self.core.clone();
+            let grace_notes = self.piano_notes.clone();
+            let grace_selected = self.selected_note.clone();
+            let grace_multi = self.selected_notes.clone();
+            let grace_track = self.piano_track.clone();
+            let grace_locked = self.arrange_locked.clone();
+            let grace_feedback = self.transport_feedback.clone();
+            let grace_status = self.status.clone();
+            let grace_button = ButtonView::new("GRACE")
+                .action_id("piano.toggle_grace")
+                .secondary()
+                .tooltip("Mark the selected note(s) on this track as grace notes (press again to clear; one undo entry)")
+                .on_press(move |_| {
+                    let Some(core) = &grace_core else { return };
+                    crate::ameui::shell::draw_piano::toggle_grace_on_selected_notes(
+                        core,
+                        &grace_notes,
+                        &grace_selected,
+                        &grace_multi,
+                        &grace_track,
+                        &grace_locked,
+                        &grace_feedback,
+                        &grace_status,
+                    );
+                });
+            piano_tool_buttons.push(grace_button.into());
+        }
         // Chord controls (piano roll): root/quality/length/inversion
         // steppers plus the insert action at the playhead.
         let chord_root_state = self.chord_root.clone();
@@ -1051,6 +1083,7 @@ impl HirariAmeApp {
                         repeat_count: 1,
                         take_id: 0,
                         voice: 0,
+                        grace: false,
                     });
                 }
                 // Also record a chord-track event so progression-aware
@@ -1317,6 +1350,7 @@ impl HirariAmeApp {
                             repeat_count: 1,
                             take_id: 0,
                             voice: 0,
+                            grace: false,
                         });
                     }
                     if (0..=127).contains(&chord_root) {
@@ -2344,6 +2378,99 @@ mod tests {
                 core.redo();
                 harness.app().refresh_arrange_state(&core);
                 assert_eq!(voices_of(harness.app()), vec![(60, 2), (64, 2), (67, 0)]);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn grace_button_marks_and_clears_selected_notes_with_undo() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let track = core.add_midi_track();
+                assert_ne!(track, 0);
+                for (pitch, beat, length) in [(60u8, 0.0f64, 2.0f64), (64, 0.0, 2.0)] {
+                    let start = core.beats_to_samples(beat);
+                    core.set_midi_note(
+                        track,
+                        pitch,
+                        90,
+                        start,
+                        core.beats_to_samples(beat + length) - start,
+                    );
+                }
+                app.show_genesis.set(false);
+                app.workspace_screen.set("MIDI".to_owned());
+                app.piano_track.set(track);
+                app.refresh_arrange_state(&core);
+
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1200,
+                    },
+                )
+                .unwrap();
+                let grace_of = |app: &HirariAmeApp| {
+                    let mut graces: Vec<(u8, bool)> = app
+                        .piano_notes
+                        .get()
+                        .iter()
+                        .filter(|note| note.track_id == track)
+                        .map(|note| (note.pitch, note.grace))
+                        .collect();
+                    graces.sort();
+                    graces
+                };
+                let grace_button = |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| {
+                    harness
+                        .find_button_by_action("piano.toggle_grace")
+                        .expect("grace button must paint")
+                };
+                assert_eq!(grace_of(harness.app()), vec![(60, false), (64, false)]);
+
+                // No selection: feedback, no undo entry minted.
+                let top_before = core.undo_top_name();
+                assert!(harness.click_button(grace_button(&harness)).unwrap());
+                assert_eq!(
+                    harness.app().transport_feedback.get().as_deref(),
+                    Some("No note selected")
+                );
+                assert_eq!(core.undo_top_name(), top_before);
+                harness.refresh().unwrap();
+
+                // Select pitch 60: GRACE marks it (one undo entry);
+                // pressing again with all-grace selected clears it.
+                let first = harness
+                    .app()
+                    .piano_notes
+                    .get()
+                    .iter()
+                    .position(|note| note.track_id == track && note.pitch == 60)
+                    .expect("note must mirror into the roll");
+                harness.app().selected_note.set(Some(first));
+                assert!(harness.click_button(grace_button(&harness)).unwrap());
+                assert_eq!(harness.app().status.get(), "GRACE MARKED ON 1 NOTES");
+                assert_eq!(grace_of(harness.app()), vec![(60, true), (64, false)]);
+                harness.refresh().unwrap();
+
+                assert!(harness.click_button(grace_button(&harness)).unwrap());
+                assert_eq!(harness.app().status.get(), "GRACE CLEARED FROM 1 NOTES");
+                assert_eq!(grace_of(harness.app()), vec![(60, false), (64, false)]);
+
+                // One undo restores the marked state, redo clears.
+                core.undo();
+                harness.app().refresh_arrange_state(&core);
+                assert_eq!(grace_of(harness.app()), vec![(60, true), (64, false)]);
+                core.redo();
+                harness.app().refresh_arrange_state(&core);
+                assert_eq!(grace_of(harness.app()), vec![(60, false), (64, false)]);
             })
             .unwrap()
             .join()

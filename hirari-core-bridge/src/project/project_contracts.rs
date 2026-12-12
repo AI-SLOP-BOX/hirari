@@ -857,6 +857,13 @@ pub struct MidiNoteContract {
     /// nonzero, so legacy documents stay byte-identical.
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub voice: u8,
+    /// Grace (ornament) flag (batch 456): the note paints as a
+    /// small slashed head in notation and never beams/chords/
+    /// tuplets. Playback ignores it — it is pure notation
+    /// authorship, like `voice`. Serialized only when true, so
+    /// legacy documents stay byte-identical.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub grace: bool,
 }
 
 /// MIDI messages emitted for an articulation at note-on or note-off.

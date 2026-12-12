@@ -118,6 +118,7 @@ struct ImportBeatNote {
     velocity: u8,
     midi_channel: u8,
     lyric: String,
+    grace: bool,
 }
 
 struct ImportBeatTrack {
@@ -363,6 +364,7 @@ impl HirariCore {
                             velocity: note.velocity.clamp(1, 127),
                             midi_channel: note.midi_channel.min(15),
                             lyric: note.lyric,
+                            grace: false,
                         }
                     })
                     .collect(),
@@ -412,6 +414,7 @@ impl HirariCore {
                         // MusicXML voice; mirror that on the way back in.
                         midi_channel: note.voice.min(15),
                         lyric: note.lyric,
+                        grace: note.grace,
                     })
                     .collect(),
             })
@@ -602,6 +605,7 @@ impl HirariCore {
                     repeat_count: 1,
                     take_id: 0,
                     voice: 0,
+                    grace: note.grace,
                 };
                 if contract.validate().is_err() {
                     return Err(fail(NoteImportFailure::new(
@@ -1445,6 +1449,7 @@ mod import_tests {
                 velocity: 90,
                 voice: 0,
                 lyric: String::new(),
+                grace: false,
             }],
         }];
         let bytes = crate::musicxml::export_musicxml_mxl(&parts, &[], &[], "Mxl Import")

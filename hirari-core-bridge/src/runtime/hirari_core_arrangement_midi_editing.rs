@@ -130,6 +130,7 @@ fn midi_contracts_from_packed(
             repeat_count: previous.map(|note| note.repeat_count).unwrap_or(1),
             take_id: 0,
             voice: 0,
+            grace: false,
         };
         if note.validate().is_err() {
             return None;

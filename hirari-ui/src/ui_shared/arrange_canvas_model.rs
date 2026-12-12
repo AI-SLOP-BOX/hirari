@@ -394,6 +394,10 @@ pub struct PianoNote {
     /// 0 = voice 1 (single-voice default); 1..=3 = voices 2..=4.
     /// Carried through notes_to_contracts like take_id.
     pub voice: u8,
+    /// Grace (ornament) flag mirrored from the contract (batch
+    /// 456): paints as a small slashed head in notation.
+    /// Carried through notes_to_contracts like take_id.
+    pub grace: bool,
 }
 
 /// Formats a MIDI pitch without underflowing at note 0 (`C-1`). Values above
@@ -474,6 +478,8 @@ pub(crate) fn try_parse_midi_notes_with_onsets(
         take_id: u32,
         #[serde(default)]
         voice: u8,
+        #[serde(default)]
+        grace: bool,
     }
     let layouts = serde_json::from_str::<Vec<NoteLayout>>(notes_json).ok()?;
     let mut notes = layouts
@@ -505,6 +511,7 @@ pub(crate) fn try_parse_midi_notes_with_onsets(
                     repeat_count: layout.repeat_count.max(1),
                     take_id: layout.take_id,
                     voice: layout.voice.min(3),
+                    grace: layout.grace,
                 },
                 layout.start_sample,
             ))
