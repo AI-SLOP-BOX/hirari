@@ -168,6 +168,11 @@ fn external_sync_candidate_with_source(
     Some(settings)
 }
 
+/// One-episode press-fallback warning latch (batch 442): the
+/// engine re-read failure warns once until a successful re-read
+/// clears it (mirrors the poll-mirror once-per-episode contract).
+static EXT_SYNC_PRESS_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The `(protocol index, source value, enabled)` a press handler
 /// other than the source cycler builds from: the engine truth
 /// re-read right now (`external_sync_status_json` via
@@ -185,14 +190,15 @@ fn ext_sync_press_base(
 ) -> (u32, hirari_core_bridge::sync_transport::SyncSource, bool) {
     use hirari_core_bridge::sync_transport::SyncSource;
     if let Some(state) = HirariAmeApp::engine_ext_sync_state(core) {
+        EXT_SYNC_PRESS_WARNED.store(false, std::sync::atomic::Ordering::SeqCst);
         return state;
     }
     // Fallback path (round-35 P3): the engine read failed, so the
     // candidate will be built from painted indexes — for an off-table
     // stored source that means Internal-family values can overwrite
     // the real routing (the batch-383 clobber). Today the status JSON
-    // always parses, so this is defense-in-depth: log loudly with the
-    // painted values instead of failing silently.
+    // always parses, so this is defense-in-depth: warn once per
+    // failure episode (batch 442) instead of per press.
     let entries = crate::ameui::shell::polling_engine::sync_source_entries(endpoints);
     let painted = (
         protocol_state.get(),
@@ -202,14 +208,16 @@ fn ext_sync_press_base(
             .unwrap_or(SyncSource::Internal),
         enabled_state.get(),
     );
-    log::warn!(
-        "external sync engine re-read failed at press time; building candidate \
-         from painted cycler state (protocol={}, source={:?}, enabled={}) — \
-         an off-table stored source may be overwritten",
-        painted.0,
-        painted.1,
-        painted.2
-    );
+    if !EXT_SYNC_PRESS_WARNED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        log::warn!(
+            "external sync engine re-read failed at press time; building candidate \
+             from painted cycler state (protocol={}, source={:?}, enabled={}) — \
+             an off-table stored source may be overwritten",
+            painted.0,
+            painted.1,
+            painted.2
+        );
+    }
     painted
 }
 
@@ -1554,6 +1562,28 @@ mod tests {
             "EXTERNAL SYNC OFF",
             "segment-less default readouts pass through for the next poll"
         );
+    }
+
+    #[test]
+    fn sync_press_fallback_warn_latches_once_per_episode() {
+        // Batch 442: the press-fallback warning fires once per
+        // failure episode and re-arms after a successful re-read.
+        use std::sync::atomic::Ordering;
+        EXT_SYNC_PRESS_WARNED.store(false, Ordering::SeqCst);
+        assert!(
+            !EXT_SYNC_PRESS_WARNED.swap(true, Ordering::SeqCst),
+            "first press of the episode warns"
+        );
+        assert!(
+            EXT_SYNC_PRESS_WARNED.swap(true, Ordering::SeqCst),
+            "repeat presses in the same episode stay silent"
+        );
+        EXT_SYNC_PRESS_WARNED.store(false, Ordering::SeqCst);
+        assert!(
+            !EXT_SYNC_PRESS_WARNED.swap(true, Ordering::SeqCst),
+            "a successful re-read re-arms the warning"
+        );
+        EXT_SYNC_PRESS_WARNED.store(false, Ordering::SeqCst);
     }
 
     #[test]
