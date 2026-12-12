@@ -1536,22 +1536,13 @@ mod tests {
                 SyncSource::Internal,
                 SyncSource::MidiPort(777),
                 SyncSource::MidiPort(258),
-                SyncSource::AudioDevice(1),
-                SyncSource::AudioDevice(2),
-                SyncSource::Network(8000),
             ]
         );
-        // Empty enumeration: Internal + legacy tail only.
+        // Empty enumeration: Internal only (batch 425 removed the
+        // dead AudioDevice/Network logical slots — stored values
+        // still load/paint/preserve, they are just not selectable).
         let bare = crate::ameui::shell::polling_engine::sync_source_entries(&[]);
-        assert_eq!(
-            bare,
-            vec![
-                SyncSource::Internal,
-                SyncSource::AudioDevice(1),
-                SyncSource::AudioDevice(2),
-                SyncSource::Network(8000),
-            ]
-        );
+        assert_eq!(bare, vec![SyncSource::Internal]);
         // The readout source segment follows a source-cycler press
         // immediately (the paint derives off-table labels from it).
         assert_eq!(
@@ -1578,12 +1569,13 @@ mod tests {
         );
         assert_eq!(
             sync_source_cycler_next(&entries, SyncSource::MidiPort(777)),
-            (SyncSource::AudioDevice(1), None)
+            (SyncSource::Internal, None),
+            "last entry wraps to INTERNAL without an off-entry report"
         );
         assert_eq!(
             sync_source_cycler_next(&entries, SyncSource::Network(8000)),
-            (SyncSource::Internal, None),
-            "last entry wraps to INTERNAL without an off-entry report"
+            (SyncSource::Internal, Some(SyncSource::Network(8000))),
+            "stored-but-unselectable sources enter at INTERNAL with a report"
         );
         // Unlisted: enter at the first entry (INTERNAL) and report
         // the source jumped from, so the handler logs it.

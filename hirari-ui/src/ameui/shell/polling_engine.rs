@@ -212,9 +212,22 @@ impl HirariAmeApp {
             self.low_latency_mode.set(core.low_latency_mode());
             // Enumerated MIDI endpoints first (batch 423): the index
             // mirror below positions the engine source within the
-            // CURRENT entry list built from this refresh.
-            let endpoints = parse_midi_input_endpoints(&core.list_midi_devices_json());
-            self.ext_sync_midi_endpoints.set(endpoints.clone());
+            // CURRENT entry list built from this refresh. Enumeration
+            // opens the host MIDI client (ALSA seq/CoreMIDI walk), so
+            // it only runs while the AUDIO card can paint/press it
+            // (batch 425 gate); other screens reuse the last mirror.
+            let endpoints =
+                if self.workspace_screen.get() == "AUDIO" || self.ext_sync_midi_endpoints.get().is_empty() {
+                    // (425 gate: enumerate on the AUDIO card, and once
+                    // anywhere until the mirror first fills — the SRC
+                    // cycler only paints here, so a stale mirror on
+                    // other screens is harmless until the next visit.)
+                    let endpoints = parse_midi_input_endpoints(&core.list_midi_devices_json());
+                    self.ext_sync_midi_endpoints.set(endpoints.clone());
+                    endpoints
+                } else {
+                    self.ext_sync_midi_endpoints.get()
+                };
             match parse_external_sync_status(&core.external_sync_status_json()) {
                 Some((protocol, source, enabled, readout)) => {
                     self.clear_poll_mirror_error("external sync status");
@@ -1476,21 +1489,24 @@ fn parse_external_sync_status(
     ))
 }
 
-/// The AUDIO card's sync-source entry list (batch 423): Internal,
-/// one `MidiPort(unique_id)` per enumerated MIDI input endpoint (in
-/// enumeration order), then the legacy logical Audio/Network slots.
-/// Single builder shared by the poll mirror (index derivation), the
-/// paint label, and every press handler so indices can never drift
-/// between them.
+/// The AUDIO card's sync-source entry list (batch 423, trimmed in
+/// 425): Internal, then one `MidiPort(unique_id)` per enumerated
+/// MIDI input endpoint (in enumeration order). The legacy logical
+/// AudioDevice/Network slots were removed from the cycler: no
+/// ingestion path feeds audio/network-domain clocks (the follower
+/// accepts every tag for those sources, so selecting one was a
+/// dead label). Stored AudioDevice/Network settings still load,
+/// paint raw, and are preserved by non-source presses (batch 383
+/// machinery); they simply cannot be re-selected here until a real
+/// ingestion path exists. Single builder shared by the poll mirror
+/// (index derivation), the paint label, and every press handler so
+/// indices can never drift between them.
 pub(in crate::ameui) fn sync_source_entries(
     endpoints: &[(u32, String)],
 ) -> Vec<hirari_core_bridge::sync_transport::SyncSource> {
     use hirari_core_bridge::sync_transport::SyncSource;
     let mut entries = vec![SyncSource::Internal];
     entries.extend(endpoints.iter().map(|(id, _)| SyncSource::MidiPort(*id)));
-    entries.push(SyncSource::AudioDevice(1));
-    entries.push(SyncSource::AudioDevice(2));
-    entries.push(SyncSource::Network(8000));
     entries
 }
 

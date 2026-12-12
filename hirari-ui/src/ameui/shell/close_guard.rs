@@ -2134,21 +2134,35 @@ mod tests {
             .find_button("EXTERNAL SYNC")
             .expect("sync toggle repaints");
         assert!(harness.click_button(button).unwrap());
-        assert!(harness.app().ext_sync_enabled.get());
+        // Batch 423/425: the press advances Internal -> the first
+        // enumerated MIDI endpoint (host unique id). With no
+        // endpoints enumerated the entry list is Internal-only, the
+        // press wraps to Internal itself, and enabling under MTC is
+        // rejected — assert that honest outcome instead.
+        let first_endpoint =
+            crate::ameui::shell::polling_engine::parse_midi_input_endpoints(
+                &core.list_midi_devices_json(),
+            )
+            .first()
+            .map(|(unique_id, _)| *unique_id);
         let status: serde_json::Value =
             serde_json::from_str(&core.external_sync_status_json()).expect("sync status JSON");
-        assert_eq!(status["enabled"], true);
         assert_eq!(status["protocol"], "Mtc");
-        // Batch 423: the press advances Internal -> the first
-        // enumerated MIDI endpoint (host unique id), falling back to
-        // the legacy AudioDevice(1) slot when nothing enumerates.
-        let expected_source = crate::ameui::shell::polling_engine::parse_midi_input_endpoints(
-            &core.list_midi_devices_json(),
-        )
-        .first()
-        .map(|(unique_id, _)| format!("MidiPort({unique_id})"))
-        .unwrap_or_else(|| "AudioDevice(1)".to_owned());
-        assert_eq!(status["source"], expected_source);
+        match first_endpoint {
+            Some(unique_id) => {
+                assert!(harness.app().ext_sync_enabled.get());
+                assert_eq!(status["enabled"], true);
+                assert_eq!(status["source"], format!("MidiPort({unique_id})"));
+            }
+            None => {
+                assert!(
+                    !harness.app().ext_sync_enabled.get(),
+                    "Internal + MTC enable must stay rejected with no endpoints"
+                );
+                assert_eq!(status["enabled"], false);
+                assert_eq!(status["source"], "Internal");
+            }
+        }
 
         // Toggle back off so the engine returns to its default.
         let button = harness
