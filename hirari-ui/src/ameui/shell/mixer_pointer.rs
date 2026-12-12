@@ -102,14 +102,30 @@ impl HirariAmeApp {
     /// partner capture and at the LK toggle; a missing core or an
     /// unparseable envelope keeps the set untouched.
     fn mixer_linked_scoped(&self) -> Vec<u32> {
-        if let Some(generation) = self
+        match self
             .core
             .as_ref()
             .and_then(|core| mixer_link_load_generation(core))
         {
-            if generation != self.mixer_linked_generation.get() {
-                self.mixer_linked_generation.set(generation);
-                self.mixer_linked_tracks.set(Vec::new());
+            Some(generation) => {
+                if generation != self.mixer_linked_generation.get() {
+                    self.mixer_linked_generation.set(generation);
+                    self.mixer_linked_tracks.set(Vec::new());
+                }
+            }
+            None => {
+                // Fail-open with a signal (round-35 P3): today the
+                // envelope always emits load_generation as u64, so an
+                // unparseable envelope means a shape change — warn
+                // instead of silently keeping the possibly-stale set
+                // (the round-34 P2-7 protection would regress quietly).
+                // Core-absent startup keeps the prior quiet behavior.
+                if self.core.is_some() {
+                    log::warn!(
+                        "mixer link scoping: load_generation unreadable from \
+                         editor-open slots envelope; keeping link set as-is"
+                    );
+                }
             }
         }
         self.mixer_linked_tracks.get()

@@ -2430,22 +2430,19 @@ impl HirariAmeApp {
     /// measure visible strips against. On the MIXER desk page that
     /// panel is the full window width (`mixer_desk_view(viewport_width)`
     /// in view.rs). On the ARRANGE screen it is the narrower dock
-    /// channel column (`mixer_channel_width` in view.rs): the desk
-    /// center+inspector widths come from the shared
-    /// `arrange_desk_widths` helper view.rs itself uses, then the
-    /// same mixer/EQ split view.rs applies (8px stack spacing,
-    /// EQ dock at 255/1000 of the mixer dock clamped to 154..=368,
-    /// 20px of frame/gap allowance) — keep in step with view.rs.
-    /// The paint's canvas bounds cannot supply this: they are the
-    /// (possibly wider) canvas content frame, not the HSV viewport.
+    /// channel column: the desk center+inspector widths come from
+    /// the shared `arrange_desk_widths` helper, then the shared
+    /// `mixer_dock_split` (single source with the paint in view.rs —
+    /// round-36 P3 dedup). The paint's canvas bounds cannot supply
+    /// this: they are the (possibly wider) canvas content frame, not
+    /// the HSV viewport.
     fn mixer_panel_width(&self) -> f64 {
         if self.workspace_screen.get() == "MIXER" {
             return f64::from(self.viewport_width.get());
         }
         let (_, center_width, inspector_width) = self.arrange_desk_widths();
         let mixer_width = center_width + inspector_width + 8;
-        let eq_width = (mixer_width * 255 / 1000).clamp(154, 368);
-        f64::from(mixer_width.saturating_sub(eq_width + 20))
+        f64::from(Self::mixer_dock_split(mixer_width).1)
     }
 
     pub(in crate::ameui) fn on_mixer_header_action(&mut self, action: MixerHeaderAction) {

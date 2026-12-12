@@ -362,6 +362,16 @@ impl HirariAmeApp {
             .swap(true, std::sync::atomic::Ordering::AcqRel)
     }
 
+    /// The arrange-dock mixer/EQ split for a total mixer-dock width:
+    /// `(eq_width, mixer_channel_width)`. Single source (round-36
+    /// P3): this file paints the split from it and draw_mixer's
+    /// CENTER SELECTED measures the dock viewport through it —
+    /// previously duplicated arithmetic could drift silently.
+    pub(in crate::ameui) fn mixer_dock_split(mixer_width: u32) -> (u32, u32) {
+        let eq_width = (mixer_width * 255 / 1000).clamp(154, 368);
+        (eq_width, mixer_width.saturating_sub(eq_width + 20))
+    }
+
     pub(in crate::ameui) fn arrange_desk_widths(&self) -> (u32, u32, u32) {
         let width = self.viewport_width.get();
         let browser = (width * 143 / 1000).clamp(132, 224);
@@ -2640,8 +2650,7 @@ impl HirariAmeApp {
             }
             .frame(None, Some(upper_height));
             let mixer_width = center_width + inspector_width + 8;
-            let eq_width = (mixer_width * 255 / 1000).clamp(154, 368);
-            let mixer_channel_width = mixer_width.saturating_sub(eq_width + 20);
+            let (eq_width, mixer_channel_width) = Self::mixer_dock_split(mixer_width);
             let mixer_body = View::Stack {
                 axis: ame_ui::view::StackAxis::Horizontal,
                 spacing: 8,
