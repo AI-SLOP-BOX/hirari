@@ -891,6 +891,41 @@ impl HirariAmeApp {
                 });
             piano_tool_buttons.push(button.into());
         }
+        // Notation voice assign (batch 455): V1..V4 set the notation
+        // voice field (batch 453) on the effective selection — the
+        // same whole-list replace as SPLIT, one undo entry, with
+        // other-track selections skipped and reported. The notation
+        // header carries the same four buttons over the same
+        // selection (`assign_voice_to_selected_notes` in draw_piano).
+        for voice in 0..4u8 {
+            let voice_core = self.core.clone();
+            let voice_notes = self.piano_notes.clone();
+            let voice_selected = self.selected_note.clone();
+            let voice_multi = self.selected_notes.clone();
+            let voice_track = self.piano_track.clone();
+            let voice_locked = self.arrange_locked.clone();
+            let voice_feedback = self.transport_feedback.clone();
+            let voice_status = self.status.clone();
+            let button = ButtonView::new(format!("V{}", voice + 1))
+                .action_id(format!("piano.assign_voice.{}", voice + 1))
+                .secondary()
+                .tooltip("Assign the selected note(s) on this track to this notation voice (one undo entry)")
+                .on_press(move |_| {
+                    let Some(core) = &voice_core else { return };
+                    crate::ameui::shell::draw_piano::assign_voice_to_selected_notes(
+                        core,
+                        &voice_notes,
+                        &voice_selected,
+                        &voice_multi,
+                        &voice_track,
+                        &voice_locked,
+                        &voice_feedback,
+                        &voice_status,
+                        voice,
+                    );
+                });
+            piano_tool_buttons.push(button.into());
+        }
         // Chord controls (piano roll): root/quality/length/inversion
         // steppers plus the insert action at the playhead.
         let chord_root_state = self.chord_root.clone();
@@ -2186,6 +2221,129 @@ mod tests {
                 core.redo();
                 harness.app().refresh_arrange_state(&core);
                 assert_eq!(shapes_of(harness.app()), split_shapes);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn voice_buttons_assign_selected_notes_voice_and_undo() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let track = core.add_midi_track();
+                assert_ne!(track, 0);
+                for (pitch, beat, length) in
+                    [(60u8, 0.0f64, 2.0f64), (64, 0.0, 2.0), (67, 3.0, 1.0)]
+                {
+                    let start = core.beats_to_samples(beat);
+                    core.set_midi_note(
+                        track,
+                        pitch,
+                        90,
+                        start,
+                        core.beats_to_samples(beat + length) - start,
+                    );
+                }
+                app.show_genesis.set(false);
+                app.workspace_screen.set("MIDI".to_owned());
+                app.piano_track.set(track);
+                app.refresh_arrange_state(&core);
+
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1200,
+                    },
+                )
+                .unwrap();
+                let voices_of = |app: &HirariAmeApp| {
+                    let mut voices: Vec<(u8, u8)> = app
+                        .piano_notes
+                        .get()
+                        .iter()
+                        .filter(|note| note.track_id == track)
+                        .map(|note| (note.pitch, note.voice))
+                        .collect();
+                    voices.sort();
+                    voices
+                };
+                let index_of = |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>,
+                                pitch: u8| {
+                    harness
+                        .app()
+                        .piano_notes
+                        .get()
+                        .iter()
+                        .position(|note| note.track_id == track && note.pitch == pitch)
+                        .expect("note must mirror into the roll")
+                };
+                let voice_button = |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>,
+                                    voice: u8| {
+                    harness
+                        .find_button_by_action(&format!("piano.assign_voice.{voice}"))
+                        .expect("voice button must paint")
+                };
+                assert_eq!(voices_of(harness.app()), vec![(60, 0), (64, 0), (67, 0)]);
+
+                // No selection: feedback, and no undo entry is minted.
+                let top_before = core.undo_top_name();
+                assert!(harness.click_button(voice_button(&harness, 2)).unwrap());
+                assert_eq!(
+                    harness.app().transport_feedback.get().as_deref(),
+                    Some("No note selected")
+                );
+                assert_eq!(core.undo_top_name(), top_before);
+                harness.refresh().unwrap();
+
+                // Primary-only selection: V2 assigns voice 2 to pitch
+                // 60 as one undo transaction; the selection relocates
+                // by value onto the republished note.
+                let first = index_of(&harness, 60);
+                harness.app().selected_note.set(Some(first));
+                assert!(harness.click_button(voice_button(&harness, 2)).unwrap());
+                assert_eq!(harness.app().status.get(), "VOICE 2 ASSIGNED TO 1 NOTES");
+                assert_eq!(voices_of(harness.app()), vec![(60, 1), (64, 0), (67, 0)]);
+                let retained = harness
+                    .app()
+                    .selected_note
+                    .get()
+                    .expect("selection must survive the assign");
+                assert_eq!(harness.app().piano_notes.get()[retained].pitch, 60);
+                harness.refresh().unwrap();
+
+                // Re-assigning the same voice refuses without a new
+                // undo entry.
+                let top_after_assign = core.undo_top_name();
+                assert!(harness.click_button(voice_button(&harness, 2)).unwrap());
+                assert_eq!(
+                    harness.app().transport_feedback.get().as_deref(),
+                    Some("Selected notes already in voice 2")
+                );
+                assert_eq!(core.undo_top_name(), top_after_assign);
+                harness.refresh().unwrap();
+
+                // Primary + Shift extra: V3 assigns both notes in one
+                // press; the unselected note keeps voice 1.
+                let second = index_of(&harness, 64);
+                harness.app().selected_notes.set(vec![second]);
+                assert!(harness.click_button(voice_button(&harness, 3)).unwrap());
+                assert_eq!(harness.app().status.get(), "VOICE 3 ASSIGNED TO 2 NOTES");
+                assert_eq!(voices_of(harness.app()), vec![(60, 2), (64, 2), (67, 0)]);
+
+                // One engine undo restores the pre-V3 voices, redo
+                // replays the assign.
+                core.undo();
+                harness.app().refresh_arrange_state(&core);
+                assert_eq!(voices_of(harness.app()), vec![(60, 1), (64, 0), (67, 0)]);
+                core.redo();
+                harness.app().refresh_arrange_state(&core);
+                assert_eq!(voices_of(harness.app()), vec![(60, 2), (64, 2), (67, 0)]);
             })
             .unwrap()
             .join()

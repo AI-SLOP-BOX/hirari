@@ -1796,6 +1796,43 @@ impl HirariAmeApp {
                                 let beats = notation_view_cycle_zoom();
                                 zoom_status.set(format!("NOTATION WINDOW {beats:.0} BEATS"));
                             });
+                    // Notation voice assign (batch 455): the same
+                    // V1..V4 buttons as the piano-roll toolbar, over
+                    // the same note list/track/selection (one undo
+                    // entry; other-track selections skipped loudly).
+                    let mut notation_voice_views: Vec<View> = Vec::new();
+                    for voice in 0..4u8 {
+                        let voice_core = self.core.clone();
+                        let voice_notes = self.piano_notes.clone();
+                        let voice_selected = self.selected_note.clone();
+                        let voice_multi = self.selected_notes.clone();
+                        let voice_track = self.piano_track.clone();
+                        let voice_locked = self.arrange_locked.clone();
+                        let voice_feedback = self.transport_feedback.clone();
+                        let voice_status = self.status.clone();
+                        notation_voice_views.push(
+                            ButtonView::new(format!("V{}", voice + 1))
+                                .small()
+                                .secondary()
+                                .tooltip("Assign the selected note(s) on this track to this notation voice (one undo entry)")
+                                .action_id(format!("notation.assign_voice.{}", voice + 1))
+                                .on_press(move |_| {
+                                    let Some(core) = &voice_core else { return };
+                                    crate::ameui::shell::draw_piano::assign_voice_to_selected_notes(
+                                        core,
+                                        &voice_notes,
+                                        &voice_selected,
+                                        &voice_multi,
+                                        &voice_track,
+                                        &voice_locked,
+                                        &voice_feedback,
+                                        &voice_status,
+                                        voice,
+                                    );
+                                })
+                                .into(),
+                        );
+                    }
                     let score_export_status = self.status.clone();
                     let score_export_slot = self.pending_score_export.clone();
                     let score_export_open = self.score_export_dialog_open.clone();
@@ -1836,6 +1873,7 @@ impl HirariAmeApp {
                             scroll_right.into(),
                             follow_button,
                             zoom_button.into(),
+                            View::HStack(notation_voice_views),
                             score_export_button.into(),
                         ]),
                         View::canvas("notation").frame(None, Some(260)),

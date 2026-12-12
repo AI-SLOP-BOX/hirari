@@ -601,6 +601,181 @@ pub(in crate::ameui) fn selected_other_track_indexes(
     skipped
 }
 
+/// Outcome of [`assign_voice_to_selection`]: the new list plus the
+/// indexes whose voice actually changed, so callers can report the
+/// honest count (notes already in the target voice are not counted).
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::ameui) struct PianoVoiceAssignOutcome {
+    pub notes: Vec<PianoNote>,
+    pub changed_indexes: Vec<usize>,
+}
+
+/// Assigns notation `voice` (clamped to 0..=3, batch 453) to every
+/// selected note on `track_id`. The selection is global (indexes
+/// into the whole note list) and survives track switches, so a
+/// selected note on another track is carried over untouched —
+/// callers report those via [`selected_other_track_indexes`].
+/// Returns `None` when nothing would change (empty selection, no
+/// selected note on this track, or every selected note already in
+/// the target voice), so the caller can refuse without minting an
+/// undo entry (the split no-change precedent).
+pub(in crate::ameui) fn assign_voice_to_selection(
+    notes: &[PianoNote],
+    track_id: u32,
+    selected: &[usize],
+    voice: u8,
+) -> Option<PianoVoiceAssignOutcome> {
+    if track_id == 0 || selected.is_empty() {
+        return None;
+    }
+    let voice = voice.min(3);
+    let mut out: Vec<PianoNote> = notes.to_vec();
+    let mut changed_indexes: Vec<usize> = Vec::new();
+    for &index in selected {
+        if let Some(note) = out.get_mut(index) {
+            if note.track_id == track_id && note.voice != voice {
+                note.voice = voice;
+                changed_indexes.push(index);
+            }
+        }
+    }
+    if changed_indexes.is_empty() {
+        None
+    } else {
+        Some(PianoVoiceAssignOutcome {
+            notes: out,
+            changed_indexes,
+        })
+    }
+}
+
+/// Applies a notation-voice assignment to the effective selection
+/// (primary plus Shift extras) through the shared whole-list
+/// `replace_notes` commit — one undo transaction for the whole
+/// assign (batch 455). Shared by the piano-roll toolbar buttons
+/// and the notation header buttons, which operate on the same
+/// note list, track and selection. Refusals (locked arrangement,
+/// no selection, nothing on this track, already in voice) report
+/// through `feedback` and retain the selection untouched; a landed
+/// assign relocates the selection by value in the republished
+/// list (which re-sorts) and reports through `status`.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::ameui) fn assign_voice_to_selected_notes(
+    core: &HirariCore,
+    notes_state: &State<Vec<PianoNote>>,
+    selected_note: &State<Option<usize>>,
+    selected_notes: &State<Vec<usize>>,
+    piano_track: &State<u32>,
+    arrange_locked: &State<bool>,
+    feedback: &State<Option<String>>,
+    status: &State<String>,
+    voice: u8,
+) {
+    let voice = voice.min(3);
+    if arrange_locked.get() {
+        feedback.set(Some("Arrange locked: voice assign refused".to_owned()));
+        return;
+    }
+    let track_id = piano_track.get();
+    if track_id == 0 {
+        return;
+    }
+    let mut indexes = selected_notes.get();
+    if let Some(primary) = selected_note.get() {
+        if !indexes.contains(&primary) {
+            indexes.push(primary);
+        }
+    }
+    indexes.sort_unstable();
+    indexes.dedup();
+    if indexes.is_empty() {
+        feedback.set(Some("No note selected".to_owned()));
+        return;
+    }
+    let notes = notes_state.get();
+    let skipped_note = selected_other_track_indexes(&notes, track_id, &indexes).len();
+    let Some(outcome) = assign_voice_to_selection(&notes, track_id, &indexes, voice) else {
+        let has_current_selected = indexes.iter().any(|index| {
+            notes
+                .get(*index)
+                .is_some_and(|note| note.track_id == track_id)
+        });
+        let message = if !has_current_selected {
+            format!(
+                "No selected note on this track; \
+                 {skipped_note} selected on other tracks skipped"
+            )
+        } else if skipped_note == 0 {
+            format!("Selected notes already in voice {}", voice + 1)
+        } else {
+            format!(
+                "Selected notes already in voice {}; \
+                 {skipped_note} selected on other tracks skipped",
+                voice + 1
+            )
+        };
+        feedback.set(Some(message));
+        return;
+    };
+    let changed_count = outcome.changed_indexes.len();
+    let primary_before = selected_note.get();
+    let retained_indexes: Vec<usize> = indexes
+        .iter()
+        .copied()
+        .filter(|index| *index < notes.len())
+        .collect();
+    let retained_expected: Vec<PianoNote> = retained_indexes
+        .iter()
+        .map(|index| outcome.notes[*index].clone())
+        .collect();
+    let feedback_before = feedback.get();
+    let applied = replace_notes(core, notes_state, outcome.notes, Some(feedback));
+    let undo_commit_failed = !applied
+        && feedback.get() != feedback_before
+        && feedback
+            .get()
+            .is_some_and(|msg| msg.contains("applied but undo commit FAILED"));
+    if !applied && !undo_commit_failed {
+        if feedback.get() == feedback_before {
+            feedback.set(Some(if skipped_note == 0 {
+                "Voice assign FAILED".to_owned()
+            } else {
+                format!(
+                    "Voice assign FAILED; \
+                     {skipped_note} selected on other tracks skipped"
+                )
+            }));
+        }
+        return;
+    }
+    let republished = notes_state.get();
+    let located = locate_notes_by_value(&republished, &retained_expected);
+    let new_primary = primary_before.and_then(|primary| {
+        retained_indexes
+            .iter()
+            .position(|index| *index == primary)
+            .and_then(|position| located[position])
+    });
+    let retained_new: Vec<usize> = located
+        .into_iter()
+        .flatten()
+        .filter(|index| Some(*index) != new_primary)
+        .collect();
+    selected_note.set(new_primary);
+    selected_notes.set(retained_new);
+    if applied {
+        status.set(if skipped_note == 0 {
+            format!("VOICE {} ASSIGNED TO {changed_count} NOTES", voice + 1)
+        } else {
+            format!(
+                "VOICE {} ASSIGNED TO {changed_count} NOTES; \
+                 {skipped_note} SELECTED ON OTHER TRACKS SKIPPED",
+                voice + 1
+            )
+        });
+    }
+}
+
 /// The locator identity shared by [`locate_notes_by_value`] and the
 /// split-produced reservation below: track, pitch, velocity and
 /// articulation exactly, start and length within the 0.01-beat
@@ -2334,6 +2509,48 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(0, 11), (2_000, 30)]
         );
+    }
+
+    #[test]
+    fn assign_voice_to_selection_sets_only_selected_on_track() {
+        // Index 0: selected on track, voice 1. Index 1: selected but
+        // on another track. Index 2: on track, unselected. Index 3:
+        // selected on track but already in the target voice.
+        let mut first = piano_note(1, 60);
+        first.voice = 0;
+        let mut foreign = piano_note(2, 64);
+        foreign.voice = 0;
+        let mut unselected = piano_note(1, 67);
+        unselected.voice = 0;
+        let mut already = piano_note(1, 69);
+        already.voice = 2;
+        let notes = vec![first, foreign, unselected, already];
+
+        let outcome = assign_voice_to_selection(&notes, 1, &[0, 1, 3], 2)
+            .expect("one selected note changes voice");
+        assert_eq!(outcome.changed_indexes, vec![0]);
+        assert_eq!(outcome.notes[0].voice, 2);
+        // Foreign-track, unselected and already-target notes pass
+        // through untouched (every other field carried over).
+        assert_eq!(outcome.notes[1], notes[1]);
+        assert_eq!(outcome.notes[2], notes[2]);
+        assert_eq!(outcome.notes[3], notes[3]);
+
+        // Voice clamps to the 0..=3 contract range.
+        let clamped = assign_voice_to_selection(&notes, 1, &[0], 9).expect("clamp assigns");
+        assert_eq!(clamped.notes[0].voice, 3);
+        // Nothing to change refuses: already-target selection,
+        // foreign-only selection, empty selection, track 0, stale
+        // index — so the caller mints no undo entry.
+        assert_eq!(assign_voice_to_selection(&notes, 1, &[3], 2), None);
+        assert_eq!(assign_voice_to_selection(&notes, 1, &[1], 1), None);
+        assert_eq!(assign_voice_to_selection(&notes, 1, &[], 1), None);
+        assert_eq!(assign_voice_to_selection(&notes, 0, &[0], 1), None);
+        assert_eq!(assign_voice_to_selection(&notes, 1, &[9], 1), None);
+        // Back to voice 1 (stored 0) round-trips through the setter.
+        let back = assign_voice_to_selection(&notes, 1, &[3], 0).expect("voice 1 assign");
+        assert_eq!(back.notes[3].voice, 0);
+        assert_eq!(back.changed_indexes, vec![3]);
     }
 
     #[test]
