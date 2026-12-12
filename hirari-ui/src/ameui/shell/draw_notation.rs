@@ -1963,8 +1963,12 @@ pub(in crate::ameui) fn notation_scene_revision(piano_revision: u64) -> u64 {
 /// either lands within half a beat of its painted head — the head is
 /// drawn at the note start only, minimum 6px like the piano roll's other
 /// tolerances — or inside its `[start, start + length)` span, the same
-/// body test as the piano roll's `note_at`. The nearest head wins when
-/// rows/notes overlap.
+/// body test as the piano roll's `note_at`. Note a press exactly on
+/// the end beat therefore misses an otherwise isolated note (a gap
+/// belongs to the next event in piano-roll ordering); callers that
+/// give the end edge its own gesture (the notation resize handle,
+/// batch 447) must check that handle before this generic hit test.
+/// The nearest head wins when rows/notes overlap.
 fn notation_note_at(
     geometry: &NotationGeometry,
     key_signature: KeySignatureContract,
@@ -1995,6 +1999,31 @@ fn notation_note_at(
         }
     }
     best.map(|(_, index)| index)
+}
+
+/// Resize handle test (batch 447): the press lands within
+/// `handle_px` of the note's end beat (`start + length`) on the
+/// note's own staff row. Pure so the pointer handler and tests
+/// share one definition. The head itself is never a resize handle.
+fn notation_resize_hit(
+    geometry: &NotationGeometry,
+    key_signature: KeySignatureContract,
+    note: &PianoNote,
+    x: f64,
+    y: f64,
+    handle_px: f64,
+) -> bool {
+    if !x.is_finite() || !y.is_finite() || note.length_beats <= 0.0 {
+        return false;
+    }
+    // Same row the head paints on (spelled steps, key-aware).
+    if geometry.steps_at_local_y(y) != notation_note_spelling(note.pitch, key_signature).steps {
+        return false;
+    }
+    let start = f64::from(note.start_beat.max(0.0));
+    let end_x = geometry.x_for_beat(start + f64::from(note.length_beats));
+    let click_x = geometry.x0 + x;
+    (click_x - end_x).abs() <= handle_px.max(0.0)
 }
 
 /// Paints the flags of one unbeamed flagged note (see
@@ -2740,6 +2769,33 @@ impl HirariAmeApp {
                     .core
                     .as_ref()
                     .map_or_else(KeySignatureContract::default, |core| core.key_signature());
+                // Batch 447: a press on a note's end edge must arm
+                // Resize even when it lands at/after the exclusive
+                // end beat (where `notation_note_at`'s half-open body
+                // test misses and the press would otherwise Add a new
+                // note). The handle check itself (row + 8px window)
+                // is shared; copy/group contexts still fall through
+                // to the generic arms below.
+                let resize_press = if event.modifiers.shift
+                    || event.modifiers.control
+                    || event.modifiers.super_key
+                {
+                    None
+                } else {
+                    visible
+                        .iter()
+                        .find(|(_, candidate)| {
+                            notation_resize_hit(
+                                &geometry,
+                                key_signature,
+                                candidate,
+                                event.x,
+                                event.y,
+                                8.0,
+                            )
+                        })
+                        .map(|(index, _)| *index)
+                };
                 match notation_note_at(&geometry, key_signature, &visible, event.x, event.y) {
                     Some(global_index) => {
                         let Some(note) = notes.get(global_index).cloned() else {
@@ -2785,6 +2841,42 @@ impl HirariAmeApp {
                             return true;
                         }
                         let copy_drag = event.modifiers.control || event.modifiers.super_key;
+                        // Batch 447: a press on the note's end edge
+                        // (within the handle window, same row) arms a
+                        // Resize instead of a Move — single-note edits
+                        // only, and never under copy-drag. The head
+                        // itself stays a Move handle. (A press a hair
+                        // past the end can still resolve here: the
+                        // generic body test is half-open, so the
+                        // handle window is checked on the hit note —
+                        // and also for the exclusive-end miss in the
+                        // `None` arm below via `resize_press`.)
+                        let resize_hit = !group_drag
+                            && !copy_drag
+                            && notation_resize_hit(
+                                &geometry,
+                                key_signature,
+                                &note,
+                                event.x,
+                                event.y,
+                                8.0,
+                            );
+                        if resize_hit {
+                            self.piano_edit = Some(PianoEdit {
+                                kind: PianoEditKind::Resize,
+                                note_index: Some(global_index),
+                                down_x: event.x,
+                                down_y: event.y,
+                                orig_pitch: note.pitch,
+                                orig_start: note.start_beat,
+                                orig_length: note.length_beats,
+                                delta_beats: 0.0,
+                                delta_pitches: 0,
+                                copy: false,
+                                others: Vec::new(),
+                            });
+                            return true;
+                        }
                         let others = if group_drag {
                             effective
                                 .iter()
@@ -2798,9 +2890,9 @@ impl HirariAmeApp {
                         } else {
                             Vec::new()
                         };
-                        // Notation has no note-width resize (heads are
-                        // points, not bars): a press anywhere on the
-                        // head arms a Move, never a Resize.
+                        // A press anywhere else on the head/body arms
+                        // a Move; only the end-edge handle (checked
+                        // above) arms a Resize.
                         self.piano_edit = Some(PianoEdit {
                             kind: PianoEditKind::Move,
                             note_index: Some(global_index),
@@ -2817,6 +2909,35 @@ impl HirariAmeApp {
                         true
                     }
                     None => {
+                        // Batch 447: exclusive-end resize press (see
+                        // `resize_press` above) — arm Resize on that
+                        // note instead of adding a new one. Locked
+                        // arrange still only selects.
+                        if let Some(global_index) = resize_press {
+                            let Some(note) = notes.get(global_index).cloned() else {
+                                return false;
+                            };
+                            self.selected_notes.set(Vec::new());
+                            self.selected_note.set(Some(global_index));
+                            if self.arrange_locked.get() {
+                                self.status.set("NOTATION: ARRANGE LOCKED".to_owned());
+                                return true;
+                            }
+                            self.piano_edit = Some(PianoEdit {
+                                kind: PianoEditKind::Resize,
+                                note_index: Some(global_index),
+                                down_x: event.x,
+                                down_y: event.y,
+                                orig_pitch: note.pitch,
+                                orig_start: note.start_beat,
+                                orig_length: note.length_beats,
+                                delta_beats: 0.0,
+                                delta_pitches: 0,
+                                copy: false,
+                                others: Vec::new(),
+                            });
+                            return true;
+                        }
                         if event.modifiers.shift {
                             // No marquee on the notation canvas in v1:
                             // a Shift press on empty space arms nothing
@@ -2883,7 +3004,7 @@ impl HirariAmeApp {
                 // adds (and copy clicks) commit through the piano
                 // roll's committer as one undo step.
                 let click_select = self.piano_edit.as_ref().is_some_and(|edit| {
-                    matches!(edit.kind, PianoEditKind::Move)
+                    matches!(edit.kind, PianoEditKind::Move | PianoEditKind::Resize)
                         && !edit.copy
                         && edit.delta_beats == 0.0
                         && edit.delta_pitches == 0
@@ -3158,6 +3279,103 @@ mod tests {
         );
         assert_eq!(app.selected_note.get(), None);
         assert!(app.status.get().contains("DELETED"));
+    }
+
+    #[test]
+    fn resize_hit_only_at_end_edge_on_note_row() {
+        // Batch 447: the resize handle is the note's end edge on its
+        // own row — head presses and other rows never resize.
+        let geometry = test_geometry();
+        let key = KeySignatureContract::default();
+        let note = PianoNote {
+            track_id: 1,
+            region_id: 0,
+            pitch: 64,
+            midi_channel: 0,
+            articulation: 0,
+            velocity: 100,
+            start_beat: 4.0,
+            length_beats: 1.0,
+            lyric: String::new(),
+            phoneme: String::new(),
+            pitch_curve_cents: Vec::new(),
+            vibrato_depth_cents: 0,
+            vibrato_rate_millihz: 5_000,
+            portamento_samples: 0,
+            probability: 100,
+            repeat_count: 1,
+            take_id: 0,
+        };
+        let (hx, hy) = head_at(&geometry, 64, 4.0);
+        let end_x = geometry.x_for_beat(5.0) - geometry.x0;
+        assert!(notation_resize_hit(&geometry, key, &note, end_x, hy, 8.0));
+        assert!(notation_resize_hit(&geometry, key, &note, end_x + 5.0, hy, 8.0));
+        assert!(!notation_resize_hit(&geometry, key, &note, hx, hy, 8.0), "head is a Move handle");
+        assert!(!notation_resize_hit(&geometry, key, &note, end_x + 30.0, hy, 8.0), "far past the end");
+        let other_row_y = geometry.y_for_pitch(65) - geometry.y0;
+        assert!(!notation_resize_hit(&geometry, key, &note, end_x, other_row_y, 8.0), "wrong row");
+    }
+
+    #[test]
+    fn end_edge_drag_resizes_note_in_one_undo_step() {
+        // Batch 447: press on the end edge + horizontal drag changes
+        // length_beats only (start/pitch untouched), one undo entry.
+        let (mut app, core, track) = app_with_one_note();
+        let geometry = test_geometry();
+        let (hx, hy) = head_at(&geometry, 64, 4.0);
+        let end_x = geometry.x_for_beat(5.0) - geometry.x0;
+        let depth_before = core.undo_depth();
+        assert!(app.on_canvas_pointer_event("notation", pointer(CanvasPointerPhase::Down, end_x, hy)));
+        assert!(
+            matches!(app.piano_edit.as_ref().map(|e| &e.kind), Some(PianoEditKind::Resize)),
+            "end-edge press must arm Resize"
+        );
+        // Drag right by 2 beats (snap division 16th = 0.25 beat).
+        let drag_x = end_x + 2.0 * geometry.px_per_beat;
+        assert!(app.on_canvas_pointer_event("notation", pointer(CanvasPointerPhase::Moved, drag_x, hy)));
+        assert!(app.on_canvas_pointer_event("notation", pointer(CanvasPointerPhase::Up, drag_x, hy)));
+        let notes = core_notes(&core, track);
+        assert_eq!(notes.len(), 1);
+        assert!(
+            (f64::from(notes[0].start_beat) - 4.0).abs() < 1.0e-6,
+            "resize must not move the start: {}",
+            notes[0].start_beat
+        );
+        assert_eq!(notes[0].pitch, 64, "resize must not change pitch");
+        assert!(
+            (f64::from(notes[0].length_beats) - 3.0).abs() < 1.0e-6,
+            "length must grow 1->3 beats, got {}",
+            notes[0].length_beats
+        );
+        assert_eq!(core.undo_depth(), depth_before + 1, "exactly one undo step");
+        core.undo();
+        let restored = core_notes(&core, track);
+        assert!(
+            (f64::from(restored[0].length_beats) - 1.0).abs() < 1.0e-6,
+            "undo must restore the length, got {}",
+            restored[0].length_beats
+        );
+        let _ = hx;
+    }
+
+    #[test]
+    fn end_edge_press_past_exclusive_end_wins_over_add() {
+        // Batch 447: the end beat itself is outside the half-open body
+        // span, so this press misses `notation_note_at` — it must
+        // still arm Resize (not Add a new note at the end beat).
+        let (mut app, core, track) = app_with_one_note();
+        let geometry = test_geometry();
+        let (_, hy) = head_at(&geometry, 64, 4.0);
+        let end_x = geometry.x_for_beat(5.0) - geometry.x0;
+        assert!(app.on_canvas_pointer_event("notation", pointer(CanvasPointerPhase::Down, end_x, hy)));
+        assert!(
+            matches!(app.piano_edit.as_ref().map(|e| &e.kind), Some(PianoEditKind::Resize)),
+            "exclusive-end press must arm Resize, not Add"
+        );
+        // A no-delta release is a click-select: no commit, no new note.
+        assert!(app.on_canvas_pointer_event("notation", pointer(CanvasPointerPhase::Up, end_x, hy)));
+        assert!(app.piano_edit.is_none());
+        assert_eq!(core_notes(&core, track).len(), 1, "no note may be added at the end beat");
     }
 
     #[test]
