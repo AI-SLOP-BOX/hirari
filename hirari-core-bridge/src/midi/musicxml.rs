@@ -20,8 +20,11 @@ pub struct MusicXmlNote {
     pub voice: u8,
     pub lyric: String,
     /// `<grace/>` present on the source note (batch 456). Import
-    /// keeps absolute positions (the grace length still occupies
-    /// its authored span; no time is stolen from the next note).
+    /// applies steal semantics (batch 470): the grace occupies
+    /// the span immediately BEFORE the following main note's
+    /// onset and never advances the file cursor, so authored
+    /// grace+main positions round-trip through export (which
+    /// writes grace duration 0) unchanged.
     pub grace: bool,
 }
 
@@ -64,6 +67,33 @@ fn child<'a, 'input>(node: Node<'a, 'input>, name: &str) -> Option<Node<'a, 'inp
 
 fn child_text<'a, 'input>(node: Node<'a, 'input>, name: &str) -> Option<&'a str> {
     child(node, name)?.text().map(str::trim)
+}
+
+/// Written length (in quarter-note beats) of a grace note whose
+/// `<duration>` is absent/zero, derived from its `<type>`
+/// (batch 470): grace notes steal time, so many writers omit
+/// the duration entirely. Dots scale by 1.5 per dot (declared
+/// simplification: at most the written dots are honored).
+fn grace_type_length_beats(note: Node<'_, '_>) -> f64 {
+    let base = match child_text(note, "type") {
+        Some("whole") => 4.0,
+        Some("half") => 2.0,
+        Some("quarter") => 1.0,
+        Some("16th") => 0.25,
+        Some("32nd") => 0.125,
+        _ => 0.5,
+    };
+    let dots = note
+        .children()
+        .filter(|candidate| candidate.is_element() && candidate.tag_name().name() == "dot")
+        .count();
+    let mut scale = 1.0;
+    let mut step = 0.5;
+    for _ in 0..dots {
+        scale += step;
+        step /= 2.0;
+    }
+    base * scale
 }
 
 fn parse_meter(attributes: Node<'_, '_>) -> Option<(u8, u8)> {
@@ -342,6 +372,27 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
             let mut cursor = 0.0f64;
             let mut last_note_start = 0.0f64;
             let mut measure_extent = 0.0f64;
+            // Batch 470 grace steal: grace notes are pushed with a
+            // placeholder onset and collected here; the next main
+            // onset (or backup/forward, or measure end) flushes
+            // them ending exactly at that cursor, in file order.
+            let mut pending_grace_indexes: Vec<usize> = Vec::new();
+            macro_rules! flush_pending_graces {
+                () => {
+                    if !pending_grace_indexes.is_empty() {
+                        let total: f64 = pending_grace_indexes
+                            .iter()
+                            .map(|&index| notes[index].length_beats)
+                            .sum();
+                        let mut pos = (cursor - total).max(0.0);
+                        for &index in &pending_grace_indexes {
+                            notes[index].start_beat = measure_start + pos;
+                            pos += notes[index].length_beats;
+                        }
+                        pending_grace_indexes.clear();
+                    }
+                };
+            }
             for element in measure.children().filter(Node::is_element) {
                 match element.tag_name().name() {
                     "direction" => {
@@ -369,6 +420,7 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
                         }
                     }
                     "backup" | "forward" => {
+                        flush_pending_graces!();
                         let duration = child_text(element, "duration")
                             .and_then(|value| value.parse::<u64>().ok())
                             .ok_or_else(|| {
@@ -385,12 +437,33 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
                         let duration = child_text(element, "duration")
                             .and_then(|value| value.parse::<u64>().ok())
                             .unwrap_or(0);
-                        if duration == 0 {
+                        let grace = child(element, "grace").is_some();
+                        if duration == 0 && !grace {
                             continue;
                         }
                         let chord = child(element, "chord").is_some();
-                        let note_start = if chord { last_note_start } else { cursor };
-                        let length = duration as f64 / divisions as f64;
+                        // Batch 470 steal: a sounding onset flushes
+                        // pending graces ending exactly here; the
+                        // onset itself sits at the un-advanced
+                        // cursor (graces never moved it).
+                        let had_pending_graces = !pending_grace_indexes.is_empty();
+                        if !grace {
+                            flush_pending_graces!();
+                        }
+                        let note_start = if chord {
+                            if had_pending_graces {
+                                cursor
+                            } else {
+                                last_note_start
+                            }
+                        } else {
+                            cursor
+                        };
+                        let length = if grace && duration == 0 {
+                            grace_type_length_beats(element)
+                        } else {
+                            duration as f64 / divisions as f64
+                        };
                         let note_end = note_start + length;
                         if duration > 1_000_000_000
                             || note_end > MAX_SCORE_BEATS
@@ -401,8 +474,10 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
                                     .into(),
                             );
                         }
-                        measure_extent = measure_extent.max(note_end);
-                        if !chord {
+                        if !grace {
+                            measure_extent = measure_extent.max(note_end);
+                        }
+                        if !chord && !grace {
                             last_note_start = note_start;
                         }
                         if child(element, "rest").is_none() {
@@ -414,7 +489,7 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
                                             .and_then(unpitched_display_pitch)
                                     });
                             let Some(pitch) = pitch else {
-                                if !chord {
+                                if !chord && !grace {
                                     cursor += length;
                                 }
                                 continue;
@@ -428,7 +503,7 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
                             let (tie_start, tie_stop) = tie_types(element);
                             let key = (pitch, voice);
                             let mut merged = false;
-                            if tie_stop {
+                            if tie_stop && !grace {
                                 if let Some(index) = tied_notes.get(&key).copied() {
                                     let previous = &mut notes[index];
                                     if (previous.start_beat + previous.length_beats - start_beat)
@@ -454,20 +529,26 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
                                     velocity: read_velocity(element, current_dynamic),
                                     voice,
                                     lyric: read_note_text(element),
-                                    grace: child(element, "grace").is_some(),
+                                    grace,
                                 });
-                                if tie_start {
+                                if grace {
+                                    pending_grace_indexes.push(notes.len() - 1);
+                                }
+                                if tie_start && !grace {
                                     tied_notes.insert(key, notes.len() - 1);
                                 }
                             }
                         }
-                        if !chord {
+                        if !chord && !grace {
                             cursor += length;
                         }
                     }
                     _ => {}
                 }
             }
+            // Graces still pending at the barline end at the final
+            // cursor (they steal from no following note here).
+            flush_pending_graces!();
             let implicit = measure.attribute("implicit") == Some("yes");
             let meter_beats = numerator as f64 * 4.0 / denominator as f64;
             let measure_length = if implicit {
@@ -820,6 +901,16 @@ pub fn export_musicxml(
                 if note.start_beat >= bar_end || note_end <= *bar_start {
                     continue;
                 }
+                // Batch 470: a grace note never splits across
+                // barlines (it steals time, so it owns no span in
+                // the file); it emits once, in the bar its end
+                // falls in, untied, with duration 0 below.
+                if note.grace {
+                    if note_end <= bar_end + 0.000001 {
+                        segments.push((note, note.start_beat, note.length_beats, false, false));
+                    }
+                    continue;
+                }
                 let start = note.start_beat.max(*bar_start);
                 let end = note_end.min(bar_end);
                 segments.push((
@@ -834,13 +925,27 @@ pub fn export_musicxml(
             let mut cursor = 0u64;
             for (note, start, duration_beats, tie_stop, tie_start) in segments {
                 let start_tick = ((start - bar_start) * DIVISIONS as f64).round() as u64;
-                let duration = (duration_beats * DIVISIONS as f64).round().max(1.0) as u64;
-                if start_tick < cursor {
+                // Batch 470: grace notes write duration 0 (they
+                // steal time on import; their written value rides
+                // in <type>), so the following note's file onset
+                // coincides with the grace's end.
+                let duration = if note.grace {
+                    0
+                } else {
+                    (duration_beats * DIVISIONS as f64).round().max(1.0) as u64
+                };
+                // Grace segments emit no backup/forward and never
+                // move the file cursor (batch 470): positioned by
+                // file order alone, a steal-importer places them
+                // ending at the following note's onset. The
+                // following note then needs no forward either when
+                // its onset is the cursor (the common case).
+                if !note.grace && start_tick < cursor {
                     xml.push_str(&format!(
                         "<backup><duration>{}</duration></backup>",
                         cursor - start_tick
                     ));
-                } else if start_tick > cursor {
+                } else if !note.grace && start_tick > cursor {
                     xml.push_str(&format!(
                         "<forward><duration>{}</duration></forward>",
                         start_tick - cursor
@@ -898,7 +1003,9 @@ pub fn export_musicxml(
                     "{dynamic_xml}<note>{grace_xml}<pitch><step>{step}</step>{alter}<octave>{octave}</octave></pitch><duration>{duration}</duration>{tie_stop_xml}<voice>{voice}</voice><type>{note_type}</type>{dots}<play><other-play type=\"velocity\">{}</other-play></play>{notations}{lyric}</note>",
                     note.velocity,
                 ));
-                cursor = start_tick.saturating_add(duration);
+                if !note.grace {
+                    cursor = start_tick.saturating_add(duration);
+                }
             }
             xml.push_str("</measure>");
         }
@@ -1043,6 +1150,99 @@ mod tests {
         assert!(xml.contains("<fifths>0</fifths>"), "{xml}");
         let score = parse_musicxml(&xml).unwrap();
         assert_eq!(score.key_signature, Some(KeySignatureContract::default()));
+    }
+
+    #[test]
+    fn grace_notes_steal_time_on_import() {
+        // Batch 470: graces never advance the cursor; they place
+        // ending exactly at the following main onset. D carries a
+        // written duration (2 ticks at divisions=4), F carries
+        // none (type-derived 16th length).
+        let xml = r#"<score-partwise><part-list><score-part id="P1"><part-name>P</part-name></score-part></part-list><part id="P1"><measure number="1"><attributes><divisions>4</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes><note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><type>quarter</type></note><note><grace/><pitch><step>D</step><octave>4</octave></pitch><duration>2</duration><type>eighth</type></note><note><grace/><pitch><step>F</step><octave>4</octave></pitch><type>16th</type></note><note><pitch><step>E</step><octave>4</octave></pitch><duration>4</duration><type>quarter</type></note></measure></part></score-partwise>"#;
+        let score = parse_musicxml(xml).unwrap();
+        let notes = &score.parts[0].notes;
+        let spans: Vec<(u8, f64, f64, bool)> = notes
+            .iter()
+            .map(|note| (note.pitch, note.start_beat, note.length_beats, note.grace))
+            .collect();
+        assert_eq!(
+            spans,
+            vec![
+                (60, 0.0, 1.0, false),
+                (62, 0.25, 0.5, true),
+                (65, 0.75, 0.25, true),
+                (64, 1.0, 1.0, false),
+            ],
+            "graces stack backwards from the main onset at beat 1: {spans:?}"
+        );
+    }
+
+    #[test]
+    fn grace_round_trip_through_export_is_stable() {
+        // Authored grace [0.75,1.0) before the main at 1.0 exports
+        // with duration 0 + type sixteenth and re-imports at the
+        // same span (steal semantics both ways).
+        let parts = vec![MusicXmlExportPart {
+            name: "Piano".to_owned(),
+            notes: vec![
+                MusicXmlExportNote {
+                    start_beat: 0.0,
+                    length_beats: 1.0,
+                    pitch: 64,
+                    velocity: 90,
+                    voice: 0,
+                    lyric: String::new(),
+                    grace: false,
+                },
+                MusicXmlExportNote {
+                    start_beat: 0.75,
+                    length_beats: 0.25,
+                    pitch: 62,
+                    velocity: 90,
+                    voice: 0,
+                    lyric: String::new(),
+                    grace: true,
+                },
+                MusicXmlExportNote {
+                    start_beat: 1.0,
+                    length_beats: 1.0,
+                    pitch: 67,
+                    velocity: 90,
+                    voice: 0,
+                    lyric: String::new(),
+                    grace: false,
+                },
+            ],
+        }];
+        let xml = export_musicxml(
+            &parts,
+            &[],
+            &[],
+            "Grace Trip",
+            &KeySignatureContract::default(),
+        )
+        .unwrap();
+        let grace_at = xml.find("<grace/>").expect("grace element exported");
+        assert!(
+            xml[grace_at..].contains("<duration>0</duration>"),
+            "grace must write duration 0: {}",
+            &xml[grace_at..grace_at + 220]
+        );
+        let score = parse_musicxml(&xml).unwrap();
+        let spans: Vec<(u8, f64, f64, bool)> = score.parts[0]
+            .notes
+            .iter()
+            .map(|note| (note.pitch, note.start_beat, note.length_beats, note.grace))
+            .collect();
+        assert_eq!(
+            spans,
+            vec![
+                (64, 0.0, 1.0, false),
+                (62, 0.75, 0.25, true),
+                (67, 1.0, 1.0, false),
+            ],
+            "grace round trip must be position-stable: {spans:?}"
+        );
     }
 
     #[test]
