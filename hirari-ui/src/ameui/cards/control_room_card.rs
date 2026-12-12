@@ -777,6 +777,88 @@ mod tests {
     }
 
     #[test]
+    fn cue_click_checkbox_toggles_through_harness() {
+        // Batch 438 (#126): the CLICK checkbox is driven through the
+        // real harness press path (click_checkbox resolves the
+        // clip-visible center and delivers the toggle), not the
+        // helper fn directly.
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let cues = app.control_room_cues.clone();
+                assert!(cue_add(&app.core, &cues), "ADD CUE must seed a cue");
+                let id = cues.get()[0].id;
+                assert!(!cues.get()[0].click_enabled);
+                app.workspace_screen.set("MASTER".to_owned());
+                app.show_control_room.set(true);
+                app.show_spectrum.set(false);
+                app.show_genesis.set(false);
+                for _ in 0..12 {
+                    app.poll_engine();
+                }
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1200,
+                    },
+                )
+                .unwrap();
+                fn find_checkbox(
+                    tree: &ame_ui::view::ViewTree,
+                    action_id: &str,
+                ) -> Option<ame_ui::view::ViewId> {
+                    fn walk(
+                        node: &ame_ui::view::ViewNode,
+                        action_id: &str,
+                    ) -> Option<ame_ui::view::ViewId> {
+                        if let ame_ui::view::ViewKind::Checkbox {
+                            action_id: node_action,
+                            ..
+                        } = &node.kind
+                        {
+                            if node_action.as_deref() == Some(action_id) {
+                                return Some(node.id);
+                            }
+                        }
+                        node.children.iter().find_map(|child| walk(child, action_id))
+                    }
+                    walk(&tree.root, action_id)
+                }
+                let action = format!("control_room.cue_click.{id}");
+                let checkbox = find_checkbox(&harness.tree(), &action)
+                    .expect("cue CLICK checkbox must paint while control room is shown");
+                assert!(
+                    harness.click_checkbox(checkbox).unwrap(),
+                    "harness checkbox click must land"
+                );
+                assert!(
+                    harness.app().control_room_cues.get()[0].click_enabled,
+                    "mirror must follow the toggle"
+                );
+                assert!(
+                    core.control_room_json().contains("\"click_enabled\":true"),
+                    "engine state must carry click_enabled=true: {}",
+                    core.control_room_json()
+                );
+                let _ = harness.refresh();
+                let checkbox = find_checkbox(&harness.tree(), &action)
+                    .expect("cue CLICK checkbox must repaint");
+                assert!(harness.click_checkbox(checkbox).unwrap());
+                assert!(
+                    !harness.app().control_room_cues.get()[0].click_enabled,
+                    "second click must toggle back off"
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
     fn reference_helpers_round_trip_and_refuse_against_engine() {
         std::thread::Builder::new()
             .stack_size(8 * 1024 * 1024)
