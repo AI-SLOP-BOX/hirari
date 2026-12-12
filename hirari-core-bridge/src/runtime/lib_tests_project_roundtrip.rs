@@ -2468,6 +2468,159 @@ fn multiout_fixture_aux_buses_carry_scaled_signal_end_to_end() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Batch 452: the real multi-out fixture survives a full
+/// save -> fresh-core load -> re-bounce cycle with its aux
+/// signal intact. Batch 424 proved same-session audibility and
+/// `aux_output_bindings_persist_through_save_and_fresh_load`
+/// proved registry persistence on a synthetic manifest; this
+/// closes the loop on the REAL binary: after reload the strip
+/// must still read aux_routed AND the stems bounce must still
+/// carry all four buses at their 1/2^b gains (a registry-only
+/// restore that lost the worker-side taps would pass the
+/// readback and fail here). Skips cleanly without the fixture.
+#[test]
+fn multiout_fixture_aux_buses_survive_save_load_and_rebounce() {
+    // NOTE: no explicit native_engine_test_guard here — the
+    // fixture core below is built through CoreProjectLoadFixture
+    // patterns that take it themselves (non-reentrant mutex).
+    let fixture_path = std::env::var_os("HIRARI_MULTI_OUT_FIXTURE")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.exists())
+        .or_else(|| {
+            let candidate = std::path::PathBuf::from("/tmp/vst3fix/hirari-multiout.vst3");
+            candidate.exists().then_some(candidate)
+        });
+    let Some(fixture_path) = fixture_path else {
+        eprintln!("multiout reload test skipped: no HIRARI_MULTI_OUT_FIXTURE");
+        return;
+    };
+    if let Some(parent) = fixture_path.parent() {
+        let existing = std::env::var("HIRARI_PLUGIN_PATHS").unwrap_or_default();
+        if !existing.split(':').any(|p| p == parent.to_string_lossy()) {
+            std::env::set_var(
+                "HIRARI_PLUGIN_PATHS",
+                if existing.is_empty() {
+                    parent.to_string_lossy().into_owned()
+                } else {
+                    format!("{existing}:{}", parent.to_string_lossy())
+                },
+            );
+        }
+    }
+    // Helper: bounce stems and return sorted audible peaks.
+    fn bounce_peaks(core: &crate::HirariCore, dir: &std::path::Path) -> Vec<f32> {
+        let stems_dir = dir.join("stems");
+        std::fs::create_dir_all(&stems_dir).unwrap();
+        let diagnostic = core.bounce_stems_diagnostic_json(
+            &stems_dir.to_string_lossy(),
+            0,
+            &[],
+            0.5,
+            false,
+            true,
+        );
+        let value: serde_json::Value =
+            serde_json::from_str(&diagnostic).expect("stems diagnostic must be valid JSON");
+        assert_eq!(
+            value.get("ok").and_then(serde_json::Value::as_bool),
+            Some(true),
+            "stems bounce must succeed: {diagnostic}"
+        );
+        let outputs = value["outputs"].as_array().expect("stem outputs array");
+        let mut peaks: Vec<f32> = outputs
+            .iter()
+            .filter_map(|output| output.as_str())
+            .filter_map(|path| std::fs::read(path).ok())
+            .filter(|bytes| bytes.len() > 44)
+            .map(|bytes| {
+                bytes[44..]
+                    .chunks_exact(2)
+                    .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32_768.0)
+                    .fold(0.0f32, |a, v| a.max(v.abs()))
+            })
+            .filter(|peak| *peak > 0.01)
+            .collect();
+        peaks.sort_by(|a, b| b.partial_cmp(a).unwrap());
+        peaks
+    }
+    fn assert_four_bus_peaks(peaks: &[f32], context: &str) {
+        assert_eq!(peaks.len(), 4, "{context}: four audible bus stems, peaks: {peaks:?}");
+        for (index, ratio) in [(0usize, 1.0f32), (1, 0.5), (2, 0.25), (3, 0.125)] {
+            let expected = peaks[0] * ratio;
+            assert!(
+                (peaks[index] - expected).abs() < expected * 0.08 + 0.01,
+                "{context}: bus {index} peak {} must be ~{ratio}x main ({})",
+                peaks[index],
+                peaks[0]
+            );
+        }
+    }
+
+    let fixture = CoreProjectLoadFixture::new("multiout-reload");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    assert!(fixture.core.apply_audio_config(48_000, 512));
+    let wav_path = fixture.directory.join("tone.wav");
+    let tone = vec![0.5f32; 48_000 * 2];
+    crate::export::write_wav_pcm16(&wav_path, &tone, 48_000, 2).expect("tone wav writes");
+    assert!(fixture
+        .core
+        .add_region(audio, wav_path.to_str().unwrap(), 0.0));
+    assert!(
+        fixture
+            .core
+            .add_sandboxed_plugin_silent(audio, &fixture_path.to_string_lossy()),
+        "multiout fixture must insert into the sandbox"
+    );
+    let enabled: serde_json::Value = serde_json::from_str(
+        &fixture
+            .core
+            .plugin_enable_outputs_diagnostic_json(audio, 0),
+    )
+    .expect("enable diagnostic parses");
+    assert_eq!(
+        enabled.get("ok").and_then(serde_json::Value::as_bool),
+        Some(true),
+        "ENABLE OUTPUTS must succeed: {enabled}"
+    );
+    assert_eq!(enabled["bindings"].as_array().unwrap().len(), 3);
+
+    // Same-session audibility (batch 424 baseline).
+    let before = bounce_peaks(&fixture.core, &fixture.directory.join("before"));
+    assert_four_bus_peaks(&before, "before save");
+
+    // Save, then load into a FRESH core (fresh engine block, empty
+    // registry): bindings must re-register from the document.
+    assert!(fixture.core.save_project(&fixture.path));
+    let fresh = crate::HirariCore::new_offline().expect("fresh offline core");
+    fresh
+        .load_project_v2(&fixture.path)
+        .expect("multiout project must load into a fresh core");
+    let fresh_key = fresh.engine_opt().expect("fresh engine").engine_block_state();
+    assert_ne!(fresh_key, 0);
+    let bindings = crate::project_contracts::aux_output_bindings_for_engine(fresh_key);
+    assert_eq!(bindings.len(), 3, "all three aux bindings must re-register: {bindings:?}");
+    let slot = fresh
+        .sandbox_snapshots()
+        .into_iter()
+        .next()
+        .expect("the restored sandbox slot must snapshot");
+    let readback: serde_json::Value = serde_json::from_str(
+        &fresh.plugin_output_buses_diagnostic_json(slot.track_id, slot.plugin_index),
+    )
+    .expect("readback diagnostic parses");
+    assert_eq!(
+        readback.get("routing").and_then(serde_json::Value::as_str),
+        Some("aux_routed"),
+        "strip readback must report routed after reload: {readback}"
+    );
+
+    // The real proof: re-bounce in the fresh core and require the
+    // same four-bus gain ladder.
+    let after = bounce_peaks(&fresh, &fixture.directory.join("after"));
+    assert_four_bus_peaks(&after, "after reload");
+}
+
 #[test]
 fn aux_output_bindings_persist_through_save_and_fresh_load() {
     let fixture = CoreProjectLoadFixture::new("aux-persist");
