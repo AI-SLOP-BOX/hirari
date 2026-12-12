@@ -10,6 +10,11 @@ impl HirariAmeApp {
             )
             .change_action_id("spotlight.query")
             .submit_action_id("spotlight.query")
+            // #129: the palette field takes focus when the
+            // spotlight opens (upstream focuses an autofocus field
+            // once per mount), so typing filters immediately
+            // instead of needing a click first.
+            .autofocus(true)
             .on_change(move |value| query_state.set(value))
             .on_submit(|| {});
             let spotlight_core = self.core.clone();
@@ -418,5 +423,32 @@ mod tests {
             .find_button_by_action("spotlight.export midi")
             .is_some());
         let _ = harness.refresh();
+    }
+
+    #[test]
+    fn spotlight_query_autofocuses_on_open() {
+        // Batch 433 (#129): opening the palette focuses the query
+        // field, so keystrokes filter without a preliminary click.
+        let context = ame_ui::app::StateContext::default();
+        let app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("MASTER".to_owned());
+        app.show_spotlight.set(true);
+        let harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 2200,
+                height: 1400,
+            },
+        )
+        .unwrap();
+        let field = harness
+            .find_text_field("Filter commands (play, save, render...)")
+            .expect("spotlight query field must paint while shown");
+        assert_eq!(
+            harness.focused_widget_id(),
+            Some(field),
+            "spotlight query must hold focus on open"
+        );
     }
 }
