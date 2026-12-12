@@ -1456,7 +1456,7 @@ impl HirariAmeApp {
                 // the active comp already assigns to that take are filled
                 // lightened on their own row, and a live swipe drag paints
                 // its working range steel-blue on the grabbed take's row.
-                if !clip.midi && !clip.comp_takes.is_empty() {
+                if !clip.comp_takes.is_empty() {
                     let rows = geometry.comp_take_rows(
                         clip_lane_top,
                         clip_lane_height,
@@ -4841,6 +4841,112 @@ mod navigation_tests {
             ]
         );
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn midi_comp_lane_swipe_segments_and_filters_playback_through_canvas() {
+        // Batch 422 step 3: lane takes attach to the synthesized MIDI
+        // span clip, the canvas swipe gesture segments them exactly
+        // like audio lanes, and the publish-layer filter (batch 421)
+        // then schedules only the selected pass.
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.apply_audio_config(48_000, 512));
+        let track = core.add_midi_track();
+        assert_ne!(track, 0);
+        let note = |pitch: u8, velocity: u8, start_sample: u64, take_id: u32| {
+            hirari_core_bridge::project_contracts::MidiNoteContract {
+                track_id: track,
+                region_id: 0,
+                pitch,
+                midi_channel: 0,
+                articulation: 0,
+                velocity,
+                start_sample,
+                length_samples: 24_000,
+                lyric: String::new(),
+                phoneme: String::new(),
+                pitch_curve_cents: Vec::new(),
+                vibrato_depth_cents: 0,
+                vibrato_rate_millihz: 5_000,
+                portamento_samples: 0,
+                probability: 100,
+                repeat_count: 1,
+                take_id,
+            }
+        };
+        assert!(core.replace_midi_note_contracts(
+            vec![
+                note(60, 90, 0, 1),
+                note(61, 91, 36_000, 1),
+                note(62, 70, 24_000, 2),
+                note(60, 100, 48_000, 2),
+            ],
+            false,
+        ));
+        let snapshot = serde_json::json!({
+            "takes": [
+                {"id": 1, "name": "MIDI Pass 1", "start_sample": 24000,
+                 "end_sample": 48000, "lane": true,
+                 "regions": [{"track_id": track, "region_id": 0}]},
+                {"id": 2, "name": "MIDI Pass 2", "start_sample": 24000,
+                 "end_sample": 72000, "lane": true,
+                 "regions": [{"track_id": track, "region_id": 0}]}
+            ],
+            "current_comp": []
+        })
+        .to_string();
+        assert!(core.restore_comping_snapshot_json(&snapshot));
+        app.refresh_arrange_state(&core);
+        app.arrange_geometry = arrange_canvas_geometry(
+            1100.0,
+            900.0,
+            app.timeline_end_beats.get(),
+            visible_arrange_tracks(app.tracks.get()).len(),
+            1.0,
+            0.0,
+        );
+        assert_eq!(
+            core.midi_notes_snapshot().len() / 9,
+            4,
+            "no lane segments yet: every pass schedules"
+        );
+
+        // Press take 2's row at beat 1.25 (sample 30000), drag to
+        // beat 2.25 (sample 54000), release: one swipe segment
+        // 30000..54000 covering the pass-0 note at 36000.
+        let (x1, y) = comp_lane_point(&app, track, 1.25);
+        let (x2, _) = comp_lane_point(&app, track, 2.25);
+        assert!(app.on_canvas_pointer_event("arrange", pointer(CanvasPointerPhase::Down, x1, y)));
+        assert!(
+            app.comp_lane_drag().is_some(),
+            "MIDI span clip rows must arm the swipe drag"
+        );
+        assert!(app.on_canvas_pointer_event("arrange", pointer(CanvasPointerPhase::Moved, x2, y)));
+        assert!(app.on_canvas_pointer_event("arrange", pointer(CanvasPointerPhase::Up, x2, y)));
+        assert_eq!(
+            app.status.get().as_str(),
+            "COMP SWIPE: TAKE #2 30000..54000"
+        );
+        assert_eq!(
+            comp_lane_segments(&core),
+            vec![crate::ui_shared::arrange_model::CompSegment {
+                take_id: 2,
+                start: 30_000,
+                len: 24_000,
+                crossfade_samples: 0,
+            }],
+            "canvas swipe must segment the lane take in the core registry"
+        );
+        // The swipe republished notes: the pass-0 note inside the
+        // segment (36_000) is now muted; the pass-0 note before it
+        // and both pass-1 notes still schedule.
+        assert_eq!(
+            core.midi_notes_snapshot().len() / 9,
+            3,
+            "only the covered pass-0 note is filtered after the swipe"
+        );
     }
 
     #[test]

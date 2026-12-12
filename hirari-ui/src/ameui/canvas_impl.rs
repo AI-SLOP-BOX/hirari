@@ -156,7 +156,7 @@ impl HirariAmeApp {
         let lane = tracks.iter().position(|track| track.id == track_id)?;
         let track = &tracks[lane];
         let clip = track.clips.iter().find(|clip| clip.id == clip_id)?;
-        if clip.midi || clip.comp_takes.is_empty() {
+        if clip.comp_takes.is_empty() {
             return None;
         }
         let (lane_top, lane_height) =
@@ -180,6 +180,62 @@ impl HirariAmeApp {
             row_top,
             row_height,
         })
+    }
+
+    /// Arms a comp-lane swipe drag when the press lands on a comp row
+    /// inside the grabbed take's own span (shared by the audio and
+    /// MIDI Down arms — batch 422 removed the MIDI exclusion).
+    /// Returns true when the drag armed (caller returns handled).
+    fn try_arm_comp_lane_drag(
+        &mut self,
+        tracks: &[ArrangeTrack],
+        event: &CanvasPointerEvent,
+        track_id: u32,
+        clip_id: i32,
+        clip: &crate::ui_shared::arrange_model::ArrangeClip,
+    ) -> bool {
+        if event.modifiers.alt {
+            return false;
+        }
+        let Some(hit) = self
+            .comp_lane_hit(tracks, event.x as f32, event.y as f32)
+            .filter(|hit| hit.track_id == track_id && hit.clip_id == clip_id)
+        else {
+            return false;
+        };
+        let Some(core) = self.core.clone() else {
+            return false;
+        };
+        let press = core.beats_to_samples(f64::from(
+            self.arrange_geometry.beat_for_x(event.x as f32),
+        ));
+        if !(hit.take_end_sample > hit.take_start_sample
+            && press >= hit.take_start_sample
+            && press < hit.take_end_sample)
+        {
+            return false;
+        }
+        let beat = self.arrange_geometry.beat_for_x(event.x as f32);
+        let segments = clip
+            .comp_takes
+            .iter()
+            .flat_map(|take| take.segments.iter().copied())
+            .collect();
+        self.down_mode = LaneDrag::Hold;
+        self.set_comp_lane_drag(CompLaneDrag {
+            track_id,
+            clip_id,
+            take_id: hit.take_id,
+            take_index: hit.take_index,
+            take_start_sample: hit.take_start_sample,
+            take_end_sample: hit.take_end_sample,
+            anchor_beat: beat,
+            current_beat: beat,
+            row_top: hit.row_top,
+            row_height: hit.row_height,
+            segments,
+        });
+        true
     }
 
     /// Release commit for a comp-lane drag: a drag commits its
@@ -1314,6 +1370,15 @@ impl HirariAmeApp {
                                     Some(clip) if clip.locked => self.down_mode = LaneDrag::Hold,
                                     Some(clip) if clip.midi => {
                                         self.piano_track.set(track_id);
+                                        // Comp-lane swipe outranks the span move
+                                        // (batch 422): a press on a lane-take row
+                                        // segments that take instead of moving
+                                        // the span clip, exactly like audio clips.
+                                        if self.try_arm_comp_lane_drag(
+                                            &tracks, &event, track_id, clip_id, clip,
+                                        ) {
+                                            return true;
+                                        }
                                         self.down_mode = LaneDrag::Hold;
                                         if let Some(onsets) = clip.midi_onsets {
                                             self.down_mode = LaneDrag::Move;
@@ -1432,61 +1497,9 @@ impl HirariAmeApp {
                                                 // core refuses ranges outside
                                                 // it), and a locked clip never
                                                 // reaches this arm (Hold above).
-                                                let comp_hit = if event.modifiers.alt {
-                                                    None
-                                                } else {
-                                                    self.comp_lane_hit(
-                                                        &tracks,
-                                                        event.x as f32,
-                                                        event.y as f32,
-                                                    )
-                                                    .filter(|hit| {
-                                                        hit.track_id == track_id
-                                                            && hit.clip_id == clip_id
-                                                    })
-                                                };
-                                                let comp_armed = match &comp_hit {
-                                                    Some(hit) => match self.core.clone() {
-                                                        Some(core) => {
-                                                            let press =
-                                                                core.beats_to_samples(f64::from(
-                                                                    self.arrange_geometry
-                                                                        .beat_for_x(event.x as f32),
-                                                                ));
-                                                            hit.take_end_sample
-                                                                > hit.take_start_sample
-                                                                && press >= hit.take_start_sample
-                                                                && press < hit.take_end_sample
-                                                        }
-                                                        None => false,
-                                                    },
-                                                    None => false,
-                                                };
-                                                if let (Some(hit), true) = (comp_hit, comp_armed) {
-                                                    let beat = self
-                                                        .arrange_geometry
-                                                        .beat_for_x(event.x as f32);
-                                                    let segments = clip
-                                                        .comp_takes
-                                                        .iter()
-                                                        .flat_map(|take| {
-                                                            take.segments.iter().copied()
-                                                        })
-                                                        .collect();
-                                                    self.down_mode = LaneDrag::Hold;
-                                                    self.set_comp_lane_drag(CompLaneDrag {
-                                                        track_id,
-                                                        clip_id,
-                                                        take_id: hit.take_id,
-                                                        take_index: hit.take_index,
-                                                        take_start_sample: hit.take_start_sample,
-                                                        take_end_sample: hit.take_end_sample,
-                                                        anchor_beat: beat,
-                                                        current_beat: beat,
-                                                        row_top: hit.row_top,
-                                                        row_height: hit.row_height,
-                                                        segments,
-                                                    });
+                                                if self.try_arm_comp_lane_drag(
+                                                    &tracks, &event, track_id, clip_id, clip,
+                                                ) {
                                                     return true;
                                                 }
                                                 // Alt holds the body: slip the inside

@@ -62,6 +62,17 @@ pub struct CompTake {
     pub end_sample: u64,
     #[serde(default)]
     pub regions: Vec<CompTakeRegion>,
+    /// MIDI lane form (batch 422): the take binds the track-scoped
+    /// lane (`region_id == 0`) instead of native audio regions.
+    #[serde(default)]
+    pub lane: bool,
+    /// Beat span filled by the refresh seam via the core's tempo map
+    /// (not carried by the comping snapshot JSON); the MIDI attach
+    /// rule overlap-tests against clip beat spans.
+    #[serde(default, skip)]
+    pub start_beat: f32,
+    #[serde(default, skip)]
+    pub end_beat: f32,
     #[serde(default)]
     pub segments: Vec<CompSegment>,
 }
@@ -600,13 +611,30 @@ pub fn attach_comp_takes(tracks: &mut [ArrangeTrack], takes: &[CompTake]) {
             })
             .collect();
         for clip in track.clips.iter_mut() {
-            // MIDI clips stay comp-free until the Core filters note
-            // playback by active comp take (today every published
-            // note sounds; see the blocker map in the Core's
-            // `regions::comping` module docs). Attaching lane takes
-            // here before that filter exists would draw swipe lanes
-            // that change nothing audible, so the clear stays.
-            if clip.midi || clip.id <= 0 {
+            // MIDI span clips (synthetic ids <= 0) attach LANE takes
+            // (batch 422): lane takes on this track whose beat span
+            // overlaps the clip's span. The publish-layer note filter
+            // (batch 421) makes their segments audible, so the swipe
+            // lanes drawn for them are real, not decorative.
+            if clip.midi {
+                let clip_end = clip.start_beat + clip.length_beats.max(0.0);
+                let mut attached: Vec<CompTake> = takes
+                    .iter()
+                    .filter(|take| {
+                        take.lane
+                            && take.regions.first().is_some_and(|region| {
+                                region.track_id == track.id && region.region_id == 0
+                            })
+                            && take.start_beat < clip_end
+                            && clip.start_beat < take.end_beat
+                    })
+                    .cloned()
+                    .collect();
+                attached.sort_by_key(|take| take.id);
+                clip.comp_takes = attached;
+                continue;
+            }
+            if clip.id <= 0 {
                 clip.comp_takes.clear();
                 continue;
             }
@@ -1643,6 +1671,116 @@ mod comp_lane_tests {
         // Re-attaching an empty snapshot clears everything.
         attach_comp_takes(&mut tracks, &[]);
         assert!(tracks[0].clips[0].comp_takes.is_empty());
+    }
+
+    #[test]
+    fn attach_comp_takes_links_lane_takes_to_midi_clips_by_track_and_span() {
+        // Batch 422: lane takes (region_id == 0) attach to MIDI span
+        // clips on their track when beat spans overlap; audio takes
+        // never attach to MIDI clips and lane takes never attach to
+        // audio clips.
+        let lane_take = |id: u32, track_id: u32, start_beat: f32, end_beat: f32| CompTake {
+            id,
+            name: format!("MIDI Pass {id}"),
+            start_sample: 0,
+            end_sample: 0,
+            regions: vec![CompTakeRegion {
+                track_id,
+                region_id: 0,
+            }],
+            lane: true,
+            start_beat,
+            end_beat,
+            segments: Vec::new(),
+        };
+        let audio_take = CompTake {
+            id: 9,
+            name: "Audio Take".into(),
+            start_sample: 0,
+            end_sample: 0,
+            regions: vec![CompTakeRegion {
+                track_id: 7,
+                region_id: 11,
+            }],
+            lane: false,
+            start_beat: 0.0,
+            end_beat: 4.0,
+            segments: Vec::new(),
+        };
+        let clip = |id: i32, midi: bool, start_beat: f32| ArrangeClip {
+            id,
+            name: String::new(),
+            start_beat,
+            length_beats: 4.0,
+            midi,
+            midi_onsets: None,
+            sync_group: 0,
+            trim_start: 0.0,
+            trim_end: 1.0,
+            reverse: false,
+            fade_in: 0.0,
+            fade_out: 0.0,
+            fade_in_shape: 0,
+            fade_out_shape: 0,
+            warp_ratio: 1.0,
+            pitch_preserve_warp: false,
+            gain: 1.0,
+            pitch_semitones: 0.0,
+            loop_count: 1,
+            muted: false,
+            locked: false,
+            warp_markers: Vec::new(),
+            source_length: 0,
+            hitpoints: Vec::new(),
+            source_offset: 0,
+            source_sample_rate: 0.0,
+            comp_takes: Vec::new(),
+        };
+        let mut tracks = vec![ArrangeTrack {
+            id: 7,
+            name: "Keys".into(),
+            kind: "Midi".into(),
+            color: track_color(0),
+            clips: vec![clip(-1, true, 0.0), clip(11, false, 0.0), clip(-2, true, 16.0)],
+            volume: 1.0,
+            pan: 0.0,
+            muted: false,
+            solo: false,
+            record_armed: false,
+            phase_inverted: false,
+            delay_samples: 0,
+            expression_map: Vec::new(),
+            plugin_types: Vec::new(),
+            plugin_bypass: Vec::new(),
+            volume_automation: Vec::new(),
+            pan_automation: Vec::new(),
+            plugin_automation: Vec::new(),
+            visual_color: None,
+            hidden: false,
+        }];
+        let takes = vec![
+            lane_take(1, 7, 0.0, 4.0),
+            lane_take(2, 7, 8.0, 12.0),
+            lane_take(3, 9, 0.0, 4.0),
+            audio_take,
+        ];
+        attach_comp_takes(&mut tracks, &takes);
+        let midi_clip = &tracks[0].clips[0];
+        assert_eq!(
+            midi_clip.comp_takes.iter().map(|take| take.id).collect::<Vec<_>>(),
+            vec![1],
+            "only the overlapping same-track lane take attaches to the MIDI span"
+        );
+        let audio_clip = &tracks[0].clips[1];
+        assert_eq!(
+            audio_clip.comp_takes.iter().map(|take| take.id).collect::<Vec<_>>(),
+            vec![9],
+            "audio clip keeps only its region-linked audio take"
+        );
+        assert!(
+            tracks[0].clips[2].comp_takes.is_empty(),
+            "non-overlapping MIDI span attaches nothing"
+        );
     }
 
     #[test]

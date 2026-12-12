@@ -179,6 +179,23 @@ impl HirariCore {
         true
     }
 
+    /// Republishes scheduled notes after a comp change so the batch-421
+    /// lane filter re-evaluates against the new segments (segment
+    /// changes alone never republish). No undo entry (record_undo=false):
+    /// the comp change already recorded its own comping-history step;
+    /// this only refreshes the engine-visible snapshot from unchanged
+    /// authoring metadata. No-op when nothing is scheduled.
+    fn republish_notes_after_comp_change(&self) {
+        let notes = match self.scheduled_midi_notes.lock() {
+            Ok(metadata) => metadata.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        if notes.is_empty() {
+            return;
+        }
+        let _ = self.replace_midi_note_contracts(notes, false);
+    }
+
     /// Applies every audio-cycle pass to the comp registry while the caller's
     /// native region undo transaction is still open. The caller records one
     /// sidecar snapshot after that transaction commits.
@@ -371,6 +388,7 @@ impl HirariCore {
             if let Ok(before) = serde_json::from_str::<comping::CompingOrchestrator>(&before) {
                 self.record_comping_history(before);
             }
+            self.republish_notes_after_comp_change();
         }
         valid
     }
@@ -455,6 +473,7 @@ impl HirariCore {
         if let Ok(before) = serde_json::from_str::<comping::CompingOrchestrator>(&before) {
             self.record_comping_history(before);
         }
+        self.republish_notes_after_comp_change();
         true
     }
 
@@ -675,6 +694,7 @@ impl HirariCore {
         if let Ok(before) = serde_json::from_str::<comping::CompingOrchestrator>(&before) {
             self.record_comping_history(before);
         }
+        self.republish_notes_after_comp_change();
         true
     }
 

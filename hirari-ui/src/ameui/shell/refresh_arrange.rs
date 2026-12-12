@@ -187,19 +187,6 @@ impl HirariAmeApp {
             &mut tracks,
             &parse_track_visuals(&core.track_visuals_json()),
         );
-        // Comp lanes ride the same seam: the layout JSON publishes no
-        // takes or segments, so read `comping_snapshot_json()` once per
-        // refresh (segments distributed onto takes by the parser) and
-        // merge them onto the clips a take's regions reference. The
-        // tracks mirror is then the single source the arrange canvas
-        // paints and hit-tests comp sub-lanes from — no per-frame core
-        // queries, and no second comp mirror to keep in step. This read
-        // feeds both the poll mirror and every `read_arrange_tracks`
-        // caller, like the visuals above.
-        attach_comp_takes(
-            &mut tracks,
-            &parse_comping_takes(&core.comping_snapshot_json()),
-        );
         let notes = try_parse_midi_notes_with_onsets(&core.midi_notes_json(), |samples| {
             core.samples_to_beats(samples)
         })?;
@@ -269,6 +256,24 @@ impl HirariAmeApp {
                 });
             }
         }
+        // Comp lanes ride the same seam: the layout JSON publishes no
+        // takes or segments, so read `comping_snapshot_json()` once per
+        // refresh (segments distributed onto takes by the parser) and
+        // merge them onto the clips a take's regions reference. The
+        // tracks mirror is then the single source the arrange canvas
+        // paints and hit-tests comp sub-lanes from — no per-frame core
+        // queries, and no second comp mirror to keep in step. This read
+        // feeds both the poll mirror and every `read_arrange_tracks`
+        // caller, like the visuals above. It runs AFTER the MIDI span
+        // clips above are synthesized (lane takes bind to those
+        // spans), with take spans converted to beats on the loaded
+        // tempo map for the attach overlap test.
+        let mut comp_takes = parse_comping_takes(&core.comping_snapshot_json());
+        for take in &mut comp_takes {
+            take.start_beat = core.samples_to_beats(take.start_sample) as f32;
+            take.end_beat = core.samples_to_beats(take.end_sample) as f32;
+        }
+        attach_comp_takes(&mut tracks, &comp_takes);
         Some((tracks, notes.into_iter().map(|(note, _)| note).collect()))
     }
 
