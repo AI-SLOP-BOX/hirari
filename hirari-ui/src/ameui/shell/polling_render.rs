@@ -581,11 +581,27 @@ fn decode_pcm16_wav_file(path: &std::path::Path) -> Option<(Vec<f32>, u16, u32)>
     Some((samples, header.channels, header.sample_rate))
 }
 
-/// The in-flight encoder queue job's scratch WAV in `output_dir`:
-/// the bridge names it `.hirari-queue-{nonce}.wav` beside the final
-/// path, consumes it at settle, and at most one job is in flight, so
-/// the candidate with the latest modification (the just-finished
-/// bounce) is the in-flight job's scratch. Stale scratches from an
+/// The exact pending encoder scratch named by the core queue
+/// snapshot (`pending_scratch_wav`, additive field): the file the
+/// settle will encode. Preferred over the mtime scan below — under a
+/// concurrent same-dir export or a stale touched scratch, mtime can
+/// pick the wrong programme and the caption would lie about the
+/// encoded file (round-35 P3). `None` when the snapshot is unreadable
+/// or no encoder job is pending.
+fn export_queue_pending_scratch(core: &HirariCore) -> Option<std::path::PathBuf> {
+    let snapshot: serde_json::Value =
+        serde_json::from_str(&core.export_queue_snapshot_json()).ok()?;
+    let path = snapshot["pending_scratch_wav"].as_str()?;
+    (!path.is_empty()).then(|| std::path::PathBuf::from(path))
+}
+
+/// The in-flight encoder queue job's scratch WAV in `output_dir`,
+/// by latest modification: fallback for when the core snapshot does
+/// not name one (older snapshot shape / unreadable). The bridge
+/// names it `.hirari-queue-{nonce}.wav` beside the final path,
+/// consumes it at settle, and at most one job is in flight, so the
+/// candidate with the latest modification (the just-finished bounce)
+/// is normally the in-flight job's scratch. Stale scratches from an
 /// abandoned earlier run are older and never win while a bounce has
 /// just completed. Pure directory seam for tests via the filesystem.
 fn queue_encoder_scratch(output_dir: &std::path::Path) -> Option<std::path::PathBuf> {
@@ -621,11 +637,19 @@ fn queue_encoder_scratch(output_dir: &std::path::Path) -> Option<std::path::Path
 /// captions no outcome; a refusal still fails the encode in core
 /// exactly as before.
 fn queue_encoder_loudness_outcome(
+    exact_scratch: Option<&std::path::Path>,
     output_dir: &std::path::Path,
     target_lufs: f32,
     bit_depth: u32,
 ) -> Option<hirari_core_bridge::export::LoudnessNormalizeOutcome> {
-    let scratch = queue_encoder_scratch(output_dir)?;
+    // Exact pending scratch from the core snapshot wins outright:
+    // when the core names one, measure only that file (even if it now
+    // reads as missing/refused → None, never a guessed neighbour).
+    // The mtime scan is only the no-name fallback.
+    let scratch = match exact_scratch {
+        Some(path) => path.to_path_buf(),
+        None => queue_encoder_scratch(output_dir)?,
+    };
     let (samples, channels, sample_rate) = decode_pcm16_wav_file(&scratch)?;
     hirari_core_bridge::export::measure_loudness_normalized_export_outcome(
         &samples,
@@ -1440,7 +1464,9 @@ impl HirariAmeApp {
                                     }
                                 }
                             } else if let Some(output_dir) = destination.parent() {
+                                let pending_scratch = export_queue_pending_scratch(&core);
                                 queue_loudness = queue_encoder_loudness_outcome(
+                                    pending_scratch.as_deref(),
                                     output_dir,
                                     target,
                                     job.bit_depth,
@@ -2933,7 +2959,7 @@ mod tests {
         // The encoder measure-only entry point over the same scratch
         // is likewise `None` (no suffix; core settle refuses honestly).
         let started = Instant::now();
-        assert!(queue_encoder_loudness_outcome(&dir, -23.0, 16).is_none());
+        assert!(queue_encoder_loudness_outcome(None, &dir, -23.0, 16).is_none());
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "encoder measure-only over-cap must return promptly"
@@ -2957,6 +2983,79 @@ mod tests {
         let scratch = dir.join(".hirari-queue-1-2.wav");
         std::fs::write(&scratch, b"scratch").unwrap();
         assert_eq!(queue_encoder_scratch(&dir), Some(scratch));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn queue_encoder_outcome_prefers_exact_pending_scratch_over_newer_decoy() {
+        // Round-35 P3: the core snapshot names the exact pending
+        // scratch; a newer-mtime decoy scratch in the same directory
+        // must never win over it (the caption would describe the
+        // wrong programme), and a named-but-missing exact path
+        // captions nothing rather than guessing a neighbour.
+        use hirari_core_bridge::export::{measure_loudness_normalized_export_outcome, write_wav_pcm16};
+
+        fn sine_wav(amp: f32) -> Vec<f32> {
+            let mut samples = Vec::with_capacity(48_000 * 2);
+            for frame in 0..48_000usize {
+                let sample =
+                    amp * (2.0 * std::f64::consts::PI * 1000.0 * frame as f64 / 48_000.0).sin()
+                        as f32;
+                samples.push(sample);
+                samples.push(sample);
+            }
+            samples
+        }
+
+        let dir = destination();
+        let exact = dir.join(".hirari-queue-exact.wav");
+        let decoy = dir.join(".hirari-queue-decoy.wav");
+        let exact_samples = sine_wav(0.05);
+        let decoy_samples = sine_wav(0.4);
+        write_wav_pcm16(&exact, &exact_samples, 48_000, 2).unwrap();
+        // Written second: the decoy's mtime is the newest in the dir,
+        // so the legacy mtime scan WOULD pick it.
+        write_wav_pcm16(&decoy, &decoy_samples, 48_000, 2).unwrap();
+        assert_eq!(queue_encoder_scratch(&dir), Some(decoy.clone()));
+
+        // Expected from the PCM16-decoded samples (what the outcome
+        // fn measures), not the pre-quantization floats.
+        let (exact_decoded, exact_channels, exact_rate) = decode_pcm16_wav(&exact);
+        let expected = measure_loudness_normalized_export_outcome(
+            &exact_decoded,
+            16,
+            exact_rate,
+            exact_channels,
+            -23.0,
+        )
+        .expect("exact programme measures");
+        let decoy_expected = measure_loudness_normalized_export_outcome(
+            &decoy_samples,
+            16,
+            48_000,
+            2,
+            -23.0,
+        )
+        .expect("decoy programme measures");
+        assert_ne!(
+            expected.applied_db, decoy_expected.applied_db,
+            "programmes must differ enough to tell the outcomes apart"
+        );
+
+        let via_exact =
+            queue_encoder_loudness_outcome(Some(&exact), &dir, -23.0, 16).expect("exact outcome");
+        assert_eq!(
+            via_exact.applied_db, expected.applied_db,
+            "exact pending scratch must win over the newer decoy"
+        );
+        assert_eq!(via_exact.achieved_lufs, expected.achieved_lufs);
+
+        // Named-but-missing exact path: no neighbour guessing.
+        let missing = dir.join(".hirari-queue-missing.wav");
+        assert!(
+            queue_encoder_loudness_outcome(Some(&missing), &dir, -23.0, 16).is_none(),
+            "a named-but-missing exact scratch must caption no outcome"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

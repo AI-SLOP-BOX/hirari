@@ -458,7 +458,13 @@ impl HirariCore {
         let Ok(queue) = self.export_queue.lock() else {
             return r#"{"ok":false,"code":"export_queue_unavailable","retryable":true}"#.into();
         };
-        serde_json::json!({"ok":true,"jobs":queue.jobs,"last_error":queue.last_error}).to_string()
+        // `pending_scratch_wav` (additive, null when no encoder job is
+        // in flight): the exact scratch the settle will encode, so
+        // caption-time consumers measure THAT file instead of guessing
+        // by directory mtime (round-35 P3 — a stale/concurrent scratch
+        // could otherwise win and the caption would describe the
+        // wrong programme).
+        serde_json::json!({"ok":true,"jobs":queue.jobs,"last_error":queue.last_error,"pending_scratch_wav":queue.pending_encode.as_ref().map(|pending| pending.scratch_wav.to_string_lossy().into_owned())}).to_string()
     }
 
     /// Runs queued jobs through the native project bounce graph. WAV
@@ -1729,6 +1735,38 @@ mod export_queue_async_tests {
         let length = core.beats_to_samples(1.0);
         core.set_midi_note(track, 60, 100, start, length);
         core
+    }
+
+    #[test]
+    fn export_queue_snapshot_names_pending_scratch_wav_exactly_when_pending() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = core_with_project();
+        let idle: serde_json::Value =
+            serde_json::from_str(&core.export_queue_snapshot_json()).unwrap();
+        assert_eq!(
+            idle["pending_scratch_wav"],
+            serde_json::Value::Null,
+            "idle queue must name no pending scratch: {idle}"
+        );
+        {
+            let mut queue = core.export_queue.lock().unwrap();
+            queue.pending_encode = Some(crate::export::PendingQueueEncode {
+                job_name: "job".to_owned(),
+                scratch_wav: std::path::PathBuf::from("/tmp/.hirari-queue-test.wav"),
+                final_path: std::path::PathBuf::from("/tmp/final.flac"),
+            });
+        }
+        let pending: serde_json::Value =
+            serde_json::from_str(&core.export_queue_snapshot_json()).unwrap();
+        assert_eq!(
+            pending["pending_scratch_wav"].as_str(),
+            Some("/tmp/.hirari-queue-test.wav"),
+            "snapshot must name the exact pending scratch: {pending}"
+        );
+        core.export_queue.lock().unwrap().pending_encode = None;
+        let cleared: serde_json::Value =
+            serde_json::from_str(&core.export_queue_snapshot_json()).unwrap();
+        assert_eq!(cleared["pending_scratch_wav"], serde_json::Value::Null);
     }
 
     #[test]
