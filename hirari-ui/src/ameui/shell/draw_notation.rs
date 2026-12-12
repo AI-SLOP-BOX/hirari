@@ -413,6 +413,32 @@ const NOTATION_LYRIC_GAP_BELOW_STAFF: f64 = 8.0;
 /// Minimum lyric paint width in px (batch 449): even a vanishingly
 /// short note still gets a readable one-word cell.
 const NOTATION_LYRIC_MIN_WIDTH: f64 = 24.0;
+/// Dynamic-row offset below a staff's bottom line (batch 467), in
+/// px: clear of the lyric row (which starts at
+/// [`NOTATION_LYRIC_GAP_BELOW_STAFF`]).
+const NOTATION_DYNAMIC_OFFSET_BELOW_STAFF: f64 = 24.0;
+
+/// Dynamic level for a MIDI velocity (batch 467): the nearest
+/// standard marking by midpoint thresholds between the core's
+/// exact-velocity table (`DYNAMIC_VELOCITIES` in musicxml.rs:
+/// pppp 8, ppp 20, pp 36, p 52, mp 68, mf 84, f 100, ff 114,
+/// fff 124, ffff 127). Accent markings (sf/sfz/fp) have no
+/// velocity-only signal and never paint. Pure so layout runs
+/// and tests share one definition.
+fn notation_dynamic_for_velocity(velocity: u8) -> &'static str {
+    match velocity {
+        0..=13 => "pppp",
+        14..=27 => "ppp",
+        28..=43 => "pp",
+        44..=59 => "p",
+        60..=75 => "mp",
+        76..=91 => "mf",
+        92..=106 => "f",
+        107..=118 => "ff",
+        119..=125 => "fff",
+        _ => "ffff",
+    }
+}
 /// Onset/end abutment tolerance in beats for beams and ties, also the
 /// duration-class snap tolerance below. MIDI lengths arrive via a
 /// samples<->beats round trip, so exact equality would miss real
@@ -700,6 +726,9 @@ struct NotationRenderNote {
     /// Grace (ornament) flag (batch 456): paints small/slashed
     /// and never beams, chords or tuplets.
     grace: bool,
+    /// MIDI velocity (batch 467): drives the dynamic marking
+    /// run detection in layout.
+    velocity: u8,
 }
 
 /// Printable lyric for paint (batch 449): trims authoring
@@ -761,6 +790,12 @@ struct NotationLayoutNote {
     voice: u8,
     /// Grace (ornament) flag (batch 456).
     grace: bool,
+    /// MIDI velocity (batch 467).
+    velocity: u8,
+    /// Dynamic marking to paint at this note (batch 467):
+    /// `Some` only on the first note of each per-staff run of
+    /// equal dynamic level.
+    dynamic: Option<&'static str>,
 }
 
 impl NotationLayoutNote {
@@ -1508,6 +1543,8 @@ fn notation_layout_notes(
                 chord_stem_shared: None,
                 voice: note.voice,
                 grace: note.grace,
+                velocity: note.velocity,
+                dynamic: None,
             }
         })
         .collect();
@@ -1604,6 +1641,30 @@ fn notation_layout_notes(
     for (first, tuplet) in notation_tuplets(notes, bar_starts, &groups) {
         if let Some(slot) = layout.get_mut(first) {
             slot.tuplet_label = Some(tuplet.label);
+        }
+    }
+    // Batch 467: dynamic markings at level changes, per staff in
+    // onset order (voices share the staff's dynamic line; grace
+    // notes neither mark nor move the running level).
+    for on_treble in [true, false] {
+        let mut order: Vec<usize> = (0..layout.len())
+            .filter(|&index| {
+                (layout[index].steps >= 2) == on_treble && !layout[index].grace
+            })
+            .collect();
+        order.sort_by(|&a, &b| {
+            layout[a]
+                .start_beat
+                .total_cmp(&layout[b].start_beat)
+                .then_with(|| layout[b].steps.cmp(&layout[a].steps))
+        });
+        let mut current: Option<&'static str> = None;
+        for index in order {
+            let level = notation_dynamic_for_velocity(layout[index].velocity);
+            if current != Some(level) {
+                layout[index].dynamic = Some(level);
+                current = Some(level);
+            }
         }
     }
     (layout, groups)
@@ -2689,6 +2750,42 @@ fn paint_notation_tuplet_label(
 /// [`NOTATION_LYRIC_MIN_WIDTH`]). Called after beams/ties so the
 /// text caps every stem; color follows the note text at reduced
 /// alpha so lyrics read as annotation, not as staff content.
+/// Paints one dynamic marking (batch 467) under its staff,
+/// centered on the notehead, on its own row below the lyric row.
+fn paint_notation_dynamic(
+    scene: &mut vello::Scene,
+    context: &CanvasContext,
+    bounds: &CanvasBounds,
+    geometry: &NotationGeometry,
+    note: &NotationLayoutNote,
+) {
+    let Some(marking) = note.dynamic else {
+        return;
+    };
+    let staff_bottom = if note.steps >= 2 {
+        geometry.treble_bottom()
+    } else {
+        geometry.bass_top + 4.0 * geometry.line_w
+    };
+    let y = staff_bottom + NOTATION_DYNAMIC_OFFSET_BELOW_STAFF;
+    // Clamp to the canvas left edge so a beat-0 marking is not
+    // half-clipped offscreen.
+    let x = (note.x - 20.0).max(geometry.x0);
+    context.draw_text_in_rect(
+        scene,
+        bounds,
+        marking,
+        x,
+        y,
+        40.0,
+        11.0,
+        11.0,
+        themed(context.theme().text, 235),
+        None,
+        ame_ui::app::CanvasTextVAlign::Top,
+    );
+}
+
 fn paint_notation_lyric(
     scene: &mut vello::Scene,
     context: &CanvasContext,
@@ -2885,6 +2982,7 @@ fn paint_notation_note(
         lyric: None,
         voice: 0,
         grace: false,
+        velocity: 100,
     };
     let (layout, _) = notation_layout_notes(std::slice::from_ref(&render), &[]);
     let note = &layout[0];
@@ -3217,6 +3315,7 @@ impl HirariAmeApp {
                 lyric: notation_lyric_for_paint(&note.lyric),
                 voice: note.voice.min(3),
                 grace: note.grace,
+                velocity: note.velocity,
             });
             render_selected.push(selected);
         }
@@ -3323,6 +3422,13 @@ impl HirariAmeApp {
         for (note, &visible) in layout_notes.iter().zip(&in_window) {
             if visible && note.lyric.is_some() {
                 paint_notation_lyric(scene, context, &bounds, &geometry, note);
+            }
+        }
+        // Batch 467: dynamic markings on their own row below the
+        // lyric row (same in-window filter).
+        for (note, &visible) in layout_notes.iter().zip(&in_window) {
+            if visible && note.dynamic.is_some() {
+                paint_notation_dynamic(scene, context, &bounds, &geometry, note);
             }
         }
         // Batch 448: live Shift-marquee rectangle over the staves
@@ -5035,6 +5141,7 @@ mod tests {
             lyric: None,
             voice: 0,
             grace: false,
+            velocity: 90,
         }
     }
 
@@ -5181,6 +5288,57 @@ mod tests {
         assert_eq!(
             notation_duration_class(4.0),
             NotationDurationClass::Whole
+        );
+    }
+
+    #[test]
+    fn dynamic_levels_and_layout_runs_follow_velocity_changes() {
+        // Midpoint thresholds between the core's exact-velocity
+        // dynamic table (musicxml.rs).
+        for (velocity, expected) in [
+            (1u8, "pppp"),
+            (13, "pppp"),
+            (14, "ppp"),
+            (36, "pp"),
+            (52, "p"),
+            (68, "mp"),
+            (84, "mf"),
+            (90, "mf"),
+            (100, "f"),
+            (114, "ff"),
+            (124, "fff"),
+            (127, "ffff"),
+        ] {
+            assert_eq!(
+                notation_dynamic_for_velocity(velocity),
+                expected,
+                "velocity {velocity}"
+            );
+        }
+
+        // Layout marks only level changes per staff; grace notes
+        // neither mark nor move the running level.
+        let mut at = |pitch: u8, start: f64, velocity: u8| {
+            let mut note = render_test_note(pitch, start, 0.5);
+            note.velocity = velocity;
+            note
+        };
+        let mut grace = at(69, 2.0, 120);
+        grace.grace = true;
+        let notes = vec![
+            at(64, 0.0, 90),   // mf: marks
+            at(67, 0.5, 85),   // mf: same level, silent
+            grace,             // grace ff: skipped entirely
+            at(71, 2.5, 100),  // f: marks (grace did not move the level)
+            at(72, 3.0, 102),  // f: silent
+            at(48, 0.0, 50),   // bass p: marks on its own staff line
+        ];
+        let (layout, _) = notation_layout_notes(&notes, &[0.0, 4.0]);
+        let dynamics: Vec<Option<&str>> = layout.iter().map(|note| note.dynamic).collect();
+        assert_eq!(
+            dynamics,
+            vec![Some("mf"), None, None, Some("f"), None, Some("p")],
+            "one marking per per-staff level run: {dynamics:?}"
         );
     }
 
@@ -6047,6 +6205,7 @@ mod tests {
                 lyric: None,
                 voice: 0,
                 grace: false,
+                velocity: 90,
             }
         };
         let notes = vec![
