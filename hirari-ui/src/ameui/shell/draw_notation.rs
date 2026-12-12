@@ -352,7 +352,9 @@ fn notation_note_spelling(pitch: u8, signature: KeySignatureContract) -> Notatio
 // pitches at one onset) beam as single-stem events since batch 450;
 // beams slant with the head heights since batch 444 and break at
 // barlines; grace notes (batch 456) paint small/slashed and never
-// beam, chord or tuplet; ties join
+// beam, chord or tuplet; interior per-voice rests paint since
+// batch 460 (leading silence before a line's first note does not);
+// ties join
 // same-pitch notes whose end/start abut within tolerance. Beam/tie
 // grouping is computed over the FULL track note list (never truncated to
 // the visible window, so a run crossing a window edge keeps its true
@@ -1304,6 +1306,73 @@ fn notation_beam_tip_y_at(
 /// direction and a beam-tip line (batch 444 slanted: tips follow the
 /// head-height slope clamped to [`NOTATION_BEAM_MAX_SLOPE`], the
 /// farthest head keeping the full nominal stem).
+/// One interior gap rest (batch 460): a span of silence between
+/// two sounded notes of the same (staff, voice) line. The glyph
+/// class comes from [`notation_duration_class`] (dotted gaps take
+/// augmentation dots like notes); gaps longer than a whole note
+/// paint as whole rests (the full-measure-rest convention).
+#[derive(Debug, Clone, PartialEq)]
+struct NotationRest {
+    start_beat: f64,
+    length_beats: f64,
+    on_treble: bool,
+}
+
+/// Interior rests per (staff, voice) line (batch 460): sweeping
+/// each line in onset order, a rest spans from the latest note
+/// end so far to the next note onset when the gap exceeds
+/// [`NOTATION_JOIN_TOLERANCE_BEATS`]. Chords/overlaps extend the
+/// cursor to the furthest end (tones never mint rests); grace
+/// notes occupy their authored span in the sweep (they paint,
+/// so no rest paints under them); leading silence before a
+/// line's first note is not rested (declared v1 cut). Non-finite
+/// spans are skipped like everywhere else in the layout.
+fn notation_rests(notes: &[NotationRenderNote]) -> Vec<NotationRest> {
+    let mut out: Vec<NotationRest> = Vec::new();
+    for on_treble in [true, false] {
+        for voice in 0..=3u8 {
+            let mut order: Vec<usize> = (0..notes.len())
+                .filter(|&index| {
+                    (notes[index].steps >= 2) == on_treble && notes[index].voice == voice
+                })
+                .collect();
+            order.sort_by(|&a, &b| {
+                notes[a]
+                    .start_beat
+                    .total_cmp(&notes[b].start_beat)
+                    .then_with(|| notes[b].steps.cmp(&notes[a].steps))
+            });
+            let mut cursor: Option<f64> = None;
+            for &index in &order {
+                let note = &notes[index];
+                if !note.start_beat.is_finite() || !note.length_beats.is_finite() {
+                    continue;
+                }
+                let end = note.start_beat + note.length_beats;
+                if let Some(cursor_end) = cursor {
+                    if note.start_beat > cursor_end + NOTATION_JOIN_TOLERANCE_BEATS {
+                        out.push(NotationRest {
+                            start_beat: cursor_end,
+                            length_beats: note.start_beat - cursor_end,
+                            on_treble,
+                        });
+                    }
+                }
+                cursor = Some(match cursor {
+                    Some(current) => current.max(end),
+                    None => end,
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| {
+        a.start_beat
+            .total_cmp(&b.start_beat)
+            .then_with(|| b.on_treble.cmp(&a.on_treble))
+    });
+    out
+}
+
 fn notation_layout_notes(
     notes: &[NotationRenderNote],
     bar_starts: &[f64],
@@ -2328,6 +2397,104 @@ fn notation_notes_in_marquee(
 
 /// Paints the flags of one unbeamed flagged note (see
 /// [`notation_flag_outline`]) in the note color.
+/// Paints one interior rest glyph (batch 460), fontless like the
+/// rest of the notation painter: whole/half rests are filled
+/// rectangles hanging from / sitting on a staff line, the quarter
+/// rest is a squiggle polyline, and eighth-or-shorter rests are a
+/// dot with a slashed stem (extra nubs per flag level). Dotted
+/// gaps take augmentation dots right of the glyph.
+fn paint_notation_rest(
+    scene: &mut vello::Scene,
+    context: &CanvasContext,
+    geometry: &NotationGeometry,
+    rest: &NotationRest,
+) {
+    let s = geometry.line_w;
+    let staff_top = if rest.on_treble {
+        geometry.treble_top
+    } else {
+        geometry.bass_top
+    };
+    let middle_y = staff_top + 2.0 * s;
+    let x = geometry.x_for_beat(rest.start_beat + rest.length_beats / 2.0);
+    let note_color = themed(context.theme().text, 235);
+    let stroke = Stroke::new(1.25);
+    match notation_duration_class(rest.length_beats) {
+        NotationDurationClass::Whole => {
+            // Hangs from the second line from the top.
+            let rect = vello::kurbo::Rect::new(x - 5.0, staff_top + s, x + 5.0, staff_top + s + 0.6 * s);
+            scene.fill(Fill::NonZero, Affine::IDENTITY, note_color, None, &rect);
+        }
+        NotationDurationClass::Half => {
+            // Sits on the middle line.
+            let rect = vello::kurbo::Rect::new(x - 5.0, middle_y - 0.6 * s, x + 5.0, middle_y);
+            scene.fill(Fill::NonZero, Affine::IDENTITY, note_color, None, &rect);
+        }
+        NotationDurationClass::Quarter => {
+            // Squiggle: a short polyline zig-zag through the staff
+            // middle (the fontless quarter-rest convention).
+            let zigzag: [(f64, f64); 7] = [
+                (-0.15, -1.15),
+                (0.35, -0.8),
+                (-0.25, -0.35),
+                (0.3, 0.05),
+                (-0.15, 0.4),
+                (0.12, 0.8),
+                (-0.05, 1.2),
+            ];
+            for pair in zigzag.windows(2) {
+                let (ax, ay) = pair[0];
+                let (bx, by) = pair[1];
+                scene.stroke(
+                    &stroke,
+                    Affine::IDENTITY,
+                    note_color,
+                    None,
+                    &Line::new((x + ax * s, middle_y + ay * s), (x + bx * s, middle_y + by * s)),
+                );
+            }
+        }
+        class => {
+            // Eighth-or-shorter: an elliptical dot with a slashed
+            // stem; sixteenth/32nd add nubs down the stem.
+            let nubs = match class {
+                NotationDurationClass::Eighth => 1,
+                NotationDurationClass::Sixteenth => 2,
+                _ => 3,
+            };
+            for nub in 0..nubs {
+                let cy = middle_y - 0.55 * s + nub as f64 * 0.62 * s;
+                let dot = vello::kurbo::Ellipse::new(
+                    (x - 0.12 * s + nub as f64 * 0.1 * s, cy),
+                    vello::kurbo::Vec2::new(0.34 * s, 0.25 * s),
+                    -0.4,
+                );
+                scene.fill(Fill::NonZero, Affine::IDENTITY, note_color, None, &dot);
+            }
+            scene.stroke(
+                &stroke,
+                Affine::IDENTITY,
+                note_color,
+                None,
+                &Line::new(
+                    (x + 0.18 * s, middle_y - 0.5 * s),
+                    (x + 0.42 * s, middle_y + 0.95 * s),
+                ),
+            );
+        }
+    }
+    // Augmentation dots (dotted rests), lifted into the space
+    // above the middle line like note dots on a line.
+    for dot_index in 0..notation_augmentation_dots(rest.length_beats) {
+        let dot = vello::kurbo::Ellipse::new(
+            (x + 9.0 + 7.0 * f64::from(dot_index), middle_y - s / 2.0),
+            vello::kurbo::Vec2::new(1.8, 1.8),
+            0.0,
+        );
+        scene.fill(Fill::NonZero, Affine::IDENTITY, note_color, None, &dot);
+    }
+}
+
 fn paint_notation_flags(
     scene: &mut vello::Scene,
     context: &CanvasContext,
@@ -2974,6 +3141,18 @@ impl HirariAmeApp {
                 )
             })
             .collect();
+        // Interior rests (batch 460) under the noteheads: gaps in
+        // each (staff, voice) line's own timeline.
+        for rest in notation_rests(&render_notes) {
+            if notation_note_intersects_window(
+                rest.start_beat,
+                rest.length_beats,
+                window_start,
+                window_end,
+            ) {
+                paint_notation_rest(scene, context, &geometry, &rest);
+            }
+        }
         for ((note, &selected), &visible) in
             layout_notes.iter().zip(&render_selected).zip(&in_window)
         {
@@ -4785,6 +4964,63 @@ mod tests {
         let (from, to) = notation_grace_slash(100.0, 50.0, 28.0);
         assert_eq!(from, (97.0, 36.5));
         assert_eq!(to, (103.0, 30.5));
+    }
+
+    #[test]
+    fn interior_rests_fill_per_voice_gaps_only() {
+        // Treble voice 1: notes at [0,1) and [2,3) with a grace
+        // note occupying [1.25,1.5) between them. A voice-2 note
+        // inside the gap does not fill the voice-1 rests (and its
+        // own line has no gap); a bass note at beat 1 never fills a
+        // treble rest either.
+        let mut grace = render_test_note(69, 1.25, 0.25);
+        grace.grace = true;
+        let mut voice2 = render_test_note(62, 1.0, 1.0);
+        voice2.voice = 1;
+        let notes = vec![
+            render_test_note(64, 0.0, 1.0),
+            grace,
+            render_test_note(67, 2.0, 1.0),
+            voice2,
+            render_test_note(48, 1.0, 1.0),
+        ];
+        let rests = notation_rests(&notes);
+        let treble: Vec<(f64, f64)> = rests
+            .iter()
+            .filter(|rest| rest.on_treble)
+            .map(|rest| (rest.start_beat, rest.length_beats))
+            .collect();
+        assert_eq!(
+            treble,
+            vec![(1.0, 0.25), (1.5, 0.5)],
+            "voice-1 treble rests around the grace span: {rests:?}"
+        );
+        // Bass line has a single note: no leading rest, no interior
+        // rest.
+        assert!(
+            rests.iter().all(|rest| rest.on_treble),
+            "bass line stays rest-free: {rests:?}"
+        );
+        // Classes/dots ride the shared duration machinery.
+        assert_eq!(
+            notation_duration_class(treble[0].1),
+            NotationDurationClass::Sixteenth
+        );
+        assert_eq!(
+            notation_duration_class(treble[1].1),
+            NotationDurationClass::Eighth
+        );
+        // Abutting/chorded lines mint nothing; a line whose first
+        // note starts late mints no leading rest.
+        let filled = vec![
+            render_test_note(64, 2.0, 1.0),
+            render_test_note(67, 2.0, 1.0),
+            render_test_note(69, 3.0, 1.0),
+        ];
+        assert!(
+            notation_rests(&filled).is_empty(),
+            "chord + abutting run has no rests"
+        );
     }
 
     #[test]
