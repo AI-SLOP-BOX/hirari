@@ -1318,6 +1318,35 @@ struct NotationRest {
     on_treble: bool,
 }
 
+/// Greedy binary decomposition of one bar-contained rest span
+/// (batch 461): largest standard value (whole, dotted half, half,
+/// dotted quarter, quarter, dotted eighth, eighth, dotted 16th,
+/// 16th, 32nd) that fits the remainder, repeated. A remainder
+/// within tolerance of the picked value emits as one rest of the
+/// exact remaining length (the class snap in
+/// [`notation_duration_class`] paints it at that class).
+fn notation_rest_span_pieces(start_beat: f64, length_beats: f64) -> Vec<(f64, f64)> {
+    const VALUES: [f64; 10] = [4.0, 3.0, 2.0, 1.5, 1.0, 0.75, 0.5, 0.375, 0.25, 0.125];
+    let mut pieces: Vec<(f64, f64)> = Vec::new();
+    let mut cursor = start_beat;
+    let mut remaining = length_beats;
+    while remaining > NOTATION_JOIN_TOLERANCE_BEATS {
+        let value = VALUES
+            .iter()
+            .copied()
+            .find(|value| *value <= remaining + NOTATION_JOIN_TOLERANCE_BEATS)
+            .unwrap_or(0.125);
+        let take = value.min(remaining);
+        pieces.push((cursor, take));
+        cursor += take;
+        remaining -= take;
+    }
+    if pieces.is_empty() {
+        pieces.push((start_beat, length_beats));
+    }
+    pieces
+}
+
 /// Interior rests per (staff, voice) line (batch 460): sweeping
 /// each line in onset order, a rest spans from the latest note
 /// end so far to the next note onset when the gap exceeds
@@ -1326,8 +1355,21 @@ struct NotationRest {
 /// notes occupy their authored span in the sweep (they paint,
 /// so no rest paints under them); leading silence before a
 /// line's first note is not rested (declared v1 cut). Non-finite
-/// spans are skipped like everywhere else in the layout.
-fn notation_rests(notes: &[NotationRenderNote]) -> Vec<NotationRest> {
+/// spans are skipped like everywhere else in the layout. Since
+/// batch 461 each gap is split at barlines and decomposed into
+/// standard values (see [`notation_rest_span_pieces`]) so no
+/// glyph crosses a barline and long gaps read as sequences.
+fn notation_rests(
+    notes: &[NotationRenderNote],
+    bar_starts: &[f64],
+) -> Vec<NotationRest> {
+    let mut bars: Vec<f64> = bar_starts
+        .iter()
+        .copied()
+        .filter(|beat| beat.is_finite())
+        .collect();
+    bars.sort_by(f64::total_cmp);
+    bars.dedup_by(|a, b| (*a - *b).abs() < 1.0e-6);
     let mut out: Vec<NotationRest> = Vec::new();
     for on_treble in [true, false] {
         for voice in 0..=3u8 {
@@ -1351,11 +1393,29 @@ fn notation_rests(notes: &[NotationRenderNote]) -> Vec<NotationRest> {
                 let end = note.start_beat + note.length_beats;
                 if let Some(cursor_end) = cursor {
                     if note.start_beat > cursor_end + NOTATION_JOIN_TOLERANCE_BEATS {
-                        out.push(NotationRest {
-                            start_beat: cursor_end,
-                            length_beats: note.start_beat - cursor_end,
-                            on_treble,
-                        });
+                        // Split at barlines strictly inside the
+                        // gap, then decompose each bar-contained
+                        // segment (batch 461).
+                        let gap_end = note.start_beat;
+                        let mut cuts: Vec<f64> = bars
+                            .iter()
+                            .copied()
+                            .filter(|bar| *bar > cursor_end + 1.0e-6 && *bar < gap_end - 1.0e-6)
+                            .collect();
+                        cuts.push(gap_end);
+                        let mut seg_start = cursor_end;
+                        for seg_end in cuts {
+                            for (piece_start, piece_len) in
+                                notation_rest_span_pieces(seg_start, seg_end - seg_start)
+                            {
+                                out.push(NotationRest {
+                                    start_beat: piece_start,
+                                    length_beats: piece_len,
+                                    on_treble,
+                                });
+                            }
+                            seg_start = seg_end;
+                        }
                     }
                 }
                 cursor = Some(match cursor {
@@ -3143,7 +3203,7 @@ impl HirariAmeApp {
             .collect();
         // Interior rests (batch 460) under the noteheads: gaps in
         // each (staff, voice) line's own timeline.
-        for rest in notation_rests(&render_notes) {
+        for rest in notation_rests(&render_notes, &bar_starts) {
             if notation_note_intersects_window(
                 rest.start_beat,
                 rest.length_beats,
@@ -4984,7 +5044,7 @@ mod tests {
             voice2,
             render_test_note(48, 1.0, 1.0),
         ];
-        let rests = notation_rests(&notes);
+        let rests = notation_rests(&notes, &[0.0, 4.0]);
         let treble: Vec<(f64, f64)> = rests
             .iter()
             .filter(|rest| rest.on_treble)
@@ -5018,8 +5078,54 @@ mod tests {
             render_test_note(69, 3.0, 1.0),
         ];
         assert!(
-            notation_rests(&filled).is_empty(),
+            notation_rests(&filled, &[0.0, 4.0]).is_empty(),
             "chord + abutting run has no rests"
+        );
+    }
+
+    #[test]
+    fn rests_split_at_barlines_and_decompose_greedily() {
+        // Gap (1,7) across the barline at 4: [1,4) is a dotted
+        // half (3.0 in one piece), [4,7) likewise — no glyph
+        // crosses the barline.
+        let notes = vec![
+            render_test_note(64, 0.0, 1.0),
+            render_test_note(67, 7.0, 1.0),
+        ];
+        let rests = notation_rests(&notes, &[0.0, 4.0, 8.0]);
+        let spans: Vec<(f64, f64)> = rests
+            .iter()
+            .map(|rest| (rest.start_beat, rest.length_beats))
+            .collect();
+        assert_eq!(spans, vec![(1.0, 3.0), (4.0, 3.0)], "barline split: {rests:?}");
+
+        // Odd in-bar gap 2.5 decomposes 2.0 + 0.5; a 5-beat gap in
+        // one long bar decomposes 4.0 + 1.0.
+        let notes = vec![
+            render_test_note(64, 0.0, 0.5),
+            render_test_note(67, 3.0, 1.0),
+            render_test_note(69, 9.0, 1.0),
+        ];
+        let rests = notation_rests(&notes, &[0.0, 16.0]);
+        let spans: Vec<(f64, f64)> = rests
+            .iter()
+            .map(|rest| (rest.start_beat, rest.length_beats))
+            .collect();
+        assert_eq!(
+            spans,
+            vec![(0.5, 2.0), (2.5, 0.5), (4.0, 4.0), (8.0, 1.0)],
+            "greedy decomposition: {rests:?}"
+        );
+        // The pieces sum back to the gaps and paint at the
+        // expected classes (3.0 = dotted half, 4.0 = whole).
+        assert_eq!(
+            notation_duration_class(3.0),
+            NotationDurationClass::Half
+        );
+        assert_eq!(notation_augmentation_dots(3.0), 1);
+        assert_eq!(
+            notation_duration_class(4.0),
+            NotationDurationClass::Whole
         );
     }
 
