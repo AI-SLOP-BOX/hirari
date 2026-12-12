@@ -262,6 +262,55 @@ fn spawn_single_wav_loudness_settle(
     receiver
 }
 
+/// Estimate-form variant of [`spawn_single_wav_loudness_settle`]
+/// for queue WAV jobs (batch 440): same thread-crossing shape,
+/// but the normalize is `normalize_wav_file_loudness` (the
+/// queue's estimate form) instead of the measured one.
+fn spawn_queue_wav_loudness_settle(
+    path: std::path::PathBuf,
+    target_lufs: f32,
+    ceiling_dbtp: f32,
+) -> std::sync::mpsc::Receiver<
+    Result<hirari_core_bridge::export::LoudnessNormalizeOutcome, (bool, String)>,
+> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = normalize_published_wav_loudness(&path, target_lufs, ceiling_dbtp).map_err(
+            |error| {
+                let silent = matches!(
+                    error,
+                    hirari_core_bridge::export::WavExportError::SilentBuffer
+                );
+                (silent, loudness_normalize_refusal(&error))
+            },
+        );
+        let _ = sender.send(result);
+    });
+    receiver
+}
+
+/// One in-flight queue WAV loudness settle (batch 440). Lives in a
+/// thread-local beside `EXPORT_QUEUE_RUN` (same keyed-by-core
+/// rationale): the settle thread's receiver is harvested by the
+/// poll before the queue advances; a name mismatch with the run
+/// context discards the result.
+struct QueueLoudnessSettleRun {
+    core_ptr: usize,
+    name: String,
+    receiver: std::sync::mpsc::Receiver<
+        Result<hirari_core_bridge::export::LoudnessNormalizeOutcome, (bool, String)>,
+    >,
+}
+
+thread_local! {
+    static QUEUE_LOUDNESS_SETTLE: std::cell::RefCell<Option<QueueLoudnessSettleRun>> =
+        std::cell::RefCell::new(None);
+}
+
+fn queue_loudness_settle_with<R>(f: impl FnOnce(&mut Option<QueueLoudnessSettleRun>) -> R) -> R {
+    QUEUE_LOUDNESS_SETTLE.with(|slot| f(&mut slot.borrow_mut()))
+}
+
 /// Caption (and silent-refusal file removal) for a finished
 /// single-WAV settle thread result — the exact strings the
 /// synchronous settle produced before batch 439.
@@ -559,6 +608,8 @@ impl HirariAmeApp {
             // Batch 439: a running single-WAV loudness settle keeps
             // the export busy (its caption/file are not final yet).
             || self.single_loudness_settle.borrow().is_some()
+            // Batch 440: a running queue WAV settle also owns busy.
+            || queue_loudness_settle_with(|slot| slot.is_some())
             || self.stem_export_active.get()
             || self
                 .core
@@ -1084,6 +1135,11 @@ impl HirariAmeApp {
         if self.audio_export_active.get() || self.stem_export_active.get() {
             return;
         }
+        // Batch 440: never start the next job while a queue WAV
+        // settle thread owns the current job's file.
+        if queue_loudness_settle_with(|slot| slot.is_some()) {
+            return;
+        }
         // Another bounce (stem batch, render-in-place, …) owns the
         // worker; retry next poll instead of treating the bridge's
         // bounce_busy refusal as a queue failure.
@@ -1212,6 +1268,101 @@ impl HirariAmeApp {
         true
     }
 
+    /// Settles the queue job whose WAV loudness settle thread has
+    /// finished (batch 440): applies the same decision the
+    /// synchronous settle did (Normalized → completed + suffix;
+    /// Refused → remove file + failed; Skipped → completed +
+    /// suffix) and advances the queue. `harvest` is the finished
+    /// thread result (`None` = still running: the poll stays in
+    /// the normalizing caption and the queue does not advance).
+    fn settle_queue_after_loudness(
+        &mut self,
+        core: &HirariCore,
+        harvest: Option<Result<hirari_core_bridge::export::LoudnessNormalizeOutcome, (bool, String)>>,
+        queue_target: Option<f32>,
+    ) {
+        let Some(harvest) = harvest else {
+            return;
+        };
+        let core_ptr = core as *const HirariCore as usize;
+        let Some((name, Some(destination))) = export_queue_current_run(core_ptr) else {
+            return;
+        };
+        let mut queue_loudness: Option<(
+            hirari_core_bridge::export::LoudnessNormalizeOutcome,
+            f32,
+        )> = None;
+        let mut queue_normalize_failure: Option<String> = None;
+        let mut queue_normalize_skipped: Option<String> = None;
+        let target = queue_target.unwrap_or_default();
+        match harvest {
+            Ok(outcome) => queue_loudness = Some((outcome, target)),
+            Err((true, detail)) => {
+                let _ = std::fs::remove_file(&destination);
+                queue_normalize_failure =
+                    Some(format!("loudness normalize refused for {name}: {detail}"));
+            }
+            Err((false, detail)) => {
+                queue_normalize_skipped = Some(format!("loudness normalize skipped: {detail}"));
+            }
+        }
+        let queue_outcome = if queue_normalize_failure.is_some() {
+            "failed"
+        } else if self.audio_export_cancelling.get() {
+            "cancelled"
+        } else {
+            "completed"
+        };
+        if let Some(settled) = self.settle_export_queue_job(
+            core,
+            queue_outcome,
+            queue_normalize_failure.clone(),
+        ) {
+            if let Some(message) = &queue_normalize_failure {
+                let caption = format!("Export queue failed: {message}");
+                self.render_caption.set(caption.clone());
+                self.set_transport_feedback(caption);
+            } else if settled.outcome == "cancelled" {
+                self.render_caption.set("Export cancelled".to_owned());
+            } else {
+                let suffix = if settled.removed && settled.bridge_outcome == "completed" {
+                    queue_loudness
+                        .as_ref()
+                        .map(|(outcome, target)| loudness_outcome_suffix(outcome, *target))
+                        .or_else(|| queue_normalize_skipped.clone())
+                        .or_else(|| {
+                            settled.loudness.as_ref().zip(queue_target).map(
+                                |(outcome, target)| loudness_outcome_suffix(outcome, target),
+                            )
+                        })
+                } else {
+                    None
+                };
+                if settled.finished_all {
+                    let message = queue_finished_caption(
+                        settled.completed,
+                        &settled.output_dir,
+                        suffix.as_deref(),
+                    );
+                    self.render_caption.set(message.clone());
+                    self.set_transport_feedback(message);
+                } else {
+                    let caption = queue_job_completed_caption(
+                        settled.index,
+                        settled.total,
+                        &settled.name,
+                        suffix.as_deref(),
+                    );
+                    if suffix.is_some() {
+                        self.set_transport_feedback(caption.clone());
+                    }
+                    self.render_caption.set(caption);
+                }
+            }
+        }
+        self.drive_export_queue(core);
+    }
+
     /// Harvests the single-WAV loudness settle thread (batch 439).
     /// True while a settle owns this poll tick: pending captions
     /// "Normalizing loudness…", finished captions the outcome (or
@@ -1219,6 +1370,66 @@ impl HirariAmeApp {
     /// A cancel clears the slot and captions the cancellation; the
     /// detached thread may still finish its rewrite, but its
     /// result is discarded.
+    /// Harvests an in-flight queue WAV loudness settle thread
+    /// (batch 440). Returns `Some(result)` when the thread has
+    /// finished and the run context still names this job on this
+    /// core; `None` while pending (captioned as normalizing) or
+    /// when no settle is in flight / the job moved on (discarded).
+    pub(in crate::ameui) fn drive_queue_wav_loudness_settle(
+        &self,
+        core: &HirariCore,
+    ) -> Option<Option<Result<hirari_core_bridge::export::LoudnessNormalizeOutcome, (bool, String)>>>
+    {
+        let core_ptr = core as *const HirariCore as usize;
+        // A cancel owns the job now: discard the settle thread's
+        // result (its rewrite may still land; the job settles
+        // cancelled through the state-5 path, never from here).
+        if self.audio_export_cancelling.get() {
+            queue_loudness_settle_with(|slot| {
+                if slot
+                    .as_ref()
+                    .is_some_and(|run| run.core_ptr == core_ptr)
+                {
+                    *slot = None;
+                }
+            });
+            return None;
+        }
+        let received = queue_loudness_settle_with(|slot| {
+            let run = slot.as_ref()?;
+            if run.core_ptr != core_ptr {
+                return None;
+            }
+            // A run context naming a different job (or none) means
+            // this settle is stale: drop it without harvesting.
+            let current = export_queue_run_with(|run_slot| {
+                run_slot
+                    .as_ref()
+                    .filter(|queue_run| queue_run.core_ptr == core_ptr)
+                    .and_then(|queue_run| queue_run.current_name.clone())
+            });
+            if current.as_deref() != Some(run.name.as_str()) {
+                *slot = None;
+                return None;
+            }
+            match run.receiver.try_recv() {
+                Ok(result) => {
+                    *slot = None;
+                    Some(Some(result))
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => Some(None),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    *slot = None;
+                    Some(Some(Err((false, "worker lost".to_owned()))))
+                }
+            }
+        })?;
+        if received.is_none() {
+            self.render_caption.set("Normalizing loudness…".to_owned());
+        }
+        Some(received)
+    }
+
     pub(in crate::ameui) fn drive_single_wav_loudness_settle(
         &self,
         core: &std::rc::Rc<HirariCore>,
@@ -1273,6 +1484,7 @@ impl HirariAmeApp {
         if !stems
             && !self.audio_export_active.get()
             && self.single_loudness_settle.borrow().is_none()
+            && queue_loudness_settle_with(|slot| slot.is_none())
         {
             return;
         }
@@ -1292,6 +1504,17 @@ impl HirariAmeApp {
         // match — by now the bounce itself is already terminal, so
         // the settle's caption is the export's final word.
         if self.drive_single_wav_loudness_settle(&core) {
+            return;
+        }
+        // Batch 440: harvest an in-flight queue WAV settle before
+        // drive_export_queue below can start the next job. A
+        // still-running settle owns this poll tick (normalizing
+        // caption already set); a finished one settles the job.
+        if let Some(harvest) = self.drive_queue_wav_loudness_settle(&core) {
+            let queue_target = export_queue_current_run(core_ptr)
+                .and_then(|(name, _)| export_queue_job_loudness(&core, &name))
+                .map(|job| job.target_lufs);
+            self.settle_queue_after_loudness(&core, harvest, queue_target);
             return;
         }
         let Some(snapshot) = core.bounce_snapshot() else {
@@ -1393,6 +1616,26 @@ impl HirariAmeApp {
                             if job.codec == "WAV" {
                                 let ceiling =
                                     hirari_core_bridge::export::loudness_ceiling_for_target(target);
+                                // Batch 440: the WAV normalize runs
+                                // on a worker thread; this tick only
+                                // spawns it (captioned normalizing).
+                                // The job settles from the thread
+                                // result in settle_queue_after_loudness
+                                // — same decisions, off the poll thread.
+                                queue_loudness_settle_with(|slot| {
+                                    *slot = Some(QueueLoudnessSettleRun {
+                                        core_ptr,
+                                        name: name.clone(),
+                                        receiver: spawn_queue_wav_loudness_settle(
+                                            destination.clone(),
+                                            target,
+                                            ceiling,
+                                        ),
+                                    });
+                                });
+                                self.render_caption.set("Normalizing loudness…".to_owned());
+                                return;
+                                #[allow(unreachable_code)]
                                 match queue_wav_loudness_settle(
                                     &name,
                                     normalize_published_wav_loudness(&destination, target, ceiling),
@@ -2831,6 +3074,53 @@ mod tests {
             "caption: {caption}"
         );
         assert!(!silent_path.exists(), "silent refusal removes the file");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn spawned_queue_settle_normalizes_and_refuses_silence() {
+        // Batch 440: the queue estimate-form settle thread lands
+        // the same gain as the synchronous form, and silence
+        // crosses as a silent refusal the poll-side decision maps
+        // to Refused (file removal stays poll-side).
+        use hirari_core_bridge::export::{integrated_lufs_for_export, write_wav_pcm16};
+
+        let dir = destination();
+        let path = dir.join("spawn-queue-settle.wav");
+        let mut source = Vec::with_capacity(48_000 * 2);
+        for frame in 0..48_000 {
+            let sample = 0.1 * (2.0 * std::f64::consts::PI * 1000.0 * frame as f64 / 48_000.0).sin()
+                as f32;
+            source.push(sample);
+            source.push(sample);
+        }
+        write_wav_pcm16(&path, &source, 48_000, 2).unwrap();
+        let before = integrated_lufs_for_export(&source, 2, 48_000).unwrap();
+        let target = before - 3.0;
+        let receiver = spawn_queue_wav_loudness_settle(path.clone(), target, -1.0);
+        let result = receiver
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("queue settle worker must answer");
+        let outcome = result.expect("queue settle must succeed");
+        let (samples, channels, rate) = decode_pcm16_wav(&path);
+        let after = integrated_lufs_for_export(&samples, channels, rate).unwrap();
+        assert!(
+            (after - target).abs() < 0.5,
+            "published file must land near target {target}: {after}"
+        );
+        assert!(!outcome.ceiling_capped);
+
+        let silent_path = dir.join("spawn-queue-settle-silent.wav");
+        write_wav_pcm16(&silent_path, &vec![0.0; 4_800], 48_000, 1).unwrap();
+        let receiver = spawn_queue_wav_loudness_settle(silent_path.clone(), -14.0, -1.0);
+        let result = receiver
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("silent queue settle worker must answer");
+        assert!(
+            matches!(&result, Err((true, _))),
+            "silent programme must cross as a silent refusal: {result:?}"
+        );
+        assert!(silent_path.exists(), "removal is poll-side, not worker-side");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
