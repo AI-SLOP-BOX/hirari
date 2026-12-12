@@ -210,9 +210,15 @@ mod tests {
         });
         // Pinned against the C++ writer. The Rust port must produce exactly
         // these bytes for the same state before it replaces the writer.
-        assert_eq!(first.len(), 146, "golden container length changed");
+        // Batch 419 moved the pin deliberately: legacy saves now sync
+        // the Rust marker table (incl. the START/DEVELOPMENT defaults)
+        // into the arrangement document before writing, so the
+        // container carries the marker tail (146 -> 194 bytes) that
+        // the C++ writer left empty. Byte-stability across saves is
+        // unchanged (asserted above).
+        assert_eq!(first.len(), 194, "golden container length changed");
         assert_eq!(
-            checksum, 0x455b_f7ab_65ff_a420,
+            checksum, 0x5d20_9973_aa48_fd44,
             "golden container checksum changed; the save format moved"
         );
 

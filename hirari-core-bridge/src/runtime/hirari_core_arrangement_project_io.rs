@@ -270,6 +270,10 @@ impl HirariCore {
                 }
             }
         }
+        // Rust marker edits reach the ARUA writer only through the
+        // arrangement document — sync them in before the native save
+        // snapshots that document (round-36 table conversion).
+        self.sync_rust_markers_to_arrangement_document();
         let saved = self.engine_opt().is_some_and(|e| e.save_project(path))
             && self.save_comping_sidecar(path)
             && self.save_midi_sidecar(path)
@@ -819,6 +823,109 @@ impl HirariCore {
         true
     }
 
+    /// Restores the Rust marker/chord TABLES after a legacy/backup
+    /// success (round-36 gap closure; histories already cleared by
+    /// the gate above):
+    /// - Chords: ARUA carries none, so the previous project's chord
+    ///   table is cleared outright — leaving it would show project
+    ///   A's chords in B and persist them into B's next v2 save.
+    /// - Markers: converted from the decoded native tail markers
+    ///   (sample/name/color:u32) — sequential ids in sample order,
+    ///   beat via the freshly loaded tempo map, color low 24 bits
+    ///   as `#rrggbb`, point markers (ARUA has no ranges). Entries
+    ///   failing MarkerContract validation (empty/oversize names)
+    ///   are skipped with a warn, never failing the load. A decode
+    ///   that disagrees with the just-succeeded native load also
+    ///   only warns (table keeps pre-load contents — the strictly
+    ///   worse fallback, logged loudly).
+    /// Conversion goes through `restore_markers_json` (the
+    /// non-recording boundary), so load undo semantics are unchanged.
+    fn restore_legacy_tables_after_load(&self, path: &str) {
+        self.chord_track.lock_recover().clear();
+        let state = crate::native_project_load(path);
+        if !state.valid {
+            log::warn!(
+                "legacy load of {path}: native re-decode invalid after successful load; \
+                 Rust marker table keeps pre-load contents"
+            );
+            return;
+        }
+        let mut native = state.markers.clone();
+        native.sort_by_key(|marker| marker.sample);
+        let mut converted = Vec::with_capacity(native.len());
+        for marker in &native {
+            let candidate = crate::project_contracts::MarkerContract {
+                id: 1,
+                label: marker.name.clone(),
+                beat: self.samples_to_beats(marker.sample),
+                color: format!("#{:06x}", marker.color & 0x00FF_FFFF),
+                end_beat: None,
+            };
+            match candidate.validate() {
+                Ok(()) => converted.push(candidate),
+                Err(error) => {
+                    log::warn!(
+                        "skipping legacy marker {:?} at sample {}: {error}",
+                        marker.name,
+                        marker.sample
+                    );
+                }
+            }
+        }
+        for (index, marker) in converted.iter_mut().enumerate() {
+            marker.id = index as u32 + 1;
+        }
+        match serde_json::to_string(&converted) {
+            Ok(json) => {
+                self.restore_markers_json(&json);
+            }
+            Err(error) => {
+                log::warn!("legacy marker conversion serialization failed: {error}");
+            }
+        }
+    }
+
+    /// Pushes the Rust marker table into the native arrangement
+    /// document before a legacy save (round-36): the ARUA writer
+    /// encodes markers from the arrangement document, so Rust-side
+    /// edits (drag/rename from the markers card) would otherwise be
+    /// lost on legacy save. Ranged markers persist as their start
+    /// point (ARUA has no ranges — declared format limitation).
+    /// Best-effort by design: no engine/no arrangement handle → the
+    /// native markers simply stay as they were.
+    fn sync_rust_markers_to_arrangement_document(&self) {
+        let Some(engine) = self.engine_opt() else {
+            return;
+        };
+        let arrangement = crate::engine_session::handle_of_host(
+            crate::audio_engine_delegate_ext::host(engine),
+            crate::engine_session::H_ARRANGEMENT_DOCUMENT,
+        );
+        if arrangement.is_null() {
+            return;
+        }
+        let markers: Vec<crate::project_contracts::MarkerContract> =
+            self.markers.lock_recover().iter().cloned().collect();
+        unsafe {
+            crate::arrangement_document::hirari_arrangement_document_reset_markers(arrangement);
+        }
+        for marker in &markers {
+            let color = u32::from_str_radix(marker.color.trim_start_matches('#'), 16)
+                .map(|value| value & 0x00FF_FFFF)
+                .unwrap_or(0);
+            let sample = self.beats_to_samples(marker.beat);
+            unsafe {
+                crate::arrangement_document::hirari_arrangement_document_upsert_marker(
+                    arrangement,
+                    sample,
+                    marker.label.as_ptr(),
+                    marker.label.len(),
+                    color,
+                );
+            }
+        }
+    }
+
     /// Legacy ARUA load with boundary cancellation: the flag is
     /// checked at entry, while waiting for the project-transaction
     /// lock (a cancelled waiter never acquires it), after the
@@ -925,6 +1032,10 @@ impl HirariCore {
             stage_ok = false;
         }
         if stage_ok {
+            // Convert the loaded project's native markers into the
+            // Rust table and clear the (format-absent) chord table —
+            // see restore_legacy_tables_after_load.
+            self.restore_legacy_tables_after_load(path);
             // Legacy loads carry no stashed GUI blobs; drop any from
             // a previous project so they cannot overlay this one.
             if let Ok(mut stash) = self.plugin_gui_state_stash.lock() {
@@ -1236,6 +1347,12 @@ impl HirariCore {
             report(3, 3);
         }
         if stage_ok {
+            // Convert the restored generation's native markers and
+            // clear the format-absent chord table (see
+            // restore_legacy_tables_after_load).
+            self.restore_legacy_tables_after_load(
+                &candidate.path.to_string_lossy(),
+            );
             // Same reasoning as `load_project_with_outcome`: a restored ARUA
             // generation has no note fields, so any notes still scheduled are
             // the previously open project's. Rolling back below does not need
@@ -2161,6 +2278,97 @@ mod legacy_backup_marker_chord_history_tests {
         );
         assert_eq!(core.markers_json(), markers_before);
         assert_eq!(core.chord_track_json(), chords_before);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn legacy_load_converts_native_markers_clears_chords_and_save_syncs_edits() {
+        // Round-36: ARUA tail markers convert into the Rust table on
+        // legacy load (sequential ids, tempo-mapped beats, low-24-bit
+        // colors), the format-absent chord table clears instead of
+        // carrying the previous project's chords, and Rust marker
+        // edits sync back into the arrangement document on legacy
+        // save so they round-trip.
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = crate::HirariCore::new_offline().expect("offline core must initialize");
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        assert!(core.upsert_marker(7, "Chorus", 4.0, "#a1b2c3"));
+        assert!(core.upsert_marker(8, "Verse", 20.0, "#445566"));
+        assert!(core.add_chord_event(0, 60, vec![0, 4, 7], "C"));
+        let path = temp_project_path("legacy-marker-conversion");
+        assert!(core.save_project_legacy_native(&path));
+
+        // Fresh project carrying ONLY a wrong chord; its markers are
+        // reset by new_project, the chord is not (seeded after it).
+        core.new_project();
+        assert!(core.add_chord_event(0, 62, vec![0, 3, 7], "Dm"));
+        assert_eq!(
+            core.load_project_with_outcome_cancellable(&path, &no_cancel()),
+            Ok(())
+        );
+
+        let markers: serde_json::Value = serde_json::from_str(&core.markers_json()).unwrap();
+        let markers = markers.as_array().expect("markers array");
+        // The core seeds START/DEVELOPMENT defaults into the Rust
+        // table at init, so the synced file carries those two plus
+        // the seeded Chorus/Verse; conversion renumbers sequentially
+        // in sample order.
+        let by_label = |label: &str| {
+            markers
+                .iter()
+                .find(|m| m["label"] == label)
+                .unwrap_or_else(|| panic!("marker {label} missing: {markers:?}"))
+        };
+        assert_eq!(markers.len(), 4, "converted markers: {markers:?}");
+        let chorus = by_label("Chorus");
+        assert_eq!(chorus["color"], "#a1b2c3");
+        assert!(
+            (chorus["beat"].as_f64().unwrap() - 4.0).abs() < 0.01,
+            "chorus beat: {}",
+            chorus["beat"]
+        );
+        assert!(
+            chorus.get("end_beat").is_none(),
+            "native markers are points: {chorus}"
+        );
+        let verse = by_label("Verse");
+        assert_eq!(verse["color"], "#445566");
+        assert!(
+            (verse["beat"].as_f64().unwrap() - 20.0).abs() < 0.01,
+            "verse beat: {}",
+            verse["beat"]
+        );
+        let chorus_id = chorus["id"].as_u64().unwrap() as u32;
+        assert_eq!(by_label("START")["beat"], 0.0);
+        assert_eq!(by_label("DEVELOPMENT")["beat"], 32.0);
+        assert_eq!(
+            core.chord_track_json(),
+            "[]",
+            "ARUA carries no chords: previous project's Dm must not survive the load"
+        );
+
+        // Edit in Rust, save legacy again (sync must carry the edit
+        // into the arrangement document), reload into a fresh reset.
+        assert!(core.move_marker(chorus_id, 6.0, None));
+        assert!(core.save_project_legacy_native(&path));
+        core.new_project();
+        assert_eq!(
+            core.load_project_with_outcome_cancellable(&path, &no_cancel()),
+            Ok(())
+        );
+        let markers: serde_json::Value = serde_json::from_str(&core.markers_json()).unwrap();
+        let chorus = markers
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["label"] == "Chorus")
+            .expect("chorus marker survives the synced save");
+        assert!(
+            (chorus["beat"].as_f64().unwrap() - 6.0).abs() < 0.01,
+            "synced edit must round-trip, beat: {}",
+            chorus["beat"]
+        );
         cleanup(&path);
     }
 }
