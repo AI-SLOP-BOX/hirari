@@ -104,13 +104,14 @@ fn panel_toggle(label: &str, glyph: &str, action: &str, active: bool, state: Sta
     }
 }
 
-/// Elide a browser-row label to at most `max_chars` characters (counted in
-/// `char`s, not bytes), appending a single `…` when truncating. `View::Text`
-/// has no max-lines/elide modifier (only the canvas/table paint paths use
-/// `TextOverflow`), and a long label inside the fixed-height browser row
-/// wrapped onto a second line that painted over the divider below it, so the
-/// ARRANGE browser truncates by character budget instead. A budget of 0
-/// yields an empty string; a budget of 1 yields just `…`.
+/// Elide a plain-string label to at most `max_chars` characters (counted
+/// in `char`s, not bytes), appending a single `…` when truncating.
+/// Widget ellipsization via `max_lines`/`text_overflow` exists
+/// (#130) but inside button content its paint path truncates far
+/// below the layout-allocated width (batch 437 trial, reverted;
+/// AmeUI #202), so bounded row labels keep this char
+/// budget for now. A budget of 0 yields an empty string; a
+/// budget of 1 yields just `…`.
 fn elide_browser_label(label: &str, max_chars: usize) -> String {
     if label.chars().count() <= max_chars {
         return label.to_owned();
@@ -2492,6 +2493,11 @@ impl HirariAmeApp {
                 // HStack's default 10px gaps around it. At ~7px per 12pt
                 // character this budget keeps every row on one line inside
                 // its fixed 21px frame instead of wrapping over the divider.
+                // (Widget max_lines/text_overflow ellipsization was tried
+                // in batch 437 and reverted: inside button content it
+                // paints far below the layout-allocated width — see the
+                // AmeUI #202; the char budget stays until
+                // the paint path honors the allocated bounds.)
                 let overhead = 12 + indent_width + 16 + 20;
                 let max_chars = ((browser_width.saturating_sub(overhead) / 7).max(1)) as usize;
                 let query_state = browser_row_query.clone();
