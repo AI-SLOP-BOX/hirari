@@ -1155,27 +1155,12 @@ mod tests {
         });
     }
 
-    /// Every painted text/caption in the harness tree (the view.rs
-    /// tests' collector idiom), so caption assertions read what the
-    /// user sees rather than the view-build inputs.
+    /// Every painted text/caption in the harness tree, so caption
+    /// assertions read what the user sees rather than the
+    /// view-build inputs. Delegates to upstream `texts()` (#132),
+    /// which also covers SelectableText/TextWeighted/Markdown.
     fn backup_harness_texts(harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>) -> Vec<String> {
-        fn collect(node: &ame_ui::view::ViewNode, out: &mut Vec<String>) {
-            match &node.kind {
-                ame_ui::view::ViewKind::Text(text)
-                | ame_ui::view::ViewKind::Caption(text)
-                | ame_ui::view::ViewKind::Title(text) => out.push(text.clone()),
-                ame_ui::view::ViewKind::TextSized { text, .. } => out.push(text.clone()),
-                ame_ui::view::ViewKind::Button { label, .. } => out.push(label.clone()),
-                _ => {}
-            }
-            for child in &node.children {
-                collect(child, out);
-            }
-        }
-        let tree = harness.tree();
-        let mut out = Vec::new();
-        collect(&tree.root, &mut out);
-        out
+        harness.texts()
     }
 
     #[test]

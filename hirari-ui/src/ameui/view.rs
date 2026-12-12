@@ -7191,25 +7191,11 @@ mod menu_table_tests {
         );
     }
 
-    fn collect_view_texts(node: &ame_ui::view::ViewNode, out: &mut Vec<String>) {
-        match &node.kind {
-            ame_ui::view::ViewKind::Text(text)
-            | ame_ui::view::ViewKind::Caption(text)
-            | ame_ui::view::ViewKind::Title(text) => out.push(text.clone()),
-            ame_ui::view::ViewKind::TextSized { text, .. } => out.push(text.clone()),
-            ame_ui::view::ViewKind::Button { label, .. } => out.push(label.clone()),
-            _ => {}
-        }
-        for child in &node.children {
-            collect_view_texts(child, out);
-        }
-    }
-
     fn harness_texts(harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>) -> Vec<String> {
-        let tree = harness.tree();
-        let mut out = Vec::new();
-        collect_view_texts(&tree.root, &mut out);
-        out
+        // Upstream `texts()` (#132) supersedes the local tree walk:
+        // it also covers SelectableText/TextWeighted/Markdown leaves
+        // the old collector missed.
+        harness.texts()
     }
 
     #[test]

@@ -1784,11 +1784,8 @@ mod tests {
         )
         .unwrap();
 
-        let paint_texts = |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| {
-            let mut texts = Vec::new();
-            collect_texts(&harness.tree().root, &mut texts);
-            texts
-        };
+        // Upstream `texts()` (#132) replaces the local tree walk.
+        let paint_texts = |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| harness.texts();
         let click_deactivate = |harness: &mut ame_ui::testing::UiTestHarness<HirariAmeApp>,
                                 track: u32| {
             let action = format!("inspector.deactivate.{track}");
@@ -1884,19 +1881,6 @@ mod tests {
         harness
             .render_frame_png(std::path::Path::new(&output))
             .unwrap();
-    }
-
-    fn collect_texts(node: &ame_ui::view::ViewNode, out: &mut Vec<String>) {
-        match &node.kind {
-            ame_ui::view::ViewKind::Text(text) | ame_ui::view::ViewKind::Caption(text) => {
-                out.push(text.clone())
-            }
-            ame_ui::view::ViewKind::Button { label, .. } => out.push(label.clone()),
-            _ => {}
-        }
-        for child in &node.children {
-            collect_texts(child, out);
-        }
     }
 
     fn button_state(
@@ -2139,8 +2123,7 @@ mod tests {
             harness.find_button_by_action("inspector.track").is_some(),
             "clip inspector must paint its Track return button for a selected audio clip"
         );
-        let mut texts = Vec::new();
-        collect_texts(&harness.tree().root, &mut texts);
+        let texts = harness.texts();
         assert!(
             texts.iter().any(|text| text == "Fade In"),
             "clip body must show clip fields for a selected audio clip: {texts:?}"
@@ -2163,8 +2146,7 @@ mod tests {
             },
         )
         .unwrap();
-        let mut texts = Vec::new();
-        collect_texts(&harness.tree().root, &mut texts);
+        let texts = harness.texts();
         assert!(
             texts.iter().any(|text| text == "MIDI NOTATION"),
             "notation panel title must paint: {texts:?}"

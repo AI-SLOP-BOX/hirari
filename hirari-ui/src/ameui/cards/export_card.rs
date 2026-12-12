@@ -474,20 +474,6 @@ mod tests {
         // pre-caption row) and in both states it keeps its height.
         const STEMS_CAPTION: &str = "Stems export unnormalized (loudness applies to Mix/Cycle)";
 
-        fn collect_texts(node: &ame_ui::view::ViewNode, out: &mut Vec<String>) {
-            match &node.kind {
-                ame_ui::view::ViewKind::Text(text)
-                | ame_ui::view::ViewKind::Caption(text)
-                | ame_ui::view::ViewKind::Title(text) => out.push(text.clone()),
-                ame_ui::view::ViewKind::TextSized { text, .. } => out.push(text.clone()),
-                ame_ui::view::ViewKind::Button { label, .. } => out.push(label.clone()),
-                _ => {}
-            }
-            for child in &node.children {
-                collect_texts(child, out);
-            }
-        }
-
         fn loudness_select(
             tree: &ame_ui::view::ViewTree,
         ) -> Option<(ame_ui::view::ViewId, String, bool)> {
@@ -528,10 +514,9 @@ mod tests {
         )
         .unwrap();
 
+        // Upstream `texts()` (#132) replaces the local tree walk.
         let paint_texts = |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| -> Vec<String> {
-            let mut texts = Vec::new();
-            collect_texts(&harness.tree().root, &mut texts);
-            texts
+            harness.texts()
         };
         let stems_captions = |texts: &[String]| {
             texts
