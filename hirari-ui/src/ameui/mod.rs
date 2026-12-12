@@ -1131,6 +1131,12 @@ pub struct HirariAmeApp {
     /// on the poll cadence (batch 423): the sync source cycler binds
     /// `MidiPort(unique_id)` entries from this list.
     ext_sync_midi_endpoints: State<Vec<(u32, String)>>,
+    /// Whether the endpoint enumeration has run at least once
+    /// (batch 443): an empty result is a filled answer (no devices),
+    /// not "never enumerated" — the 425 bootstrap gate keys on this
+    /// instead of emptiness so headless/device-less environments do
+    /// not re-open the host MIDI client every cadence tick.
+    ext_sync_endpoints_filled: State<bool>,
     /// Control-room cue mixes mirrored from the engine each refresh.
     control_room_cues: State<Vec<hirari_core_bridge::control_room::ControlRoomCueState>>,
     /// Active (selected) cue id mirrored from the engine.
@@ -1859,6 +1865,7 @@ pub fn create_app(
         ext_sync_enabled: context.state(false),
         ext_sync_readout: context.state("EXTERNAL SYNC OFF".to_owned()),
         ext_sync_midi_endpoints: context.state(Vec::new()),
+        ext_sync_endpoints_filled: context.state(false),
         audio_ready: context.state(false),
         io_latency_ms: context.state(0.0f32),
         device_count: context.state(0u32),

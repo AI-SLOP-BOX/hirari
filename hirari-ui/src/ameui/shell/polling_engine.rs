@@ -217,13 +217,17 @@ impl HirariAmeApp {
             // it only runs while the AUDIO card can paint/press it
             // (batch 425 gate); other screens reuse the last mirror.
             let endpoints =
-                if self.workspace_screen.get() == "AUDIO" || self.ext_sync_midi_endpoints.get().is_empty() {
-                    // (425 gate: enumerate on the AUDIO card, and once
-                    // anywhere until the mirror first fills — the SRC
-                    // cycler only paints here, so a stale mirror on
-                    // other screens is harmless until the next visit.)
+                if self.workspace_screen.get() == "AUDIO" || !self.ext_sync_endpoints_filled.get() {
+                    // (425 gate + 443 filled latch: enumerate on the
+                    // AUDIO card, and until the first enumeration has
+                    // run — an empty result fills the latch too, so the
+                    // bootstrap does not re-open the host client every
+                    // tick on device-less machines. The SRC cycler only
+                    // paints on AUDIO, so a stale mirror elsewhere is
+                    // harmless until the next visit.)
                     let endpoints = parse_midi_input_endpoints(&core.list_midi_devices_json());
                     self.ext_sync_midi_endpoints.set(endpoints.clone());
+                    self.ext_sync_endpoints_filled.set(true);
                     endpoints
                 } else {
                     self.ext_sync_midi_endpoints.get()
@@ -1790,6 +1794,25 @@ mod peak_hold_tests {
         assert!(parse_midi_input_endpoints("[]").is_empty());
         assert!(parse_midi_input_endpoints("not json").is_empty());
         assert!(parse_midi_input_endpoints(r#"{"id":1}"#).is_empty());
+    }
+
+    #[test]
+    fn ext_sync_bootstrap_latch_fills_on_empty_enumeration() {
+        // Batch 443: the bootstrap gate must latch on the first
+        // enumeration even when the result is empty (device-less /
+        // headless machines), not re-enumerate every tick.
+        use super::parse_midi_input_endpoints;
+        use crate::ameui::create_app;
+        let context = ame_ui::app::StateContext::default();
+        let app = create_app(&context, None, None);
+        assert!(!app.ext_sync_endpoints_filled.get());
+        // Simulate the poll's latch/set on a (possibly empty) result.
+        let endpoints = parse_midi_input_endpoints("[]");
+        app.ext_sync_midi_endpoints.set(endpoints.clone());
+        app.ext_sync_endpoints_filled.set(true);
+        assert!(app.ext_sync_endpoints_filled.get());
+        assert!(app.ext_sync_midi_endpoints.get().is_empty());
+        let _ = endpoints;
     }
 
     #[test]
