@@ -1442,6 +1442,7 @@ fn an_expression_map_articulation_above_127_survives_a_project_reload() {
         probability: 100,
         repeat_count: 1,
         take_id: 0,
+        voice: 0,
     });
     document.save_atomic(&fixture.path).unwrap();
 
@@ -8080,6 +8081,54 @@ fn quantize_region_audio_note_anchor_timing_snaps_positions() {
 
     fixture.core.undo();
     assert_eq!(positions(&fixture), vec![0.12, 0.28, 0.9], "quantize must undo in one step");
+}
+
+// Batch 453: notation voice persists on the note contract
+// (additive field): voice 2..4 notes serialize with `"voice":n`,
+// voice 1 (and legacy documents without the field) stay
+// byte-identical, and validate() bounds the range.
+#[test]
+fn note_voice_persists_and_validates() {
+    let mut note = crate::project_contracts::MidiNoteContract {
+        track_id: 1,
+        region_id: 0,
+        pitch: 64,
+        midi_channel: 0,
+        articulation: 0,
+        velocity: 100,
+        start_sample: 0,
+        length_samples: 4_800,
+        lyric: String::new(),
+        phoneme: String::new(),
+        pitch_curve_cents: Vec::new(),
+        vibrato_depth_cents: 0,
+        vibrato_rate_millihz: 5_000,
+        portamento_samples: 0,
+        probability: 100,
+        repeat_count: 1,
+        take_id: 0,
+        voice: 0,
+    };
+    assert!(note.validate().is_ok());
+    // Voice 1 (0) is skipped on serialize — legacy bytes unchanged.
+    let plain = serde_json::to_string(&note).unwrap();
+    assert!(!plain.contains("\"voice\""), "voice 1 must not serialize: {plain}");
+    // Voice 3 (stored 2) serializes and round-trips.
+    note.voice = 2;
+    assert!(note.validate().is_ok());
+    let voiced = serde_json::to_string(&note).unwrap();
+    assert!(voiced.contains("\"voice\":2"), "voice must serialize: {voiced}");
+    let back: crate::project_contracts::MidiNoteContract =
+        serde_json::from_str(&voiced).unwrap();
+    assert_eq!(back.voice, 2);
+    // Out-of-range voices refuse at validation.
+    note.voice = 4;
+    assert!(note.validate().is_err(), "voice 5 (stored 4) must refuse");
+    // A legacy document without the field loads as voice 1.
+    let legacy = voiced.replace(",\"voice\":2", "");
+    let legacy_note: crate::project_contracts::MidiNoteContract =
+        serde_json::from_str(&legacy).unwrap();
+    assert_eq!(legacy_note.voice, 0);
 }
 
 // ARA2 region binding: the endpoint binds to a live engine region's

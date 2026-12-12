@@ -4874,6 +4874,7 @@ mod navigation_tests {
                 probability: 100,
                 repeat_count: 1,
                 take_id,
+                voice: 0,
             }
         };
         assert!(core.replace_midi_note_contracts(

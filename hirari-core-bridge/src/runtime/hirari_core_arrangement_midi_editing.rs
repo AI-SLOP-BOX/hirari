@@ -129,6 +129,7 @@ fn midi_contracts_from_packed(
             probability: chunk[6] as u8,
             repeat_count: previous.map(|note| note.repeat_count).unwrap_or(1),
             take_id: 0,
+            voice: 0,
         };
         if note.validate().is_err() {
             return None;

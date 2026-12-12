@@ -1015,6 +1015,7 @@ impl HirariAmeApp {
                         probability: 100,
                         repeat_count: 1,
                         take_id: 0,
+                        voice: 0,
                     });
                 }
                 // Also record a chord-track event so progression-aware
@@ -1280,6 +1281,7 @@ impl HirariAmeApp {
                             probability: 100,
                             repeat_count: 1,
                             take_id: 0,
+                            voice: 0,
                         });
                     }
                     if (0..=127).contains(&chord_root) {

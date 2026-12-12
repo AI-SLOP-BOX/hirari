@@ -347,8 +347,7 @@ fn notation_note_spelling(pitch: u8, signature: KeySignatureContract) -> Notatio
 // quads, flag outlines and tie curves. The painter further down only
 // turns these layouts into vello strokes/fills.
 //
-// Declared v1 cuts (documented at the painter too): no voice field exists
-// in `PianoNote`, so a beam "voice group" is same-track + same-staff +
+// Declared v1 cuts (documented at the painter too): a beam "voice group" is same-track + same-staff + same voice (batch 453: PianoNote.voice, 0 = v1) +
 // temporally consecutive eighth-or-shorter notes; chords (several
 // pitches at one onset) beam as single-stem events since batch 450;
 // beams are flat (no slant adjustment) and break at barlines; ties join
@@ -607,6 +606,21 @@ fn notation_augmentation_dots(length_beats: f64) -> u8 {
 /// middle line (step 6, B4) and down on/above it; bass stems up on/above
 /// its middle line (step -6, D3) and down below it. Notes in the gap
 /// resolve through the bass side (steps 0/1 -> up), as painted before.
+/// Voice stem forcing (batch 453): odd voices (1/3, stored 0/2) stem
+/// UP, even voices (2/4, stored 1/3) stem DOWN — the standard
+/// multi-voice convention. Voice 1 (stored 0) returns `None` so the
+/// shipped middle-line rule keeps deciding single-voice scores
+/// byte-identically; stored values above 3 sanitize to voice 1.
+fn notation_voice_forces_stem_up(voice: u8) -> Option<bool> {
+    match voice {
+        0 => None,
+        1 => Some(false),
+        2 => Some(true),
+        3 => Some(false),
+        _ => None,
+    }
+}
+
 fn notation_stem_up_for_steps(steps: i32) -> bool {
     if steps >= 2 {
         steps < 6
@@ -661,6 +675,8 @@ struct NotationRenderNote {
     /// the note carries no printable lyric. Owned because lyrics
     /// are text, unlike the copied scalar fields above.
     lyric: Option<String>,
+    /// Notation voice (batch 453), 0 = voice 1.
+    voice: u8,
 }
 
 /// Printable lyric for paint (batch 449): trims authoring
@@ -718,6 +734,8 @@ struct NotationLayoutNote {
     /// the owner note paints it). `None` = owns its stem (or has
     /// none, e.g. whole notes / unbeamed singles).
     chord_stem_shared: Option<usize>,
+    /// Notation voice (batch 453), 0 = voice 1.
+    voice: u8,
 }
 
 impl NotationLayoutNote {
@@ -879,8 +897,11 @@ fn notation_tuplets(
         .collect();
     let mut out: std::collections::HashMap<usize, NotationTuplet> = std::collections::HashMap::new();
     for on_treble in [true, false] {
+     for voice in 0..=3u8 {
         let mut order: Vec<usize> = (0..notes.len())
-            .filter(|&index| (notes[index].steps >= 2) == on_treble)
+            .filter(|&index| {
+                (notes[index].steps >= 2) == on_treble && notes[index].voice == voice
+            })
             .collect();
         order.sort_by(|&a, &b| {
             notes[a]
@@ -949,6 +970,7 @@ fn notation_tuplets(
                 i += 1;
             }
         }
+     }
         let _ = barline_inside;
     }
     out
@@ -980,9 +1002,11 @@ fn notation_onset_bucket(beat: f64) -> i64 {
     }
 }
 
-/// Chord onsets (batch 450): groups of >= 2 same-staff notes sharing
-/// an onset within [`NOTATION_JOIN_TOLERANCE_BEATS`], keyed by the
-/// group's first index (input order), members in input order.
+/// Chord onsets (batch 450): groups of >= 2 same-staff, same-VOICE
+/// notes sharing an onset within [`NOTATION_JOIN_TOLERANCE_BEATS`],
+/// keyed by the group's first index (input order), members in input
+/// order. Voice separation (batch 453): tones from different voices
+/// at one onset are independent lines, never one chord stem.
 /// Pure detection shared by the beam grouper and the layout's
 /// shared-stem assignment. Non-finite onsets never chord.
 fn notation_chord_onsets(
@@ -991,9 +1015,12 @@ fn notation_chord_onsets(
     let mut out: std::collections::HashMap<usize, Vec<usize>> =
         std::collections::HashMap::new();
     for on_treble in [true, false] {
-        let mut order: Vec<usize> = (0..notes.len())
-            .filter(|&index| (notes[index].steps >= 2) == on_treble)
-            .collect();
+        for voice in 0..=3u8 {
+            let mut order: Vec<usize> = (0..notes.len())
+                .filter(|&index| {
+                    (notes[index].steps >= 2) == on_treble && notes[index].voice == voice
+                })
+                .collect();
         order.sort_by(|&a, &b| {
             notes[a]
                 .start_beat
@@ -1027,6 +1054,7 @@ fn notation_chord_onsets(
                 i = j;
             } else {
                 i += 1;
+            }
             }
         }
     }
@@ -1100,8 +1128,12 @@ fn notation_beam_groups(notes: &[NotationRenderNote], bar_starts: &[f64]) -> Vec
 
     let mut groups = Vec::new();
     for on_treble in [true, false] {
+     for voice in 0..=3u8 {
         let mut order: Vec<usize> = (0..events.len())
-            .filter(|&ei| event_on_treble(&events[ei]) == on_treble)
+            .filter(|&ei| {
+                event_on_treble(&events[ei]) == on_treble
+                    && notes[events[ei].members[0]].voice == voice
+            })
             .collect();
         order.sort_by(|&a, &b| {
             events[a]
@@ -1159,6 +1191,7 @@ fn notation_beam_groups(notes: &[NotationRenderNote], bar_starts: &[f64]) -> Vec
             current_events.push(ei);
         }
         flush(&mut current_events, &mut groups);
+     }
     }
     groups
 }
@@ -1254,7 +1287,8 @@ fn notation_layout_notes(
     let mut layout: Vec<NotationLayoutNote> = notes
         .iter()
         .map(|note| {
-            let stem_up = notation_stem_up_for_steps(note.steps);
+            let stem_up = notation_voice_forces_stem_up(note.voice)
+                .unwrap_or_else(|| notation_stem_up_for_steps(note.steps));
             NotationLayoutNote {
                 pitch: note.pitch,
                 steps: note.steps,
@@ -1274,12 +1308,18 @@ fn notation_layout_notes(
                 tuplet_label: None,
                 lyric: note.lyric.clone(),
                 chord_stem_shared: None,
+                voice: note.voice,
             }
         })
         .collect();
     for group in &groups {
         let group_steps: Vec<i32> = group.iter().map(|&index| notes[index].steps).collect();
-        let stem_up = notation_beam_group_stem_up(&group_steps);
+        // Batch 453: a group is single-voice by construction; voices
+        // 2..=4 force their direction over the middle-line rule.
+        let stem_up = group
+            .first()
+            .and_then(|&first| notation_voice_forces_stem_up(notes[first].voice))
+            .unwrap_or_else(|| notation_beam_group_stem_up(&group_steps));
         let (y_first, y_last) = notation_beam_tip_line(group, notes, stem_up);
         let (Some(&first_index), Some(&last_index)) = (group.first(), group.last()) else {
             continue;
@@ -2525,6 +2565,7 @@ fn paint_notation_note(
         x: geometry.x_for_beat(start_beat),
         y: geometry.y_for_steps(spelling.steps),
         lyric: None,
+        voice: 0,
     };
     let (layout, _) = notation_layout_notes(std::slice::from_ref(&render), &[]);
     let note = &layout[0];
@@ -2581,7 +2622,8 @@ impl HirariAmeApp {
     /// grouped over the FULL track note list (window-crossing runs keep
     /// their true grouping; only the painting is clipped to the window,
     /// heads included when their sounding interval intersects it).
-    /// Still not shipped: voices (no voice field exists). Chord
+    /// Voices stem/beam independently since batch 453 (odd up,
+    /// even down; voice field on the note contract). Chord
     /// tones beam as single-stem events since batch 450. Lyrics paint
     /// since batch 449 (trimmed authoring text under the note's
     /// staff, elided to its sounding width);
@@ -2854,6 +2896,7 @@ impl HirariAmeApp {
                 x: geometry.x_for_beat(start),
                 y: geometry.y_for_steps(spelling.steps),
                 lyric: notation_lyric_for_paint(&note.lyric),
+                voice: note.voice.min(3),
             });
             render_selected.push(selected);
         }
@@ -3434,6 +3477,7 @@ mod tests {
             probability: 100,
             repeat_count: 1,
             take_id: 0,
+            voice: 0,
         }
     }
 
@@ -3710,6 +3754,7 @@ mod tests {
             probability: 100,
             repeat_count: 1,
             take_id: 0,
+            voice: 0,
         };
         let (hx, hy) = head_at(&geometry, 64, 4.0);
         let end_x = geometry.x_for_beat(5.0) - geometry.x0;
@@ -4617,6 +4662,7 @@ mod tests {
             x: geometry.x_for_beat(start_beat),
             y: geometry.y_for_steps(spelling.steps),
             lyric: None,
+            voice: 0,
         }
     }
 
@@ -4826,6 +4872,53 @@ mod tests {
             vec![vec![0, 1]],
             "sub-tolerance abutment joins"
         );
+    }
+
+    #[test]
+    fn voices_force_stem_direction_and_never_mix() {
+        // Batch 453: forced table + single-voice byte-identical rule.
+        assert_eq!(notation_voice_forces_stem_up(0), None);
+        assert_eq!(notation_voice_forces_stem_up(1), Some(false));
+        assert_eq!(notation_voice_forces_stem_up(2), Some(true));
+        assert_eq!(notation_voice_forces_stem_up(3), Some(false));
+        assert_eq!(notation_voice_forces_stem_up(9), None);
+
+        // Two voices on one staff, interleaved onsets: voice 1 stems
+        // by the middle-line rule (E4 below -> up), voice 2 always
+        // down, voice 3 always up — and no beam group mixes voices.
+        let mut v = |pitch: u8, beat: f64, voice: u8| {
+            let mut n = render_test_note(pitch, beat, 0.5);
+            n.voice = voice;
+            n
+        };
+        let notes = vec![
+            v(64, 0.0, 0), // E4 v1
+            v(67, 0.0, 1), // G4 v2 (same onset, different voice)
+            v(65, 0.5, 0), // F4 v1
+            v(69, 0.5, 1), // A4 v2
+        ];
+        let (layout, groups) = notation_layout_notes(&notes, &[]);
+        assert_eq!(groups.len(), 2, "one beam group per voice: {groups:?}");
+        assert!(groups.iter().all(|g| {
+            let voices: std::collections::HashSet<u8> =
+                g.iter().map(|&i| notes[i].voice).collect();
+            voices.len() == 1
+        }));
+        // Voice 1: middle-line rule (E4/F4 below B4 -> up).
+        assert!(layout[0].stem_up && layout[2].stem_up);
+        // Voice 2: forced down regardless of pitch.
+        assert!(!layout[1].stem_up && !layout[3].stem_up);
+        // Different voices at one onset do NOT chord-share a stem.
+        assert_eq!(layout[0].chord_stem_shared, None);
+        assert_eq!(layout[1].chord_stem_shared, None);
+        // Voice 3 forces up even high on the staff.
+        let high = vec![v(84, 0.0, 2)];
+        let (high_layout, _) = notation_layout_notes(&high, &[]);
+        assert!(high_layout[0].stem_up, "voice 3 (stored 2) stems up");
+        // Voice 4 forces down even low on the staff.
+        let low = vec![v(52, 0.0, 3)];
+        let (low_layout, _) = notation_layout_notes(&low, &[]);
+        assert!(!low_layout[0].stem_up, "voice 4 (stored 3) stems down");
     }
 
     #[test]
@@ -5434,6 +5527,7 @@ mod tests {
                 x: geometry.x_for_beat(start_beat),
                 y: geometry.y_for_steps(spelling.steps),
                 lyric: None,
+                voice: 0,
             }
         };
         let notes = vec![

@@ -134,6 +134,7 @@ pub fn notes_as_midi(
             probability: 100,
             repeat_count: 1,
             take_id: 0,
+            voice: 0,
         };
         contract.validate().map_err(|error| error.to_string())?;
         result.push(contract);

@@ -1828,6 +1828,7 @@ mod tests {
             probability: 0,
             repeat_count: 0,
             take_id: 0,
+            voice: 0,
         }
     }
 

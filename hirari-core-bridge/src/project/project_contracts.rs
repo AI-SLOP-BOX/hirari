@@ -849,6 +849,14 @@ pub struct MidiNoteContract {
     /// ignores it until the comp note filter lands.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub take_id: u32,
+    /// Notation voice (batch 453): 0 = voice 1 (the single-voice
+    /// default every legacy note paints/blocks as); 1..=3 = voices
+    /// 2..=4, which stem/beam independently in the score (odd voices
+    /// stem up, even voices stem down). Playback ignores it — it is
+    /// pure notation authorship, like `lyric`. Serialized only when
+    /// nonzero, so legacy documents stay byte-identical.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub voice: u8,
 }
 
 /// MIDI messages emitted for an articulation at note-on or note-off.
@@ -1172,6 +1180,9 @@ impl MidiNoteContract {
         }
         if self.probability > 100 || self.repeat_count == 0 {
             bail!("MIDI note probability/repeat attributes are invalid");
+        }
+        if self.voice > 3 {
+            bail!("MIDI note voice is outside the supported range (0..=3)");
         }
         Ok(())
     }

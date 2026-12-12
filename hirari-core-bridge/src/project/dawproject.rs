@@ -553,6 +553,7 @@ mod tests {
             probability: 100,
             repeat_count: 1,
             take_id: 0,
+            voice: 0,
         }
     }
 
