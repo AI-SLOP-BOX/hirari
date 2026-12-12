@@ -8074,6 +8074,167 @@ fn ara2_apply_region_pitch_segments_replays_into_the_store() {
     assert_eq!(segments[1].pitch_offset_cents, 1300.0);
 }
 
+/// Linux-only: the X11 root window id (the parent the real plugin's
+/// editor view attaches under in this test). Returns None on
+/// non-Linux targets or when no display is reachable — the test
+/// then skips, exactly like the multi-out fixture guard.
+#[cfg(target_os = "linux")]
+fn x11_root_window_id() -> Option<u64> {
+    use std::ffi::c_void;
+    #[link(name = "X11")]
+    extern "C" {
+        fn XOpenDisplay(display_name: *const std::ffi::c_char) -> *mut c_void;
+        fn XDefaultRootWindow(display: *mut c_void) -> u64;
+        fn XCloseDisplay(display: *mut c_void) -> i32;
+    }
+    unsafe {
+        let display = XOpenDisplay(std::ptr::null());
+        if display.is_null() {
+            return None;
+        }
+        let root = XDefaultRootWindow(display);
+        let _ = XCloseDisplay(display);
+        (root != 0).then_some(root)
+    }
+}
+
+/// Batch 451: real-fixture ARA editor lifecycle end to end.
+/// Inserts the vendored ARATestPlugInAra2.vst3 (real ARA factory,
+/// editor view, playback renderer) into the sandbox, binds the
+/// live session to a real region, publishes a nonzero X11 parent,
+/// and proves the whole chain through the public JSON surface:
+/// worker probe reports the ARA factory, the live session binds
+/// on restart, the editor view becomes available/created/
+/// attached under the parent, and close detaches it honestly
+/// (restarted away, stash cleared). Skips cleanly when the
+/// fixture, the SDK worker, or an X display is unavailable.
+#[cfg(target_os = "linux")]
+#[test]
+fn ara2_real_fixture_editor_lifecycle_attach_and_close() {
+    // No explicit guard here: CoreProjectLoadFixture::new takes
+    // native_engine_test_guard itself (the mutex is non-reentrant).
+    let fixture_path = std::env::var_os("HIRARI_ARA_FIXTURE")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.exists())
+        .or_else(|| {
+            let candidate = std::path::PathBuf::from(
+                "/home/aislopbox/work/Hirari-ara2test/plugins/ARATestPlugInAra2.vst3",
+            );
+            candidate.exists().then_some(candidate)
+        });
+    let Some(fixture_path) = fixture_path else {
+        eprintln!("ARA lifecycle test skipped: no HIRARI_ARA_FIXTURE");
+        return;
+    };
+    let Some(parent_handle) = x11_root_window_id() else {
+        eprintln!("ARA lifecycle test skipped: no X11 display");
+        return;
+    };
+    // Same admission contract as the multi-out fixture test: the
+    // parent dir must be a scan root before admission runs.
+    if let Some(parent) = fixture_path.parent() {
+        let existing = std::env::var("HIRARI_PLUGIN_PATHS").unwrap_or_default();
+        std::env::set_var(
+            "HIRARI_PLUGIN_PATHS",
+            if existing.is_empty() {
+                parent.to_string_lossy().into_owned()
+            } else {
+                format!("{existing}:{}", parent.to_string_lossy())
+            },
+        );
+    }
+    let fixture = CoreProjectLoadFixture::new("ara2-lifecycle");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("ara2-lifecycle-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .apply_audio_config(48_000, 512));
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+
+    // Factory probe first: the worker must report the ARA factory
+    // for this exact bundle (the capability gate auto-bind uses).
+
+    let probed = crate::plugin_catalog::probe_worker_parameters(
+        fixture_path.to_str().expect("fixture path is UTF-8"),
+    )
+    .expect("worker probe must answer for the ARA fixture");
+    let probe_value: serde_json::Value =
+        serde_json::from_str(&probed).expect("probe JSON parses");
+    assert!(
+        probe_value["ara_factory_id"]
+            .as_str()
+            .is_some_and(|id| id.contains("testplugin")),
+        "probe must report the ARA test factory: {probe_value}"
+    );
+    assert!(
+        fixture
+            .core
+            .add_sandboxed_plugin_silent(audio, fixture_path.to_str().unwrap()),
+        "ARA fixture must insert into the sandbox"
+    );
+
+    // Bind the live session to the region (endpoint + worker cache).
+    let bound_doc: serde_json::Value = serde_json::from_str(
+        &fixture
+            .core
+            .ara2_bind_region_document_json("Aratest", audio, region_id),
+    )
+    .unwrap();
+    assert_eq!(bound_doc["ok"], true, "endpoint bind: {bound_doc}");
+    let bound_session: serde_json::Value =
+        serde_json::from_str(&fixture.core.ara2_bind_session_json(audio, 0, region_id))
+            .unwrap();
+    assert_eq!(bound_session["ok"], true, "session bind: {bound_session}");
+
+    // Publish the parent: this restarts the worker, which rebinds
+    // the session and attaches the editor view under the parent.
+    let parented: serde_json::Value =
+        serde_json::from_str(&fixture.core.ara2_set_editor_parent_json(audio, 0, parent_handle))
+            .unwrap();
+    assert_eq!(parented["ok"], true, "parent publish: {parented}");
+
+    // Poll the mailbox view state until the attach lands (the worker
+    // restart + bind is asynchronous).
+    let mut state: serde_json::Value = serde_json::Value::Null;
+    for _ in 0..200 {
+        state =
+            serde_json::from_str(&fixture.core.ara2_editor_view_state_json(audio, 0)).unwrap();
+        if state["available"] == true && state["created"] == true && state["attached"] == true {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert_eq!(state["ok"], true, "editor view state: {state}");
+    assert_eq!(state["available"], true, "editor view must be available: {state}");
+    assert_eq!(state["created"], true, "editor view must be created: {state}");
+    assert_eq!(state["attached"], true, "editor view must attach under the parent: {state}");
+
+    // Close: the live-attached editor must be restarted away, not
+    // merely reported closed.
+    let closed: serde_json::Value =
+        serde_json::from_str(&fixture.core.ara2_close_editor_json(audio, 0)).unwrap();
+    assert_eq!(closed["ok"], true, "close: {closed}");
+    assert_eq!(closed["was_attached"], true, "close must see the live editor: {closed}");
+    assert_eq!(closed["detached"], true, "close must detach: {closed}");
+    assert_eq!(closed["restarted"], true, "close must restart the worker: {closed}");
+
+    // And the view state agrees afterwards (no longer attached).
+    let mut after: serde_json::Value = serde_json::Value::Null;
+    for _ in 0..200 {
+        after = serde_json::from_str(&fixture.core.ara2_editor_view_state_json(audio, 0)).unwrap();
+        if after["attached"] != true {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert_ne!(after["attached"], true, "editor must stay detached after close: {after}");
+}
+
 // ARA2 session persistence: the bound document (with published
 // segments) is part of the project file and comes back on load;
 // invalid persisted state refuses at save.
