@@ -357,7 +357,7 @@ fn notation_note_spelling(pitch: u8, signature: KeySignatureContract) -> Notatio
 // the visible window, so a run crossing a window edge keeps its true
 // group direction/tips); the painter then clips beam quads to the canvas
 // x-range and paints only heads/ties intersecting the window (see
-// `notation_note_intersects_window`); tuplets, double dots and grace
+// `notation_note_intersects_window`); tuplets and grace
 // notes are not rendered specially (a length between duration classes
 // takes the shorter class, so triplet-ish lengths read as their floor).
 // ---------------------------------------------------------------------------
@@ -482,13 +482,27 @@ fn notation_flag_count(length_beats: f64) -> u8 {
 }
 
 /// Whether the length is (within conversion tolerance) 1.5x its class
-/// base — a dotted note. Double-dotted (1.75x) lengths are not dotted
-/// under this test and paint as their plain class (declared cut above).
-/// Assessed on the snapped length (see
-/// [`notation_snapped_length_beats`]): a length snapped to a class
-/// boundary is ratio 1.0, never dotted, and dotted lengths themselves
-/// never snap.
+/// base — a dotted note. Double-dotted (1.75x) lengths ARE dotted
+/// under this test? No: this predicate stays single-dot semantics
+/// (ratio ≈1.5); double dots are counted by
+/// [`notation_augmentation_dots`] (batch 445). Assessed on the snapped
+/// length (see [`notation_snapped_length_beats`]): a length snapped
+/// to a class boundary is ratio 1.0, never dotted, and dotted lengths
+/// themselves never snap.
 fn notation_is_dotted(length_beats: f64) -> bool {
+    notation_augmentation_dots(length_beats) == 1
+}
+
+/// Number of augmentation dots for a length (batch 445): 1 for a
+/// single-dotted length (ratio ≈1.5), 2 for a double-dotted length
+/// (ratio ≈1.75), 0 otherwise. Same tolerance (0.03 of ratio) and
+/// snapped-length assessment as [`notation_is_dotted`] historically
+/// used; double-dotted wins over single when both could match (they
+/// cannot overlap: 1.5 and 1.75 are 0.25 apart). The duration CLASS
+/// of a double-dotted length stays its base class (e.g. 1.75 beats
+/// paints as a quarter head with two dots), exactly like the
+/// single-dot case.
+fn notation_augmentation_dots(length_beats: f64) -> u8 {
     let length_beats = notation_snapped_length_beats(length_beats);
     let base = match notation_duration_class(length_beats) {
         NotationDurationClass::Whole => 4.0,
@@ -498,7 +512,17 @@ fn notation_is_dotted(length_beats: f64) -> bool {
         NotationDurationClass::Sixteenth => 0.25,
         NotationDurationClass::ThirtySecond => 0.125,
     };
-    length_beats.is_finite() && ((length_beats / base) - 1.5).abs() < 0.03
+    if !length_beats.is_finite() {
+        return 0;
+    }
+    let ratio = length_beats / base;
+    if (ratio - 1.75).abs() < 0.03 {
+        2
+    } else if (ratio - 1.5).abs() < 0.03 {
+        1
+    } else {
+        0
+    }
 }
 
 /// Stem direction by the shipped middle-line rule, preserved exactly so
@@ -1835,12 +1859,17 @@ fn paint_notation_note_model(
             &Line::new((note.stem_x, y), (note.stem_x, note.stem_tip_y)),
         );
     }
-    // Augmentation dot for dotted lengths, right of the head; on a line
-    // note (even steps on both staves) it lifts into the space above.
-    if notation_is_dotted(note.length_beats) {
+    // Augmentation dots for dotted/double-dotted lengths (batch 445),
+    // right of the head; on a line note (even steps on both staves)
+    // they lift into the space above. A second dot sits 7px further
+    // right at the same height.
+    for dot_index in 0..notation_augmentation_dots(note.length_beats) {
         let dot_y = if steps % 2 == 0 { y - line_w / 2.0 } else { y };
-        let dot =
-            vello::kurbo::Ellipse::new((x + 9.0, dot_y), vello::kurbo::Vec2::new(1.8, 1.8), 0.0);
+        let dot = vello::kurbo::Ellipse::new(
+            (x + 9.0 + 7.0 * f64::from(dot_index), dot_y),
+            vello::kurbo::Vec2::new(1.8, 1.8),
+            0.0,
+        );
         scene.fill(Fill::NonZero, Affine::IDENTITY, note_color, None, &dot);
     }
     // Accidental spelled under the key signature (`#`/`b`/natural, or
@@ -1952,9 +1981,10 @@ impl HirariAmeApp {
     /// heads included when their sounding interval intersects it).
     /// Still not shipped: voices/chord beaming (no
     /// voice field exists; chord tones stay flagged),
-    /// tuplets/double dots, lyrics/note resizing and marquee selection;
+    /// tuplets, lyrics/note resizing and marquee selection;
     /// empty clicks always add the natural pitch of the clicked staff
-    /// step. Beams slant since batch 444 (slope clamped to
+    /// step. Double-dotted notes paint two augmentation dots since
+    /// batch 445; beams slant since batch 444 (slope clamped to
     /// [`NOTATION_BEAM_MAX_SLOPE`], farthest head keeps the nominal
     /// stem, paint clipping interpolates the slanted edges).
     ///
@@ -3640,25 +3670,32 @@ mod tests {
 
     #[test]
     fn duration_classes_drive_fill_flags_and_dots() {
-        // (length, class, filled, flags, dotted)
-        let table: [(f64, NotationDurationClass, bool, u8, bool); 11] = [
-            (4.0, NotationDurationClass::Whole, false, 0, false),
-            (3.0, NotationDurationClass::Half, false, 0, true),
-            (2.0, NotationDurationClass::Half, false, 0, false),
-            (1.5, NotationDurationClass::Quarter, true, 0, true),
-            (1.0, NotationDurationClass::Quarter, true, 0, false),
-            (0.75, NotationDurationClass::Eighth, true, 1, true),
-            (0.5, NotationDurationClass::Eighth, true, 1, false),
-            (0.375, NotationDurationClass::Sixteenth, true, 2, true),
-            (0.25, NotationDurationClass::Sixteenth, true, 2, false),
-            (0.125, NotationDurationClass::ThirtySecond, true, 3, false),
-            (0.0, NotationDurationClass::Quarter, true, 0, false),
+        // (length, class, filled, flags, dotted, augmentation dots)
+        let table: [(f64, NotationDurationClass, bool, u8, bool, u8); 15] = [
+            (4.0, NotationDurationClass::Whole, false, 0, false, 0),
+            (3.0, NotationDurationClass::Half, false, 0, true, 1),
+            (2.0, NotationDurationClass::Half, false, 0, false, 0),
+            // Batch 445: double-dotted (1.75x) paints two dots; the
+            // class stays its base class, is_dotted stays single-dot.
+            (3.5, NotationDurationClass::Half, false, 0, false, 2),
+            (1.75, NotationDurationClass::Quarter, true, 0, false, 2),
+            (1.5, NotationDurationClass::Quarter, true, 0, true, 1),
+            (1.0, NotationDurationClass::Quarter, true, 0, false, 0),
+            (0.875, NotationDurationClass::Eighth, true, 1, false, 2),
+            (0.75, NotationDurationClass::Eighth, true, 1, true, 1),
+            (0.5, NotationDurationClass::Eighth, true, 1, false, 0),
+            (0.375, NotationDurationClass::Sixteenth, true, 2, true, 1),
+            (0.25, NotationDurationClass::Sixteenth, true, 2, false, 0),
+            (0.125, NotationDurationClass::ThirtySecond, true, 3, false, 0),
+            (0.0, NotationDurationClass::Quarter, true, 0, false, 0),
+            (f64::NAN, NotationDurationClass::Quarter, true, 0, false, 0),
         ];
-        for (length, class, filled, flags, dotted) in table {
+        for (length, class, filled, flags, dotted, dots) in table {
             assert_eq!(notation_duration_class(length), class, "length {length}");
             assert_eq!(notation_head_filled(length), filled, "length {length}");
             assert_eq!(notation_flag_count(length), flags, "length {length}");
             assert_eq!(notation_is_dotted(length), dotted, "length {length}");
+            assert_eq!(notation_augmentation_dots(length), dots, "length {length}");
         }
         assert_eq!(
             notation_duration_class(f64::NAN),
