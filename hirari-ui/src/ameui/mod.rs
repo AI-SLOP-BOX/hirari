@@ -1534,6 +1534,11 @@ pub struct HirariAmeApp {
     pending_open: DialogSlot,
     pending_save: DialogSlot,
     save_dialog_open: State<bool>,
+    /// Score-PNG export dialog slot + open flag (batch 429): a
+    /// dedicated channel so PNG picks never collide with project
+    /// save/open sessions.
+    pending_score_export: DialogSlot,
+    score_export_dialog_open: State<bool>,
     recovery_results: std::sync::mpsc::Receiver<RecordingRecoveryResult>,
     recovery_sender: std::sync::mpsc::Sender<RecordingRecoveryResult>,
     recovery_import: RefCell<Option<PendingRecordingRecovery>>,
@@ -2091,6 +2096,8 @@ pub fn create_app(
         pending_open: new_dialog_slot(),
         pending_save: new_dialog_slot(),
         save_dialog_open: context.state(false),
+        pending_score_export: new_dialog_slot(),
+        score_export_dialog_open: context.state(false),
         recovery_results,
         recovery_sender,
         recovery_import: RefCell::new(None),

@@ -1793,6 +1793,36 @@ impl HirariAmeApp {
                                 let beats = notation_view_cycle_zoom();
                                 zoom_status.set(format!("NOTATION WINDOW {beats:.0} BEATS"));
                             });
+                    let score_export_status = self.status.clone();
+                    let score_export_slot = self.pending_score_export.clone();
+                    let score_export_open = self.score_export_dialog_open.clone();
+                    let score_export_project_open = self.save_dialog_open.clone();
+                    let score_export_button =
+                        ButtonView::new("EXPORT PNG")
+                            .small()
+                            .secondary()
+                            .tooltip("Export the current notation window as a PNG image")
+                            .action_id("notation.export_png")
+                            .on_press(move |_| {
+                                if score_export_open.get() || score_export_project_open.get() {
+                                    score_export_status.set(
+                                        "SCORE PNG EXPORT: ANOTHER FILE DIALOG IS OPEN"
+                                            .to_owned(),
+                                    );
+                                    return;
+                                }
+                                score_export_open.set(true);
+                                let dialog =
+                                    ame_ui::platform::NativeFileDialog::new()
+                                        .set_file_name("score.png")
+                                        .add_filter("PNG image", &["png"]);
+                                crate::ameui::store_dialog_handle(
+                                    &score_export_slot,
+                                    dialog.save_file_handle(),
+                                );
+                                score_export_status
+                                    .set("CHOOSE SCORE PNG DESTINATION".to_owned());
+                            });
                     page_views.push(View::Card(vec![View::VStack(vec![
                         View::HStack(vec![
                             icon("note"),
@@ -1803,6 +1833,7 @@ impl HirariAmeApp {
                             scroll_right.into(),
                             follow_button,
                             zoom_button.into(),
+                            score_export_button.into(),
                         ]),
                         View::canvas("notation").frame(None, Some(260)),
                     ])]));

@@ -13,6 +13,13 @@ use hirari_core_bridge::project_contracts::{KeySignatureContract, NotationAccide
 /// is no prefs persistence for the notation view this wave).
 const NOTATION_WINDOW_BEATS: f64 = 64.0;
 
+/// Pinned score-export geometry (batch 429, formerly the blocked
+/// pinning test): 1280x520 logical pixels at 2x, so the exported
+/// PNG is 2560x1040 with 20px per beat over the 64-beat window.
+const NOTATION_EXPORT_WIDTH: u32 = 1280;
+const NOTATION_EXPORT_HEIGHT: u32 = 520;
+const NOTATION_EXPORT_SCALE: f32 = 2.0;
+
 /// Selectable notation window spans, in beats. The header zoom cycler
 /// steps through these (32 -> 64 -> 128 -> 32); `px_per_beat` is always
 /// derived as canvas width / span, so zooming never changes the staff
@@ -1345,6 +1352,16 @@ impl NotationGeometry {
 thread_local! {
     static NOTATION_GEOMETRY: std::cell::RefCell<Option<NotationGeometry>> =
         const { std::cell::RefCell::new(None) };
+    /// Theme of the last notation paint, for offscreen score export
+    /// (the export closure cannot borrow the live canvas context).
+    static NOTATION_THEME: std::cell::RefCell<Option<ame_ui::theme::Theme>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn notation_last_theme() -> ame_ui::theme::Theme {
+    NOTATION_THEME
+        .with(|cell| *cell.borrow())
+        .unwrap_or_default()
 }
 
 fn store_notation_geometry(geometry: NotationGeometry) {
@@ -1802,39 +1819,21 @@ impl HirariAmeApp {
     /// empty clicks always add the natural pitch of the clicked staff
     /// step.
     ///
-    /// Score PNG export (round-16 P3) is BLOCKED on an AmeUI API gap,
-    /// not on this painter: `draw_notation` already paints into any
-    /// `vello::Scene` at any `CanvasBounds`, so an offscreen 2x render
-    /// of the current follow-playhead window needs only a scene-to-
-    /// image host call. AmeUI exposes the primitives
-    /// (`CanvasContext::new` for custom renderers,
-    /// `core::engine::Engine::render_to_texture`, `App::on_gpu_ready`)
-    /// but keeps the composed path crate-private:
-    /// `widgets::render_scene_offscreen` (widgets/offscreen_readback.rs)
-    /// and `testing::read_snapshot_texture` (testing/snapshot.rs) are
-    /// `pub(crate)`, and `testing::save_snapshot_png` takes an
-    /// `image::RgbaImage` that downstream crates cannot name (AmeUI
-    /// does not re-export `image`; hirari-ui has no direct `image`
-    /// dependency). `UiTestHarness::render_frame_png` cannot fill the
-    /// gap from a button action: the harness owns its app
-    /// (`UiTestHarness::new(app: A)`, testing/harness_core.rs) while
-    /// actions receive `&mut HirariAmeApp` borrowed by the window
-    /// runtime, and it renders the full viewport rather than this
-    /// canvas cropped at 2x. AmeUI must expose any one of: a public
-    /// `render_scene_offscreen(device, queue, engine, scene, w, h,
-    /// bg) -> Result<RgbaImage, String>` plus an `image` re-export
-    /// (or a raw-RGBA PNG writer taking `&[u8]`), or a composed
-    /// offscreen canvas render (`canvas_id`/closure, size, scale) ->
-    /// `Result<RgbaImage, String>`. Until then there is deliberately
-    /// no EXPORT SCORE PNG button (no fake export); the blocker test
-    /// `score_png_export_geometry_is_pinned_behind_the_ameui_api_gap`
-    /// below pins the intended export geometry.
+    /// Score PNG export (batch 429): the AmeUI #124 gap closed
+    /// upstream (`ame_ui::render_canvas_offscreen` + `save_png_rgba`
+    /// are public now), so `export_score_png` renders this exact
+    /// painter offscreen at the pinned geometry (1280x520 logical
+    /// at 2x, the current follow-playhead window) behind the
+    /// EXPORT PNG header button. The pinning test
+    /// `score_png_export_renders_pinned_geometry_offscreen` below
+    /// now renders for real.
     pub(in crate::ameui) fn draw_notation(
-        &mut self,
+        &self,
         scene: &mut vello::Scene,
         bounds: CanvasBounds,
         context: &CanvasContext,
     ) {
+        NOTATION_THEME.with(|cell| *cell.borrow_mut() = Some(*context.theme()));
         let x0 = f64::from(bounds.x);
         let y0 = f64::from(bounds.y);
         let width = f64::from(bounds.width);
@@ -2200,6 +2199,29 @@ impl HirariAmeApp {
     /// a no-delta press, which keeps the click's selection so Delete can
     /// act on it. The arrange lock allows selection only and refuses
     /// moves/adds with status feedback, as on the roll.
+    /// Exports the current notation window as a PNG (batch 429,
+    /// AmeUI #124): the same follow-playhead window `draw_notation`
+    /// paints, rendered offscreen at the pinned geometry (1280x520
+    /// logical at 2x — see the export test) through
+    /// `ame_ui::render_canvas_offscreen`, then written with
+    /// `save_png_rgba`. Theme comes from the last live paint's
+    /// stash (falling back to the default theme before first paint).
+    pub(in crate::ameui) fn export_score_png(&self, path: &std::path::Path) -> Result<(), String> {
+        let theme = notation_last_theme();
+        let image = ame_ui::render_canvas_offscreen(
+            NOTATION_EXPORT_WIDTH,
+            NOTATION_EXPORT_HEIGHT,
+            NOTATION_EXPORT_SCALE,
+            theme.background,
+            &theme,
+            &[],
+            |scene, bounds, context| {
+                self.draw_notation(scene, bounds, context);
+            },
+        )?;
+        ame_ui::save_png_rgba(image.width(), image.height(), image.as_raw(), path)
+    }
+
     pub(in crate::ameui) fn on_notation_pointer(&mut self, event: CanvasPointerEvent) -> bool {
         let track_id = self.piano_track.get();
         let geometry = notation_geometry_snapshot()
@@ -2977,15 +2999,12 @@ mod tests {
     }
 
     #[test]
-    fn score_png_export_geometry_is_pinned_behind_the_ameui_api_gap() {
-        // BLOCKER (round-16 P3): no production offscreen scene-to-image
-        // API is callable from the app (see the `draw_notation` docs),
-        // so there is deliberately no EXPORT SCORE PNG button yet.
-        // This pins the geometry the export must use when AmeUI
-        // exposes one: the same follow-playhead 64-beat window at 2x
-        // the 640x260 test canvas — 1280x520, 20px per beat — whose
-        // staves are well-defined even for an empty score (staff
-        // paper still exports, honestly labelled as such).
+    fn score_png_export_renders_pinned_geometry_offscreen() {
+        // Batch 429: the AmeUI #124 gap closed upstream, so the export
+        // renders for real at the pinned geometry (1280x520 logical
+        // at 2x = 2560x1040 px, 20px per beat over the 64-beat
+        // window) — staff paper exports even for an empty score.
+        // Skips only when the box has no wgpu adapter at all.
         let geometry = NotationGeometry::new(0.0, 0.0, 1280.0, 520.0).with_window_start(64.0);
         assert_eq!(NOTATION_WINDOW_BEATS, 64.0);
         assert_eq!(geometry.px_per_beat, 20.0);
@@ -2993,6 +3012,45 @@ mod tests {
         assert_eq!(geometry.beat_at_local_x(1280.0), 128.0);
         assert!(geometry.treble_bottom() > geometry.treble_top);
         assert!(geometry.bass_top + 4.0 * geometry.line_w > geometry.bass_top);
+
+        let context = ame_ui::app::StateContext::default();
+        let app = create_app(&context, None, None);
+        let dir = std::env::temp_dir().join(format!(
+            "hirari-score-png-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("score.png");
+        match app.export_score_png(&path) {
+            Ok(()) => {
+                let bytes = std::fs::read(&path).expect("exported PNG exists");
+                assert_eq!(&bytes[0..8], b"\x89PNG\r\n\x1a\n", "PNG signature");
+                let width = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
+                let height = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+                assert_eq!(
+                    (width, height),
+                    (
+                        NOTATION_EXPORT_WIDTH * 2,
+                        NOTATION_EXPORT_HEIGHT * 2
+                    ),
+                    "exported PNG must carry the pinned 2x geometry"
+                );
+                assert!(
+                    bytes.len() > 5_000,
+                    "staff paper must compress to a real raster, got {} bytes",
+                    bytes.len()
+                );
+            }
+            Err(error) if error.contains("no wgpu adapter") => {
+                eprintln!("score PNG export skipped: {error}");
+            }
+            Err(error) => panic!("score PNG export failed: {error}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

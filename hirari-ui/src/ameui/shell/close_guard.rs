@@ -369,6 +369,60 @@ impl HirariAmeApp {
                 }
             }
         }
+        // Score-PNG export outcomes drain the same way on their own
+        // slot (batch 429): one pick renders + writes the PNG through
+        // the offscreen path; cancel/error close the session loudly.
+        if self.score_export_dialog_open.get() {
+            let mut exported = false;
+            for (handle, outcomes) in drain_dialog_outcome_groups(&self.pending_score_export) {
+                if exported {
+                    break;
+                }
+                for outcome in outcomes {
+                    if exported {
+                        break;
+                    }
+                    self.score_export_dialog_open.set(false);
+                    match dialog_picked_path(outcome) {
+                        Ok(Some(mut path)) => {
+                            discard_dialog_queue(&handle);
+                            clear_dialog_slot(&self.pending_score_export);
+                            exported = true;
+                            if path.extension().is_none() {
+                                path.set_extension("png");
+                            }
+                            match self.export_score_png(&path) {
+                                Ok(()) => {
+                                    self.status.set(format!(
+                                        "SCORE PNG EXPORTED: {}",
+                                        path.display()
+                                    ));
+                                    self.set_transport_feedback(format!(
+                                        "Score PNG exported: {}",
+                                        path.display()
+                                    ));
+                                }
+                                Err(error) => {
+                                    self.status.set(format!("SCORE PNG EXPORT FAILED: {error}"));
+                                    self.set_transport_feedback(format!(
+                                        "Score PNG export failed: {error}"
+                                    ));
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            self.status.set("SCORE PNG EXPORT CANCELLED".to_owned());
+                        }
+                        Err(error) => {
+                            self.status.set(format!("SCORE PNG EXPORT FAILED: {error}"));
+                            self.set_transport_feedback(format!(
+                                "Score PNG export failed: {error}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn save_to_path(&self, path: String) {
