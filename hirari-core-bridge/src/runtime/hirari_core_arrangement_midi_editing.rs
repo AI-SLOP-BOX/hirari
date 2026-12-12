@@ -38,10 +38,39 @@ fn midi_note_audible_under_comp(
         .is_none_or(|take| take.id == note.take_id)
 }
 
+/// Playback strikes for one contract (batch 471 repeat_count
+/// evaluation): a note with repeat_count N plays as N strikes
+/// evenly dividing its length (strike k spans the k-th equal
+/// slice via boundary flooring, so lengths sum exactly and each
+/// is >= 1 sample when the count fits). The count clamps to
+/// 1..=64 and to the note length in samples; repeat 1 is the
+/// identity. Returns `(start, length)` per strike.
+fn midi_note_playback_strikes(note: &MidiNoteContract) -> Vec<(u64, u64)> {
+    let count = u64::from(note.repeat_count.clamp(1, 64).min(u16::MAX))
+        .min(note.length_samples.max(1));
+    if count <= 1 {
+        return vec![(note.start_sample, note.length_samples)];
+    }
+    let length = note.length_samples;
+    (0..count)
+        .map(|k| {
+            let start = length * k / count;
+            let end = length * (k + 1) / count;
+            (note.start_sample.saturating_add(start), (end - start).max(1))
+        })
+        .collect()
+}
+
 /// Packs the ENGINE-VISIBLE note list: authoring contracts minus
 /// notes the comp filter mutes. Authoring metadata always keeps the
 /// full list; every comparison against a live engine snapshot must
 /// use this filtered pack (publish + history reconcile).
+///
+/// Batch 471: repeat_count expands here (see
+/// `midi_note_playback_strikes`) so every comparison path sees the
+/// same strikes. If expansion would exceed the packed-note cap,
+/// the pack falls back to the unexpanded notes (declared: repeat
+/// silently unavailable beyond the cap rather than truncating).
 fn pack_midi_note_contracts_filtered(
     notes: &[MidiNoteContract],
     comp: Option<&crate::comping::CompingOrchestrator>,
@@ -49,26 +78,40 @@ fn pack_midi_note_contracts_filtered(
     let mut order = (0..notes.len()).collect::<Vec<_>>();
     // Match the native store's stable start-sample ordering, including ties.
     order.sort_by_key(|&index| notes[index].start_sample);
-    order
+    let audible: Vec<usize> = order
         .into_iter()
         .filter(|&index| {
             comp.is_none_or(|comp| midi_note_audible_under_comp(&notes[index], comp))
         })
-        .flat_map(|index| {
-            let note = &notes[index];
-            [
+        .collect();
+    let expanded_count: usize = audible
+        .iter()
+        .map(|&index| midi_note_playback_strikes(&notes[index]).len())
+        .sum();
+    let expand = expanded_count <= crate::midi_note_edit::MAX_PACKED_NOTES;
+    let mut packed: Vec<u64> = Vec::new();
+    for index in audible {
+        let note = &notes[index];
+        let strikes: Vec<(u64, u64)> = if expand {
+            midi_note_playback_strikes(note)
+        } else {
+            vec![(note.start_sample, note.length_samples)]
+        };
+        for (start, length) in strikes {
+            packed.extend([
                 u64::from(note.track_id),
                 u64::from(note.pitch),
                 u64::from(note.velocity),
                 u64::from(note.midi_channel),
-                note.start_sample,
-                note.length_samples,
+                start,
+                length,
                 u64::from(note.probability),
                 u64::from(note.region_id),
                 u64::from(note.articulation),
-            ]
-        })
-        .collect()
+            ]);
+        }
+    }
+    packed
 }
 
 fn midi_contracts_from_packed(

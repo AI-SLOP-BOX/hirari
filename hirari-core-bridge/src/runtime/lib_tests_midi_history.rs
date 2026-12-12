@@ -474,3 +474,31 @@ fn failed_project_load_restores_realtime_and_authoring_midi_state() {
         let _ = std::fs::remove_file(format!("{}.ui-midi-notes.json", path.display()));
     }
 }
+
+#[test]
+fn repeat_count_expands_in_packed_snapshot() {
+    // Batch 471: the engine-visible pack expands repeat_count
+    // into equal strikes; the authoring mirror keeps one note.
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core must initialize");
+    let mut note = midi_contract(0, 60, 0, "");
+    note.length_samples = 4800;
+    note.repeat_count = 4;
+    assert!(core.replace_midi_note_contracts(vec![note], false));
+    let packed = core.midi_notes_snapshot();
+    assert_eq!(packed.len(), 36, "four strikes of nine fields: {packed:?}");
+    let starts: Vec<u64> = packed.chunks_exact(9).map(|chunk| chunk[4]).collect();
+    assert_eq!(starts, vec![0, 1200, 2400, 3600]);
+    assert!(packed.chunks_exact(9).all(|chunk| chunk[5] == 1200));
+    let notes: serde_json::Value =
+        serde_json::from_str(&core.midi_notes_json()).expect("notes JSON");
+    let notes = notes.as_array().expect("notes array");
+    assert_eq!(notes.len(), 1, "authoring mirror keeps one contract");
+    assert_eq!(notes[0]["repeat_count"], 4);
+
+    // Repeat 1 is the identity pack.
+    let mut single = midi_contract(0, 65, 9600, "");
+    single.length_samples = 4800;
+    assert!(core.replace_midi_note_contracts(vec![single], false));
+    assert_eq!(core.midi_notes_snapshot().len(), 9);
+}

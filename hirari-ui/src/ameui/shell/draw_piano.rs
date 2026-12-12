@@ -819,6 +819,61 @@ pub(in crate::ameui) fn set_grace_on_selection(
     }
 }
 
+/// Outcome of [`set_repeat_on_selection`]: the new list plus the
+/// indexes whose repeat count actually changed.
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::ameui) struct PianoRepeatOutcome {
+    pub notes: Vec<PianoNote>,
+    pub changed_indexes: Vec<usize>,
+}
+
+/// Next repeat count in the toolbar cycle (batch 471):
+/// 1 -> 2 -> 3 -> 4 -> 8 -> 16 -> 1. Values outside the table
+/// advance to the next table step above them (or wrap to 1).
+pub(in crate::ameui) fn next_repeat_count(current: u16) -> u16 {
+    const STEPS: [u16; 6] = [1, 2, 3, 4, 8, 16];
+    STEPS
+        .iter()
+        .copied()
+        .find(|step| *step > current)
+        .unwrap_or(STEPS[0])
+}
+
+/// Sets the playback repeat count (batch 471; clamped 1..=16) on
+/// every selected note on `track_id`. Other-track selections are
+/// carried over untouched. Returns `None` when nothing would
+/// change, so the caller can refuse without minting an undo
+/// entry (the grace-toggle precedent).
+pub(in crate::ameui) fn set_repeat_on_selection(
+    notes: &[PianoNote],
+    track_id: u32,
+    selected: &[usize],
+    repeat_count: u16,
+) -> Option<PianoRepeatOutcome> {
+    if track_id == 0 || selected.is_empty() {
+        return None;
+    }
+    let repeat_count = repeat_count.clamp(1, 16);
+    let mut out: Vec<PianoNote> = notes.to_vec();
+    let mut changed_indexes: Vec<usize> = Vec::new();
+    for &index in selected {
+        if let Some(note) = out.get_mut(index) {
+            if note.track_id == track_id && note.repeat_count != repeat_count {
+                note.repeat_count = repeat_count;
+                changed_indexes.push(index);
+            }
+        }
+    }
+    if changed_indexes.is_empty() {
+        None
+    } else {
+        Some(PianoRepeatOutcome {
+            notes: out,
+            changed_indexes,
+        })
+    }
+}
+
 /// Toggles the grace flag on the effective selection through the
 /// shared whole-list `replace_notes` commit — one undo
 /// transaction (batch 456; the voice-assign sibling above). The
@@ -2752,6 +2807,45 @@ mod tests {
         assert_eq!(set_grace_on_selection(&notes, 1, &[], true), None);
         assert_eq!(set_grace_on_selection(&notes, 0, &[0], true), None);
         assert_eq!(set_grace_on_selection(&notes, 1, &[9], true), None);
+    }
+
+    #[test]
+    fn set_repeat_on_selection_and_cycle_table() {
+        assert_eq!(next_repeat_count(1), 2);
+        assert_eq!(next_repeat_count(2), 3);
+        assert_eq!(next_repeat_count(3), 4);
+        assert_eq!(next_repeat_count(4), 8);
+        assert_eq!(next_repeat_count(8), 16);
+        assert_eq!(next_repeat_count(16), 1);
+        assert_eq!(next_repeat_count(0), 1);
+        assert_eq!(next_repeat_count(5), 8);
+
+        // Index 0: selected on track, repeat 1. Index 1: selected
+        // but on another track. Index 2: on track, unselected.
+        // Index 3: selected on track, already at the target.
+        let first = piano_note(1, 60);
+        let foreign = piano_note(2, 64);
+        let unselected = piano_note(1, 67);
+        let mut already = piano_note(1, 69);
+        already.repeat_count = 4;
+        let notes = vec![first, foreign, unselected, already];
+
+        let outcome = set_repeat_on_selection(&notes, 1, &[0, 1, 3], 4)
+            .expect("one selected note changes repeat");
+        assert_eq!(outcome.changed_indexes, vec![0]);
+        assert_eq!(outcome.notes[0].repeat_count, 4);
+        assert_eq!(outcome.notes[1], notes[1]);
+        assert_eq!(outcome.notes[2], notes[2]);
+        assert_eq!(outcome.notes[3], notes[3]);
+
+        // Clamps to the 1..=16 UI range; refusals mint nothing.
+        let clamped = set_repeat_on_selection(&notes, 1, &[0], 99).expect("clamp assigns");
+        assert_eq!(clamped.notes[0].repeat_count, 16);
+        assert_eq!(set_repeat_on_selection(&notes, 1, &[3], 4), None);
+        assert_eq!(set_repeat_on_selection(&notes, 1, &[1], 2), None);
+        assert_eq!(set_repeat_on_selection(&notes, 1, &[], 2), None);
+        assert_eq!(set_repeat_on_selection(&notes, 0, &[0], 2), None);
+        assert_eq!(set_repeat_on_selection(&notes, 1, &[9], 2), None);
     }
 
     #[test]

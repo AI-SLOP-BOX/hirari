@@ -958,6 +958,119 @@ impl HirariAmeApp {
                 });
             piano_tool_buttons.push(grace_button.into());
         }
+        // Repeat cycle (batch 471): advances the selected notes'
+        // playback repeat count through 1/2/3/4/8/16 (the packed
+        // snapshot expands strikes at publish; see
+        // midi_note_playback_strikes in the core). One undo entry.
+        {
+            let repeat_core = self.core.clone();
+            let repeat_notes = self.piano_notes.clone();
+            let repeat_selected = self.selected_note.clone();
+            let repeat_multi = self.selected_notes.clone();
+            let repeat_track = self.piano_track.clone();
+            let repeat_locked = self.arrange_locked.clone();
+            let repeat_feedback = self.transport_feedback.clone();
+            let repeat_status = self.status.clone();
+            let repeat_button = ButtonView::new("REPEAT")
+                .action_id("piano.repeat_cycle")
+                .secondary()
+                .tooltip("Cycle the selected note(s) playback repeat count 1/2/3/4/8/16 (one undo entry)")
+                .on_press(move |_| {
+                    let Some(core) = &repeat_core else { return };
+                    if repeat_locked.get() {
+                        repeat_feedback
+                            .set(Some("Arrange locked: repeat assign refused".to_owned()));
+                        return;
+                    }
+                    let track_id = repeat_track.get();
+                    if track_id == 0 {
+                        return;
+                    }
+                    let mut indexes = repeat_multi.get();
+                    if let Some(primary) = repeat_selected.get() {
+                        if !indexes.contains(&primary) {
+                            indexes.push(primary);
+                        }
+                    }
+                    indexes.sort_unstable();
+                    indexes.dedup();
+                    if indexes.is_empty() {
+                        repeat_feedback.set(Some("No note selected".to_owned()));
+                        return;
+                    }
+                    let notes = repeat_notes.get();
+                    let skipped_note = crate::ameui::shell::draw_piano::selected_other_track_indexes(
+                        &notes, track_id, &indexes,
+                    )
+                    .len();
+                    let current_max = indexes
+                        .iter()
+                        .filter_map(|index| notes.get(*index))
+                        .filter(|note| note.track_id == track_id)
+                        .map(|note| note.repeat_count)
+                        .max();
+                    let Some(current_max) = current_max else {
+                        repeat_feedback.set(Some(format!(
+                            "No selected note on this track; \
+                             {skipped_note} selected on other tracks skipped"
+                        )));
+                        return;
+                    };
+                    let target = crate::ameui::shell::draw_piano::next_repeat_count(current_max);
+                    let Some(outcome) = crate::ameui::shell::draw_piano::set_repeat_on_selection(
+                        &notes, track_id, &indexes, target,
+                    ) else {
+                        repeat_feedback.set(Some(format!(
+                            "Selected notes already at repeat x{target}"
+                        )));
+                        return;
+                    };
+                    let changed_count = outcome.changed_indexes.len();
+                    let primary_before = repeat_selected.get();
+                    let retained_indexes: Vec<usize> = indexes
+                        .iter()
+                        .copied()
+                        .filter(|index| *index < notes.len())
+                        .collect();
+                    let retained_expected: Vec<PianoNote> = retained_indexes
+                        .iter()
+                        .map(|index| outcome.notes[*index].clone())
+                        .collect();
+                    let applied =
+                        replace_notes(core, &repeat_notes, outcome.notes, Some(&repeat_feedback));
+                    if !applied {
+                        return;
+                    }
+                    let republished = repeat_notes.get();
+                    let located =
+                        crate::ameui::shell::draw_piano::locate_notes_by_value(
+                            &republished,
+                            &retained_expected,
+                        );
+                    let new_primary = primary_before.and_then(|primary| {
+                        retained_indexes
+                            .iter()
+                            .position(|index| *index == primary)
+                            .and_then(|position| located[position])
+                    });
+                    let retained_new: Vec<usize> = located
+                        .into_iter()
+                        .flatten()
+                        .filter(|index| Some(*index) != new_primary)
+                        .collect();
+                    repeat_selected.set(new_primary);
+                    repeat_multi.set(retained_new);
+                    repeat_status.set(if skipped_note == 0 {
+                        format!("REPEAT x{target} ON {changed_count} NOTES")
+                    } else {
+                        format!(
+                            "REPEAT x{target} ON {changed_count} NOTES; \
+                             {skipped_note} SELECTED ON OTHER TRACKS SKIPPED"
+                        )
+                    });
+                });
+            piano_tool_buttons.push(repeat_button.into());
+        }
         // Chord controls (piano roll): root/quality/length/inversion
         // steppers plus the insert action at the playhead.
         let chord_root_state = self.chord_root.clone();
