@@ -2348,6 +2348,127 @@ fn a_routing_cycle_across_audio_and_sidechain_edges_is_refused_before_the_write(
 // of the test so the process-wide manifest registry stays clean
 // for other tests.
 #[test]
+fn multiout_fixture_aux_buses_carry_scaled_signal_end_to_end() {
+    // Batch 424: the real multi-output VST3 fixture (AmeKit
+    // vst3-fixture/multiout_*, built by build.sh into
+    // /tmp/vst3fix/hirari-multiout.vst3) renders through the sandbox
+    // worker with all four output buses activated; ENABLE OUTPUTS
+    // binds Aux 1..3 to created tracks, and a stems bounce then
+    // carries each bus at its 1/2^b gain — the first end-to-end
+    // audibility proof for multi-out (previously synthetic planes
+    // only). Skips cleanly when the fixture is not built.
+    let _guard = crate::tests::native_engine_test_guard();
+    let fixture_path = std::env::var_os("HIRARI_MULTI_OUT_FIXTURE")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.exists())
+        .or_else(|| {
+            let candidate = std::path::PathBuf::from("/tmp/vst3fix/hirari-multiout.vst3");
+            candidate.exists().then_some(candidate)
+        });
+    let Some(fixture_path) = fixture_path else {
+        eprintln!("multiout fixture test skipped: build vst3-fixture/build.sh or set HIRARI_MULTI_OUT_FIXTURE");
+        return;
+    };
+    // Sandbox admission requires the fixture discovered under a scan
+    // root (same contract as the GUI fixture tests): append its
+    // parent dir to HIRARI_PLUGIN_PATHS before any core scan runs.
+    if let Some(parent) = fixture_path.parent() {
+        let existing = std::env::var("HIRARI_PLUGIN_PATHS").unwrap_or_default();
+        std::env::set_var(
+            "HIRARI_PLUGIN_PATHS",
+            if existing.is_empty() {
+                parent.to_string_lossy().into_owned()
+            } else {
+                format!("{existing}:{}", parent.to_string_lossy())
+            },
+        );
+    }
+    let core = crate::HirariCore::new_offline().expect("offline core must initialize");
+    assert!(core.apply_audio_config(48_000, 512));
+    let track = core.add_audio_track();
+    assert_ne!(track, 0);
+    let unique = format!(
+        "hirari-multiout-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default()
+    );
+    let dir = std::env::temp_dir().join(&unique);
+    std::fs::create_dir_all(&dir).unwrap();
+    let wav_path = dir.join("tone.wav");
+    let tone = vec![0.5f32; 48_000 * 2];
+    crate::export::write_wav_pcm16(&wav_path, &tone, 48_000, 2).expect("tone wav writes");
+    assert!(core.add_region(track, wav_path.to_str().unwrap(), 0.0));
+    assert!(
+        core.add_sandboxed_plugin_silent(track, &fixture_path.to_string_lossy()),
+        "multiout fixture must insert into the sandbox"
+    );
+    let enabled: serde_json::Value = serde_json::from_str(
+        &core.plugin_enable_outputs_diagnostic_json(track, 0),
+    )
+    .expect("enable diagnostic parses");
+    assert_eq!(
+        enabled.get("ok").and_then(serde_json::Value::as_bool),
+        Some(true),
+        "ENABLE OUTPUTS must succeed for the 4-bus fixture: {enabled}"
+    );
+    let bindings = enabled["bindings"].as_array().expect("bindings array");
+    assert_eq!(bindings.len(), 3, "three aux buses bound: {enabled}");
+
+    let stems_dir = dir.join("stems");
+    std::fs::create_dir_all(&stems_dir).unwrap();
+    let diagnostic = core.bounce_stems_diagnostic_json(
+        &stems_dir.to_string_lossy(),
+        0,
+        &[],
+        0.5,
+        false,
+        true,
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(&diagnostic).expect("stems diagnostic must be valid JSON");
+    assert_eq!(
+        value.get("ok").and_then(serde_json::Value::as_bool),
+        Some(true),
+        "stems bounce must succeed: {diagnostic}"
+    );
+    let outputs = value["outputs"].as_array().expect("stem outputs array");
+    assert!(
+        outputs.len() >= 4,
+        "main + 3 aux stems expected, got {}: {outputs:?}",
+        outputs.len()
+    );
+    let mut peaks: Vec<f32> = outputs
+        .iter()
+        .filter_map(|output| output.as_str())
+        .filter_map(|path| std::fs::read(path).ok())
+        .filter(|bytes| bytes.len() > 44)
+        .map(|bytes| {
+            bytes[44..]
+                .chunks_exact(2)
+                .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32_768.0)
+                .fold(0.0f32, |a, v| a.max(v.abs()))
+        })
+        .filter(|peak| *peak > 0.01)
+        .collect();
+    peaks.sort_by(|a, b| b.partial_cmp(a).unwrap());
+    assert_eq!(peaks.len(), 4, "four audible bus stems, peaks: {peaks:?}");
+    // Buses at 1/2^b gain: sorted peaks must step down by ~2x.
+    for (index, ratio) in [(0usize, 1.0f32), (1, 0.5), (2, 0.25), (3, 0.125)] {
+        let expected = peaks[0] * ratio;
+        assert!(
+            (peaks[index] - expected).abs() < expected * 0.08 + 0.01,
+            "bus {index} peak {} must be ~{ratio}x main ({}), peaks: {peaks:?}",
+            peaks[index],
+            peaks[0]
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn aux_output_bindings_persist_through_save_and_fresh_load() {
     let fixture = CoreProjectLoadFixture::new("aux-persist");
     let audio = fixture.core.add_audio_track();
