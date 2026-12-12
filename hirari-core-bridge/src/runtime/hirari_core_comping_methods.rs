@@ -323,6 +323,14 @@ impl HirariCore {
             return false;
         };
         for region in &take.regions {
+            // Lane bindings (batch 430) carry no audio masks: region
+            // 0 is the track-lane sentinel, not a native region, so
+            // there is nothing to clear — skipping it keeps lane
+            // takes deletable (previously the mask-clear lookup
+            // failed on region 0 and refused the whole removal).
+            if take.lane && region.region_id == 0 {
+                continue;
+            }
             if !self.set_region_comp_ranges(region.track_id, region.region_id, &[], false) {
                 return false;
             }
@@ -1349,6 +1357,41 @@ mod comp_flatten_tests {
             core.comping_history.lock().expect("history lock").is_empty(),
             "a refused lane take records no comping history"
         );
+    }
+
+    #[test]
+    fn lane_take_removal_skips_audio_mask_clear_and_undoes_cleanly() {
+        // Batch 430: lane takes (region_id == 0 binding) must be
+        // removable — their region has no audio masks to clear, and
+        // the removal records a comping-history step the depth-0
+        // undo replays.
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let track = core.add_midi_track();
+        assert_ne!(track, 0);
+        let snapshot = serde_json::json!({
+            "takes": [{
+                "id": 5, "name": "MIDI Pass 1", "start_sample": 0,
+                "end_sample": 48000, "lane": true,
+                "regions": [{"track_id": track, "region_id": 0}]
+            }],
+            "current_comp": []
+        })
+        .to_string();
+        assert!(core.restore_comping_snapshot_json(&snapshot));
+        assert!(core.remove_comp_take(5), "lane take removal must succeed");
+        let after: serde_json::Value =
+            serde_json::from_str(&core.comping_snapshot_json()).unwrap();
+        assert_eq!(after["takes"].as_array().unwrap().len(), 0);
+        core.undo();
+        let restored: serde_json::Value =
+            serde_json::from_str(&core.comping_snapshot_json()).unwrap();
+        assert_eq!(
+            restored["takes"].as_array().unwrap().len(),
+            1,
+            "undo must restore the lane take: {restored}"
+        );
+        assert_eq!(restored["takes"][0]["lane"], true);
     }
 
     #[test]
