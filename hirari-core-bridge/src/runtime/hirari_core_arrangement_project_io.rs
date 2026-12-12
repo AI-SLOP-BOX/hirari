@@ -767,18 +767,20 @@ impl HirariCore {
         )
     }
 
-    /// Clears the marker and chord undo/redo histories (round-34
-    /// P2-2 residual, mirroring the v2 finalize tail): a legacy-load
-    /// or backup-restore success replaces the open project, so an
-    /// entry recorded against the previous project's tables must not
-    /// survive — at native depth 0 `undo()` pops it unconditionally
-    /// and installs the stale `before` table into the new project.
-    /// All four locks are taken before any is cleared, so a poisoned
-    /// lock refuses the clear with every history untouched and the
-    /// caller flows through its rollback tail (the finalize pattern:
-    /// poisoned history lock → load error) instead of publishing a
-    /// half-cleared state. Lock order matches `undo()`'s nesting
-    /// (each history before its redo stack).
+    /// Clears the marker, chord, and comping undo/redo histories
+    /// (round-34 P2-2 residual, mirroring the v2 finalize tail; the
+    /// comping pair completes the batch-388 declared residual): a
+    /// legacy-load or backup-restore success replaces the open
+    /// project, so an entry recorded against the previous project's
+    /// tables must not survive — at native depth 0 `undo()` pops it
+    /// unconditionally and installs the stale `before` table into
+    /// the new project. All six locks are taken before any is
+    /// cleared, so a poisoned lock refuses the clear with every
+    /// history untouched and the caller flows through its rollback
+    /// tail (the finalize pattern: poisoned history lock → load
+    /// error) instead of publishing a half-cleared state. Lock
+    /// order matches `undo()`'s nesting (each history before its
+    /// redo stack).
     ///
     /// Only the histories are cleared: the ARUA container carries no
     /// Rust marker/chord tables to restore from (its tail markers are
@@ -786,8 +788,10 @@ impl HirariCore {
     /// loaded engine-side, and chord events are absent entirely), so
     /// the tables themselves keep their pre-load contents — the
     /// pre-existing legacy table gap, deliberately not papered over
-    /// by inventing document fields.
-    fn clear_marker_and_chord_histories(&self) -> bool {
+    /// by inventing document fields. (Comping state itself IS
+    /// restored from the sidecar on these paths; only its undo
+    /// history is project-A-relative and must not carry over.)
+    fn clear_marker_chord_comping_histories(&self) -> bool {
         let Ok(mut chord_history) = self.chord_history.lock() else {
             return false;
         };
@@ -800,10 +804,18 @@ impl HirariCore {
         let Ok(mut marker_redo_history) = self.marker_redo_history.lock() else {
             return false;
         };
+        let Ok(mut comping_history) = self.comping_history.lock() else {
+            return false;
+        };
+        let Ok(mut comping_redo_history) = self.comping_redo_history.lock() else {
+            return false;
+        };
         chord_history.clear();
         chord_redo_history.clear();
         marker_history.clear();
         marker_redo_history.clear();
+        comping_history.clear();
+        comping_redo_history.clear();
         true
     }
 
@@ -904,7 +916,7 @@ impl HirariCore {
             cancelled = true;
             stage_ok = false;
         }
-        if stage_ok && !self.clear_marker_and_chord_histories() {
+        if stage_ok && !self.clear_marker_chord_comping_histories() {
             // Poisoned history lock: refuse through the rollback
             // tail below (finalize's rollback_error pattern). The
             // clear is all-or-nothing and runs before any tail
@@ -1212,7 +1224,7 @@ impl HirariCore {
             cancelled = true;
             stage_ok = false;
         }
-        if stage_ok && !self.clear_marker_and_chord_histories() {
+        if stage_ok && !self.clear_marker_chord_comping_histories() {
             // Poisoned history lock: refuse through the rollback
             // tail below (finalize's rollback_error pattern). The
             // clear is all-or-nothing and runs before any tail
@@ -1895,7 +1907,7 @@ mod project_load_rollback_generation_tests {
 // clear refuses into the same rollback tail). The tables themselves
 // are NOT restored on legacy success — the ARUA container carries
 // no Rust marker/chord table (see
-// `clear_marker_and_chord_histories`), so they keep their pre-load
+// `clear_marker_chord_comping_histories`), so they keep their pre-load
 // contents; that residual gap is pinned here deliberately rather
 // than papered over with invented document fields.
 #[cfg(test)]
@@ -1919,29 +1931,38 @@ mod legacy_backup_marker_chord_history_tests {
         std::sync::atomic::AtomicBool::new(false)
     }
 
-    fn history_lens(core: &crate::HirariCore) -> (usize, usize, usize, usize) {
+    fn history_lens(core: &crate::HirariCore) -> (usize, usize, usize, usize, usize, usize) {
         (
             core.marker_history.lock().unwrap().len(),
             core.marker_redo_history.lock().unwrap().len(),
             core.chord_history.lock().unwrap().len(),
             core.chord_redo_history.lock().unwrap().len(),
+            core.comping_history.lock().unwrap().len(),
+            core.comping_redo_history.lock().unwrap().len(),
         )
     }
 
     fn assert_histories_seeded(core: &crate::HirariCore) {
-        let (markers, marker_redos, chords, chord_redos) = history_lens(core);
+        let (markers, marker_redos, chords, chord_redos, compings, comping_redos) =
+            history_lens(core);
         assert!(
-            markers > 0 && marker_redos > 0 && chords > 0 && chord_redos > 0,
-            "seed must leave every marker/chord history and redo stack non-empty: \
-             markers={markers} marker_redos={marker_redos} chords={chords} chord_redos={chord_redos}"
+            markers > 0
+                && marker_redos > 0
+                && chords > 0
+                && chord_redos > 0
+                && compings > 0
+                && comping_redos > 0,
+            "seed must leave every marker/chord/comping history and redo stack non-empty: \
+             markers={markers} marker_redos={marker_redos} chords={chords} \
+             chord_redos={chord_redos} compings={compings} comping_redos={comping_redos}"
         );
     }
 
     fn assert_histories_cleared(core: &crate::HirariCore) {
         assert_eq!(
             history_lens(core),
-            (0, 0, 0, 0),
-            "a successful legacy load/restore must clear marker+chord history and redo stacks"
+            (0, 0, 0, 0, 0, 0),
+            "a successful legacy load/restore must clear marker+chord+comping history and redo stacks"
         );
     }
 
@@ -1968,6 +1989,16 @@ mod legacy_backup_marker_chord_history_tests {
             .push(marker_entry);
         let chord_entry = core.chord_history.lock().unwrap().last().unwrap().clone();
         core.chord_redo_history.lock().unwrap().push(chord_entry);
+        // Synthetic comping entry (default orchestrator both sides):
+        // enough to prove the stack is seeded/cleared/preserved; the
+        // entry shape matches CompingHistoryEntry exactly.
+        let comping_entry = crate::CompingHistoryEntry {
+            before: crate::comping::CompingOrchestrator::default(),
+            after: crate::comping::CompingOrchestrator::default(),
+            native_undo_depth: Some(0),
+        };
+        core.comping_history.lock().unwrap().push(comping_entry.clone());
+        core.comping_redo_history.lock().unwrap().push(comping_entry);
         assert_histories_seeded(core);
     }
 
@@ -2008,9 +2039,15 @@ mod legacy_backup_marker_chord_history_tests {
         // legacy table gap — but Undo must not move them.)
         let markers = core.markers_json();
         let chords = core.chord_track_json();
+        let comping = core.comping_snapshot_json();
         core.undo();
         assert_eq!(core.markers_json(), markers);
         assert_eq!(core.chord_track_json(), chords);
+        assert_eq!(
+            core.comping_snapshot_json(),
+            comping,
+            "undo at native depth 0 must not install a stale comping snapshot"
+        );
         cleanup(&path);
     }
 
@@ -2038,9 +2075,15 @@ mod legacy_backup_marker_chord_history_tests {
 
         let markers = core.markers_json();
         let chords = core.chord_track_json();
+        let comping = core.comping_snapshot_json();
         core.undo();
         assert_eq!(core.markers_json(), markers);
         assert_eq!(core.chord_track_json(), chords);
+        assert_eq!(
+            core.comping_snapshot_json(),
+            comping,
+            "undo at native depth 0 must not install a stale comping snapshot"
+        );
         cleanup(&path);
     }
 
