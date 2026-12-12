@@ -575,13 +575,18 @@ fn native_editor_parent_handle() -> u64 {
     }
 }
 
-/// Current backing-scale factor of the primary native window — the
-/// same winit `Window::scale_factor` AmeUI itself sanitizes
+/// Bootstrap seed for the editor content scale: the current
+/// backing-scale factor of the primary native window — the same
+/// winit `Window::scale_factor` AmeUI itself sanitizes
 /// (`valid_scale_factor`: non-finite/non-positive reads as 1.0
 /// there; here 0.0 = unknown so the Core setter can ignore it).
 /// Returns 0.0 when no native window is registered (headless test
-/// harness). The Core side re-validates to `0.25..=8.0` before
-/// publishing into the worker mailbox, so this stays a raw read.
+/// harness). Since #128 delivered ScaleFactorChanged to the app,
+/// this is read ONCE to seed `editor_content_scale` (no event
+/// fires for the startup scale); after that the hook/event stash
+/// is authoritative and the window is not polled per tick. The
+/// Core side re-validates to `0.25..=8.0` before publishing into
+/// the worker mailbox, so this stays a raw read.
 fn native_editor_content_scale() -> f64 {
     ame_ui::app::WindowManager::native_window(ame_ui::app::PRIMARY_WINDOW_KEY)
         .map_or(0.0, |window| window.scale_factor())
@@ -804,7 +809,13 @@ impl HirariAmeApp {
         &mut self,
         core: &hirari_core_bridge::HirariCore,
     ) {
-        let scale = native_editor_content_scale();
+        // Seed once from the native window (no ScaleFactorChanged
+        // fires for the startup scale); afterwards the #128
+        // hook/event stash is authoritative.
+        if self.editor_content_scale <= 0.0 {
+            self.editor_content_scale = native_editor_content_scale();
+        }
+        let scale = self.editor_content_scale;
         // Unknown (no native window) or unchanged: nothing to send.
         // The Core range check (0.25..=8.0) is the authority; this
         // pre-check only avoids re-publishing a known value.

@@ -1335,6 +1335,12 @@ pub struct HirariAmeApp {
     /// slot this session (0 = none yet); the poll republishes only
     /// on change, mirroring the parent-handle once-per-session gate.
     ara_editor_content_scale_published: f32,
+    /// Latest primary-window content scale delivered by AmeUI
+    /// (#128: the ScaleFactorChanged event + on_scale_factor_changed
+    /// hook; 0 = not delivered yet — the poll seeds it once from
+    /// the native window, after which the hook is authoritative
+    /// and the window is no longer polled per tick).
+    editor_content_scale: f64,
     /// Parameter page for the last explicitly paged track and insert.
     plugin_parameter_page: State<Option<(u32, u32, usize)>>,
     plugin_parameter_query: State<String>,
@@ -2001,6 +2007,7 @@ pub fn create_app(
         ara_editor_parent: context.state(0u64),
         ara_editor_parent_published: false,
         ara_editor_content_scale_published: 0.0,
+        editor_content_scale: 0.0,
         plugin_parameter_page: context.state(None),
         plugin_parameter_query: context.state(String::new()),
         selected_note: context.state(None),

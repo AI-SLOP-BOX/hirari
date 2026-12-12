@@ -3742,6 +3742,22 @@ impl App for HirariAmeApp {
         self.refresh_ara_editor_parent();
     }
 
+    /// #128: stash the primary window's content scale for the
+    /// editor-scale publisher (diagnostics_card). Secondary-window
+    /// keys are ignored — Hirari has one window, and a secondary
+    /// scale would corrupt the editor mailbox value. Returning
+    /// false keeps the default: the handler already requests a
+    /// redraw for the scale change itself. The hook is called
+    /// separately from `on_event`, so the stash still lands while
+    /// a project transition is gating events (the AmeEvent form
+    /// is dropped there; see the ScaleFactorChanged arm below).
+    fn on_scale_factor_changed(&mut self, window_key: Option<&str>, scale_factor: f64) -> bool {
+        if window_key.is_none() && scale_factor.is_finite() && scale_factor > 0.0 {
+            self.editor_content_scale = scale_factor;
+        }
+        false
+    }
+
     fn on_event(&mut self, event: &AmeEvent) {
         if self.project_transition_active() {
             match event {
@@ -4026,6 +4042,16 @@ impl App for HirariAmeApp {
                 if compact != self.compact_layout.get() || narrow != self.narrow_layout.get() {
                     self.compact_layout.set(compact);
                     self.narrow_layout.set(narrow);
+                }
+            }
+            // #128: same stash as the on_scale_factor_changed hook
+            // (the handler delivers both); primary window only.
+            AmeEvent::ScaleFactorChanged {
+                window_key: None,
+                scale_factor,
+            } => {
+                if scale_factor.is_finite() && *scale_factor > 0.0 {
+                    self.editor_content_scale = *scale_factor;
                 }
             }
             _ => {}
@@ -7196,6 +7222,32 @@ mod menu_table_tests {
         // it also covers SelectableText/TextWeighted/Markdown leaves
         // the old collector missed.
         harness.texts()
+    }
+
+    #[test]
+    fn scale_factor_hook_and_event_stash_primary_scale_only() {
+        // Batch 432 (#128): both delivery forms stash the primary
+        // window's scale for the editor-scale publisher; secondary
+        // windows and garbage values never land.
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        assert!(!app.on_scale_factor_changed(None, 2.0));
+        assert_eq!(app.editor_content_scale, 2.0);
+        assert!(!app.on_scale_factor_changed(Some("other"), 3.0));
+        assert_eq!(app.editor_content_scale, 2.0);
+        assert!(!app.on_scale_factor_changed(None, f64::NAN));
+        assert!(!app.on_scale_factor_changed(None, 0.0));
+        assert_eq!(app.editor_content_scale, 2.0);
+        app.on_event(&ame_ui::event::AmeEvent::ScaleFactorChanged {
+            window_key: None,
+            scale_factor: 1.5,
+        });
+        assert_eq!(app.editor_content_scale, 1.5);
+        app.on_event(&ame_ui::event::AmeEvent::ScaleFactorChanged {
+            window_key: Some("other".to_owned()),
+            scale_factor: 4.0,
+        });
+        assert_eq!(app.editor_content_scale, 1.5);
     }
 
     #[test]
