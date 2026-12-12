@@ -1299,7 +1299,7 @@ fn decode_freeze(path: &[u8], total_samples: u64, sample_rate: u32) -> Option<Re
 }
 
 #[derive(Clone, PartialEq, Eq)]
-struct FreezeCacheStamp {
+pub(crate) struct FreezeCacheStamp {
     device: u64,
     inode: u64,
     size: u64,
@@ -1701,6 +1701,27 @@ pub unsafe extern "C" fn hirari_track_is_frozen(host: *mut c_void, track_id: u32
         Some(ops) => is_frozen_impl(&ops, host, track_id),
         None => false,
     }
+}
+
+/// Cache-artifact identity for one track: outer `None` = pin/session
+/// unavailable (no evidence), inner `None` = no published cache
+/// artifact (unfrozen or pathless), `Some(stamp)` = the exact file
+/// (device/inode/size/mtime) the frozen snapshot points at. Lets the
+/// sync classifier tell a freshly published freeze from a rollback
+/// that restored the PREVIOUS artifact (batch 426 degenerate case).
+pub(crate) unsafe fn hirari_track_freeze_cache_stamp(
+    host: *mut c_void,
+    track_id: u32,
+) -> Option<Option<FreezeCacheStamp>> {
+    let ops = host_ops()?;
+    let _pin = acquire(&ops, host, track_id, false)?;
+    let session = TrackSession::open(host, track_id)?;
+    let render = unsafe { capture_history_render(session.frozen()) };
+    Some(
+        render
+            .as_ref()
+            .and_then(|render| FreezeCacheStamp::read(&render.path)),
+    )
 }
 
 /// Checked internal probe: `None` = pin/session unavailable (see

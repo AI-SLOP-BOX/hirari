@@ -1,26 +1,40 @@
 /// Reclassifies the one host `Rejected` case that is not a rejection:
 /// the edit ran and applied, but the host's post-edit history snapshot
 /// failed, so it returns `Rejected` without attempting a record or a
-/// rollback — the track stands published in its post-edit state. Only
-/// that case upgrades to `AppliedUnrecorded`: the edit actually applied
+/// rollback — the track stands published in its post-edit state. That
+/// case upgrades to `AppliedUnrecorded`: the edit actually applied
 /// (`edit_applied`) and the probed post-edit frozen state is the
 /// intended one (`post_frozen == freezing`). Every other `Rejected`
 /// stays honest as-is — the edit never ran or returned false, a failed
-/// history record rolled back to the pre-edit state (probe differs,
-/// except the degenerate already-in-target-state rollback, where the
-/// track is frozen/unfrozen with no undo entry either way, so
-/// `AppliedUnrecorded` is still the honest surface), or no probe
-/// evidence exists. Pure so the classification table is testable
-/// without a fault seam that fails only the post-edit snapshot.
+/// history record rolled back to the pre-edit state (probe differs),
+/// or no probe evidence exists. The one degenerate case — re-freezing
+/// an already-frozen track whose record failed and rolled back to the
+/// PREVIOUS artifact (identical cache stamp, batch 426) — also stays
+/// `Rejected` via `degenerate_rollback`: the probe reads frozen, but
+/// the new freeze never landed, and upgrading would keep the orphaned
+/// new directory while reporting success over stale audio. Pure so
+/// the classification table is testable without a fault seam that
+/// fails only the post-edit snapshot.
 fn classify_sync_freeze_outcome(
     host_outcome: crate::track_freeze_host::FreezeEditOutcome,
     edit_applied: bool,
     freezing: bool,
     post_frozen: Option<bool>,
+    degenerate_rollback: bool,
 ) -> crate::track_freeze_host::FreezeEditOutcome {
     use crate::track_freeze_host::FreezeEditOutcome;
     match host_outcome {
-        FreezeEditOutcome::Rejected if edit_applied && post_frozen == Some(freezing) => {
+        // `degenerate_rollback` (batch 426): a re-freeze of an
+        // already-frozen track whose record failed and rolled back
+        // to the PREVIOUS artifact (identical cache stamp) — the
+        // probe reads frozen, but the NEW freeze never landed, so
+        // AppliedUnrecorded would keep the orphaned new directory
+        // and report success over stale audio. Stay Rejected.
+        FreezeEditOutcome::Rejected
+            if edit_applied
+                && post_frozen == Some(freezing)
+                && !(degenerate_rollback && freezing) =>
+        {
             FreezeEditOutcome::AppliedUnrecorded
         }
         outcome => outcome,
@@ -49,6 +63,12 @@ fn edit_with_freeze_history_sync(
         return FreezeEditOutcome::Rejected;
     };
     let edit_applied = std::cell::Cell::new(false);
+    // Pre-edit cache identity for the degenerate-rollback check
+    // (batch 426): captured under the same format lock, before the
+    // host edit runs.
+    let stamp_before = unsafe {
+        crate::track_freeze_host::hirari_track_freeze_cache_stamp(engine.host(), track_id)
+    };
     let host_outcome = crate::track_freeze_host::edit_with_freeze_history_at_current_format(
         engine,
         track_id,
@@ -72,11 +92,21 @@ fn edit_with_freeze_history_sync(
             crate::track_freeze_host::hirari_track_is_frozen_checked(engine.host(), track_id)
         })
         .flatten();
+    // Degenerate rollback: freezing an already-frozen track whose
+    // cache stamp is IDENTICAL after the attempt — the record
+    // failure rolled back to the previous artifact, so the new
+    // freeze never landed even though the probe reads frozen.
+    let degenerate_rollback = freezing
+        && matches!(stamp_before, Some(Some(_)))
+        && unsafe {
+            crate::track_freeze_host::hirari_track_freeze_cache_stamp(engine.host(), track_id)
+        } == stamp_before;
     let outcome = classify_sync_freeze_outcome(
         host_outcome,
         edit_applied.get(),
         freezing,
         post_frozen,
+        degenerate_rollback,
     );
     if outcome == FreezeEditOutcome::AppliedUnrecorded {
         // The host sets this for its own `AppliedUnrecorded`; the
@@ -1520,41 +1550,42 @@ mod sync_freeze_outcome_tests {
         // AppliedUnrecorded routing test pins.
         use super::classify_sync_freeze_outcome;
         use crate::track_freeze_host::FreezeEditOutcome;
-        // (host, edit_applied, freezing, post_frozen) -> expected
+        // (host, edit_applied, freezing, post_frozen, degenerate) -> expected
         let cases: [(
             FreezeEditOutcome,
             bool,
             bool,
             Option<bool>,
+            bool,
             FreezeEditOutcome,
-        ); 12] = [
+        ); 14] = [
             // Host verdicts pass through untouched whatever applied.
             (
                 FreezeEditOutcome::Recorded,
                 true,
                 true,
-                Some(true),
+                Some(true), false,
                 FreezeEditOutcome::Recorded,
             ),
             (
                 FreezeEditOutcome::Recorded,
                 false,
                 false,
-                None,
+                None, false,
                 FreezeEditOutcome::Recorded,
             ),
             (
                 FreezeEditOutcome::AppliedUnrecorded,
                 true,
                 true,
-                Some(true),
+                Some(true), false,
                 FreezeEditOutcome::AppliedUnrecorded,
             ),
             (
                 FreezeEditOutcome::AppliedUnrecorded,
                 true,
                 false,
-                Some(false),
+                Some(false), false,
                 FreezeEditOutcome::AppliedUnrecorded,
             ),
             // Edit never ran / returned false: plain rejection, even
@@ -1564,14 +1595,14 @@ mod sync_freeze_outcome_tests {
                 FreezeEditOutcome::Rejected,
                 false,
                 true,
-                Some(true),
+                Some(true), false,
                 FreezeEditOutcome::Rejected,
             ),
             (
                 FreezeEditOutcome::Rejected,
                 false,
                 false,
-                Some(false),
+                Some(false), false,
                 FreezeEditOutcome::Rejected,
             ),
             // Post-edit snapshot failed after the edit applied and the
@@ -1580,14 +1611,14 @@ mod sync_freeze_outcome_tests {
                 FreezeEditOutcome::Rejected,
                 true,
                 true,
-                Some(true),
+                Some(true), false,
                 FreezeEditOutcome::AppliedUnrecorded,
             ),
             (
                 FreezeEditOutcome::Rejected,
                 true,
                 false,
-                Some(false),
+                Some(false), false,
                 FreezeEditOutcome::AppliedUnrecorded,
             ),
             // Record failed and rollback restored the pre-edit state:
@@ -1596,14 +1627,14 @@ mod sync_freeze_outcome_tests {
                 FreezeEditOutcome::Rejected,
                 true,
                 true,
-                Some(false),
+                Some(false), false,
                 FreezeEditOutcome::Rejected,
             ),
             (
                 FreezeEditOutcome::Rejected,
                 true,
                 false,
-                Some(true),
+                Some(true), false,
                 FreezeEditOutcome::Rejected,
             ),
             // No probe evidence: never upgrade on a guess.
@@ -1611,22 +1642,45 @@ mod sync_freeze_outcome_tests {
                 FreezeEditOutcome::Rejected,
                 true,
                 true,
-                None,
+                None, false,
                 FreezeEditOutcome::Rejected,
             ),
             (
                 FreezeEditOutcome::Rejected,
                 true,
                 false,
-                None,
+                None, false,
                 FreezeEditOutcome::Rejected,
             ),
+            // Degenerate rollback (batch 426): re-freeze of an
+            // already-frozen track rolled back to the previous
+            // artifact (identical stamp) — probe reads frozen but
+            // the new freeze never landed: stay Rejected.
+            (
+                FreezeEditOutcome::Rejected,
+                true,
+                true,
+                Some(true),
+                true,
+                FreezeEditOutcome::Rejected,
+            ),
+            // Same stamp match on the unfreeze side is not the
+            // degenerate shape (wrapper only computes it when
+            // freezing): upgrade stands.
+            (
+                FreezeEditOutcome::Rejected,
+                true,
+                false,
+                Some(false),
+                true,
+                FreezeEditOutcome::AppliedUnrecorded,
+            ),
         ];
-        for (index, (host, applied, freezing, post_frozen, expected)) in
+        for (index, (host, applied, freezing, post_frozen, degenerate, expected)) in
             cases.into_iter().enumerate()
         {
             assert_eq!(
-                classify_sync_freeze_outcome(host, applied, freezing, post_frozen),
+                classify_sync_freeze_outcome(host, applied, freezing, post_frozen, degenerate),
                 expected,
                 "case {index}: host={host:?} applied={applied} freezing={freezing} post={post_frozen:?}"
             );
