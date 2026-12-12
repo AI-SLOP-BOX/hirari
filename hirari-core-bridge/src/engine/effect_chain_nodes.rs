@@ -341,6 +341,17 @@ impl ChainNode {
         }
     }
 
+    /// Whether the slot's worker bound its live ARA session at
+    /// load (batch 466): lets the bound-session harvest poll find
+    /// the owning slot without arming harvests on non-ARA slots.
+    pub fn ara_session_active(&self) -> bool {
+        if let NodeKind::Sandbox(node) = &self.kind {
+            node.ara_session_active()
+        } else {
+            false
+        }
+    }
+
     /// Whether a harvest request is currently armed (batch 454).
     pub fn ara_harvest_requested(&self) -> bool {
         if let NodeKind::Sandbox(node) = &self.kind {

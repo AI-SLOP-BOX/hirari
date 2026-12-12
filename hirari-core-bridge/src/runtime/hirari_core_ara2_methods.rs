@@ -934,6 +934,34 @@ impl HirariCore {
             return serde_json::json!({"ok": false, "code": "ara2_no_harvested_segments"}).to_string();
         }
         let segment_count = segments.len();
+        // Batch 466 dedup: harvesting the identical snapshot the
+        // endpoint already carries is a no-op success (no segment
+        // replace, no undo entry), so poll-driven harvests can run
+        // every cadence and only genuinely new plug-in analysis
+        // (worker model change -> new mailbox snapshot) applies.
+        {
+            let unchanged = self
+                .ara2_protocol
+                .lock()
+                .map(|endpoint| {
+                    endpoint
+                        .snapshot()
+                        .is_some_and(|snapshot| snapshot.note_segments == segments)
+                })
+                .unwrap_or(false);
+            if unchanged {
+                return serde_json::json!({
+                    "ok": true,
+                    "operation": "ara2_harvest_and_apply",
+                    "unchanged": true,
+                    "track_id": track_id,
+                    "plugin_index": plugin_index,
+                    "region_id": region_id,
+                    "segments": segment_count,
+                })
+                .to_string();
+            }
+        }
         let set_result = self
             .ara2_protocol
             .lock()
@@ -959,6 +987,77 @@ impl HirariCore {
             "segments": segment_count,
         })
         .to_string()
+    }
+
+    /// Poll-driven harvest for the bound session (batch 466):
+    /// resolves the endpoint's bound region to its owning sandbox
+    /// slot (the first session-active slot on that track) and runs
+    /// the ordinary harvest+apply. Unbound reports
+    /// `ara2_document_unbound` (the poll's cheap steady state);
+    /// a bound region whose slot session is not active reports
+    /// `ara2_session_inactive` without arming anything. New
+    /// plug-in analysis applies once (see the unchanged dedup in
+    /// `ara2_harvest_and_apply_json`); repeats are no-ops.
+    pub fn ara2_harvest_bound_session_json(&self) -> String {
+        let Some(snapshot) = self
+            .ara2_protocol
+            .lock()
+            .map(|endpoint| endpoint.snapshot())
+            .unwrap_or_default()
+        else {
+            return serde_json::json!({"ok": false, "code": "ara2_document_unbound"})
+                .to_string();
+        };
+        let parse_id = |prefix: &str, rest: &str| -> Option<u32> {
+            rest.strip_prefix(prefix)
+                .and_then(|value| value.parse::<u32>().ok())
+        };
+        let Some((track_part, region_part)) = snapshot.region_id.split_once(":region:") else {
+            return serde_json::json!({"ok": false, "code": "ara2_document_mismatch"})
+                .to_string();
+        };
+        let (Some(track_id), Some(region_id)) = (
+            parse_id("track:", track_part),
+            region_part.parse::<u32>().ok(),
+        ) else {
+            return serde_json::json!({"ok": false, "code": "ara2_document_mismatch"})
+                .to_string();
+        };
+        let Some(engine) = self.engine_opt() else {
+            return serde_json::json!({"ok": false, "code": "engine_unavailable"}).to_string();
+        };
+        // Resolve the owning slot under the tracks lock, then drop
+        // the session before harvesting (the harvest takes the
+        // same lock itself — batch 454 lesson).
+        let plugin_index = {
+            let Some(session) = crate::track_session::TrackSession::open(
+                crate::audio_engine_delegate_ext::host(engine),
+                track_id,
+            ) else {
+                return serde_json::json!({"ok": false, "code": "ara2_track_unavailable"})
+                    .to_string();
+            };
+            let chain = session.chain();
+            use crate::effect_chain_host::{
+                hirari_effect_chain_sandbox_ara_session_active,
+                hirari_effect_chain_sandbox_slot_count, hirari_effect_chain_sandbox_slot_index,
+            };
+            let mut found = None;
+            for candidate in 0..unsafe { hirari_effect_chain_sandbox_slot_count(chain) } {
+                let plugin_index =
+                    unsafe { hirari_effect_chain_sandbox_slot_index(chain, candidate) };
+                if unsafe { hirari_effect_chain_sandbox_ara_session_active(chain, candidate) } {
+                    found = Some(plugin_index);
+                    break;
+                }
+            }
+            found
+        };
+        let Some(plugin_index) = plugin_index else {
+            return serde_json::json!({"ok": false, "code": "ara2_session_inactive"})
+                .to_string();
+        };
+        self.ara2_harvest_and_apply_json(track_id, plugin_index, region_id)
     }
 
     /// Stores the live plug-in document archive from the worker,

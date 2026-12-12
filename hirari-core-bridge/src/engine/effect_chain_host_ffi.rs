@@ -592,6 +592,25 @@ pub struct AraNoteSegmentOut {
     pub reserved: u32,
 }
 
+/// Whether one slot's worker bound its live ARA session at load
+/// (batch 466).
+#[no_mangle]
+pub unsafe extern "C" fn hirari_effect_chain_sandbox_ara_session_active(
+    state: *mut c_void,
+    slot: usize,
+) -> bool {
+    let Some(host) = (unsafe { host(state) }) else {
+        return false;
+    };
+    let Some(node) = sandbox_slot(host, slot) else {
+        return false;
+    };
+    let Some(sandbox) = node.sandbox_node() else {
+        return false;
+    };
+    sandbox.ara_session_active()
+}
+
 /// Whether one slot's worker currently has a harvest request armed
 /// in its mailbox (batch 454): lets pollers avoid re-arming an
 /// in-flight harvest (which starves the async analysis).

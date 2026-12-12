@@ -3,6 +3,25 @@ use crate::ameui::*;
 use crate::ui_shared::arrange_model::try_parse_comping_takes;
 
 impl HirariAmeApp {
+    /// Poll-driven ARA harvest (batch 466): asks the core to
+    /// harvest+apply the bound session's latest plug-in analysis.
+    /// The core dedups unchanged snapshots (no undo entry, no
+    /// status churn), so this is cheap steady-state; a genuinely
+    /// new analysis (plug-in model change) applies once and
+    /// reports here. Unbound/inactive sessions are silent.
+    fn poll_ara_harvest(&self, core: &hirari_core_bridge::HirariCore) {
+        let response = core.ara2_harvest_bound_session_json();
+        let value: serde_json::Value = serde_json::from_str(&response).unwrap_or_default();
+        let applied = value.get("ok") == Some(&serde_json::Value::Bool(true))
+            && value.get("unchanged") != Some(&serde_json::Value::Bool(true));
+        if applied {
+            if let Some(count) = value.get("segments").and_then(serde_json::Value::as_u64) {
+                self.status
+                    .set(format!("ARA HARVEST APPLIED: {count} SEGMENTS"));
+            }
+        }
+    }
+
     pub(in crate::ameui) fn poll_engine(&mut self) {
         let Some(core) = self.core.clone() else {
             return;
@@ -204,6 +223,9 @@ impl HirariAmeApp {
                     self.note_poll_mirror_error("comping takes", err.to_string());
                 }
             }
+            // ARA auto-harvest on the same cadence (batch 466):
+            // applies only when the plug-in published new analysis.
+            self.poll_ara_harvest(&core);
             self.control_room_dim.set(core.control_room_dimmed());
             self.control_room_dim_db.set(core.control_room_dim_db());
             self.talkback_enabled

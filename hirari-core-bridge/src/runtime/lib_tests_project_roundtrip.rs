@@ -8644,6 +8644,27 @@ fn ara2_real_fixture_harvest_and_archive_round_trip() {
         stored.iter().any(|seg| seg.detected_pitch_cents > 0.0),
         "harvested pitch must be positive: {stored:?}"
     );
+    // Batch 466: re-harvesting the identical worker snapshot is a
+    // deduped no-op (ok + unchanged, no second apply), both via
+    // the direct call and via the bound-session poll entry point
+    // the UI poll drives.
+    let again: serde_json::Value = serde_json::from_str(
+        &fixture.core.ara2_harvest_and_apply_json(audio, 0, region_id),
+    )
+    .unwrap();
+    assert_eq!(again["ok"], true, "repeat harvest must succeed: {again}");
+    assert_eq!(
+        again["unchanged"], true,
+        "identical snapshot must dedup: {again}"
+    );
+    assert_eq!(again["segments"], harvested_count);
+    let bound_poll: serde_json::Value =
+        serde_json::from_str(&fixture.core.ara2_harvest_bound_session_json()).unwrap();
+    assert_eq!(bound_poll["ok"], true, "bound poll harvest: {bound_poll}");
+    assert_eq!(
+        bound_poll["unchanged"], true,
+        "bound poll must dedup too: {bound_poll}"
+    );
 
     // 2) Archive: store from the live session, verify the endpoint
     //    snapshot carries a non-empty archive, then prove it
