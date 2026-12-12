@@ -10,7 +10,7 @@ pub(in crate::ameui) mod draw_tempo;
 mod file_dropped_zoom;
 pub(in crate::ameui) mod mixer_pointer;
 mod piano_pointer;
-mod polling_engine;
+pub(crate) mod polling_engine;
 mod polling_learn;
 mod polling_render;
 mod polling_waveforms;

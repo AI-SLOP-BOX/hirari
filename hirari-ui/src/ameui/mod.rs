@@ -421,16 +421,11 @@ struct PianoEdit {
 pub(in crate::ameui) const EXT_SYNC_PROTOCOLS: [(&str, &str); 3] =
     [("midi_clock", "MIDI CLOCK"), ("mtc", "MTC"), ("ltc", "LTC")];
 
-/// `(configure_external_sync_json source string, button label)` entries
-/// the AUDIO card cycles through.
-pub(in crate::ameui) const EXT_SYNC_SOURCES: [(&str, &str); 6] = [
-    ("internal", "INTERNAL"),
-    ("midi:1", "MIDI 1"),
-    ("midi:2", "MIDI 2"),
-    ("audio:1", "AUDIO 1"),
-    ("audio:2", "AUDIO 2"),
-    ("network:8000", "NETWORK 8000"),
-];
+/// The AUDIO card's static sync-source tail (after Internal and the
+/// enumerated MIDI endpoints): `(configure_external_sync_json source
+/// string, button label)`. The full entry list is built dynamically
+/// (see `sync_source_entries` in shell::polling_engine) because MIDI
+/// endpoint ids are host-assigned unique ids, not stable 1/2 slots.
 
 /// The live arranger-lane gesture. `id == 0` means a new segment being
 /// created; otherwise an existing segment is moved or resized.
@@ -1123,13 +1118,18 @@ pub struct HirariAmeApp {
     /// External-sync protocol index into `EXT_SYNC_PROTOCOLS`, mirrored
     /// from the engine each refresh.
     ext_sync_protocol: State<u32>,
-    /// External-sync source index into `EXT_SYNC_SOURCES`, mirrored
-    /// (known sources only) from the engine each refresh.
+    /// External-sync source index into the dynamic entry list
+    /// (`sync_source_entries`), mirrored (known sources only) from
+    /// the engine each refresh.
     ext_sync_source: State<u32>,
     /// External-sync enabled flag mirrored from the engine each refresh.
     ext_sync_enabled: State<bool>,
     /// Human-readable external-sync readout mirrored each refresh.
     ext_sync_readout: State<String>,
+    /// Enumerated MIDI input endpoints `(unique_id, name)` mirrored
+    /// on the poll cadence (batch 423): the sync source cycler binds
+    /// `MidiPort(unique_id)` entries from this list.
+    ext_sync_midi_endpoints: State<Vec<(u32, String)>>,
     /// Control-room cue mixes mirrored from the engine each refresh.
     control_room_cues: State<Vec<hirari_core_bridge::control_room::ControlRoomCueState>>,
     /// Active (selected) cue id mirrored from the engine.
@@ -1826,6 +1826,7 @@ pub fn create_app(
         ext_sync_source: context.state(0),
         ext_sync_enabled: context.state(false),
         ext_sync_readout: context.state("EXTERNAL SYNC OFF".to_owned()),
+        ext_sync_midi_endpoints: context.state(Vec::new()),
         audio_ready: context.state(false),
         io_latency_ms: context.state(0.0f32),
         device_count: context.state(0u32),

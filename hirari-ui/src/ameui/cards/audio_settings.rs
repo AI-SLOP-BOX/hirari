@@ -115,75 +115,32 @@ fn stored_external_sync_settings() -> SyncSettings {
 }
 
 /// Builds the candidate settings for one cycler action: the stored
-/// settings (timecode prefs incl. `project_fps`, MMC device id,
-/// MIDI-clock prefs/destinations) with protocol/source/enabled
-/// replaced by the cycler positions. The enum mapping mirrors the
-/// `EXT_SYNC_PROTOCOLS`/`EXT_SYNC_SOURCES` tables by index.
-/// `None` when the positions are out of range or the resulting
-/// combination is invalid (e.g. enabled Internal + MTC).
-fn external_sync_candidate(protocol: u32, source: u32, enabled: bool) -> Option<SyncSettings> {
-    external_sync_candidate_from(stored_external_sync_settings(), protocol, source, enabled)
-}
-
-/// Cycler index → source value, mirroring `EXT_SYNC_SOURCES`.
-fn sync_source_from_index(source: u32) -> Option<hirari_core_bridge::sync_transport::SyncSource> {
-    use hirari_core_bridge::sync_transport::SyncSource;
-    Some(match source {
-        0 => SyncSource::Internal,
-        1 => SyncSource::MidiPort(1),
-        2 => SyncSource::MidiPort(2),
-        3 => SyncSource::AudioDevice(1),
-        4 => SyncSource::AudioDevice(2),
-        5 => SyncSource::Network(8000),
-        _ => return None,
-    })
-}
-
-/// The next cycler index for a source-cycler press, plus the
-/// off-table source it entered from when there is one: on-table
-/// sources advance one entry (mod 6); an off-table source (no
-/// cycler position) deliberately enters the table at index 0
-/// (INTERNAL), returned as `Some(previous)` so the handler can log
-/// the jump (round-35 P3 — the entry was previously silent).
+/// The next sync source for a source-cycler press over the dynamic
+/// entry list (batch 423: Internal, enumerated MIDI endpoints, then
+/// the legacy Audio/Network slots), plus the off-entry source it
+/// entered from when there is one: listed sources advance one entry
+/// (wrapping); an unlisted source (no entry — e.g. a stored
+/// hand-edited `MidiPort(99)` with no matching enumerated endpoint)
+/// deliberately enters at the first entry (INTERNAL), returned as
+/// `Some(previous)` so the handler can log the jump (round-35 P3).
 fn sync_source_cycler_next(
+    entries: &[hirari_core_bridge::sync_transport::SyncSource],
     source: hirari_core_bridge::sync_transport::SyncSource,
-) -> (u32, Option<hirari_core_bridge::sync_transport::SyncSource>) {
-    match sync_source_cycler_index(source) {
-        Some(index) => ((index + 1) % 6, None),
-        None => (0, Some(source)),
+) -> (
+    hirari_core_bridge::sync_transport::SyncSource,
+    Option<hirari_core_bridge::sync_transport::SyncSource>,
+) {
+    use hirari_core_bridge::sync_transport::SyncSource;
+    match entries.iter().position(|entry| *entry == source) {
+        Some(index) => (entries[(index + 1) % entries.len()], None),
+        None => (
+            entries.first().copied().unwrap_or(SyncSource::Internal),
+            Some(source),
+        ),
     }
 }
 
-/// Source value → cycler index (the inverse mapping); `None` for
-/// off-table values, which have no cycler position.
-fn sync_source_cycler_index(source: hirari_core_bridge::sync_transport::SyncSource) -> Option<u32> {
-    use hirari_core_bridge::sync_transport::SyncSource;
-    Some(match source {
-        SyncSource::Internal => 0,
-        SyncSource::MidiPort(1) => 1,
-        SyncSource::MidiPort(2) => 2,
-        SyncSource::AudioDevice(1) => 3,
-        SyncSource::AudioDevice(2) => 4,
-        SyncSource::Network(8000) => 5,
-        _ => return None,
-    })
-}
-
-/// Applies the cycler positions to one already-read stored-settings
-/// snapshot (see [`external_sync_candidate`]). Split out so the FPS
-/// cycler can advance from the exact file snapshot it just re-read
-/// and adopted as the paint hint, instead of reading the file twice.
-fn external_sync_candidate_from(
-    stored: SyncSettings,
-    protocol: u32,
-    source: u32,
-    enabled: bool,
-) -> Option<SyncSettings> {
-    external_sync_candidate_with_source(stored, protocol, sync_source_from_index(source)?, enabled)
-}
-
-/// Like [`external_sync_candidate_from`] but takes the source VALUE
-/// directly instead of a cycler index. Press handlers that change
+/// Builds a candidate from a source VALUE. Press handlers that change
 /// only protocol/FPS/enabled build their candidate from the engine
 /// truth re-read at press time (see `ext_sync_press_base`), so an
 /// off-table stored source (e.g. `MidiPort(99)`) is preserved
@@ -221,6 +178,7 @@ fn external_sync_candidate_with_source(
 /// stored source across protocol/FPS/enable presses.
 fn ext_sync_press_base(
     core: &HirariCore,
+    endpoints: &[(u32, String)],
     protocol_state: &ame_ui::app::State<u32>,
     source_state: &ame_ui::app::State<u32>,
     enabled_state: &ame_ui::app::State<bool>,
@@ -235,9 +193,13 @@ fn ext_sync_press_base(
     // the real routing (the batch-383 clobber). Today the status JSON
     // always parses, so this is defense-in-depth: log loudly with the
     // painted values instead of failing silently.
+    let entries = crate::ameui::shell::polling_engine::sync_source_entries(endpoints);
     let painted = (
         protocol_state.get(),
-        sync_source_from_index(source_state.get()).unwrap_or(SyncSource::Internal),
+        entries
+            .get(source_state.get() as usize)
+            .copied()
+            .unwrap_or(SyncSource::Internal),
         enabled_state.get(),
     );
     log::warn!(
@@ -327,23 +289,6 @@ fn apply_external_sync_settings(
         feedback.set(Some(format!("External sync rejected: {code}")));
         false
     }
-}
-
-fn apply_external_sync(
-    core: &HirariCore,
-    protocol: u32,
-    source: u32,
-    enabled: bool,
-    status: &ame_ui::app::State<String>,
-    feedback: &ame_ui::app::State<Option<String>>,
-) -> bool {
-    let Some(candidate) = external_sync_candidate(protocol, source, enabled) else {
-        feedback.set(Some(
-            "External sync rejected: invalid_sync_configuration".to_owned(),
-        ));
-        return false;
-    };
-    apply_external_sync_settings(core, &candidate, status, feedback)
 }
 
 /// Applies a candidate built from an explicit source VALUE (see
@@ -794,22 +739,23 @@ impl HirariAmeApp {
         // candidate from the engine re-read (`ext_sync_press_base`),
         // so it is never clobbered by the stale painted index.
         let sync_protocol_index = self.ext_sync_protocol.get().min(2) as usize;
-        let sync_source_index = self.ext_sync_source.get().min(5) as usize;
         // Paint truth: the readout's raw source segment wins over the
         // cycler index for off-table sources (the index state keeps
         // its previous value there), so a stored `MidiPort(99)`
         // paints `SRC: MIDI 99`, never the stale table label.
         let sync_source_label = HirariAmeApp::ext_sync_source_paint_label(
             &self.ext_sync_readout.get(),
-            sync_source_index as u32,
+            &self.ext_sync_midi_endpoints.get(),
         );
         let sync_enabled_now = self.ext_sync_enabled.get();
+        let sync_endpoints = self.ext_sync_midi_endpoints.clone();
         let sync_proto_core = self.core.clone();
         let sync_proto_state = self.ext_sync_protocol.clone();
         let sync_proto_source = self.ext_sync_source.clone();
         let sync_proto_enabled = self.ext_sync_enabled.clone();
         let sync_proto_status = self.status.clone();
         let sync_proto_feedback = self.transport_feedback.clone();
+        let sync_proto_endpoints = sync_endpoints.clone();
         let sync_protocol_button = ButtonView::new(format!(
             "SYNC: {}",
             EXT_SYNC_PROTOCOLS[sync_protocol_index].1
@@ -826,6 +772,7 @@ impl HirariAmeApp {
             // preserved instead of overwritten by the painted index.
             let (engine_protocol, engine_source, engine_enabled) = ext_sync_press_base(
                 core,
+                &sync_proto_endpoints.get(),
                 &sync_proto_state,
                 &sync_proto_source,
                 &sync_proto_enabled,
@@ -849,6 +796,7 @@ impl HirariAmeApp {
         let sync_source_readout = self.ext_sync_readout.clone();
         let sync_source_status = self.status.clone();
         let sync_source_feedback = self.transport_feedback.clone();
+        let sync_source_endpoints = sync_endpoints.clone();
         let sync_source_button = ButtonView::new(format!("SRC: {sync_source_label}"))
             .action_id("audio.external_sync_source")
             .tooltip("Cycle external sync source: internal, MIDI/audio port, network")
@@ -865,30 +813,39 @@ impl HirariAmeApp {
                 // enters the table at its first entry, INTERNAL.
                 let (engine_protocol, engine_source, engine_enabled) = ext_sync_press_base(
                     core,
+                    &sync_source_endpoints.get(),
                     &sync_source_protocol,
                     &sync_source_state,
                     &sync_source_enabled,
                 );
-                let (next, entered_from_off_table) = sync_source_cycler_next(engine_source);
+                let endpoints_now = sync_source_endpoints.get();
+                let entries =
+                    crate::ameui::shell::polling_engine::sync_source_entries(&endpoints_now);
+                let (next_source, entered_from_off_table) =
+                    sync_source_cycler_next(&entries, engine_source);
                 if let Some(previous) = entered_from_off_table {
                     log::info!(
                         "external sync source cycler entered the table at INTERNAL \
                          from off-table source {previous:?}"
                     );
                 }
-                if apply_external_sync(
+                if apply_external_sync_with_source(
                     core,
                     engine_protocol,
-                    next,
+                    next_source,
                     engine_enabled,
                     &sync_source_status,
                     &sync_source_feedback,
                 ) {
-                    sync_source_state.set(next);
-                    if let Some(next_source) = sync_source_from_index(next) {
-                        sync_source_readout
-                            .set(readout_with_source(&sync_source_readout.get(), next_source));
+                    if let Some(position) =
+                        entries.iter().position(|entry| *entry == next_source)
+                    {
+                        sync_source_state.set(position as u32);
                     }
+                    sync_source_readout.set(readout_with_source(
+                        &sync_source_readout.get(),
+                        next_source,
+                    ));
                 }
             });
         let sync_enable_core = self.core.clone();
@@ -897,6 +854,7 @@ impl HirariAmeApp {
         let sync_enable_source = self.ext_sync_source.clone();
         let sync_enable_status = self.status.clone();
         let sync_enable_feedback = self.transport_feedback.clone();
+        let sync_enable_endpoints = sync_endpoints.clone();
         let sync_enable_button = ButtonView::new("EXTERNAL SYNC")
             .action_id("audio.external_sync_toggle")
             .tooltip("Enable external sync (MIDI Clock / MTC / LTC chase)")
@@ -910,6 +868,7 @@ impl HirariAmeApp {
                 // painted index.
                 let (engine_protocol, engine_source, engine_enabled) = ext_sync_press_base(
                     core,
+                    &sync_enable_endpoints.get(),
                     &sync_enable_protocol,
                     &sync_enable_source,
                     &sync_enable_state,
@@ -955,6 +914,7 @@ impl HirariAmeApp {
         let sync_fps_enabled = self.ext_sync_enabled.clone();
         let sync_fps_status = self.status.clone();
         let sync_fps_feedback = self.transport_feedback.clone();
+        let sync_fps_endpoints = sync_endpoints.clone();
         let sync_fps_button = ButtonView::new(sync_fps_label)
             .action_id("audio.external_sync_fps")
             .tooltip(
@@ -973,6 +933,7 @@ impl HirariAmeApp {
                 // FPS press in the engine and the file.
                 let (engine_protocol, engine_source, engine_enabled) = ext_sync_press_base(
                     core,
+                    &sync_fps_endpoints.get(),
                     &sync_fps_protocol,
                     &sync_fps_source,
                     &sync_fps_enabled,
@@ -1277,7 +1238,20 @@ mod tests {
             "stored enabled sync restores at startup"
         );
         assert_eq!(app.ext_sync_protocol.get(), 1);
-        assert_eq!(app.ext_sync_source.get(), 1);
+        // Index is the position in the dynamic entry list (batch 423):
+        // MidiPort(1) is only on-list when an endpoint enumerates it.
+        let entries = crate::ameui::shell::polling_engine::sync_source_entries(
+            &app.ext_sync_midi_endpoints.get(),
+        );
+        assert_eq!(
+            app.ext_sync_source.get(),
+            entries
+                .iter()
+                .position(|entry| *entry == SyncSource::MidiPort(1))
+                .map(|position| position as u32)
+                .unwrap_or(0),
+            "stored source index mirrors its entry-list position"
+        );
         assert_eq!(sync_fps_value(), (29, false));
 
         // Taller viewport than the pre-roll test: the sync row sits
@@ -1473,10 +1447,17 @@ mod tests {
             1,
             "stored MTC paints after restart even while disabled"
         );
+        let entries = crate::ameui::shell::polling_engine::sync_source_entries(
+            &app.ext_sync_midi_endpoints.get(),
+        );
         assert_eq!(
             app.ext_sync_source.get(),
-            2,
-            "stored MIDI 2 source paints after restart even while disabled"
+            entries
+                .iter()
+                .position(|entry| *entry == SyncSource::MidiPort(2))
+                .map(|position| position as u32)
+                .unwrap_or(0),
+            "stored MIDI 2 source index mirrors its entry-list position (0 when unenumerated)"
         );
         assert_eq!(sync_fps_value(), (25, false));
 
@@ -1543,22 +1524,34 @@ mod tests {
     }
 
     #[test]
-    fn sync_source_index_mapping_roundtrips_table_and_rejects_off_table() {
+    fn sync_source_entries_place_enumerated_endpoints_after_internal() {
         use hirari_core_bridge::sync_transport::SyncSource;
-        for index in 0..6u32 {
-            let source = sync_source_from_index(index).expect("table index maps");
-            assert_eq!(
-                sync_source_cycler_index(source),
-                Some(index),
-                "index {index}"
-            );
-        }
-        assert_eq!(sync_source_from_index(6), None);
-        // Off-table values have no cycler position: the painted index
-        // state must never be derived from them.
-        assert_eq!(sync_source_cycler_index(SyncSource::MidiPort(99)), None);
-        assert_eq!(sync_source_cycler_index(SyncSource::AudioDevice(3)), None);
-        assert_eq!(sync_source_cycler_index(SyncSource::Network(1234)), None);
+        // Batch 423: entries are Internal, enumerated MIDI endpoints
+        // (host unique ids), then the legacy Audio/Network tail.
+        let endpoints = vec![(777u32, "LaunchKey 49".to_owned()), (258, "MPK mini".to_owned())];
+        let entries = crate::ameui::shell::polling_engine::sync_source_entries(&endpoints);
+        assert_eq!(
+            entries,
+            vec![
+                SyncSource::Internal,
+                SyncSource::MidiPort(777),
+                SyncSource::MidiPort(258),
+                SyncSource::AudioDevice(1),
+                SyncSource::AudioDevice(2),
+                SyncSource::Network(8000),
+            ]
+        );
+        // Empty enumeration: Internal + legacy tail only.
+        let bare = crate::ameui::shell::polling_engine::sync_source_entries(&[]);
+        assert_eq!(
+            bare,
+            vec![
+                SyncSource::Internal,
+                SyncSource::AudioDevice(1),
+                SyncSource::AudioDevice(2),
+                SyncSource::Network(8000),
+            ]
+        );
         // The readout source segment follows a source-cycler press
         // immediately (the paint derives off-table labels from it).
         assert_eq!(
@@ -1573,32 +1566,38 @@ mod tests {
     }
 
     #[test]
-    fn sync_source_cycler_next_advances_table_and_reports_off_table_entry() {
+    fn sync_source_cycler_next_advances_entries_and_reports_off_entry() {
         use hirari_core_bridge::sync_transport::SyncSource;
-        // On-table: advance one entry (wrapping), no entry reported.
-        assert_eq!(sync_source_cycler_next(SyncSource::Internal), (1, None));
+        let endpoints = vec![(777u32, "LaunchKey 49".to_owned())];
+        let entries =
+            crate::ameui::shell::polling_engine::sync_source_entries(&endpoints);
+        // On-list: advance one entry (wrapping), no entry reported.
         assert_eq!(
-            sync_source_cycler_next(SyncSource::MidiPort(2)),
-            (3, None)
+            sync_source_cycler_next(&entries, SyncSource::Internal),
+            (SyncSource::MidiPort(777), None)
         );
         assert_eq!(
-            sync_source_cycler_next(SyncSource::Network(8000)),
-            (0, None),
-            "last table entry wraps to INTERNAL without an off-table entry"
-        );
-        // Off-table: enter at INTERNAL (index 0) and report the source
-        // jumped from, so the handler logs it (round-35 P3).
-        assert_eq!(
-            sync_source_cycler_next(SyncSource::MidiPort(99)),
-            (0, Some(SyncSource::MidiPort(99)))
+            sync_source_cycler_next(&entries, SyncSource::MidiPort(777)),
+            (SyncSource::AudioDevice(1), None)
         );
         assert_eq!(
-            sync_source_cycler_next(SyncSource::AudioDevice(3)),
-            (0, Some(SyncSource::AudioDevice(3)))
+            sync_source_cycler_next(&entries, SyncSource::Network(8000)),
+            (SyncSource::Internal, None),
+            "last entry wraps to INTERNAL without an off-entry report"
+        );
+        // Unlisted: enter at the first entry (INTERNAL) and report
+        // the source jumped from, so the handler logs it.
+        assert_eq!(
+            sync_source_cycler_next(&entries, SyncSource::MidiPort(99)),
+            (SyncSource::Internal, Some(SyncSource::MidiPort(99)))
         );
         assert_eq!(
-            sync_source_cycler_next(SyncSource::Network(1234)),
-            (0, Some(SyncSource::Network(1234)))
+            sync_source_cycler_next(&entries, SyncSource::AudioDevice(3)),
+            (SyncSource::Internal, Some(SyncSource::AudioDevice(3)))
+        );
+        assert_eq!(
+            sync_source_cycler_next(&entries, SyncSource::Network(1234)),
+            (SyncSource::Internal, Some(SyncSource::Network(1234)))
         );
     }
 

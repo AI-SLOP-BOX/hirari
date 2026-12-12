@@ -210,12 +210,20 @@ impl HirariAmeApp {
                 .set(core.control_room_talkback_enabled());
             self.test_tone_enabled.set(core.is_test_tone_enabled());
             self.low_latency_mode.set(core.low_latency_mode());
+            // Enumerated MIDI endpoints first (batch 423): the index
+            // mirror below positions the engine source within the
+            // CURRENT entry list built from this refresh.
+            let endpoints = parse_midi_input_endpoints(&core.list_midi_devices_json());
+            self.ext_sync_midi_endpoints.set(endpoints.clone());
             match parse_external_sync_status(&core.external_sync_status_json()) {
                 Some((protocol, source, enabled, readout)) => {
                     self.clear_poll_mirror_error("external sync status");
                     self.ext_sync_protocol.set(protocol);
                     if let Some(source) = source {
-                        self.ext_sync_source.set(source);
+                        let entries = sync_source_entries(&endpoints);
+                        if let Some(position) = entries.iter().position(|entry| *entry == source) {
+                            self.ext_sync_source.set(position as u32);
+                        }
                     }
                     self.ext_sync_enabled.set(enabled);
                     self.ext_sync_readout.set(readout);
@@ -1373,16 +1381,26 @@ impl HirariAmeApp {
     /// source segment) fall back to the table label for the index.
     pub(in crate::ameui) fn ext_sync_source_paint_label(
         readout: &str,
-        source_index: u32,
+        endpoints: &[(u32, String)],
     ) -> String {
-        if let Some(label) = readout
-            .split(" · ")
-            .nth(1)
-            .and_then(ext_sync_source_off_table_label)
-        {
-            return label;
+        let segment = readout.split(" · ").nth(1);
+        if let Some(name) = segment {
+            // Enumerated endpoint: paint its real device name.
+            if let Some(hirari_core_bridge::sync_transport::SyncSource::MidiPort(id)) =
+                parse_ext_sync_source(name)
+            {
+                if let Some((_, label)) = endpoints.iter().find(|(eid, _)| *eid == id) {
+                    return label.clone();
+                }
+            }
+            if let Some(label) = ext_sync_source_off_table_label(name) {
+                return label;
+            }
+            if name == "Internal" {
+                return "INTERNAL".to_owned();
+            }
         }
-        EXT_SYNC_SOURCES[source_index.min(5) as usize].1.to_owned()
+        "INTERNAL".to_owned()
     }
 
     /// The engine's external-sync truth `(protocol index, source,
@@ -1406,7 +1424,14 @@ impl HirariAmeApp {
 /// paint/press truth for those sources (see
 /// `HirariAmeApp::ext_sync_source_paint_label` and
 /// `HirariAmeApp::engine_ext_sync_state`).
-fn parse_external_sync_status(json: &str) -> Option<(u32, Option<u32>, bool, String)> {
+fn parse_external_sync_status(
+    json: &str,
+) -> Option<(
+    u32,
+    Option<hirari_core_bridge::sync_transport::SyncSource>,
+    bool,
+    String,
+)> {
     let value: serde_json::Value = serde_json::from_str(json).ok()?;
     if value["ok"].as_bool() != Some(true) {
         return None;
@@ -1445,10 +1470,66 @@ fn parse_external_sync_status(json: &str) -> Option<(u32, Option<u32>, bool, Str
     }
     Some((
         protocol,
-        parse_ext_sync_source_index(source_name),
+        parse_ext_sync_source(source_name),
         enabled,
         readout,
     ))
+}
+
+/// The AUDIO card's sync-source entry list (batch 423): Internal,
+/// one `MidiPort(unique_id)` per enumerated MIDI input endpoint (in
+/// enumeration order), then the legacy logical Audio/Network slots.
+/// Single builder shared by the poll mirror (index derivation), the
+/// paint label, and every press handler so indices can never drift
+/// between them.
+pub(in crate::ameui) fn sync_source_entries(
+    endpoints: &[(u32, String)],
+) -> Vec<hirari_core_bridge::sync_transport::SyncSource> {
+    use hirari_core_bridge::sync_transport::SyncSource;
+    let mut entries = vec![SyncSource::Internal];
+    entries.extend(endpoints.iter().map(|(id, _)| SyncSource::MidiPort(*id)));
+    entries.push(SyncSource::AudioDevice(1));
+    entries.push(SyncSource::AudioDevice(2));
+    entries.push(SyncSource::Network(8000));
+    entries
+}
+
+/// Parses `list_midi_devices_json` into `(unique_id, name)` input
+/// endpoints (batch 423): ids embed the host unique id as
+/// `{prefix}:{unique_id}:input` on both platforms (CoreMIDI unique
+/// id / ALSA `(client << 8) | port` — the exact u32 space the sync
+/// follower's port filter compares against). Direction-filtered to
+/// inputs, first occurrence per id wins (duplex ports list once per
+/// direction).
+pub(in crate::ameui) fn parse_midi_input_endpoints(json: &str) -> Vec<(u32, String)> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
+        return Vec::new();
+    };
+    let Some(items) = value.as_array() else {
+        return Vec::new();
+    };
+    let mut out: Vec<(u32, String)> = Vec::new();
+    for item in items {
+        if item["direction"].as_str() != Some("input") {
+            continue;
+        }
+        let Some(unique_id) = item["id"]
+            .as_str()
+            .and_then(|id| id.split(':').nth(1))
+            .and_then(|raw| raw.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if out.iter().any(|(existing, _)| *existing == unique_id) {
+            continue;
+        }
+        let name = item["name"]
+            .as_str()
+            .unwrap_or("MIDI device")
+            .to_owned();
+        out.push((unique_id, name));
+    }
+    out
 }
 
 /// Parses an engine sync-source debug name (`Internal`,
@@ -1479,29 +1560,12 @@ fn parse_ext_sync_source(name: &str) -> Option<hirari_core_bridge::sync_transpor
     }
 }
 
-fn parse_ext_sync_source_index(name: &str) -> Option<u32> {
-    use hirari_core_bridge::sync_transport::SyncSource;
-    let candidate = match parse_ext_sync_source(name)? {
-        SyncSource::Internal => "internal".to_owned(),
-        SyncSource::MidiPort(id) => format!("midi:{id}"),
-        SyncSource::AudioDevice(id) => format!("audio:{id}"),
-        SyncSource::Network(port) => format!("network:{port}"),
-    };
-    EXT_SYNC_SOURCES
-        .iter()
-        .position(|(source, _)| *source == candidate)
-        .map(|index| index as u32)
-}
-
 /// The raw button label for an off-table engine source name
 /// (`MidiPort(99)` → `MIDI 99`, `AudioDevice(3)` → `AUDIO 3`,
 /// `Network(1234)` → `NET 1234`), or `None` for on-table and
 /// unparseable names (those paint from the cycler table).
 fn ext_sync_source_off_table_label(name: &str) -> Option<String> {
     use hirari_core_bridge::sync_transport::SyncSource;
-    if parse_ext_sync_source_index(name).is_some() {
-        return None;
-    }
     match parse_ext_sync_source(name)? {
         SyncSource::MidiPort(id) => Some(format!("MIDI {id}")),
         SyncSource::AudioDevice(id) => Some(format!("AUDIO {id}")),
@@ -1572,7 +1636,11 @@ mod peak_hold_tests {
         )
         .expect("status must parse");
         assert_eq!(parsed.0, 1, "Mtc is protocol index 1");
-        assert_eq!(parsed.1, Some(2), "MidiPort(2) is source index 2");
+        assert_eq!(
+            parsed.1,
+            Some(hirari_core_bridge::sync_transport::SyncSource::MidiPort(2)),
+            "MidiPort(2) parses to its value (index derivation is the poll's job)"
+        );
         assert!(parsed.2);
         assert!(parsed.3.contains("MTC"));
         assert!(parsed.3.contains("RUNNING"));
@@ -1582,7 +1650,11 @@ mod peak_hold_tests {
             r#"{"ok":true,"enabled":false,"protocol":"Ltc","source":"MidiPort(9)","running":false,"beat":0.0,"timecode":null}"#,
         )
         .expect("unknown source still parses");
-        assert_eq!(unknown.1, None, "unlisted sources keep the cycler position");
+        assert_eq!(
+            unknown.1,
+            Some(hirari_core_bridge::sync_transport::SyncSource::MidiPort(9)),
+            "unlisted sources keep their value (the poll derives no index for them)"
+        );
         assert!(parse_external_sync_status(r#"{"ok":false}"#).is_none());
     }
 
@@ -1628,8 +1700,17 @@ mod peak_hold_tests {
             ext_sync_source_off_table_label("Network(1234)").as_deref(),
             Some("NET 1234")
         );
-        assert_eq!(ext_sync_source_off_table_label("MidiPort(2)"), None);
-        assert_eq!(ext_sync_source_off_table_label("Network(8000)"), None);
+        // Raw labels now cover every non-Internal value: the paint
+        // layer consults the endpoint mirror first for MidiPort ids
+        // and falls back to these spellings.
+        assert_eq!(
+            ext_sync_source_off_table_label("MidiPort(2)").as_deref(),
+            Some("MIDI 2")
+        );
+        assert_eq!(
+            ext_sync_source_off_table_label("Network(8000)").as_deref(),
+            Some("NET 8000")
+        );
         assert_eq!(ext_sync_source_off_table_label("Internal"), None);
 
         // Paint: with the stale startup index 0, an off-table readout
@@ -1638,16 +1719,27 @@ mod peak_hold_tests {
         // table label for the index state.
         let paint = crate::ameui::HirariAmeApp::ext_sync_source_paint_label;
         assert_eq!(
-            paint("MIDI CLOCK · MidiPort(99) · OFF · beat 0.0", 0),
+            paint("MIDI CLOCK · MidiPort(99) · OFF · beat 0.0", &[]),
             "MIDI 99"
         );
-        assert_eq!(paint("LTC · AudioDevice(3) · OFF · beat 0.0", 0), "AUDIO 3");
+        assert_eq!(paint("LTC · AudioDevice(3) · OFF · beat 0.0", &[]), "AUDIO 3");
         assert_eq!(
-            paint("MIDI CLOCK · Network(1234) · ARMED · beat 2.0", 0),
+            paint("MIDI CLOCK · Network(1234) · ARMED · beat 2.0", &[]),
             "NET 1234"
         );
-        assert_eq!(paint("MTC · MidiPort(2) · ARMED · beat 1.0", 2), "MIDI 2");
-        assert_eq!(paint("EXTERNAL SYNC OFF", 0), "INTERNAL");
+        assert_eq!(paint("MTC · MidiPort(2) · ARMED · beat 1.0", &[]), "MIDI 2");
+        assert_eq!(paint("EXTERNAL SYNC OFF", &[]), "INTERNAL");
+        // Batch 423: an enumerated endpoint paints its real device
+        // name; unlisted ids keep the raw MIDI label.
+        let endpoints = vec![(777u32, "LaunchKey 49".to_owned())];
+        assert_eq!(
+            paint("MTC · MidiPort(777) · ARMED · beat 1.0", &endpoints),
+            "LaunchKey 49"
+        );
+        assert_eq!(
+            paint("MTC · MidiPort(778) · ARMED · beat 1.0", &endpoints),
+            "MIDI 778"
+        );
 
         // Engine-truth re-read preserves the off-table enum value.
         let state = parse_ext_sync_engine_state(
@@ -1661,6 +1753,27 @@ mod peak_hold_tests {
         .expect("network engine state must parse");
         assert_eq!(state, (0, SyncSource::Network(1234), true));
         assert!(parse_ext_sync_engine_state(r#"{"ok":false}"#).is_none());
+    }
+
+    #[test]
+    fn midi_input_endpoints_parse_skips_outputs_and_dedupes() {
+        use super::parse_midi_input_endpoints;
+        // macOS shape: coremidi:{unique}:input entries among outputs.
+        let mac = parse_midi_input_endpoints(
+            r#"[{"id":"coremidi:111:input","name":"Keyboard A","direction":"input","index":0},{"id":"coremidi:222:output","name":"Synth","direction":"output","index":0},{"id":"coremidi:111:input","name":"Keyboard A dup","direction":"input","index":1}]"#,
+        );
+        assert_eq!(mac, vec![(111, "Keyboard A".to_owned())]);
+        // Linux shape: alsa:{(client<<8)|port}:input.
+        let alsa = parse_midi_input_endpoints(
+            r#"[{"id":"alsa:258:input","name":"MPK mini","direction":"input","index":0},{"id":"alsa:258:output","name":"MPK mini","direction":"output","index":0},{"id":"alsa:512:input","name":"Keys","direction":"input","index":1}]"#,
+        );
+        assert_eq!(
+            alsa,
+            vec![(258, "MPK mini".to_owned()), (512, "Keys".to_owned())]
+        );
+        assert!(parse_midi_input_endpoints("[]").is_empty());
+        assert!(parse_midi_input_endpoints("not json").is_empty());
+        assert!(parse_midi_input_endpoints(r#"{"id":1}"#).is_empty());
     }
 
     #[test]

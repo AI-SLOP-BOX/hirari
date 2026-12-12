@@ -2139,7 +2139,16 @@ mod tests {
             serde_json::from_str(&core.external_sync_status_json()).expect("sync status JSON");
         assert_eq!(status["enabled"], true);
         assert_eq!(status["protocol"], "Mtc");
-        assert_eq!(status["source"], "MidiPort(1)");
+        // Batch 423: the press advances Internal -> the first
+        // enumerated MIDI endpoint (host unique id), falling back to
+        // the legacy AudioDevice(1) slot when nothing enumerates.
+        let expected_source = crate::ameui::shell::polling_engine::parse_midi_input_endpoints(
+            &core.list_midi_devices_json(),
+        )
+        .first()
+        .map(|(unique_id, _)| format!("MidiPort({unique_id})"))
+        .unwrap_or_else(|| "AudioDevice(1)".to_owned());
+        assert_eq!(status["source"], expected_source);
 
         // Toggle back off so the engine returns to its default.
         let button = harness
