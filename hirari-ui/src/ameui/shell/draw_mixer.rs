@@ -678,8 +678,6 @@ impl HirariAmeApp {
         let text = theme.text;
         let secondary = theme.secondary_text;
         let columns = tracks.len() + aux_tracks.len();
-        let stretch_x =
-            ((width - 4.0) / (columns as f64 * MIXER_COLUMN_STRIDE + 144.0)).clamp(0.001, 2.2);
         // Cap the stretch-to-fill scale at the effective percent the
         // view published (fit scale x user strip width): at 100% the
         // cap equals the historical scale, below 100% strips stop at
@@ -687,15 +685,15 @@ impl HirariAmeApp {
         // panel, and above 100% the canvas content is already wider
         // so the cap and the stretch coincide. Pointer hit-testing
         // and CENTER SELECTED read this published scale, so they
-        // follow the custom width with no mapping changes.
+        // follow the custom width with no mapping changes. Shared
+        // helper (`mixer_paint_scale_x`) so paint and scroll_to can
+        // never diverge at the 32 768 canvas cap (round-36 P3).
         let effective_percent = self.mixer_effective_scale_percent.get();
-        let scale_x = if effective_percent > 0 {
-            stretch_x
-                .min(f64::from(effective_percent) / 100.0)
-                .max(0.001)
-        } else {
-            stretch_x
-        };
+        let scale_x = crate::ameui::cards::mixer_strips::mixer_paint_scale_x(
+            width,
+            (columns as f64 * MIXER_COLUMN_STRIDE + 144.0) as u32,
+            effective_percent,
+        );
         self.mixer_canvas_scale_x = scale_x as f32;
         // CENTER SELECTED scroll (AmeUI #121): the framework
         // HorizontalScrollView owns the real pan now —

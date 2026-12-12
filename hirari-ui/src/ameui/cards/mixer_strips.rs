@@ -73,6 +73,30 @@ pub(crate) fn mixer_effective_scale_percent(
         .clamp(30.0, 220.0) as u32
 }
 
+/// The scale the mixer PAINT actually uses for a canvas of
+/// `canvas_width` px over `logical_filtered` logical units, capped
+/// at the published effective percent (0 = unpublished yet, fall
+/// back to stretch alone). Single source (round-36 P3): the paint
+/// (draw_mixer) and CENTER SELECTED's `scroll_to` conversion
+/// (scrollable_mixer_view below) MUST agree — at the 32 768 canvas
+/// cap the paint scale drops below the effective percent
+/// (32764/logical), and converting the logical offset at the
+/// uncapped percent overshot the centered strip by eff/paint.
+pub(crate) fn mixer_paint_scale_x(
+    canvas_width: f64,
+    logical_filtered: u32,
+    effective_percent: u32,
+) -> f64 {
+    let stretch_x = ((canvas_width - 4.0) / f64::from(logical_filtered.max(1))).clamp(0.001, 2.2);
+    if effective_percent > 0 {
+        stretch_x
+            .min(f64::from(effective_percent) / 100.0)
+            .max(0.001)
+    } else {
+        stretch_x
+    }
+}
+
 impl HirariAmeApp {
     pub(crate) fn eq_dock_view(&self, card_width: u32, card_height: u32) -> View {
         let tracks = self.tracks.get();
@@ -282,20 +306,26 @@ impl HirariAmeApp {
         let scroll_height = height + if full && content_width > width { 9 } else { 0 };
         // CENTER SELECTED (AmeUI #121): the requested logical offset
         // (63 units per column) becomes the framework's pixel command
-        // at the same effective scale percent that sized the canvas
-        // content above. The framework applies it on value change
-        // only (last_command keying, no getter), clamped to its own
-        // [0, max_offset]; repeated CENTER presses nudge the stored
-        // offset by ~1px in draw_mixer so the command re-fires.
-        let scroll_to = Some(
-            (self.mixer_scroll_offset.get() * f64::from(effective_scale_percent) / 100.0).round()
-                as i64,
+        // at the PAINT scale (`mixer_paint_scale_x` over the capped
+        // canvas width) — at the 32 768 cap the paint scale drops
+        // below the effective percent, and converting at the uncapped
+        // percent overshot the centered strip (round-36 P3). Under
+        // the cap the two scales coincide. The framework applies it
+        // on value change only (last_command keying, no getter),
+        // clamped to its own [0, max_offset]; repeated CENTER presses
+        // nudge the stored offset by ~1px in draw_mixer so the
+        // command re-fires.
+        let canvas_width = width.max(content_width).min(32_768);
+        let paint_scale_x = mixer_paint_scale_x(
+            f64::from(canvas_width),
+            logical_filtered,
+            effective_scale_percent,
         );
+        let scroll_to = Some((self.mixer_scroll_offset.get() * paint_scale_x).round() as i64);
         View::HorizontalScrollView {
             width,
             scroll_to,
-            children: vec![View::canvas("mixer_dock")
-                .frame(Some(width.max(content_width).min(32_768)), Some(height))],
+            children: vec![View::canvas("mixer_dock").frame(Some(canvas_width), Some(height))],
         }
         .scrollbar(ame_ui::view::ScrollbarVisibility::Always)
         .frame(Some(width), Some(scroll_height))
@@ -945,6 +975,44 @@ mod mixer_scale_percent_tests {
         assert_eq!(mixer_scale_percent(963 + 4, LOGICAL_13, true), 100);
         // And the dock passes the same intermediate fit through too.
         assert_eq!(mixer_scale_percent(800, LOGICAL_13, false), 78);
+    }
+
+    #[test]
+    fn paint_scale_matches_effective_percent_under_cap_and_stretch_at_cap() {
+        use super::mixer_paint_scale_x;
+        // Under the 32 768 cap with content sized by the effective
+        // percent, paint scale == effective percent (the historical
+        // coincidence both sides relied on).
+        let logical = 963u32;
+        let eff = 93u32;
+        let content = (logical * eff).div_ceil(100) + 4;
+        let canvas = 900u32.max(content).min(32_768);
+        assert_eq!(
+            mixer_paint_scale_x(f64::from(canvas), logical, eff),
+            0.93,
+            "under-cap paint scale must equal the effective percent"
+        );
+        // At the cap, a huge desk's paint scale compresses to
+        // 32764/logical — strictly below the effective percent, and
+        // scroll_to must convert at THIS scale (round-36 P3).
+        let huge_logical = 63_000u32;
+        let eff_huge = 220u32;
+        let capped = mixer_paint_scale_x(32_768.0, huge_logical, eff_huge);
+        assert!(
+            capped < f64::from(eff_huge) / 100.0,
+            "capped paint scale {capped} must sit below the effective percent"
+        );
+        assert!((capped - 32_764.0 / 63_000.0).abs() < 1e-9);
+        // Unpublished (0) falls back to stretch alone, clamped.
+        let stretch_wide = mixer_paint_scale_x(1800.0, logical, 0);
+        assert!((stretch_wide - 1796.0 / 963.0).abs() < 1e-12);
+        let stretch_narrow = mixer_paint_scale_x(900.0, logical, 0);
+        assert!((stretch_narrow - 896.0 / 963.0).abs() < 1e-12);
+        assert_eq!(
+            mixer_paint_scale_x(100_000.0, logical, 0),
+            2.2,
+            "stretch clamps at the paint's 220% ceiling"
+        );
     }
 
     #[test]
