@@ -153,24 +153,11 @@ thread_local! {
 /// Malformed results (missing/non-`false` `parent_restored`,
 /// missing slot ids) never guess.
 fn ara_editor_close_partial_rollback_slot(result: &str) -> Option<(u32, u32)> {
-    let value: serde_json::Value = serde_json::from_str(result).ok()?;
-    if value.get("ok").and_then(|value| value.as_bool()) != Some(false)
-        || value.get("code").and_then(|value| value.as_str())
-            != Some("ara2_editor_close_restart_failed")
-        || value
-            .get("parent_restored")
-            .and_then(|value| value.as_bool())
-            != Some(false)
-        || value
-            .get("stash_restored")
-            .and_then(|value| value.as_bool())
-            != Some(true)
-    {
-        return None;
-    }
-    let track_id = u32::try_from(value.get("track_id")?.as_u64()?).ok()?;
-    let plugin_index = u32::try_from(value.get("plugin_index")?.as_u64()?).ok()?;
-    Some((track_id, plugin_index))
+    // Single source in the bridge (round-35 P3): the predicate lives
+    // next to the close transaction that produces the verdict, so
+    // stable-API embedders apply the identical invalidation instead
+    // of re-deriving it from the JSON fields.
+    HirariCore::ara2_close_partial_rollback_slot(result)
 }
 
 /// Drops a partial-rollback close's slot from the published set

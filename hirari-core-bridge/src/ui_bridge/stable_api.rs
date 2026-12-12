@@ -217,6 +217,18 @@ impl CoreApiV1 {
             .ara2_set_editor_parent_json(track_id, plugin_index, parent_handle)
     }
 
+    /// Closes (detaches) the ARA editor for one slot; see the core
+    /// method for the transactional semantics.
+    ///
+    /// Embedder obligation (round-35 P3): when the returned JSON
+    /// describes a PARTIAL rollback — `HirariCore::ara2_close_partial_rollback_slot`
+    /// returns `Some((track_id, plugin_index))` — the embedder MUST
+    /// drop that slot from any published-parent tracking it keeps:
+    /// the rolled-back stash makes the slots envelope byte-identical,
+    /// so without invalidation the slot never re-pends and its editor
+    /// never re-attaches in-session. The Hirari UI does this in its
+    /// diagnostics publish loop; the predicate is single-sourced in
+    /// the bridge so embedders cannot drift from it.
     pub fn ara2_close_editor_json(&self, track_id: u32, plugin_index: u32) -> String {
         self.core.ara2_close_editor_json(track_id, plugin_index)
     }

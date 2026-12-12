@@ -1401,6 +1401,41 @@ impl HirariCore {
     /// decision (the window is the re-read itself; an attach that
     /// read the pre-clear handle in it still stamps open at save
     /// via the live-attached union).
+    /// Whether an `ara2_close_editor_json` result describes a PARTIAL
+    /// rollback (restart failed, stash restored, parent offer NOT
+    /// restored), and if so which slot it stranded. Single source
+    /// for the predicate (round-35 P3): hosts that track published
+    /// editor parents MUST drop the slot from that tracking when
+    /// this returns `Some` — the restored stash makes the slots
+    /// envelope byte-identical, so without invalidation the slot
+    /// never pends again in-session (the Hirari UI does exactly this
+    /// in its diagnostics publish loop; stable-API embedders must do
+    /// the equivalent). Strict: `ok:false` +
+    /// `code: ara2_editor_close_restart_failed` +
+    /// `parent_restored:false` + `stash_restored:true` + parseable
+    /// u32 track/slot; everything else (full rollback, setter
+    /// failure, success, malformed/older-core JSON) is `None`.
+    pub fn ara2_close_partial_rollback_slot(result_json: &str) -> Option<(u32, u32)> {
+        let value: serde_json::Value = serde_json::from_str(result_json).ok()?;
+        if value.get("ok").and_then(|value| value.as_bool()) != Some(false)
+            || value.get("code").and_then(|value| value.as_str())
+                != Some("ara2_editor_close_restart_failed")
+            || value
+                .get("parent_restored")
+                .and_then(|value| value.as_bool())
+                != Some(false)
+            || value
+                .get("stash_restored")
+                .and_then(|value| value.as_bool())
+                != Some(true)
+        {
+            return None;
+        }
+        let track_id = u32::try_from(value.get("track_id")?.as_u64()?).ok()?;
+        let plugin_index = u32::try_from(value.get("plugin_index")?.as_u64()?).ok()?;
+        Some((track_id, plugin_index))
+    }
+
     pub fn ara2_close_editor_json(&self, track_id: u32, plugin_index: u32) -> String {
         if track_id == 0 {
             return serde_json::json!({"ok": false, "code": "invalid_ara2_audio_request"})

@@ -3827,6 +3827,31 @@ fn closing_an_editor_open_slot_clears_stash_and_stamps_closed_on_save() {
     // and leave the stash untouched.
     let invalid: serde_json::Value =
         serde_json::from_str(&fixture.core.ara2_close_editor_json(0, 0)).unwrap();
+    // The partial-rollback predicate (single-sourced in the bridge,
+    // round-35 P3): only the exact partial shape yields a slot.
+    assert_eq!(
+        crate::HirariCore::ara2_close_partial_rollback_slot(
+            "{\"ok\":false,\"code\":\"ara2_editor_close_restart_failed\",\
+             \"parent_restored\":false,\"stash_restored\":true,\"track_id\":3,\"plugin_index\":1}"
+        ),
+        Some((3, 1))
+    );
+    for refused in [
+        // Full rollback (parent restored): no invalidation needed.
+        "{\"ok\":false,\"code\":\"ara2_editor_close_restart_failed\",\"parent_restored\":true,\"stash_restored\":true,\"track_id\":3,\"plugin_index\":1}",
+        // Stash not restored: not the stranded shape.
+        "{\"ok\":false,\"code\":\"ara2_editor_close_restart_failed\",\"parent_restored\":false,\"stash_restored\":false,\"track_id\":3,\"plugin_index\":1}",
+        // Success / garbage / missing slot id.
+        "{\"ok\":true}",
+        "not json",
+        "{\"ok\":false,\"code\":\"ara2_editor_close_restart_failed\",\"parent_restored\":false,\"stash_restored\":true,\"track_id\":3}",
+    ] {
+        assert_eq!(
+            crate::HirariCore::ara2_close_partial_rollback_slot(refused),
+            None,
+            "must not strand-invalidate: {refused}"
+        );
+    }
     assert_eq!(invalid["ok"], false);
     assert_eq!(invalid["code"], "invalid_ara2_audio_request");
     let missing: serde_json::Value =
