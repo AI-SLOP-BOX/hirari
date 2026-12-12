@@ -1,5 +1,53 @@
 //! View cards for the AmeUI shell.
 use crate::ameui::*;
+
+/// Retrogrades the step pattern (batch 464): every note on
+/// `track_id` (region 0) whose pitch is a lane pitch and whose
+/// onset sits on the step grid within the first 128 steps moves
+/// to the mirrored step (`127 - step`), keeping its length and
+/// every other field. Off-lane, off-grid, later-step and
+/// other-track notes pass through untouched. Returns the new
+/// list plus the reversed count, or `None` when nothing would
+/// change, so the caller can refuse without minting an undo
+/// entry. Alignment mirrors the card's active-cell detection
+/// (0.01-beat tolerance).
+pub(in crate::ameui) fn reverse_step_pattern_notes(
+    notes: &[PianoNote],
+    track_id: u32,
+    lane_pitches: &[u8; 6],
+    step_beats: f64,
+) -> Option<(Vec<PianoNote>, usize)> {
+    if track_id == 0 || !step_beats.is_finite() || step_beats <= 0.0 {
+        return None;
+    }
+    let mut out: Vec<PianoNote> = notes.to_vec();
+    let mut changed = 0usize;
+    for note in &mut out {
+        if note.track_id != track_id || note.region_id != 0 {
+            continue;
+        }
+        if !lane_pitches.contains(&note.pitch) {
+            continue;
+        }
+        let Ok(step) = usize::try_from(((note.start_beat / step_beats as f32).round()) as i64)
+        else {
+            continue;
+        };
+        if step >= 128
+            || (note.start_beat - step as f32 * step_beats as f32).abs() > 0.01
+        {
+            continue;
+        }
+        note.start_beat = (127 - step) as f32 * step_beats as f32;
+        changed += 1;
+    }
+    if changed == 0 {
+        None
+    } else {
+        Some((out, changed))
+    }
+}
+
 impl HirariAmeApp {
     pub(crate) fn step_seq_card_view(&self) -> View {
         // STEP SEQ card (step sequencer): editing of the selected MIDI/
@@ -149,6 +197,33 @@ impl HirariAmeApp {
                             ) {
                                 feel_state.set(patterns);
                             }
+                        }
+                    });
+                // Retrograde (batch 464): mirror every on-grid lane
+                // note within the first 128 steps (one undo entry
+                // through the shared whole-list replace).
+                let reverse_core = self.core.clone();
+                let reverse_notes = self.piano_notes.clone();
+                let reverse_feedback = self.transport_feedback.clone();
+                let reverse_status = self.status.clone();
+                let reverse_button = ButtonView::new("REVERSE")
+                    .action_id("step_seq.reverse_pattern")
+                    .secondary()
+                    .tooltip("Mirror the pattern's lane notes within the first 128 steps (one undo entry)")
+                    .on_press(move |_| {
+                        let Some(core) = &reverse_core else { return };
+                        let notes = reverse_notes.get();
+                        let Some((reversed, count)) =
+                            reverse_step_pattern_notes(&notes, track_id, &lane_pitches, step_beats)
+                        else {
+                            reverse_feedback.set(Some(
+                                "No lane notes on the step grid to reverse".to_owned(),
+                            ));
+                            return;
+                        };
+                        let applied = replace_notes(core, &reverse_notes, reversed, Some(&reverse_feedback));
+                        if applied {
+                            reverse_status.set(format!("STEP SEQ REVERSED: {count} NOTES"));
                         }
                     });
                 // Page cycler.
@@ -366,6 +441,7 @@ impl HirariAmeApp {
                     View::Text(format!("STEP SEQ · {track_name}")),
                     resolution_button.into(),
                     feel_button.into(),
+                    reverse_button.into(),
                     page_back.into(),
                     View::Caption(format!("PAGE {page}/8")),
                     page_forward.into(),
@@ -404,6 +480,64 @@ impl HirariAmeApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn step_note(track_id: u32, pitch: u8, start_beat: f32) -> PianoNote {
+        PianoNote {
+            track_id,
+            region_id: 0,
+            pitch,
+            midi_channel: 0,
+            articulation: 0,
+            velocity: 90,
+            start_beat,
+            length_beats: 0.2,
+            lyric: String::new(),
+            phoneme: String::new(),
+            pitch_curve_cents: Vec::new(),
+            vibrato_depth_cents: 0,
+            vibrato_rate_millihz: 5_000,
+            portamento_samples: 0,
+            probability: 100,
+            repeat_count: 1,
+            take_id: 0,
+            voice: 0,
+            grace: false,
+        }
+    }
+
+    #[test]
+    fn reverse_step_pattern_mirrors_only_on_grid_lane_notes() {
+        // 1/16 straight: step = 0.25 beats; lane pitches are the
+        // card defaults. Index 0 -> step 0, index 1 -> step 5,
+        // index 2 -> step 127 (all lane notes on grid).
+        let lanes = [36u8, 38, 42, 46, 40, 45];
+        let notes = vec![
+            step_note(1, 36, 0.0),
+            step_note(1, 38, 5.0 * 0.25),
+            step_note(1, 36, 127.0 * 0.25),
+            step_note(1, 36, 0.13),              // off-grid: untouched
+            step_note(1, 60, 0.0),               // non-lane pitch
+            step_note(1, 40, 128.0 * 0.25),      // past the 128 window
+            step_note(2, 36, 0.0),               // other track
+        ];
+        let (reversed, count) =
+            reverse_step_pattern_notes(&notes, 1, &lanes, 0.25).expect("three notes reverse");
+        assert_eq!(count, 3);
+        assert_eq!(reversed[0].start_beat, 127.0 * 0.25);
+        assert_eq!(reversed[1].start_beat, 122.0 * 0.25);
+        assert_eq!(reversed[2].start_beat, 0.0);
+        for index in 3..notes.len() {
+            assert_eq!(reversed[index], notes[index], "index {index} untouched");
+        }
+        // Nothing to reverse refuses: empty list, track 0, bad grid.
+        assert_eq!(reverse_step_pattern_notes(&[], 1, &lanes, 0.25), None);
+        assert_eq!(reverse_step_pattern_notes(&notes, 0, &lanes, 0.25), None);
+        assert_eq!(reverse_step_pattern_notes(&notes, 1, &lanes, 0.0), None);
+        assert_eq!(
+            reverse_step_pattern_notes(&[step_note(1, 60, 0.0)], 1, &lanes, 0.25),
+            None
+        );
+    }
 
     #[test]
     fn refused_pattern_commit_leaves_mirror_unchanged() {
@@ -489,6 +623,92 @@ mod tests {
                     serde_json::from_str(&core.step_sequencer_patterns_json()).unwrap();
                 assert_eq!(stored.len(), 1);
                 assert_eq!(stored[0].resolution, 32);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn reverse_button_mirrors_pattern_and_undoes() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let track_id = core.add_midi_track();
+                assert_ne!(track_id, 0);
+                // Lane notes at steps 0, 5 and 127 (0.25 beats at
+                // 1/16 straight), lengths 0.2 beats.
+                for (pitch, step) in [(36u8, 0.0f64), (38, 5.0), (36, 127.0)] {
+                    let start = core.beats_to_samples(step * 0.25);
+                    core.set_midi_note(
+                        track_id,
+                        pitch,
+                        90,
+                        start,
+                        core.beats_to_samples(step * 0.25 + 0.2) - start,
+                    );
+                }
+                app.workspace_screen.set("MIDI".to_owned());
+                app.show_step_seq.set(true);
+                app.show_genesis.set(false);
+                for _ in 0..12 {
+                    app.poll_engine();
+                }
+                app.piano_track.set(track_id);
+                app.refresh_arrange_state(&core);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1200,
+                    },
+                )
+                .unwrap();
+                let starts_of = |app: &HirariAmeApp| {
+                    let mut starts: Vec<(u8, i64)> = app
+                        .piano_notes
+                        .get()
+                        .iter()
+                        .filter(|note| note.track_id == track_id)
+                        .map(|note| (note.pitch, (note.start_beat * 100.0).round() as i64))
+                        .collect();
+                    starts.sort();
+                    starts
+                };
+                assert_eq!(
+                    starts_of(harness.app()),
+                    vec![(36, 0), (36, 3175), (38, 125)]
+                );
+                let reverse = harness
+                    .find_button_by_action("step_seq.reverse_pattern")
+                    .expect("reverse button must paint");
+                assert!(harness.click_button(reverse).unwrap());
+                assert_eq!(
+                    harness.app().status.get(),
+                    "STEP SEQ REVERSED: 3 NOTES"
+                );
+                assert_eq!(
+                    starts_of(harness.app()),
+                    vec![(36, 0), (36, 3175), (38, 3050)],
+                    "steps mirror to 127/122/0 (x100 beats)"
+                );
+
+                // One engine undo restores the pattern, redo replays.
+                core.undo();
+                harness.app().refresh_arrange_state(&core);
+                assert_eq!(
+                    starts_of(harness.app()),
+                    vec![(36, 0), (36, 3175), (38, 125)]
+                );
+                core.redo();
+                harness.app().refresh_arrange_state(&core);
+                assert_eq!(
+                    starts_of(harness.app()),
+                    vec![(36, 0), (36, 3175), (38, 3050)]
+                );
             })
             .unwrap()
             .join()
