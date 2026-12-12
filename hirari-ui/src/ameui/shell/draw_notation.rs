@@ -349,8 +349,8 @@ fn notation_note_spelling(pitch: u8, signature: KeySignatureContract) -> Notatio
 //
 // Declared v1 cuts (documented at the painter too): no voice field exists
 // in `PianoNote`, so a beam "voice group" is same-track + same-staff +
-// temporally consecutive eighth-or-shorter notes, with chords (several
-// pitches at one onset) left flagged rather than beamed as chord stems;
+// temporally consecutive eighth-or-shorter notes; chords (several
+// pitches at one onset) beam as single-stem events since batch 450;
 // beams are flat (no slant adjustment) and break at barlines; ties join
 // same-pitch notes whose end/start abut within tolerance. Beam/tie
 // grouping is computed over the FULL track note list (never truncated to
@@ -712,6 +712,12 @@ struct NotationLayoutNote {
     /// Lyric to paint under this note (batch 449), already trimmed;
     /// `None` paints nothing.
     lyric: Option<String>,
+    /// Chord stem sharing (batch 450): `Some` when this note is a
+    /// flagged chord tone whose stem is owned by the chord's single
+    /// shared stem (the chord-tone paint skips its own stem line;
+    /// the owner note paints it). `None` = owns its stem (or has
+    /// none, e.g. whole notes / unbeamed singles).
+    chord_stem_shared: Option<usize>,
 }
 
 impl NotationLayoutNote {
@@ -974,82 +980,16 @@ fn notation_onset_bucket(beat: f64) -> i64 {
     }
 }
 
-/// Beam groups over `notes` (indices into the input slice, in per-staff
-/// onset order). A group is a run of >= 2 notes that are all
-/// eighth-or-shorter (`flag_count > 0`), on one staff, each abutting the
-/// previous, with no barline (`bar_starts`, sorted/deduped here) strictly
-/// inside the join. Runs are built per staff, so a bass note sounding
-/// between treble eighths cannot break the treble run. Chord tones —
-/// any note sharing its onset (within tolerance) with another note on
-/// the same staff — are excluded outright and stay flagged: beaming one
-/// arbitrarily chosen chord tone to the next onset would draw a stem
-/// for the wrong head (declared v1 cut).
-fn notation_beam_groups(notes: &[NotationRenderNote], bar_starts: &[f64]) -> Vec<Vec<usize>> {
-    let mut bars: Vec<f64> = bar_starts
-        .iter()
-        .copied()
-        .filter(|beat| beat.is_finite())
-        .collect();
-    bars.sort_by(f64::total_cmp);
-    bars.dedup_by(|a, b| (*a - *b).abs() < 1.0e-6);
-
-    // Beat-bucket index for chord-onset exclusion (was an O(N^2) scan of
-    // every note per candidate): group note indices by (staff, quantized
-    // onset bucket), each bucket sorted by onset, then a note's only
-    // possible same-staff onset mates live in its own and the adjacent
-    // buckets, located by binary search. Semantics are unchanged — a
-    // mate is another note on the same staff whose onset is within
-    // tolerance, applied as the exact `(a - b).abs() <= tolerance` test
-    // on the handful of in-range candidates (the search range is widened
-    // a hair so f64 rounding of the range bounds can never hide a mate
-    // the exact test would accept; the exact test then decides).
-    let mut onset_buckets: std::collections::HashMap<(bool, i64), Vec<usize>> =
+/// Chord onsets (batch 450): groups of >= 2 same-staff notes sharing
+/// an onset within [`NOTATION_JOIN_TOLERANCE_BEATS`], keyed by the
+/// group's first index (input order), members in input order.
+/// Pure detection shared by the beam grouper and the layout's
+/// shared-stem assignment. Non-finite onsets never chord.
+fn notation_chord_onsets(
+    notes: &[NotationRenderNote],
+) -> std::collections::HashMap<usize, Vec<usize>> {
+    let mut out: std::collections::HashMap<usize, Vec<usize>> =
         std::collections::HashMap::new();
-    for (index, note) in notes.iter().enumerate() {
-        onset_buckets
-            .entry((note.steps >= 2, notation_onset_bucket(note.start_beat)))
-            .or_default()
-            .push(index);
-    }
-    for bucket in onset_buckets.values_mut() {
-        bucket.sort_by(|&a, &b| {
-            notes[a]
-                .start_beat
-                .total_cmp(&notes[b].start_beat)
-                .then_with(|| a.cmp(&b))
-        });
-    }
-    let has_onset_mate = |index: usize| -> bool {
-        let note = &notes[index];
-        if !note.start_beat.is_finite() {
-            return false; // every difference against NaN/inf exceeds tolerance
-        }
-        let on_treble = note.steps >= 2;
-        let bucket = notation_onset_bucket(note.start_beat);
-        let widened = NOTATION_JOIN_TOLERANCE_BEATS * 0.001;
-        let low = note.start_beat - NOTATION_JOIN_TOLERANCE_BEATS - widened;
-        let high = note.start_beat + NOTATION_JOIN_TOLERANCE_BEATS + widened;
-        [-1, 0, 1].iter().any(|&delta| {
-            let Some(key_bucket) = bucket.checked_add(delta) else {
-                return false;
-            };
-            let Some(candidates) = onset_buckets.get(&(on_treble, key_bucket)) else {
-                return false;
-            };
-            let lo = candidates.partition_point(|&other| notes[other].start_beat < low);
-            let hi = candidates.partition_point(|&other| notes[other].start_beat <= high);
-            candidates[lo..hi].iter().any(|&other| {
-                other != index
-                    && (notes[other].start_beat - note.start_beat).abs()
-                        <= NOTATION_JOIN_TOLERANCE_BEATS
-            })
-        })
-    };
-    let eligible: Vec<bool> = (0..notes.len())
-        .map(|index| notation_flag_count(notes[index].length_beats) > 0 && !has_onset_mate(index))
-        .collect();
-
-    let mut groups = Vec::new();
     for on_treble in [true, false] {
         let mut order: Vec<usize> = (0..notes.len())
             .filter(|&index| (notes[index].steps >= 2) == on_treble)
@@ -1060,40 +1000,165 @@ fn notation_beam_groups(notes: &[NotationRenderNote], bar_starts: &[f64]) -> Vec
                 .total_cmp(&notes[b].start_beat)
                 .then_with(|| notes[b].steps.cmp(&notes[a].steps))
         });
-        let mut current: Vec<usize> = Vec::new();
-        for index in order {
-            if !eligible[index] {
-                if current.len() >= 2 {
-                    groups.push(std::mem::take(&mut current));
-                } else {
-                    current.clear();
-                }
+        let mut i = 0;
+        while i < order.len() {
+            let first = order[i];
+            if !notes[first].start_beat.is_finite() {
+                i += 1;
                 continue;
             }
-            let note = &notes[index];
-            let joins = current.last().is_some_and(|&prev_index| {
-                let prev = &notes[prev_index];
+            let mut members = vec![first];
+            let mut j = i + 1;
+            while j < order.len() {
+                let cur = order[j];
+                if !notes[cur].start_beat.is_finite() {
+                    break;
+                }
+                if (notes[cur].start_beat - notes[first].start_beat).abs()
+                    > NOTATION_JOIN_TOLERANCE_BEATS
+                {
+                    break;
+                }
+                members.push(cur);
+                j += 1;
+            }
+            if members.len() >= 2 {
+                out.insert(first, members);
+                i = j;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Beam groups over `notes` (indices into the input slice, in per-staff
+/// onset order). A group is a run of >= 2 EVENTS that are all
+/// eighth-or-shorter (`flag_count > 0`), on one staff, each abutting the
+/// previous, with no barline (`bar_starts`, sorted/deduped here) strictly
+/// inside the join. Runs are built per staff, so a bass note sounding
+/// between treble eighths cannot break the treble run. Since batch 450
+/// an event may be a CHORD (>= 2 same-onset same-staff notes, see
+/// [`notation_chord_onsets`]): the group then carries every tone of
+/// every event, sharing one stem per event (the farthest tone from
+/// the middle line owns it), so chords beam like single notes.
+/// Mixed-length chords never beam (every tone must share the event
+/// length, eighth-or-shorter, to join).
+fn notation_beam_groups(notes: &[NotationRenderNote], bar_starts: &[f64]) -> Vec<Vec<usize>> {
+    let mut bars: Vec<f64> = bar_starts
+        .iter()
+        .copied()
+        .filter(|beat| beat.is_finite())
+        .collect();
+    bars.sort_by(f64::total_cmp);
+    bars.dedup_by(|a, b| (*a - *b).abs() < 1.0e-6);
+
+    // Batch 450: build EVENTS first — a chord onset (see
+    // `notation_chord_onsets`) is one event carrying every tone;
+    // everything else is a single-note event. An event is eligible
+    // when every tone is eighth-or-shorter (flag_count > 0) — mixed
+    // chords with a longer tone never beam.
+    let chords = notation_chord_onsets(notes);
+    let in_chord: std::collections::HashSet<usize> = chords
+        .values()
+        .flat_map(|members| members.iter().copied())
+        .collect();
+    struct BeamEvent {
+        members: Vec<usize>,
+        start_beat: f64,
+        length_beats: f64,
+        eligible: bool,
+    }
+    let mut events: Vec<BeamEvent> = Vec::new();
+    for (first, members) in &chords {
+        let first_note = &notes[*first];
+        let eligible = members.iter().all(|&idx| {
+            notation_flag_count(notes[idx].length_beats) > 0
+                && (notes[idx].length_beats - first_note.length_beats).abs()
+                    <= NOTATION_JOIN_TOLERANCE_BEATS.max(0.02 * first_note.length_beats)
+        });
+        events.push(BeamEvent {
+            members: members.clone(),
+            start_beat: first_note.start_beat,
+            length_beats: first_note.length_beats,
+            eligible,
+        });
+    }
+    for (index, note) in notes.iter().enumerate() {
+        if in_chord.contains(&index) {
+            continue;
+        }
+        events.push(BeamEvent {
+            members: vec![index],
+            start_beat: note.start_beat,
+            length_beats: note.length_beats,
+            eligible: notation_flag_count(note.length_beats) > 0,
+        });
+    }
+    let event_on_treble = |event: &BeamEvent| notes[event.members[0]].steps >= 2;
+
+    let mut groups = Vec::new();
+    for on_treble in [true, false] {
+        let mut order: Vec<usize> = (0..events.len())
+            .filter(|&ei| event_on_treble(&events[ei]) == on_treble)
+            .collect();
+        order.sort_by(|&a, &b| {
+            events[a]
+                .start_beat
+                .total_cmp(&events[b].start_beat)
+                .then_with(|| {
+                    // Within one onset the event with the highest top
+                    // tone leads (stable, matches note order).
+                    let top = |ei: usize| {
+                        events[ei]
+                            .members
+                            .iter()
+                            .map(|&idx| notes[idx].steps)
+                            .max()
+                            .unwrap_or(i32::MIN)
+                    };
+                    top(b).cmp(&top(a))
+                })
+        });
+        let mut current_events: Vec<usize> = Vec::new();
+        let mut flush = |current_events: &mut Vec<usize>, groups: &mut Vec<Vec<usize>>| {
+            if current_events.len() >= 2 {
+                groups.push(
+                    current_events
+                        .iter()
+                        .flat_map(|&ei| events[ei].members.iter().copied())
+                        .collect(),
+                );
+            }
+            current_events.clear();
+        };
+        for ei in order {
+            if !events[ei].eligible {
+                flush(&mut current_events, &mut groups);
+                continue;
+            }
+            let event = &events[ei];
+            let joins = current_events.last().is_some_and(|&prev_ei| {
+                let prev = &events[prev_ei];
                 // Barline strictly inside the join breaks the run; the
                 // sorted bar list makes that one binary search (first bar
-                // past the previous note, then checked against this note).
+                // past the previous event, then checked against this one).
                 let crosses_bar = {
                     let first_past_prev =
                         bars.partition_point(|&bar| bar <= prev.start_beat + 1.0e-6);
                     bars.get(first_past_prev)
-                        .is_some_and(|&bar| bar <= note.start_beat + 1.0e-6)
+                        .is_some_and(|&bar| bar <= event.start_beat + 1.0e-6)
                 };
-                notation_abuts(prev.start_beat, prev.length_beats, note.start_beat) && !crosses_bar
+                notation_abuts(prev.start_beat, prev.length_beats, event.start_beat)
+                    && !crosses_bar
             });
-            if !joins && current.len() >= 2 {
-                groups.push(std::mem::take(&mut current));
-            } else if !joins {
-                current.clear();
+            if !joins {
+                flush(&mut current_events, &mut groups);
             }
-            current.push(index);
+            current_events.push(ei);
         }
-        if current.len() >= 2 {
-            groups.push(current);
-        }
+        flush(&mut current_events, &mut groups);
     }
     groups
 }
@@ -1208,6 +1273,7 @@ fn notation_layout_notes(
                 beamed: false,
                 tuplet_label: None,
                 lyric: note.lyric.clone(),
+                chord_stem_shared: None,
             }
         })
         .collect();
@@ -1233,6 +1299,66 @@ fn notation_layout_notes(
                 last_x,
             );
             layout[index].beamed = true;
+        }
+    }
+    // Batch 450: shared chord stems. Every chord tone whose stem is
+    // not beam-owned (unbeamed) — and every beamed chord tone except
+    // the event owner — points at the owner: the tone farthest from
+    // the staff middle line (its stem reaches the beam/flag tip).
+    // The owner itself keeps chord_stem_shared = None and paints
+    // the single stem; shared tones skip their own stem line (but
+    // still paint heads/dots/accidentals/lyrics/selection).
+    for (_first, members) in notation_chord_onsets(notes) {
+        if members.len() < 2 {
+            continue;
+        }
+        // Owner: farthest spelled step from the staff middle line
+        // (ties: the highest tone index wins deterministically).
+        let owner = members
+            .iter()
+            .copied()
+            .max_by(|&a, &b| {
+                let dist = |idx: usize| {
+                    (notes[idx].steps - notation_middle_step(notes[idx].steps)).abs()
+                };
+                dist(a).cmp(&dist(b)).then_with(|| a.cmp(&b))
+            })
+            .unwrap_or(members[0]);
+        if layout[owner].beamed {
+            // Beamed chord: every tone takes the beam direction/tip
+            // is already set above; mark non-owners shared.
+            for &member in &members {
+                if member != owner {
+                    layout[member].chord_stem_shared = Some(owner);
+                }
+            }
+        } else {
+            // Unbeamed chord: one stem for the whole chord. Direction
+            // follows the chord rule (farthest tone decides, same as
+            // beams); tip is one nominal stem past the farthest head.
+            let steps: Vec<i32> = members.iter().map(|&idx| notes[idx].steps).collect();
+            let stem_up = notation_beam_group_stem_up(&steps);
+            let tip_y = if stem_up {
+                members
+                    .iter()
+                    .map(|&idx| notes[idx].y)
+                    .fold(f64::INFINITY, f64::min)
+                    - NOTATION_STEM_LENGTH
+            } else {
+                members
+                    .iter()
+                    .map(|&idx| notes[idx].y)
+                    .fold(f64::NEG_INFINITY, f64::max)
+                    + NOTATION_STEM_LENGTH
+            };
+            for &member in &members {
+                layout[member].stem_up = stem_up;
+                layout[member].stem_x = notation_stem_x(layout[member].x, stem_up);
+                layout[member].stem_tip_y = tip_y;
+                if member != owner {
+                    layout[member].chord_stem_shared = Some(owner);
+                }
+            }
         }
     }
     // Batch 446: tuplet digits ride the layout (first member only).
@@ -1288,13 +1414,29 @@ fn notation_beam_quad(
 /// run-final note) for an isolated one. An isolated 32nd therefore
 /// leaves a secondary stub and a tertiary stub at the same x span, and
 /// a pure 32nd run reads as three beams instead of sixteenths.
+///
+/// Batch 450: groups are EVENT runs (chords included); every tone of
+/// a chord event shares the event owner's stem, so quads are built
+/// over owners only — a chord contributes exactly one stem position
+/// (and one flag-count representative: the owner's) per level.
 fn notation_beam_quads(
     layout: &[NotationLayoutNote],
     groups: &[Vec<usize>],
 ) -> Vec<NotationBeamQuad> {
+    fn owner_of(layout: &[NotationLayoutNote], index: usize) -> usize {
+        layout[index].chord_stem_shared.unwrap_or(index)
+    }
     let mut quads = Vec::new();
     for group in groups {
-        let (Some(&first_index), Some(&last_index)) = (group.first(), group.last()) else {
+        // Event owners in group order (chord tones collapse to one).
+        let mut owners: Vec<usize> = Vec::new();
+        for &index in group {
+            let owner = owner_of(layout, index);
+            if !owners.contains(&owner) {
+                owners.push(owner);
+            }
+        }
+        let (Some(&first_index), Some(&last_index)) = (owners.first(), owners.last()) else {
             continue;
         };
         let first = &layout[first_index];
@@ -1328,9 +1470,9 @@ fn notation_beam_quads(
             } else {
                 last.stem_tip_y - offset
             };
-            let mut run_start: Option<usize> = None; // position within group
-            for (position, &index) in group.iter().enumerate() {
-                if layout[index].flag_count() >= min_flags {
+            let mut run_start: Option<usize> = None; // position within owners
+            for (position, &owner) in owners.iter().enumerate() {
+                if layout[owner].flag_count() >= min_flags {
                     if run_start.is_none() {
                         run_start = Some(position);
                     }
@@ -1338,7 +1480,7 @@ fn notation_beam_quads(
                     push_beam_level_span(
                         &mut quads,
                         layout,
-                        group,
+                        &owners,
                         start_position,
                         position - 1,
                         level_tip_y_first,
@@ -1350,9 +1492,9 @@ fn notation_beam_quads(
                 push_beam_level_span(
                     &mut quads,
                     layout,
-                    group,
+                    &owners,
                     start_position,
-                    group.len() - 1,
+                    owners.len() - 1,
                     level_tip_y_first,
                     level_tip_y_last,
                 );
@@ -1365,15 +1507,15 @@ fn notation_beam_quads(
 fn push_beam_level_span(
     quads: &mut Vec<NotationBeamQuad>,
     layout: &[NotationLayoutNote],
-    group: &[usize],
+    owners: &[usize],
     start_position: usize,
     end_position: usize,
     level_tip_y_first: f64,
     level_tip_y_last: f64,
 ) {
-    let start = &layout[group[start_position]];
-    let end = &layout[group[end_position]];
-    let (Some(&first_index), Some(&last_index)) = (group.first(), group.last()) else {
+    let start = &layout[owners[start_position]];
+    let end = &layout[owners[end_position]];
+    let (Some(&first_index), Some(&last_index)) = (owners.first(), owners.last()) else {
         return;
     };
     // Interpolate on the STEM x line (batch 444 fix): level tips are
@@ -1386,7 +1528,7 @@ fn push_beam_level_span(
     if start_position == end_position {
         // Isolated member at this level: stub toward the next stem when
         // there is one, else back toward the previous stem.
-        let (x0, x1) = if end_position + 1 < group.len() {
+        let (x0, x1) = if end_position + 1 < owners.len() {
             (start.stem_x, start.stem_x + NOTATION_BEAM_STUB_WIDTH)
         } else {
             (start.stem_x - NOTATION_BEAM_STUB_WIDTH, start.stem_x)
@@ -2306,7 +2448,10 @@ fn paint_notation_note_model(
         );
         scene.stroke(&note_stroke, Affine::IDENTITY, note_color, None, &ellipse);
     }
-    if !whole {
+    // Batch 450: a shared chord tone paints no stem line of its own
+    // (the owner's single stem covers the chord); whole notes have
+    // no stem at all.
+    if !whole && note.chord_stem_shared.is_none() {
         scene.stroke(
             &note_stroke,
             Affine::IDENTITY,
@@ -2436,8 +2581,8 @@ impl HirariAmeApp {
     /// grouped over the FULL track note list (window-crossing runs keep
     /// their true grouping; only the painting is clipped to the window,
     /// heads included when their sounding interval intersects it).
-    /// Still not shipped: voices/chord beaming (no
-    /// voice field exists; chord tones stay flagged). Lyrics paint
+    /// Still not shipped: voices (no voice field exists). Chord
+    /// tones beam as single-stem events since batch 450. Lyrics paint
     /// since batch 449 (trimmed authoring text under the note's
     /// staff, elided to its sounding width);
     /// Shift-drag marquee selection ships since batch 448 (adds to
@@ -4657,9 +4802,11 @@ mod tests {
         let groups = notation_beam_groups(&notes, &[0.0, 4.0, 8.0]);
         assert_eq!(
             groups,
-            vec![vec![0, 1, 2], vec![5, 6]],
-            "chord tones at beat 8 and the bass eighth stay ungrouped (flagged), \
-             and the bass note at beat 0 does not break the treble run"
+            vec![vec![0, 1, 2], vec![5, 6], vec![9, 8, 10]],
+            "batch 450: the beat-8 chord beams with its neighbor as \
+             one event (tones 9+8 in onset/steps-desc order + F5); \
+             the bass eighth stays on its own staff and does not \
+             break the treble run"
         );
         // Fractional onset slop from the samples round trip still joins.
         let sloppy = vec![
@@ -4679,6 +4826,65 @@ mod tests {
             vec![vec![0, 1]],
             "sub-tolerance abutment joins"
         );
+    }
+
+    #[test]
+    fn chord_beaming_shares_one_stem_per_event() {
+        // Batch 450: chord tones beam as events sharing one stem.
+        // E4+G4 chord (beat 0) + A4 (beat 0.5) + B4 (beat 1.0), all
+        // eighths: one group, one stem per event, flags only on the
+        // unbeamed remainder (none here).
+        let notes = vec![
+            render_test_note(64, 0.0, 0.5), // 0 E4 chord tone
+            render_test_note(67, 0.0, 0.5), // 1 G4 chord tone
+            render_test_note(69, 0.5, 0.5), // 2 A4
+            render_test_note(71, 1.0, 0.5), // 3 B4
+        ];
+        let groups = notation_beam_groups(&notes, &[]);
+        // Chord tones ride in onset order (steps descending within
+        // the onset: G4 before E4), matching the shipped ordering.
+        assert_eq!(groups, vec![vec![1, 0, 2, 3]]);
+        let (layout, _) = notation_layout_notes(&notes, &[]);
+        assert!(layout.iter().all(|n| n.beamed));
+        // Exactly one stem owner per event: the chord owner is the
+        // tone farthest from the treble middle line (step 6 = B4):
+        // E4 (step 2, dist 4) vs G4 (step 4, dist 2) -> E4 owns.
+        assert_eq!(layout[0].chord_stem_shared, None, "E4 owns the chord stem");
+        assert_eq!(layout[1].chord_stem_shared, Some(0), "G4 shares E4's stem");
+        assert_eq!(layout[2].chord_stem_shared, None);
+        assert_eq!(layout[3].chord_stem_shared, None);
+        // Shared stem geometry: one stem_x/tip for the whole event.
+        assert_eq!(layout[1].stem_x, layout[0].stem_x);
+        assert_eq!(layout[1].stem_tip_y, layout[0].stem_tip_y);
+        // Beam quads: primary spans owner stems only — the chord
+        // contributes ONE x position, not two.
+        let quads = notation_beam_quads(&layout, &groups);
+        assert_eq!(quads.len(), 1, "eighth run: primary only");
+        assert_eq!(quads[0].points[0].0, layout[0].stem_x);
+        assert_eq!(quads[0].points[1].0, layout[3].stem_x);
+
+        // Mixed-length chord never beams: E4 eighth + G4 quarter at
+        // the same onset stays flagged (two stems, both flagged).
+        let mixed = vec![
+            render_test_note(64, 0.0, 0.5),
+            render_test_note(67, 0.0, 1.0),
+            render_test_note(69, 1.0, 0.5),
+        ];
+        assert!(notation_beam_groups(&mixed, &[]).is_empty());
+        let (mixed_layout, _) = notation_layout_notes(&mixed, &[]);
+        // Unbeamed mixed chord still shares one stem (owner E4 by
+        // distance), G4 flagged with no stem line of its own.
+        assert_eq!(mixed_layout[1].chord_stem_shared, Some(0));
+
+        // Unbeamed equal-length chord: one stem, flagged on owner.
+        let pair = vec![
+            render_test_note(64, 0.0, 0.5),
+            render_test_note(67, 0.0, 0.5),
+        ];
+        let (pair_layout, pair_groups) = notation_layout_notes(&pair, &[]);
+        assert!(pair_groups.is_empty());
+        assert_eq!(pair_layout[1].chord_stem_shared, Some(0));
+        assert!(!pair_layout[0].beamed && !pair_layout[1].beamed);
     }
 
     #[test]
