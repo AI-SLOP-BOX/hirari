@@ -141,8 +141,17 @@ impl HirariCore {
     /// native redo stack), so they are dropped before the group is
     /// pushed; at most one group per depth is ever redoable.
     fn undo_marker_history_at_native_depth(&self, depth: u32) -> bool {
+        // Poison parity (round-35 P3): every lock failure restores
+        // what was already taken and reports false — the group is
+        // never dropped, purged redo entries are never lost, and a
+        // poisoned history lock no longer reports success after the
+        // redo purge already ran. Success-path semantics (including
+        // purging branched same-depth redo entries) are unchanged.
         let mut group = Vec::new();
-        if let Ok(mut history) = self.marker_history.lock() {
+        {
+            let Ok(mut history) = self.marker_history.lock() else {
+                return false;
+            };
             while history
                 .last()
                 .is_some_and(|entry| entry.depth_after == depth)
@@ -152,8 +161,25 @@ impl HirariCore {
                 }
             }
         }
-        if let Ok(mut redo) = self.marker_redo_history.lock() {
-            redo.retain(|entry| entry.depth_after != depth);
+        // Capture the same-depth redo entries being purged so an
+        // install failure can restore them verbatim.
+        let mut purged = Vec::new();
+        {
+            let Ok(mut redo) = self.marker_redo_history.lock() else {
+                if let Ok(mut history) = self.marker_history.lock() {
+                    history.extend(group.into_iter().rev());
+                }
+                return false;
+            };
+            let mut keep = Vec::with_capacity(redo.len());
+            for entry in redo.drain(..) {
+                if entry.depth_after == depth {
+                    purged.push(entry);
+                } else {
+                    keep.push(entry);
+                }
+            }
+            *redo = keep;
         }
         if group.is_empty() {
             return true;
@@ -173,17 +199,39 @@ impl HirariCore {
             if let Ok(mut history) = self.marker_history.lock() {
                 history.extend(group.into_iter().rev());
             }
+            if let Ok(mut redo) = self.marker_redo_history.lock() {
+                redo.extend(purged);
+            }
             return false;
         }
-        if let Ok(mut redo) = self.marker_redo_history.lock() {
-            redo.extend(group);
+        match self.marker_redo_history.lock() {
+            Ok(mut redo) => {
+                redo.extend(group);
+                true
+            }
+            Err(_) => {
+                // Installed, but the group cannot reach redo: put it
+                // back on history (a later undo re-installs the same
+                // before-table idempotently) and report honestly.
+                // Poison-only path (release builds abort on panic).
+                if let Ok(mut history) = self.marker_history.lock() {
+                    history.extend(group.into_iter().rev());
+                }
+                false
+            }
         }
-        true
     }
 
     fn redo_marker_history_at_native_depth(&self, depth: u32) -> bool {
+        // Poison parity (round-35 P3): a poisoned redo lock reports
+        // false instead of a vacuous success over an empty group,
+        // and a failed history push after install restores the
+        // group to redo rather than dropping it.
         let mut group = Vec::new();
-        if let Ok(mut redo) = self.marker_redo_history.lock() {
+        {
+            let Ok(mut redo) = self.marker_redo_history.lock() else {
+                return false;
+            };
             while redo.last().is_some_and(|entry| entry.depth_after == depth) {
                 if let Some(entry) = redo.pop() {
                     group.push(entry);
@@ -207,10 +255,18 @@ impl HirariCore {
             }
             return false;
         }
-        if let Ok(mut history) = self.marker_history.lock() {
-            history.extend(group);
+        match self.marker_history.lock() {
+            Ok(mut history) => {
+                history.extend(group);
+                true
+            }
+            Err(_) => {
+                if let Ok(mut redo) = self.marker_redo_history.lock() {
+                    redo.extend(group.into_iter().rev());
+                }
+                false
+            }
         }
-        true
     }
 
     pub fn undo(&self) {
@@ -228,11 +284,25 @@ impl HirariCore {
                 }
                 if let Ok(mut history) = self.marker_history.lock() {
                     if let Some(entry) = history.pop() {
+                        // Poison parity (round-35 P3), mirroring the
+                        // comping block below: the entry moves to redo
+                        // only after a successful install + push;
+                        // otherwise it returns to history instead of
+                        // stack-hopping without effect (or being dropped).
+                        let mut installed = false;
                         if let Ok(mut markers) = self.markers.lock() {
                             *markers = entry.before.clone();
+                            installed = true;
                         }
-                        if let Ok(mut redo) = self.marker_redo_history.lock() {
-                            redo.push(entry);
+                        let mut pushed = false;
+                        if installed {
+                            if let Ok(mut redo) = self.marker_redo_history.lock() {
+                                redo.push(entry.clone());
+                                pushed = true;
+                            }
+                        }
+                        if !pushed {
+                            history.push(entry);
                         }
                     }
                 }
@@ -537,11 +607,31 @@ impl HirariCore {
             }
             if let Ok(mut history) = self.marker_history.lock() {
                 if let Some(entry) = history.pop() {
+                    // Poison parity (round-35 P3), mirroring the
+                    // comping twin below: no install/push → entry back
+                    // on history + retryable failure, never ok:true
+                    // over a stack-hop that did not happen.
+                    let mut installed = false;
                     if let Ok(mut markers) = self.markers.lock() {
                         *markers = entry.before.clone();
+                        installed = true;
                     }
-                    if let Ok(mut redo) = self.marker_redo_history.lock() {
-                        redo.push(entry);
+                    let mut pushed = false;
+                    if installed {
+                        if let Ok(mut redo) = self.marker_redo_history.lock() {
+                            redo.push(entry.clone());
+                            pushed = true;
+                        }
+                    }
+                    if !pushed {
+                        history.push(entry);
+                        return serde_json::json!({
+                            "ok": false,
+                            "code": "marker_undo_restore_failed",
+                            "retryable": true,
+                            "undo_depth": 0,
+                        })
+                        .to_string();
                     }
                     return serde_json::json!({"ok": true, "operation": "undo", "domain": "markers"}).to_string();
                 }
@@ -640,13 +730,32 @@ impl HirariCore {
                         }
                     }
                 }
-                if let Ok(mut redo) = self.marker_redo_history.lock() {
-                    if let Some(entry) = redo.pop() {
-                        if let Ok(mut markers) = self.markers.lock() {
-                            *markers = entry.after.clone();
-                        }
+                // Sequential locks (pop, drop guard, install, push):
+                // the previous nesting inverted undo()'s lock order
+                // (redo→markers→history vs history→markers→redo).
+                // Poison parity (round-35 P3): entry returns to redo
+                // unless install+push both landed.
+                let popped = self
+                    .marker_redo_history
+                    .lock()
+                    .ok()
+                    .and_then(|mut redo| redo.pop());
+                if let Some(entry) = popped {
+                    let mut installed = false;
+                    if let Ok(mut markers) = self.markers.lock() {
+                        *markers = entry.after.clone();
+                        installed = true;
+                    }
+                    let mut pushed = false;
+                    if installed {
                         if let Ok(mut history) = self.marker_history.lock() {
-                            history.push(entry);
+                            history.push(entry.clone());
+                            pushed = true;
+                        }
+                    }
+                    if !pushed {
+                        if let Ok(mut redo) = self.marker_redo_history.lock() {
+                            redo.push(entry);
                         }
                     }
                 }
@@ -708,16 +817,39 @@ impl HirariCore {
                     return serde_json::json!({"ok": true, "operation": "redo", "domain": "chord_track"}).to_string();
                 }
             }
-            if let Ok(mut redo) = self.marker_redo_history.lock() {
-                if let Some(entry) = redo.pop() {
-                    if let Ok(mut markers) = self.markers.lock() {
-                        *markers = entry.after.clone();
-                    }
-                    if let Ok(mut history) = self.marker_history.lock() {
-                        history.push(entry);
-                    }
-                    return serde_json::json!({"ok": true, "operation": "redo", "domain": "markers"}).to_string();
+            // Sequential locks + poison parity (round-35 P3),
+            // mirroring the comping twin below.
+            let popped = self
+                .marker_redo_history
+                .lock()
+                .ok()
+                .and_then(|mut redo| redo.pop());
+            if let Some(entry) = popped {
+                let mut installed = false;
+                if let Ok(mut markers) = self.markers.lock() {
+                    *markers = entry.after.clone();
+                    installed = true;
                 }
+                let mut pushed = false;
+                if installed {
+                    if let Ok(mut history) = self.marker_history.lock() {
+                        history.push(entry.clone());
+                        pushed = true;
+                    }
+                }
+                if !pushed {
+                    if let Ok(mut redo) = self.marker_redo_history.lock() {
+                        redo.push(entry);
+                    }
+                    return serde_json::json!({
+                        "ok": false,
+                        "code": "marker_redo_restore_failed",
+                        "retryable": true,
+                        "redo_depth": 0,
+                    })
+                    .to_string();
+                }
+                return serde_json::json!({"ok": true, "operation": "redo", "domain": "markers"}).to_string();
             }
             if let Ok(mut redo) = self.comping_redo_history.lock() {
                 if redo

@@ -5502,6 +5502,78 @@ fn marker_history_trim_partially_drains_oldest_group() {
     assert!(core.marker_redo_history.lock().unwrap().is_empty());
 }
 
+/// Poisons a mutex by panicking while holding its guard (dev/test
+/// profiles unwind; release is panic=abort so this is test-only).
+fn poison_test_mutex<T>(mutex: &std::sync::Mutex<T>) {
+    // Dev/test profiles unwind (release is panic=abort), so a panic
+    // while holding the guard poisons it for real.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = mutex.lock().unwrap();
+        panic!("intentional poison for marker history parity test");
+    }));
+}
+
+#[test]
+fn marker_record_with_poisoned_history_preserves_redo() {
+    // Round-35 P3: a dropped snapshot (poisoned history lock) must
+    // not clear the redo stack — recording nothing destroys nothing.
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core must initialize");
+    drain_native_history(&core);
+    let _seeded = seed_marker_table_without_history(&core);
+    assert!(core.move_marker(7, 8.0, None));
+    core.undo();
+    assert_eq!(
+        core.marker_redo_history.lock().unwrap().len(),
+        1,
+        "seed: one redo entry armed"
+    );
+    poison_test_mutex(&core.marker_history);
+    assert!(core.move_marker(7, 12.0, None), "the edit itself applies");
+    assert_eq!(
+        core.marker_redo_history.lock().unwrap().len(),
+        1,
+        "poisoned history drops the snapshot but must preserve redo"
+    );
+}
+
+#[test]
+fn marker_group_undo_with_poisoned_table_restores_group_and_purged_redo() {
+    // Round-35 P3: install failure inside the bundled-group undo
+    // restores both the popped group (to history) and the
+    // same-depth redo entries purged for it (to redo) — nothing is
+    // lost, mirroring comping's restore-on-failure.
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core must initialize");
+    drain_native_history(&core);
+    let _seeded = seed_marker_table_without_history(&core);
+    seed_one_native_step(&core);
+    assert!(core.move_marker(7, 8.0, None));
+    // A branched-future redo entry at the same depth (as if an
+    // earlier undo/redo round-trip left one): the group undo would
+    // purge it on success — on install failure it must come back.
+    let stale = core.marker_history.lock().unwrap().last().unwrap().clone();
+    core.marker_redo_history.lock().unwrap().push(stale);
+    // `markers` is a RevisionedMutex: poison its inner mutex by
+    // panicking while holding a recovering guard.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = core.markers.lock_recover();
+        panic!("intentional poison for marker table install failure");
+    }));
+    core.undo();
+    assert_eq!(
+        core.marker_history.lock().unwrap().len(),
+        1,
+        "failed install must restore the group to history"
+    );
+    assert_eq!(
+        core.marker_redo_history.lock().unwrap().len(),
+        1,
+        "failed install must restore the purged same-depth redo entry"
+    );
+}
+
+#[test]
 /// Round-35 P2-1 (integrated trigger): cap 8 with 20 moves at native
 /// depth 1 followed by one move at depth 2 keeps 8 entries (7 depth-1
 /// survivors + the depth-2 entry) instead of draining all 20 depth-1

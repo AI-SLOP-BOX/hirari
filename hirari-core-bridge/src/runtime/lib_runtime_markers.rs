@@ -384,13 +384,25 @@ impl HirariCore {
         // regrows by undo pops moving entries out of this capped
         // history, so it can never exceed the history it came from.
         let cap = self.undo_max_depth();
-        if let Ok(mut history) = self.marker_history.lock() {
+        // Poison parity (round-35 P3): a poisoned history lock drops
+        // the snapshot WITHOUT clearing redo — clearing redo while
+        // recording nothing would silently destroy the user's redo
+        // path for an edit that produced no undo entry. (Release
+        // builds panic="abort", so poison is dev-only; the ordering
+        // is still the honest one.)
+        let recorded = if let Ok(mut history) = self.marker_history.lock() {
             history.push(crate::MarkerHistoryEntry {
                 depth_after,
                 before,
                 after,
             });
             Self::trim_marker_history_to_cap(&mut history, cap);
+            true
+        } else {
+            false
+        };
+        if !recorded {
+            return;
         }
         if let Ok(mut redo) = self.marker_redo_history.lock() {
             redo.clear();
