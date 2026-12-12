@@ -671,31 +671,25 @@ struct MidiRecordingOpenNote {
 /// before.
 ///
 /// All passes land in the single track-scoped lane (`region_id` 0) in
-/// the one commit transaction. Limitation (investigated blocker map —
-/// do not register fake MIDI comp takes until every item lands):
-/// * Registry: `add_take`/`audit_comping` refuse `region_id == 0`
-///   lane takes, and `apply_comping_audio_masks` requires every take
-///   region to resolve in the layout, so segmented lane takes cannot
-///   round-trip restore/save (see the `regions::comping` module docs).
-/// * Playback: scheduled-note scheduling emits every published note
-///   filtered only by track/probability; the packed snapshot's
-///   `region_id` is identity/hash input only, and audio comp ranges
-///   are region-buffer masks. No consumer filters notes by the active
-///   comp segment's take, so registered segments would be inaudible
-///   bookkeeping. A publish-layer filter would also have to cover
-///   the undo/redo/load restore funnels, which re-derive state
-///   outside this session — that plumbing is not in this file.
-/// * Save: a non-zero note `region_id` must name a real document
-///   region on the same track, so synthetic per-pass region ids
-///   cannot be persisted without creating media regions.
-/// * UI: `attach_comp_takes` clears MIDI clips, and the canvas
-///   lane/swipe surface is audio-clip based (follow-up).
-/// Until then MIDI passes overlap on the cycle span; per-pass
-/// separation is the folded note groups plus the reported pass
-/// count, and one undo removes every pass. The retained per-note
-/// pass indices (`note_passes`/`last_committed_note_passes`) are the
-/// commit-time partition a future comp registration will consume
-/// before folding.
+/// the one commit transaction. Comp support state (batches 420-421):
+/// * Registry: lane takes (`Take::lane`, one `{track, region_id: 0}`
+///   binding) register/audit/save/restore like audio takes; the
+///   commit stamps each note's `take_id` from the retained per-pass
+///   partition and registers one lane take per (track, pass) after
+///   the commit lands (bundled into the same undo step).
+/// * Playback: the publish-layer filter
+///   (`midi_note_audible_under_comp`) mutes lane-tagged notes whose
+///   start a lane segment assigns to another take, at every publish
+///   funnel (edits, undo/redo reconcile, load restore — all repack
+///   through the same filtered pack). With no lane segments every
+///   pass still plays (folded behavior).
+/// * Save: notes stay `region_id == 0` (no synthetic per-pass
+///   regions needed); takes persist as document comp takes.
+/// * UI: `attach_comp_takes` still clears MIDI clips and the canvas
+///   lane/swipe surface is audio-clip based — the remaining follow-up
+///   is the arrange-canvas lane attach for MIDI clips, after which
+///   segment painting reaches the filter above. Until then passes
+///   overlap on the cycle span until a take is selected.
 ///
 /// Live audition (hearing external notes through a track's instrument
 /// while not recording) is wired since round-15 P1-1: the engine
@@ -735,9 +729,9 @@ pub(crate) struct MidiRecordingSession {
     notes: Vec<MidiNoteContract>,
     /// Unwrapped pass index per entry in `notes` (index-aligned,
     /// pushed in `push_completed`): the per-pass partition of the
-    /// captured take before folding. Retained at commit in
-    /// `last_committed_note_passes` for the future comp registration
-    /// point; the folded commit does not consume it yet.
+    /// captured take before folding. Consumed at commit to stamp
+    /// lane take ids (batch 420) and retained in
+    /// `last_committed_note_passes` for inspection.
     note_passes: Vec<u64>,
     last_committed_notes: usize,
     /// Pass index per committed note from the most recent stopped
@@ -2587,6 +2581,108 @@ mod midi_recording_tests {
             comp["takes"].as_array().unwrap().len(),
             2,
             "redo restores the lane takes: {comp}"
+        );
+    }
+
+
+    #[test]
+    fn midi_comp_filter_mutes_other_passes_after_take_selection() {
+        // Batch 421 step 2: with no lane segments every pass plays
+        // (folded behavior). Selecting a lane take segments its span;
+        // the next publish then schedules only that pass's notes,
+        // while authoring metadata keeps every note.
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let track = core.add_midi_track();
+        assert_ne!(track, 0);
+        let (cycle_start, cycle_end, beat) = cycle_fixture(&core);
+        let span = cycle_end - cycle_start;
+        let diagnostic: serde_json::Value = serde_json::from_str(
+            &core.start_midi_recording_tracks_with_cycle_diagnostic_json(
+                &[track],
+                cycle_start,
+                None,
+                None,
+                Some((cycle_start, cycle_end)),
+            ),
+        )
+        .expect("start diagnostic must be JSON");
+        assert_eq!(diagnostic["ok"], true, "diagnostic: {diagnostic}");
+        assert_eq!(
+            feed(
+                &core,
+                vec![
+                    packet(BASE_HOST_TIME, "b00100"),
+                    packet(host_at(&core, beat), "903c5a"),
+                    packet(host_at(&core, 2 * beat), "803c00"),
+                    packet(host_at(&core, span + beat), "903e46"),
+                    packet(host_at(&core, 2 * beat + span), "803e00"),
+                    packet(host_at(&core, span + beat), "903c64"),
+                    packet(host_at(&core, 2 * beat + span), "803c00"),
+                ],
+            ),
+            6
+        );
+        let diagnostic: serde_json::Value =
+            serde_json::from_str(&core.stop_midi_recording_diagnostic_json(true))
+                .expect("stop diagnostic must be JSON");
+        assert_eq!(diagnostic["passes"], 2, "diagnostic: {diagnostic}");
+
+        let audible_count = |core: &HirariCore| core.midi_notes_snapshot().len() / 9;
+        assert_eq!(audible_count(&core), 3, "no segments yet: every pass plays");
+
+        let landed = notes_on(&core, track);
+        let pass0_take = landed
+            .iter()
+            .find(|note| note.pitch == 60 && note.velocity == 90)
+            .expect("pass-0 note")
+            .take_id;
+        let pass1_take = landed
+            .iter()
+            .find(|note| note.pitch == 62)
+            .expect("pass-1 note")
+            .take_id;
+        assert_ne!(pass0_take, 0);
+        assert_ne!(pass1_take, pass0_take);
+
+        // Select pass 1 (creates the full-span segment), republish.
+        assert!(core.select_comp_take(pass1_take));
+        assert!(core.replace_midi_note_contracts(notes_on(&core, track), false));
+        assert_eq!(audible_count(&core), 2, "only pass-1 notes schedule");
+        assert_eq!(
+            notes_on(&core, track).len(),
+            3,
+            "authoring metadata keeps every pass"
+        );
+
+        // Select pass 0 instead: republish flips the audible set.
+        assert!(core.select_comp_take(pass0_take));
+        assert!(core.replace_midi_note_contracts(notes_on(&core, track), false));
+        assert_eq!(audible_count(&core), 1, "only the pass-0 note schedules");
+
+        // Pure helper table (same rules, no engine round-trip).
+        let comp: crate::comping::CompingOrchestrator = serde_json::from_str(
+            &core.comping_snapshot_json(),
+        )
+        .expect("comp snapshot parses");
+        let note = |take_id: u32, region_id: u32, start: u64| {
+            let mut n = notes_on(&core, track)[0].clone();
+            n.take_id = take_id;
+            n.region_id = region_id;
+            n.start_sample = start;
+            n
+        };
+        let at = cycle_start + beat;
+        assert!(super::midi_note_audible_under_comp(&note(0, 0, at), &comp), "untagged plays");
+        assert!(!super::midi_note_audible_under_comp(&note(pass1_take, 0, at), &comp), "other pass muted");
+        assert!(super::midi_note_audible_under_comp(&note(pass0_take, 0, at), &comp), "selected pass plays");
+        assert!(
+            super::midi_note_audible_under_comp(&note(pass1_take, 5, at), &comp),
+            "region-owned notes are never lane-filtered"
+        );
+        assert!(
+            super::midi_note_audible_under_comp(&note(pass1_take, 0, at + span + 1_000), &comp),
+            "outside every lane segment: plays"
         );
     }
 

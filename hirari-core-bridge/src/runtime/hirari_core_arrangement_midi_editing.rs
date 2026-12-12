@@ -1,11 +1,59 @@
 use crate::midi_note_edit::MidiNoteUpsertResult;
 
 fn pack_midi_note_contracts(notes: &[MidiNoteContract]) -> Vec<u64> {
+    pack_midi_note_contracts_filtered(notes, None)
+}
+
+/// Whether a lane-tagged note is audible under the current comp
+/// (batch 421, MIDI comp step 2): untagged and region-owned notes
+/// always play. A tagged lane note (`region_id == 0`) is muted only
+/// when a comp segment covering its start selects a DIFFERENT lane
+/// take on the same track; with no covering lane segment every pass
+/// plays (the folded-lane behavior, unchanged until segments exist).
+fn midi_note_audible_under_comp(
+    note: &MidiNoteContract,
+    comp: &crate::comping::CompingOrchestrator,
+) -> bool {
+    if note.take_id == 0 || note.region_id != 0 {
+        return true;
+    }
+    comp.current_comp
+        .iter()
+        .filter(|segment| {
+            segment.start <= note.start_sample
+                && note.start_sample < segment.start.saturating_add(segment.len)
+        })
+        .find_map(|segment| {
+            comp.takes
+                .iter()
+                .find(|take| take.id == segment.take_id)
+                .filter(|take| {
+                    take.lane
+                        && take
+                            .regions
+                            .first()
+                            .is_some_and(|region| region.track_id == note.track_id)
+                })
+        })
+        .is_none_or(|take| take.id == note.take_id)
+}
+
+/// Packs the ENGINE-VISIBLE note list: authoring contracts minus
+/// notes the comp filter mutes. Authoring metadata always keeps the
+/// full list; every comparison against a live engine snapshot must
+/// use this filtered pack (publish + history reconcile).
+fn pack_midi_note_contracts_filtered(
+    notes: &[MidiNoteContract],
+    comp: Option<&crate::comping::CompingOrchestrator>,
+) -> Vec<u64> {
     let mut order = (0..notes.len()).collect::<Vec<_>>();
     // Match the native store's stable start-sample ordering, including ties.
     order.sort_by_key(|&index| notes[index].start_sample);
     order
         .into_iter()
+        .filter(|&index| {
+            comp.is_none_or(|comp| midi_note_audible_under_comp(&notes[index], comp))
+        })
         .flat_map(|index| {
             let note = &notes[index];
             [
@@ -477,6 +525,7 @@ impl HirariCore {
     /// their result from the locked snapshot instead of racing another edit
     /// between a metadata read and replacement.
     fn publish_midi_note_contracts(
+        &self,
         engine: &crate::AudioEngine,
         notes: Vec<MidiNoteContract>,
         record_undo: bool,
@@ -488,7 +537,13 @@ impl HirariCore {
         if notes.len() > 100_000 || notes.iter().any(|note| note.validate().is_err()) {
             return false;
         }
-        let packed = pack_midi_note_contracts(&notes);
+        // Comp-filtered engine view (batch 421): authoring metadata
+        // below keeps EVERY note; only the packed snapshot the engine
+        // schedules drops notes muted by an active lane segment.
+        // Every comparison against the live engine snapshot must use
+        // this same filtered pack.
+        let comp_view = self.comping.lock().ok().map(|comp| (*comp).clone());
+        let packed = pack_midi_note_contracts_filtered(&notes, comp_view.as_ref());
         let Some(native_before) = engine.midi_notes_snapshot_checked() else {
             return false;
         };
@@ -497,7 +552,9 @@ impl HirariCore {
         if notes == *metadata && native_before == packed {
             return true;
         }
-        let before_metadata = if native_before == pack_midi_note_contracts(metadata) {
+        let before_metadata = if native_before
+            == pack_midi_note_contracts_filtered(metadata, comp_view.as_ref())
+        {
             metadata.clone()
         } else {
             let Some(before) = midi_contracts_from_packed(&native_before, metadata) else {
@@ -563,7 +620,7 @@ impl HirariCore {
         };
         crate::ensure_midi_transaction_baseline(engine, &mut pending, &metadata, &rates);
         let inside_transaction = pending.is_some();
-        Self::publish_midi_note_contracts(
+        self.publish_midi_note_contracts(
             engine,
             notes,
             record_undo,
@@ -606,7 +663,7 @@ impl HirariCore {
         {
             return false;
         }
-        Self::publish_midi_note_contracts(
+        self.publish_midi_note_contracts(
             engine,
             notes,
             record_undo,
@@ -629,6 +686,7 @@ impl HirariCore {
     /// The caller holds every authoring lock and the MIDI edit gate, so reset,
     /// redo invalidation, and another MIDI publication cannot interleave.
     fn reconcile_midi_authoring_after_history_locked(
+        &self,
         engine: &crate::AudioEngine,
         native_entry_id: u64,
         redo: bool,
@@ -649,13 +707,18 @@ impl HirariCore {
                     .cloned()
             })
             .flatten();
+        // The live engine snapshot is comp-filtered (batch 421), so
+        // the equality proof must pack through the same filter with
+        // the CURRENT comp view.
+        let comp_view = self.comping.lock().ok().map(|comp| (*comp).clone());
         let restored = target.and_then(|entry| {
             let (notes, entry_rates) = if redo {
                 (entry.after, entry.after_vibrato_rates)
             } else {
                 (entry.before, entry.before_vibrato_rates)
             };
-            (pack_midi_note_contracts(&notes) == packed).then_some((notes, entry_rates))
+            (pack_midi_note_contracts_filtered(&notes, comp_view.as_ref()) == packed)
+                .then_some((notes, entry_rates))
         });
         let Some((notes, next_rates)) = restored.or_else(|| {
             midi_contracts_from_packed(&packed, metadata)

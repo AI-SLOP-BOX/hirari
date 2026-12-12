@@ -271,7 +271,7 @@ impl HirariCore {
         if !changed {
             return Ok(MidiRangeEditSummary { matched, changed });
         }
-        if !Self::publish_midi_note_contracts(
+        if !self.publish_midi_note_contracts(
             engine,
             next,
             true,

@@ -11,18 +11,17 @@
 //!   (only the recording commit registers lane takes, internally).
 //!   Cycle commits stamp each note's `take_id` and register one lane
 //!   take per (track, pass); no segments are created yet.
-//! * (2) Playback note filter — THE remaining blocker. The only
-//!   playback consumer of segments is the audio mask path
-//!   (`apply_comping_audio_masks` -> per-region `NativeCompRange`
-//!   buffer masks). Scheduled-note playback never consults comp
-//!   state: the packed snapshot carries `region_id` for identity and
-//!   the probability hash only, and every published note is emitted
-//!   regardless of take or segment. Until a note filter at snapshot
-//!   schedule/publish time follows the active segment's take
-//!   (including the undo/redo/load restore funnels), registered lane
-//!   takes change nothing audible — deliberately: no fake comp.
-//!   (3) The arrange-canvas lane attach for MIDI clips follows the
-//!   filter.
+//! * (2) Playback note filter — LANDED (batch 421): the publish
+//!   layer packs only notes audible under the current comp
+//!   (`midi_note_audible_under_comp`): a lane-tagged note is muted
+//!   when a lane segment covering its start selects another take
+//!   on its track; with no covering lane segment every pass plays.
+//!   All funnels (edits, undo/redo reconcile, load restore) repack
+//!   through the same filtered pack; authoring metadata is never
+//!   filtered. Audio masks remain region-based and skip lane takes.
+//!   (3) The arrange-canvas lane attach for MIDI clips is the
+//!   remaining follow-up (segment painting/swipe reaches the filter
+//!   above; `select_comp_take` already segments a lane take).
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;

@@ -52,7 +52,7 @@ impl HirariCore {
         if !engine.is_undo_transaction_active() {
             pending.take();
         }
-        let authoring_synced = Self::reconcile_midi_authoring_after_history_locked(
+        let authoring_synced = self.reconcile_midi_authoring_after_history_locked(
             engine,
             native_entry_id,
             redo,

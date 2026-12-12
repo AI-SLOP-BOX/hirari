@@ -235,7 +235,7 @@ impl HirariCore {
         // The mirror may equal the merged result, but native state could still
         // have diverged through a lower-level API. publish decides whether a
         // no-op is safe, so let it reconcile instead of returning early.
-        if !Self::publish_midi_note_contracts(
+        if !self.publish_midi_note_contracts(
             engine,
             merged,
             true,
