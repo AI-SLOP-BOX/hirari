@@ -214,6 +214,8 @@ struct ParsedNoteImport {
     tracks: Vec<ImportBeatTrack>,
     tempo: Option<Vec<crate::project_contracts::TempoEventContract>>,
     signatures: Option<Vec<crate::project_contracts::TimeSignatureEventContract>>,
+    /// MusicXML only (batch 465): SMF carries no key signature.
+    key_signature: Option<crate::project_contracts::KeySignatureContract>,
 }
 
 fn sanitize_import_name(name: &str) -> String {
@@ -376,6 +378,7 @@ impl HirariCore {
                 tempo: parsed.has_explicit_tempo_map.then_some(parsed.tempo_map),
                 signatures: (!parsed.time_signature_map.is_empty())
                     .then_some(parsed.time_signature_map),
+                key_signature: None,
             },
             "Import MIDI",
         )?)
@@ -448,6 +451,7 @@ impl HirariCore {
                 tracks,
                 tempo,
                 signatures,
+                key_signature: score.key_signature,
             },
             "Import MusicXML Score",
         )
@@ -520,6 +524,10 @@ impl HirariCore {
         // touch the mirror. Snapshot it here so every abort path
         // through `fail` leaves no lane residue behind.
         let controllers_snapshot = self.clip_controller_events_json();
+        // Batch 465: the tonal state is outside the undo
+        // transaction, so snapshot the previous key signature for
+        // the abort path to restore (like the controller mirror).
+        let previous_key_signature = self.key_signature();
         self.begin_undo_transaction(undo_name);
         if !engine.is_undo_transaction_active() {
             return Err(NoteImportFailure::retryable(
@@ -530,6 +538,11 @@ impl HirariCore {
         let fail = |failure: NoteImportFailure| {
             let _ = self.abort_undo_transaction();
             let _ = self.restore_clip_controller_events_json(&controllers_snapshot);
+            let _ = self.set_key_signature(
+                previous_key_signature.fifths,
+                previous_key_signature.mode
+                    == crate::project_contracts::KeySignatureMode::Minor,
+            );
             failure
         };
 
@@ -559,6 +572,18 @@ impl HirariCore {
             }
             _ => 0,
         };
+        // Batch 465: the file's key signature (MusicXML only)
+        // becomes the project key inside the same transaction;
+        // the abort path above restores the previous one.
+        if let Some(key) = &parsed.key_signature {
+            let minor = key.mode == crate::project_contracts::KeySignatureMode::Minor;
+            if !self.set_key_signature(key.fifths, minor) {
+                return Err(fail(NoteImportFailure::new(
+                    "key_signature_apply_failed",
+                    "the file's key signature could not be applied",
+                )));
+            }
+        }
 
         let mut new_notes = Vec::with_capacity(note_count);
         let mut imported_track_ids: Vec<u32> = Vec::with_capacity(parsed.tracks.len());
@@ -1452,7 +1477,17 @@ mod import_tests {
                 grace: false,
             }],
         }];
-        let bytes = crate::musicxml::export_musicxml_mxl(&parts, &[], &[], "Mxl Import")
+        let bytes = crate::musicxml::export_musicxml_mxl(
+            &parts,
+            &[],
+            &[],
+            "Mxl Import",
+            &crate::project_contracts::KeySignatureContract::from_fifths(
+                1,
+                crate::project_contracts::KeySignatureMode::Major,
+            )
+            .expect("one sharp is valid"),
+        )
             .expect("mxl fixture must export");
         let path = temp_path("score.mxl");
         std::fs::write(&path, &bytes).expect("fixture must write");
@@ -1462,6 +1497,16 @@ mod import_tests {
             .expect(".mxl import must succeed");
         assert_eq!(report.tracks, 1);
         assert_eq!(report.notes, 1);
+        // Batch 465: the fixture's G-major key becomes the
+        // project key on import.
+        assert_eq!(
+            core.key_signature(),
+            crate::project_contracts::KeySignatureContract::from_fifths(
+                1,
+                crate::project_contracts::KeySignatureMode::Major,
+            )
+            .expect("one sharp is valid")
+        );
         let notes: serde_json::Value =
             serde_json::from_str(&core.midi_notes_json()).expect("notes JSON");
         let notes = notes.as_array().expect("notes array");

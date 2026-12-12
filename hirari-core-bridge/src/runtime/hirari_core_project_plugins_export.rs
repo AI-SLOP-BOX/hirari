@@ -86,19 +86,27 @@ impl HirariCore {
         let is_mxl = std::path::Path::new(path)
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("mxl"));
+        let key_signature = self.key_signature();
         if is_mxl {
             let bytes = crate::musicxml::export_musicxml_mxl(
                 &export_parts,
                 &time_signatures,
                 &tempo_events,
                 title,
+                &key_signature,
             )
             .map_err(anyhow::Error::msg)?;
             std::fs::write(path, &bytes)
                 .map_err(|error| anyhow::anyhow!("could not write MusicXML: {error}"))?;
         } else {
-            let xml = crate::musicxml::export_musicxml(&export_parts, &time_signatures, &tempo_events, title)
-                .map_err(anyhow::Error::msg)?;
+            let xml = crate::musicxml::export_musicxml(
+                &export_parts,
+                &time_signatures,
+                &tempo_events,
+                title,
+                &key_signature,
+            )
+            .map_err(anyhow::Error::msg)?;
             crate::musicxml::write_musicxml(std::path::Path::new(path), &xml)
                 .map_err(anyhow::Error::msg)?;
         }
