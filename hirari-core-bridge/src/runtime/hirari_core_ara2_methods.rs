@@ -193,6 +193,14 @@ fn restore_ara_editor_close_stash(
 /// the slot still stamps open at save and the publish loop still
 /// lists it. A partial rollback (parent offer unrestorable) still
 /// restores the stash intent but reports `close_preserved: false`.
+///
+/// `editor_live` separates intent from liveness on the rollback
+/// row (round-33 Trigger B): a restart that fails AFTER killing
+/// the old worker (replay-parameters failure stops it, spawn
+/// failure after stop) can restore offer+stash perfectly while
+/// no editor is attached — `close_preserved: true` with
+/// `editor_live: false`. Success rows always report
+/// `editor_live: false` (closed/detached by construction).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct AraEditorCloseVerdict {
     ok: bool,
@@ -200,6 +208,7 @@ struct AraEditorCloseVerdict {
     restarted: bool,
     stash_removed: bool,
     close_preserved: bool,
+    editor_live: bool,
 }
 
 fn ara_editor_close_verdict(
@@ -207,6 +216,7 @@ fn ara_editor_close_verdict(
     restarted: bool,
     stash_removed: bool,
     parent_restored: bool,
+    editor_live_after_rollback: bool,
 ) -> AraEditorCloseVerdict {
     if ara_editor_close_restart_needed(attached_after_clear) && !restarted {
         AraEditorCloseVerdict {
@@ -215,6 +225,7 @@ fn ara_editor_close_verdict(
             restarted: false,
             stash_removed: false,
             close_preserved: parent_restored,
+            editor_live: editor_live_after_rollback,
         }
     } else {
         AraEditorCloseVerdict {
@@ -223,6 +234,7 @@ fn ara_editor_close_verdict(
             restarted,
             stash_removed,
             close_preserved: false,
+            editor_live: false,
         }
     }
 }
@@ -1401,29 +1413,40 @@ impl HirariCore {
     /// decision (the window is the re-read itself; an attach that
     /// read the pre-clear handle in it still stamps open at save
     /// via the live-attached union).
-    /// Whether an `ara2_close_editor_json` result describes a PARTIAL
-    /// rollback (restart failed, stash restored, parent offer NOT
-    /// restored), and if so which slot it stranded. Single source
-    /// for the predicate (round-35 P3): hosts that track published
-    /// editor parents MUST drop the slot from that tracking when
-    /// this returns `Some` — the restored stash makes the slots
-    /// envelope byte-identical, so without invalidation the slot
-    /// never pends again in-session (the Hirari UI does exactly this
-    /// in its diagnostics publish loop; stable-API embedders must do
-    /// the equivalent). Strict: `ok:false` +
-    /// `code: ara2_editor_close_restart_failed` +
-    /// `parent_restored:false` + `stash_restored:true` + parseable
-    /// u32 track/slot; everything else (full rollback, setter
-    /// failure, success, malformed/older-core JSON) is `None`.
+    /// Whether an `ara2_close_editor_json` result describes a rollback
+    /// that STRANDED the slot's published-parent tracking, and if so
+    /// which slot. Single source for the predicate (round-35 P3):
+    /// hosts that track published editor parents MUST drop the slot
+    /// from that tracking when this returns `Some` — the restored
+    /// stash makes the slots envelope byte-identical, so without
+    /// invalidation the slot never pends again in-session (the Hirari
+    /// UI does exactly this in its diagnostics publish loop;
+    /// stable-API embedders must do the equivalent). Two stranded
+    /// shapes (round-36 Trigger B): the original partial rollback
+    /// (parent offer NOT restored), and a full-intent rollback whose
+    /// editor is nonetheless dead (`parent_restored:true` +
+    /// `editor_live:false` — the failed restart killed the worker;
+    /// re-offering re-attempts the restart under the usual backoff).
+    /// Strict: `ok:false` + `code: ara2_editor_close_restart_failed`
+    /// + `stash_restored:true` + parseable u32 track/slot + one of
+    /// the two shapes; everything else (live full rollback, setter
+    /// failure, success, malformed/older-core JSON without
+    /// `editor_live`) is `None`.
     pub fn ara2_close_partial_rollback_slot(result_json: &str) -> Option<(u32, u32)> {
         let value: serde_json::Value = serde_json::from_str(result_json).ok()?;
+        let parent_restored = value
+            .get("parent_restored")
+            .and_then(|value| value.as_bool());
+        let stranded = parent_restored == Some(false)
+            || (parent_restored == Some(true)
+                && value
+                    .get("editor_live")
+                    .and_then(|value| value.as_bool())
+                    == Some(false));
         if value.get("ok").and_then(|value| value.as_bool()) != Some(false)
             || value.get("code").and_then(|value| value.as_str())
                 != Some("ara2_editor_close_restart_failed")
-            || value
-                .get("parent_restored")
-                .and_then(|value| value.as_bool())
-                != Some(false)
+            || !stranded
             || value
                 .get("stash_restored")
                 .and_then(|value| value.as_bool())
@@ -1472,6 +1495,8 @@ impl HirariCore {
                 "restarted": false,
                 "stash_removed": false,
                 "close_preserved": true,
+                // Nothing was mutated: liveness is the entry state.
+                "editor_live": attached_at_entry,
             })
             .to_string();
         }
@@ -1532,11 +1557,20 @@ impl HirariCore {
                     }
                     None => false,
                 };
+                // Liveness probe AFTER rollback (round-33 Trigger B):
+                // the failed restart may have stopped/killed the old
+                // worker on its way down (replay failure stops it;
+                // spawn failure follows a stop), leaving offer+stash
+                // restored but no live editor. Intent preserved and
+                // editor live are different claims — report both.
+                let editor_live =
+                    self.ara2_editor_view_attached(track_id, plugin_index);
                 let verdict = ara_editor_close_verdict(
                     was_attached,
                     false,
                     stash_removed,
                     parent_restored,
+                    editor_live,
                 );
                 return serde_json::json!({
                     "ok": verdict.ok,
@@ -1552,11 +1586,12 @@ impl HirariCore {
                     "stash_restored": true,
                     "parent_restored": parent_restored,
                     "close_preserved": verdict.close_preserved,
+                    "editor_live": verdict.editor_live,
                 })
                 .to_string();
             }
         }
-        let verdict = ara_editor_close_verdict(was_attached, restarted, stash_removed, false);
+        let verdict = ara_editor_close_verdict(was_attached, restarted, stash_removed, false, false);
         serde_json::json!({
             "ok": verdict.ok,
             "operation": "ara2_close_editor",
@@ -1568,6 +1603,7 @@ impl HirariCore {
             "restarted": verdict.restarted,
             "stash_removed": verdict.stash_removed,
             "close_preserved": verdict.close_preserved,
+            "editor_live": verdict.editor_live,
         })
         .to_string()
     }
@@ -2119,76 +2155,98 @@ mod ara_editor_close_tests {
     // close_preserved tracks the parent-offer restore exactly.
     #[test]
     fn editor_close_verdict_table() {
-        let verdict = |attached: bool, restarted: bool, stash: bool, restored: bool| {
-            ara_editor_close_verdict(attached, restarted, stash, restored)
-        };
+        let verdict =
+            |attached: bool, restarted: bool, stash: bool, restored: bool, live: bool| {
+                ara_editor_close_verdict(attached, restarted, stash, restored, live)
+            };
         // Attached + restarted away: the only DETACHED row.
         assert_eq!(
-            verdict(true, true, true, false),
+            verdict(true, true, true, false, false),
             AraEditorCloseVerdict {
                 ok: true,
                 detached: true,
                 restarted: true,
                 stash_removed: true,
                 close_preserved: false,
+                editor_live: false,
             }
         );
         assert_eq!(
-            verdict(true, true, false, false),
+            verdict(true, true, false, false, false),
             AraEditorCloseVerdict {
                 ok: true,
                 detached: true,
                 restarted: true,
                 stash_removed: false,
                 close_preserved: false,
+                editor_live: false,
             }
         );
         // Never attached: intent cleared, or already closed.
         assert_eq!(
-            verdict(false, false, true, false),
+            verdict(false, false, true, false, false),
             AraEditorCloseVerdict {
                 ok: true,
                 detached: false,
                 restarted: false,
                 stash_removed: true,
                 close_preserved: false,
+                editor_live: false,
             }
         );
         assert_eq!(
-            verdict(false, false, false, false),
+            verdict(false, false, false, false, false),
             AraEditorCloseVerdict {
                 ok: true,
                 detached: false,
                 restarted: false,
                 stash_removed: false,
                 close_preserved: false,
+                editor_live: false,
             }
         );
-        // Restart failed + full rollback: close prevented, stash
-        // back in place (stash_removed false is the post-state).
+        // Restart failed + full rollback, editor survived: close
+        // prevented, stash back in place (stash_removed false is
+        // the post-state), editor still live.
         for stash in [true, false] {
             assert_eq!(
-                verdict(true, false, stash, true),
+                verdict(true, false, stash, true, true),
                 AraEditorCloseVerdict {
                     ok: false,
                     detached: false,
                     restarted: false,
                     stash_removed: false,
                     close_preserved: true,
+                    editor_live: true,
                 },
-                "full rollback, stash_removed_in_call={stash}"
+                "full rollback live, stash_removed_in_call={stash}"
+            );
+            // Trigger B: same rollback, but the failed restart
+            // killed the worker — intent preserved, editor offline.
+            assert_eq!(
+                verdict(true, false, stash, true, false),
+                AraEditorCloseVerdict {
+                    ok: false,
+                    detached: false,
+                    restarted: false,
+                    stash_removed: false,
+                    close_preserved: true,
+                    editor_live: false,
+                },
+                "full rollback offline, stash_removed_in_call={stash}"
             );
         }
         // Restart failed + parent unrestorable: stash intent is
         // still restored, but the close is NOT fully preserved.
         assert_eq!(
-            verdict(true, false, true, false),
+            verdict(true, false, true, false, true),
             AraEditorCloseVerdict {
                 ok: false,
                 detached: false,
                 restarted: false,
                 stash_removed: false,
                 close_preserved: false,
+                editor_live: true,
             }
         );
     }

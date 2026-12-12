@@ -45,6 +45,20 @@ fn ara_editor_close_status(result: &str) -> String {
             .and_then(|value| value.as_bool())
             == Some(true)
         {
+            // Trigger B (round-36): intent preserved but the failed
+            // restart killed the worker — the editor is offline, not
+            // "kept open". Absent editor_live (older core JSON) keeps
+            // the historical wording.
+            if value
+                .get("editor_live")
+                .and_then(|value| value.as_bool())
+                == Some(false)
+            {
+                return format!(
+                    "ARA EDITOR CLOSE FAILED · CLOSE PREVENTED · EDITOR OFFLINE \
+                     (open intent kept; re-attaches on worker restart) · {result}"
+                );
+            }
             return format!(
                 "ARA EDITOR CLOSE FAILED · CLOSE PREVENTED · EDITOR KEPT OPEN · {result}"
             );
@@ -1743,6 +1757,19 @@ mod tests {
         assert!(
             prevented.contains("CLOSE PREVENTED · EDITOR KEPT OPEN"),
             "preserved close status: {prevented}"
+        );
+        // Round-36 Trigger B: intent preserved but the failed
+        // restart killed the worker — offline, not "kept open".
+        let offline = ara_editor_close_status(
+            r#"{"ok":false,"code":"ara2_editor_close_restart_failed","detached":false,"close_preserved":true,"parent_restored":true,"stash_restored":true,"editor_live":false}"#,
+        );
+        assert!(
+            offline.contains("CLOSE PREVENTED · EDITOR OFFLINE"),
+            "offline rollback status: {offline}"
+        );
+        assert!(
+            !offline.contains("EDITOR KEPT OPEN"),
+            "a dead editor must not claim kept-open: {offline}"
         );
         assert!(
             !prevented.contains("DETACHED"),

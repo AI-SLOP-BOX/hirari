@@ -3836,8 +3836,20 @@ fn closing_an_editor_open_slot_clears_stash_and_stamps_closed_on_save() {
         ),
         Some((3, 1))
     );
+    // Trigger B (round-36): parent restored but editor dead — also
+    // stranded (re-offer re-attempts the restart under backoff).
+    assert_eq!(
+        crate::HirariCore::ara2_close_partial_rollback_slot(
+            "{\"ok\":false,\"code\":\"ara2_editor_close_restart_failed\",\
+             \"parent_restored\":true,\"stash_restored\":true,\"editor_live\":false,\"track_id\":3,\"plugin_index\":1}"
+        ),
+        Some((3, 1))
+    );
     for refused in [
-        // Full rollback (parent restored): no invalidation needed.
+        // Full rollback with a LIVE editor: attached-skip covers it.
+        "{\"ok\":false,\"code\":\"ara2_editor_close_restart_failed\",\"parent_restored\":true,\"stash_restored\":true,\"editor_live\":true,\"track_id\":3,\"plugin_index\":1}",
+        // Full rollback without the editor_live field (older core
+        // JSON): no invalidation — cannot prove stranding.
         "{\"ok\":false,\"code\":\"ara2_editor_close_restart_failed\",\"parent_restored\":true,\"stash_restored\":true,\"track_id\":3,\"plugin_index\":1}",
         // Stash not restored: not the stranded shape.
         "{\"ok\":false,\"code\":\"ara2_editor_close_restart_failed\",\"parent_restored\":false,\"stash_restored\":false,\"track_id\":3,\"plugin_index\":1}",
