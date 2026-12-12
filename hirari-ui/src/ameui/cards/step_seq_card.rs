@@ -1,20 +1,34 @@
 //! View cards for the AmeUI shell.
 use crate::ameui::*;
 
+/// Next per-lane length in the card cycler (batch 472):
+/// 4 -> 8 -> 16 -> 32 -> 64 -> 128 -> 4. Values outside the
+/// table advance to the next table step above them (or wrap).
+pub(in crate::ameui) fn next_lane_length(current: u8) -> u8 {
+    const STEPS: [u8; 6] = [4, 8, 16, 32, 64, 128];
+    STEPS
+        .iter()
+        .copied()
+        .find(|step| *step > current)
+        .unwrap_or(STEPS[0])
+}
+
 /// Retrogrades the step pattern (batch 464): every note on
 /// `track_id` (region 0) whose pitch is a lane pitch and whose
-/// onset sits on the step grid within the first 128 steps moves
-/// to the mirrored step (`127 - step`), keeping its length and
-/// every other field. Off-lane, off-grid, later-step and
-/// other-track notes pass through untouched. Returns the new
-/// list plus the reversed count, or `None` when nothing would
-/// change, so the caller can refuse without minting an undo
-/// entry. Alignment mirrors the card's active-cell detection
-/// (0.01-beat tolerance).
+/// onset sits on the step grid within its lane's window
+/// (`lane_steps[lane]`, batch 472; the full 128 when unset)
+/// moves to the mirrored step (`window - 1 - step`), keeping
+/// its length and every other field. Off-lane, off-grid,
+/// beyond-window and other-track notes pass through untouched.
+/// Returns the new list plus the reversed count, or `None` when
+/// nothing would change, so the caller can refuse without
+/// minting an undo entry. Alignment mirrors the card's
+/// active-cell detection (0.01-beat tolerance).
 pub(in crate::ameui) fn reverse_step_pattern_notes(
     notes: &[PianoNote],
     track_id: u32,
     lane_pitches: &[u8; 6],
+    lane_steps: &[u8; 6],
     step_beats: f64,
 ) -> Option<(Vec<PianoNote>, usize)> {
     if track_id == 0 || !step_beats.is_finite() || step_beats <= 0.0 {
@@ -26,19 +40,20 @@ pub(in crate::ameui) fn reverse_step_pattern_notes(
         if note.track_id != track_id || note.region_id != 0 {
             continue;
         }
-        if !lane_pitches.contains(&note.pitch) {
+        let Some(lane) = lane_pitches.iter().position(|pitch| *pitch == note.pitch) else {
             continue;
-        }
+        };
+        let window = usize::from(lane_steps[lane].clamp(1, 128));
         let Ok(step) = usize::try_from(((note.start_beat / step_beats as f32).round()) as i64)
         else {
             continue;
         };
-        if step >= 128
+        if step >= window
             || (note.start_beat - step as f32 * step_beats as f32).abs() > 0.01
         {
             continue;
         }
-        note.start_beat = (127 - step) as f32 * step_beats as f32;
+        note.start_beat = (window - 1 - step) as f32 * step_beats as f32;
         changed += 1;
     }
     if changed == 0 {
@@ -75,6 +90,7 @@ impl HirariAmeApp {
                             lane_pitches: [36, 38, 42, 46, 40, 45],
                             resolution: 16,
                             feel: 0,
+                            lane_steps: [128; 6],
                         },
                     );
                 let step_beats = {
@@ -86,6 +102,7 @@ impl HirariAmeApp {
                     4.0 / f64::from(pattern.resolution) * mult
                 };
                 let lane_pitches = pattern.lane_pitches;
+                let lane_steps = pattern.lane_steps;
                 let resolution = pattern.resolution;
                 let feel = pattern.feel;
                 let page = self.step_page.get().clamp(1, 8);
@@ -140,6 +157,7 @@ impl HirariAmeApp {
                                     lane_pitches: [36, 38, 42, 46, 40, 45],
                                     resolution: next,
                                     feel: 0,
+                                    lane_steps: [128; 6],
                                 },
                             ),
                         }
@@ -183,6 +201,7 @@ impl HirariAmeApp {
                                     lane_pitches: [36, 38, 42, 46, 40, 45],
                                     resolution: 16,
                                     feel: next,
+                                    lane_steps: [128; 6],
                                 },
                             ),
                         }
@@ -214,7 +233,13 @@ impl HirariAmeApp {
                         let Some(core) = &reverse_core else { return };
                         let notes = reverse_notes.get();
                         let Some((reversed, count)) =
-                            reverse_step_pattern_notes(&notes, track_id, &lane_pitches, step_beats)
+                            reverse_step_pattern_notes(
+                                &notes,
+                                track_id,
+                                &lane_pitches,
+                                &lane_steps,
+                                step_beats,
+                            )
                         else {
                             reverse_feedback.set(Some(
                                 "No lane notes on the step grid to reverse".to_owned(),
@@ -277,6 +302,7 @@ impl HirariAmeApp {
                                             lane_pitches: [36, 38, 42, 46, 40, 45],
                                             resolution: 16,
                                             feel: 0,
+                                            lane_steps: [128; 6],
                                         };
                                     if contract.lane_pitches[lane] > 0
                                         && !contract
@@ -330,6 +356,7 @@ impl HirariAmeApp {
                                             lane_pitches: [36, 38, 42, 46, 40, 45],
                                             resolution: 16,
                                             feel: 0,
+                                            lane_steps: [128; 6],
                                         };
                                     if contract.lane_pitches[lane] < 127
                                         && !contract
@@ -354,6 +381,52 @@ impl HirariAmeApp {
                                 }
                             }
                         });
+                    // Per-lane length cycler (batch 472): steps at
+                    // or beyond the lane length cannot gain new
+                    // notes (removal still works) and REVERSE
+                    // mirrors within the lane window.
+                    let lane_len_state = self.step_seq_patterns.clone();
+                    let lane_len_core = self.core.clone();
+                    let lane_len_feedback = self.transport_feedback.clone();
+                    let lane_len = lane_steps[lane];
+                    let lane_len_button = ButtonView::new(format!("LEN{lane_len}"))
+                        .action_id(format!("step_seq.lane_len.{lane}"))
+                        .secondary()
+                        .tooltip("Cycle this lane's step length (4/8/16/32/64/128)")
+                        .on_press(move |_| {
+                            let mut patterns = lane_len_state.get();
+                            match patterns
+                                .iter_mut()
+                                .find(|p| p.track_id == track_id && p.region_id == 0)
+                            {
+                                Some(pattern) => {
+                                    pattern.lane_steps[lane] =
+                                        next_lane_length(pattern.lane_steps[lane]);
+                                }
+                                None => patterns.push(
+                                    hirari_core_bridge::project::StepSequencerPatternContract {
+                                        track_id,
+                                        region_id: 0,
+                                        lane_pitches: [36, 38, 42, 46, 40, 45],
+                                        resolution: 16,
+                                        feel: 0,
+                                        lane_steps: [128; 6],
+                                    },
+                                ),
+                            }
+                            if let Some(core) = &lane_len_core {
+                                let report = lane_len_feedback.clone();
+                                if engine_checked(
+                                    core.set_step_sequencer_patterns_json(
+                                        &serde_json::to_string(&patterns).unwrap_or_default(),
+                                    ),
+                                    "Set step sequencer lane length",
+                                    move |msg| report.set(Some(msg)),
+                                ) {
+                                    lane_len_state.set(patterns);
+                                }
+                            }
+                        });
                     let mut cells: Vec<View> = Vec::with_capacity(16);
                     for step in 0..16usize {
                         let is_active = active.contains(&(pitch, step));
@@ -366,6 +439,7 @@ impl HirariAmeApp {
                         let velocity = velocity;
                         let probability = probability;
                         let gate = gate;
+                        let cell_lane_len = lane_len as usize;
                         let cell_button = ButtonView::new(if is_active { "×" } else { "·" })
                             .action_id(format!("step_seq.cell.{lane}.{step}"))
                             .secondary()
@@ -375,6 +449,7 @@ impl HirariAmeApp {
                                 let length_beats =
                                     (ship_step_beats as f32 * (gate / 100.0)).max(0.015625);
                                 let mut notes: Vec<PianoNote> = cell_notes.get();
+                                let mut changed = false;
                                 if let Some(index) = notes.iter().position(|note| {
                                     note.track_id == cell_track_id
                                         && note.region_id == 0
@@ -382,7 +457,8 @@ impl HirariAmeApp {
                                         && (note.start_beat - start_beat).abs() < 0.01
                                 }) {
                                     notes.remove(index);
-                                } else {
+                                    changed = true;
+                                } else if step_abs < cell_lane_len {
                                     notes.push(PianoNote {
                                         track_id: cell_track_id,
                                         region_id: 0,
@@ -404,9 +480,12 @@ impl HirariAmeApp {
                                         voice: 0,
                                         grace: false,
                                     });
+                                    changed = true;
                                 }
-                                if let Some(core) = &cell_core {
-                                    replace_notes(core, &cell_notes, notes, None);
+                                if changed {
+                                    if let Some(core) = &cell_core {
+                                        replace_notes(core, &cell_notes, notes, None);
+                                    }
                                 }
                             });
                         cells.push(cell_button.into());
@@ -415,6 +494,7 @@ impl HirariAmeApp {
                         View::Caption(format!("LANE {} · MIDI {pitch}", lane + 1)),
                         lane_minus.into(),
                         lane_plus.into(),
+                        lane_len_button.into(),
                     ];
                     lane_row.extend(cells);
                     lane_rows.push(View::HStack(lane_row));
@@ -520,8 +600,9 @@ mod tests {
             step_note(1, 40, 128.0 * 0.25),      // past the 128 window
             step_note(2, 36, 0.0),               // other track
         ];
+        let full = [128u8; 6];
         let (reversed, count) =
-            reverse_step_pattern_notes(&notes, 1, &lanes, 0.25).expect("three notes reverse");
+            reverse_step_pattern_notes(&notes, 1, &lanes, &full, 0.25).expect("three notes reverse");
         assert_eq!(count, 3);
         assert_eq!(reversed[0].start_beat, 127.0 * 0.25);
         assert_eq!(reversed[1].start_beat, 122.0 * 0.25);
@@ -529,12 +610,30 @@ mod tests {
         for index in 3..notes.len() {
             assert_eq!(reversed[index], notes[index], "index {index} untouched");
         }
+        // Batch 472 per-lane windows: lane 0 (pitch 36) length 16
+        // mirrors steps 0<->15 and leaves step 127 beyond its
+        // window untouched; lane 1 (pitch 38) keeps the full
+        // window. Lane-length cycler table pinned too.
+        assert_eq!(next_lane_length(4), 8);
+        assert_eq!(next_lane_length(16), 32);
+        assert_eq!(next_lane_length(128), 4);
+        assert_eq!(next_lane_length(0), 4);
+        assert_eq!(next_lane_length(5), 8);
+        let mut windowed = [128u8; 6];
+        windowed[0] = 16;
+        let (reversed, count) =
+            reverse_step_pattern_notes(&notes, 1, &lanes, &windowed, 0.25)
+                .expect("windowed reverse");
+        assert_eq!(count, 2);
+        assert_eq!(reversed[0].start_beat, 15.0 * 0.25);
+        assert_eq!(reversed[1].start_beat, 122.0 * 0.25);
+        assert_eq!(reversed[2], notes[2], "beyond lane window untouched");
         // Nothing to reverse refuses: empty list, track 0, bad grid.
-        assert_eq!(reverse_step_pattern_notes(&[], 1, &lanes, 0.25), None);
-        assert_eq!(reverse_step_pattern_notes(&notes, 0, &lanes, 0.25), None);
-        assert_eq!(reverse_step_pattern_notes(&notes, 1, &lanes, 0.0), None);
+        assert_eq!(reverse_step_pattern_notes(&[], 1, &lanes, &full, 0.25), None);
+        assert_eq!(reverse_step_pattern_notes(&notes, 0, &lanes, &full, 0.25), None);
+        assert_eq!(reverse_step_pattern_notes(&notes, 1, &lanes, &full, 0.0), None);
         assert_eq!(
-            reverse_step_pattern_notes(&[step_note(1, 60, 0.0)], 1, &lanes, 0.25),
+            reverse_step_pattern_notes(&[step_note(1, 60, 0.0)], 1, &lanes, &full, 0.25),
             None
         );
     }
@@ -565,6 +664,7 @@ mod tests {
                     lane_pitches: [36, 36, 42, 46, 40, 45],
                     resolution: 16,
                     feel: 0,
+                    lane_steps: [128; 6],
                 };
                 app.step_seq_patterns.set(vec![rejected.clone()]);
                 let mut harness = ame_ui::testing::UiTestHarness::new(
@@ -607,6 +707,7 @@ mod tests {
                         lane_pitches: [36, 38, 42, 46, 40, 45],
                         resolution: 16,
                         feel: 0,
+                        lane_steps: [128; 6],
                     },
                 ]);
                 harness.refresh().unwrap();

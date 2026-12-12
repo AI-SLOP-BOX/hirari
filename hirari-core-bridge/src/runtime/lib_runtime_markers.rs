@@ -68,7 +68,13 @@ impl HirariCore {
             if !matches!(track_type.as_str(), "Midi" | "MIDI" | "Instrument") {
                 return false;
             }
-            if !matches!(pattern.resolution, 4 | 8 | 16 | 32 | 64) || pattern.feel > 2 {
+            if !matches!(pattern.resolution, 4 | 8 | 16 | 32 | 64)
+                || pattern.feel > 2
+                || pattern
+                    .lane_steps
+                    .iter()
+                    .any(|steps| *steps == 0 || *steps > 128)
+            {
                 return false;
             }
             let unique_pitches: std::collections::HashSet<u8> =

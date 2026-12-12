@@ -1301,6 +1301,10 @@ impl ProjectDocument {
                 || unique_pitches.len() != pattern.lane_pitches.len()
                 || !matches!(pattern.resolution, 4 | 8 | 16 | 32 | 64)
                 || pattern.feel > 2
+                || pattern
+                    .lane_steps
+                    .iter()
+                    .any(|steps| *steps == 0 || *steps > 128)
             {
                 bail!("step-sequencer pattern settings are invalid");
             }

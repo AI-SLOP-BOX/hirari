@@ -350,10 +350,28 @@ pub struct StepSequencerPatternContract {
     pub resolution: u8,
     #[serde(default)]
     pub feel: u8,
+    /// Per-lane editable step window (batch 472): steps at or
+    /// beyond a lane's length cannot gain new notes and REVERSE
+    /// mirrors within the lane's own window. 128 (the full
+    /// 8-page window) is the default every lane ships with;
+    /// skipped on serialize so legacy documents stay unchanged.
+    #[serde(
+        default = "default_step_sequencer_lane_steps",
+        skip_serializing_if = "is_full_step_sequencer_lane_steps"
+    )]
+    pub lane_steps: [u8; 6],
 }
 
 fn default_step_sequencer_lane_pitches() -> [u8; 6] {
     [36, 38, 42, 46, 40, 45]
+}
+
+fn default_step_sequencer_lane_steps() -> [u8; 6] {
+    [128; 6]
+}
+
+fn is_full_step_sequencer_lane_steps(steps: &[u8; 6]) -> bool {
+    steps.iter().all(|step| *step == 128)
 }
 
 fn default_step_sequencer_resolution() -> u8 {

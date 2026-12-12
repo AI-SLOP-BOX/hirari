@@ -1115,4 +1115,30 @@ mod tests {
             changed["asset_reference_sha256"]
         );
     }
+    #[test]
+    fn step_sequencer_lane_steps_default_and_skip() {
+        // Batch 472: full windows are the default and stay out of
+        // the serialized form; a shortened lane serializes and
+        // round-trips; legacy JSON without the field loads full.
+        let pattern = StepSequencerPatternContract {
+            track_id: 1,
+            region_id: 0,
+            lane_pitches: [36, 38, 42, 46, 40, 45],
+            resolution: 16,
+            feel: 0,
+            lane_steps: [128; 6],
+        };
+        let json = serde_json::to_string(&pattern).unwrap();
+        assert!(!json.contains("lane_steps"), "full windows skip: {json}");
+        let back: StepSequencerPatternContract = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.lane_steps, [128; 6]);
+
+        let mut short = pattern;
+        short.lane_steps = [16, 128, 8, 128, 128, 4];
+        let json = serde_json::to_string(&short).unwrap();
+        assert!(json.contains("\"lane_steps\":[16,128,8,128,128,4]"), "{json}");
+        let back: StepSequencerPatternContract = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.lane_steps, short.lane_steps);
+    }
+
 }

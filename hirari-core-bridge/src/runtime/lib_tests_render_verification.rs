@@ -998,6 +998,7 @@ fn step_sequencer_patterns_survive_a_v2_save_and_reload() {
         lane_pitches: [36, 38, 42, 46, 40, 45],
         resolution: 32,
         feel: 1,
+        lane_steps: [128; 6],
     }];
     let payload = serde_json::to_string(&patterns).expect("patterns must serialize");
     assert!(core.set_step_sequencer_patterns_json(&payload));

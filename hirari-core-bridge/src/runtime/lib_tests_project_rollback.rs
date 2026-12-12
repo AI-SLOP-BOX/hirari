@@ -150,6 +150,7 @@ fn late_project_load_failure_restores_the_complete_editable_session() {
             lane_pitches: [36, 38, 42, 46, 40, 45],
             resolution: 32,
             feel: 1,
+            lane_steps: [128; 6],
         }])
         .unwrap()
     ));

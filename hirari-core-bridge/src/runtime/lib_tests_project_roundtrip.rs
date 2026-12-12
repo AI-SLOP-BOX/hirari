@@ -372,6 +372,7 @@ fn successful_load_remaps_project_ids_and_restores_macro_midi_learn_state() {
         lane_pitches: [36, 38, 42, 46, 40, 45],
         resolution: 32,
         feel: 1,
+        lane_steps: [128; 6],
     }];
     assert!(fixture.core.set_step_sequencer_patterns_json(
         &serde_json::to_string(&patterns).expect("patterns must serialize")
@@ -13413,6 +13414,7 @@ fn step_patterns_purged_on_region_then_track_delete() {
             lane_pitches: [36, 38, 42, 46, 40, 45],
             resolution: 16,
             feel: 0,
+            lane_steps: [128; 6],
         },
         crate::project::StepSequencerPatternContract {
             track_id: midi,
@@ -13420,6 +13422,7 @@ fn step_patterns_purged_on_region_then_track_delete() {
             lane_pitches: [36, 38, 42, 46, 40, 45],
             resolution: 16,
             feel: 0,
+            lane_steps: [128; 6],
         },
     ];
     assert!(fixture.core.set_step_sequencer_patterns_json(
