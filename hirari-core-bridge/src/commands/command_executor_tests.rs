@@ -454,3 +454,77 @@ fn failed_command_with_mid_attempt_undo_restores_tables_and_histories() {
     assert_eq!(marker_beat(&core, 77), None);
     assert_eq!(chord_names(&core), vec!["C".to_owned()]);
 }
+
+#[test]
+fn failed_command_rolls_back_comping_table_and_histories() {
+    // Batch-402 declared residual, completed in batch 418: comping
+    // actions recorded during a failed attempt must not survive —
+    // neither the registered take in the orchestrator nor its
+    // history entries.
+    let core = HirariCore::new().expect("core must initialize");
+    assert!(core.register_comp_take(7, "Take A", 0, 48_000));
+    let comping_before = core.comping_snapshot_json();
+    // Seed history + redo deterministically (synthetic entries over
+    // the current orchestrator, mirroring the marker seed pattern).
+    let current = core.comping.lock().unwrap().clone();
+    let seed_entry = crate::CompingHistoryEntry {
+        before: current.clone(),
+        after: current,
+        native_undo_depth: Some(0),
+    };
+    core.comping_history.lock().unwrap().push(seed_entry.clone());
+    core.comping_redo_history.lock().unwrap().push(seed_entry);
+    let comping_lens = (
+        core.comping_history.lock().unwrap().len(),
+        core.comping_redo_history.lock().unwrap().len(),
+    );
+    assert!(
+        comping_lens.0 >= 1 && comping_lens.1 == 1,
+        "seed must leave comping history non-empty and redo armed: {comping_lens:?}"
+    );
+
+    let command = rollback_test_command(
+        &core,
+        "rollback-comping",
+        vec![
+            CommandAction::RegisterCompTake {
+                take_id: 8,
+                name: "ZZTRYZZ".into(),
+                start_sample: 0,
+                end_sample: 48_000,
+            },
+            CommandAction::DeleteMarker { marker_id: 999_999 },
+        ],
+    );
+    let error =
+        execute(&core, &command).expect_err("command with a missing-marker delete must fail");
+    assert_eq!(error.code, "transaction_apply_failed");
+    assert!(
+        error.message.contains("comping_restore=true"),
+        "{}",
+        error.message
+    );
+    assert!(
+        error.message.contains("history_restore=true"),
+        "{}",
+        error.message
+    );
+
+    assert_eq!(
+        core.comping_snapshot_json(),
+        comping_before,
+        "attempt take must be rolled back out of the orchestrator"
+    );
+    assert!(
+        !core.comping_snapshot_json().contains("ZZTRYZZ"),
+        "attempt take name must not survive rollback"
+    );
+    assert_eq!(
+        (
+            core.comping_history.lock().unwrap().len(),
+            core.comping_redo_history.lock().unwrap().len(),
+        ),
+        comping_lens,
+        "comping history/redo stacks must be exactly pre-command"
+    );
+}

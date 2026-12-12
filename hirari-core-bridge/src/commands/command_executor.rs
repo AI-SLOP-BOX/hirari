@@ -122,13 +122,15 @@ fn search_snapshot(value: &Value, needle: &str, path: &str, hits: &mut Vec<Value
 /// compensates reversible mutations with the engine's undo stack if a later
 /// action fails.  External side effects are intentionally accepted only as a
 /// single-action transaction because they cannot be rolled back reliably.
-/// On rollback the track-stack, marker, chord-track and arranger tables are
-/// restored from the snapshots taken at entry, and the marker/chord
-/// snapshot-history stacks (history and redo) are restored verbatim from
-/// full clones captured at entry — after the compensating native-undo loop,
-/// which itself moves marker-history groups onto the redo stack — so no
-/// entry recorded during the failed attempt survives to be replayed (and
-/// resurrect the attempt's table) by a later undo/redo.
+/// On rollback the track-stack, marker, chord-track, comping and
+/// arranger tables are restored from the snapshots taken at entry, and
+/// the marker/chord/comping snapshot-history stacks (history and redo)
+/// are restored verbatim from full clones captured at entry — after the
+/// compensating native-undo loop, which itself moves marker-history
+/// groups onto the redo stack — so no entry recorded during the failed
+/// attempt survives to be replayed (and resurrect the attempt's table)
+/// by a later undo/redo. (The comping pair completed the batch-402
+/// declared residual.)
 pub fn execute(
     core: &HirariCore,
     command: &ValidatedCommand,
@@ -149,6 +151,9 @@ pub fn execute(
     let marker_redo_before = capture_history(&core.marker_redo_history);
     let chord_history_before = capture_history(&core.chord_history);
     let chord_redo_before = capture_history(&core.chord_redo_history);
+    let comping_snapshot_before = core.comping_snapshot_json();
+    let comping_history_before = capture_history(&core.comping_history);
+    let comping_redo_before = capture_history(&core.comping_redo_history);
     let extension_activation_before = command
         .actions
         .iter()
@@ -174,6 +179,8 @@ pub fn execute(
                 let stack_rolled_back = core.restore_track_stacks_json(&stack_snapshot_before);
                 let markers_rolled_back = core.restore_markers_json(&marker_snapshot_before);
                 let chords_rolled_back = restore_chord_track(core, &chord_snapshot_before);
+                let comping_rolled_back =
+                    core.restore_comping_snapshot_json(&comping_snapshot_before);
                 let arranger_rolled_back =
                     core.restore_arranger_sections_json(&arranger_snapshot_before);
                 // Restored last, after the undo loop above: the loop's
@@ -191,10 +198,16 @@ pub fn execute(
                     restore_history(&core.chord_history, &chord_history_before);
                 let chord_redo_restored =
                     restore_history(&core.chord_redo_history, &chord_redo_before);
+                let comping_history_restored =
+                    restore_history(&core.comping_history, &comping_history_before);
+                let comping_redo_restored =
+                    restore_history(&core.comping_redo_history, &comping_redo_before);
                 let histories_rolled_back = marker_history_restored
                     && marker_redo_restored
                     && chord_history_restored
-                    && chord_redo_restored;
+                    && chord_redo_restored
+                    && comping_history_restored
+                    && comping_redo_restored;
                 let mut extensions_rolled_back = true;
                 for (root, extension_id, enabled) in &extension_activation_before {
                     if crate::extensions::set_enabled(root, extension_id, *enabled).is_err() {
@@ -203,7 +216,7 @@ pub fn execute(
                 }
                 return Err(BridgeError::new(
                     "transaction_apply_failed",
-                    format!("{}; compensating rollback attempted={} stack_restore={stack_rolled_back} marker_restore={markers_rolled_back} arranger_restore={arranger_rolled_back} extension_restore={extensions_rolled_back} chord_restore={chords_rolled_back} history_restore={histories_rolled_back}", error.message, rolled_back),
+                    format!("{}; compensating rollback attempted={} stack_restore={stack_rolled_back} marker_restore={markers_rolled_back} arranger_restore={arranger_rolled_back} extension_restore={extensions_rolled_back} chord_restore={chords_rolled_back} history_restore={histories_rolled_back} comping_restore={comping_rolled_back}", error.message, rolled_back),
                 ));
             }
         }
