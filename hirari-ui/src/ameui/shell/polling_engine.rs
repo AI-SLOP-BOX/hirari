@@ -210,15 +210,28 @@ impl HirariAmeApp {
                 .set(core.control_room_talkback_enabled());
             self.test_tone_enabled.set(core.is_test_tone_enabled());
             self.low_latency_mode.set(core.low_latency_mode());
-            if let Some((protocol, source, enabled, readout)) =
-                parse_external_sync_status(&core.external_sync_status_json())
-            {
-                self.ext_sync_protocol.set(protocol);
-                if let Some(source) = source {
-                    self.ext_sync_source.set(source);
+            match parse_external_sync_status(&core.external_sync_status_json()) {
+                Some((protocol, source, enabled, readout)) => {
+                    self.clear_poll_mirror_error("external sync status");
+                    self.ext_sync_protocol.set(protocol);
+                    if let Some(source) = source {
+                        self.ext_sync_source.set(source);
+                    }
+                    self.ext_sync_enabled.set(enabled);
+                    self.ext_sync_readout.set(readout);
                 }
-                self.ext_sync_enabled.set(enabled);
-                self.ext_sync_readout.set(readout);
+                None => {
+                    // Keep the last good mirror (above), but surface the
+                    // failure once per episode instead of silently
+                    // painting stale sync state forever (round-35 P3).
+                    // Today the status JSON is hardcoded ok:true with
+                    // spellings the parser covers exhaustively, so this
+                    // is defense-in-depth against future enum/shape drift.
+                    self.note_poll_mirror_error(
+                        "external sync status",
+                        "status JSON unparseable".to_owned(),
+                    );
+                }
             }
             // VariAudio segments of the selected audio clip mirror here
             // so the AUDIO EDIT segment cycler reads state, not the engine.

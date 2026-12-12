@@ -139,6 +139,21 @@ fn sync_source_from_index(source: u32) -> Option<hirari_core_bridge::sync_transp
     })
 }
 
+/// The next cycler index for a source-cycler press, plus the
+/// off-table source it entered from when there is one: on-table
+/// sources advance one entry (mod 6); an off-table source (no
+/// cycler position) deliberately enters the table at index 0
+/// (INTERNAL), returned as `Some(previous)` so the handler can log
+/// the jump (round-35 P3 — the entry was previously silent).
+fn sync_source_cycler_next(
+    source: hirari_core_bridge::sync_transport::SyncSource,
+) -> (u32, Option<hirari_core_bridge::sync_transport::SyncSource>) {
+    match sync_source_cycler_index(source) {
+        Some(index) => ((index + 1) % 6, None),
+        None => (0, Some(source)),
+    }
+}
+
 /// Source value → cycler index (the inverse mapping); `None` for
 /// off-table values, which have no cycler position.
 fn sync_source_cycler_index(source: hirari_core_bridge::sync_transport::SyncSource) -> Option<u32> {
@@ -214,11 +229,26 @@ fn ext_sync_press_base(
     if let Some(state) = HirariAmeApp::engine_ext_sync_state(core) {
         return state;
     }
-    (
+    // Fallback path (round-35 P3): the engine read failed, so the
+    // candidate will be built from painted indexes — for an off-table
+    // stored source that means Internal-family values can overwrite
+    // the real routing (the batch-383 clobber). Today the status JSON
+    // always parses, so this is defense-in-depth: log loudly with the
+    // painted values instead of failing silently.
+    let painted = (
         protocol_state.get(),
         sync_source_from_index(source_state.get()).unwrap_or(SyncSource::Internal),
         enabled_state.get(),
-    )
+    );
+    log::warn!(
+        "external sync engine re-read failed at press time; building candidate \
+         from painted cycler state (protocol={}, source={:?}, enabled={}) — \
+         an off-table stored source may be overwritten",
+        painted.0,
+        painted.1,
+        painted.2
+    );
+    painted
 }
 
 /// Replaces the source segment of a mirrored readout line with a new
@@ -839,9 +869,13 @@ impl HirariAmeApp {
                     &sync_source_state,
                     &sync_source_enabled,
                 );
-                let next = sync_source_cycler_index(engine_source)
-                    .map(|index| (index + 1) % 6)
-                    .unwrap_or(0);
+                let (next, entered_from_off_table) = sync_source_cycler_next(engine_source);
+                if let Some(previous) = entered_from_off_table {
+                    log::info!(
+                        "external sync source cycler entered the table at INTERNAL \
+                         from off-table source {previous:?}"
+                    );
+                }
                 if apply_external_sync(
                     core,
                     engine_protocol,
@@ -1535,6 +1569,36 @@ mod tests {
             readout_with_source("EXTERNAL SYNC OFF", SyncSource::MidiPort(1)),
             "EXTERNAL SYNC OFF",
             "segment-less default readouts pass through for the next poll"
+        );
+    }
+
+    #[test]
+    fn sync_source_cycler_next_advances_table_and_reports_off_table_entry() {
+        use hirari_core_bridge::sync_transport::SyncSource;
+        // On-table: advance one entry (wrapping), no entry reported.
+        assert_eq!(sync_source_cycler_next(SyncSource::Internal), (1, None));
+        assert_eq!(
+            sync_source_cycler_next(SyncSource::MidiPort(2)),
+            (3, None)
+        );
+        assert_eq!(
+            sync_source_cycler_next(SyncSource::Network(8000)),
+            (0, None),
+            "last table entry wraps to INTERNAL without an off-table entry"
+        );
+        // Off-table: enter at INTERNAL (index 0) and report the source
+        // jumped from, so the handler logs it (round-35 P3).
+        assert_eq!(
+            sync_source_cycler_next(SyncSource::MidiPort(99)),
+            (0, Some(SyncSource::MidiPort(99)))
+        );
+        assert_eq!(
+            sync_source_cycler_next(SyncSource::AudioDevice(3)),
+            (0, Some(SyncSource::AudioDevice(3)))
+        );
+        assert_eq!(
+            sync_source_cycler_next(SyncSource::Network(1234)),
+            (0, Some(SyncSource::Network(1234)))
         );
     }
 
