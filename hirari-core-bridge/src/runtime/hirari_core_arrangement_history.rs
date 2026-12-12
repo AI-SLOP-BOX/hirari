@@ -274,11 +274,22 @@ impl HirariCore {
             if e.get_undo_count() == 0 {
                 if let Ok(mut history) = self.chord_history.lock() {
                     if let Some(entry) = history.pop() {
+                        // Poison parity (round-35 P3, batch 410):
+                        // move to redo only after install+push land.
+                        let mut installed = false;
                         if let Ok(mut chords) = self.chord_track.lock() {
                             *chords = entry.before.clone();
+                            installed = true;
                         }
-                        if let Ok(mut redo) = self.chord_redo_history.lock() {
-                            redo.push(entry);
+                        let mut pushed = false;
+                        if installed {
+                            if let Ok(mut redo) = self.chord_redo_history.lock() {
+                                redo.push(entry.clone());
+                                pushed = true;
+                            }
+                        }
+                        if !pushed {
+                            history.push(entry);
                         }
                     }
                 }
@@ -596,11 +607,30 @@ impl HirariCore {
         if before == 0 {
             if let Ok(mut history) = self.chord_history.lock() {
                 if let Some(entry) = history.pop() {
+                    // Poison parity (round-35 P3, batch 410): entry
+                    // back on history + retryable failure unless
+                    // install+push both landed.
+                    let mut installed = false;
                     if let Ok(mut chords) = self.chord_track.lock() {
                         *chords = entry.before.clone();
+                        installed = true;
                     }
-                    if let Ok(mut redo) = self.chord_redo_history.lock() {
-                        redo.push(entry);
+                    let mut pushed = false;
+                    if installed {
+                        if let Ok(mut redo) = self.chord_redo_history.lock() {
+                            redo.push(entry.clone());
+                            pushed = true;
+                        }
+                    }
+                    if !pushed {
+                        history.push(entry);
+                        return serde_json::json!({
+                            "ok": false,
+                            "code": "chord_undo_restore_failed",
+                            "retryable": true,
+                            "undo_depth": 0,
+                        })
+                        .to_string();
                     }
                     return serde_json::json!({"ok": true, "operation": "undo", "domain": "chord_track"}).to_string();
                 }
@@ -689,10 +719,33 @@ impl HirariCore {
             })
             .to_string();
         }
-        if let Ok(history) = self.chord_history.lock() {
-            if let Some(entry) = history.iter().find(|entry| entry.depth_after == before) {
-                if let Ok(mut chords) = self.chord_track.lock() {
+        // Chord find-restore with failure detection (round-35 P3):
+        // a matching entry whose install lock fails reports the
+        // retryable failure instead of ok:true over a skipped
+        // restore (the plain undo() path stays best-effort).
+        let chord_entry = self
+            .chord_history
+            .lock()
+            .ok()
+            .and_then(|history| {
+                history
+                    .iter()
+                    .find(|entry| entry.depth_after == before)
+                    .cloned()
+            });
+        if let Some(entry) = chord_entry {
+            match self.chord_track.lock() {
+                Ok(mut chords) => {
                     *chords = entry.before.clone();
+                }
+                Err(_) => {
+                    return serde_json::json!({
+                        "ok": false,
+                        "code": "chord_undo_restore_failed",
+                        "retryable": true,
+                        "undo_depth": engine.get_undo_count(),
+                    })
+                    .to_string();
                 }
             }
         }
@@ -720,13 +773,30 @@ impl HirariCore {
     pub fn redo(&self) {
         if let Some(e) = self.engine_opt() {
             if e.get_redo_count() == 0 {
-                if let Ok(mut redo) = self.chord_redo_history.lock() {
-                    if let Some(entry) = redo.pop() {
-                        if let Ok(mut chords) = self.chord_track.lock() {
-                            *chords = entry.after.clone();
-                        }
+                // Sequential locks + poison parity (round-35 P3,
+                // batch 410): entry returns to redo unless
+                // install+push both landed.
+                let popped = self
+                    .chord_redo_history
+                    .lock()
+                    .ok()
+                    .and_then(|mut redo| redo.pop());
+                if let Some(entry) = popped {
+                    let mut installed = false;
+                    if let Ok(mut chords) = self.chord_track.lock() {
+                        *chords = entry.after.clone();
+                        installed = true;
+                    }
+                    let mut pushed = false;
+                    if installed {
                         if let Ok(mut history) = self.chord_history.lock() {
-                            history.push(entry);
+                            history.push(entry.clone());
+                            pushed = true;
+                        }
+                    }
+                    if !pushed {
+                        if let Ok(mut redo) = self.chord_redo_history.lock() {
+                            redo.push(entry);
                         }
                     }
                 }
@@ -806,16 +876,38 @@ impl HirariCore {
         };
         let before = engine.get_redo_count();
         if before == 0 {
-            if let Ok(mut redo) = self.chord_redo_history.lock() {
-                if let Some(entry) = redo.pop() {
-                    if let Ok(mut chords) = self.chord_track.lock() {
-                        *chords = entry.after.clone();
-                    }
-                    if let Ok(mut history) = self.chord_history.lock() {
-                        history.push(entry);
-                    }
-                    return serde_json::json!({"ok": true, "operation": "redo", "domain": "chord_track"}).to_string();
+            // Sequential locks + poison parity (round-35 P3, batch 410).
+            let popped = self
+                .chord_redo_history
+                .lock()
+                .ok()
+                .and_then(|mut redo| redo.pop());
+            if let Some(entry) = popped {
+                let mut installed = false;
+                if let Ok(mut chords) = self.chord_track.lock() {
+                    *chords = entry.after.clone();
+                    installed = true;
                 }
+                let mut pushed = false;
+                if installed {
+                    if let Ok(mut history) = self.chord_history.lock() {
+                        history.push(entry.clone());
+                        pushed = true;
+                    }
+                }
+                if !pushed {
+                    if let Ok(mut redo) = self.chord_redo_history.lock() {
+                        redo.push(entry);
+                    }
+                    return serde_json::json!({
+                        "ok": false,
+                        "code": "chord_redo_restore_failed",
+                        "retryable": true,
+                        "redo_depth": 0,
+                    })
+                    .to_string();
+                }
+                return serde_json::json!({"ok": true, "operation": "redo", "domain": "chord_track"}).to_string();
             }
             // Sequential locks + poison parity (round-35 P3),
             // mirroring the comping twin below.
@@ -905,14 +997,28 @@ impl HirariCore {
             })
             .to_string();
         }
-        if let Ok(history) = self.chord_history.lock() {
+        // Chord find-restore with failure detection (round-35 P3),
+        // mirroring the undo twin above.
+        let chord_entry = self.chord_history.lock().ok().and_then(|history| {
             let depth_after = engine.get_undo_count();
-            if let Some(entry) = history
+            history
                 .iter()
                 .find(|entry| entry.depth_after == depth_after)
-            {
-                if let Ok(mut chords) = self.chord_track.lock() {
+                .cloned()
+        });
+        if let Some(entry) = chord_entry {
+            match self.chord_track.lock() {
+                Ok(mut chords) => {
                     *chords = entry.after.clone();
+                }
+                Err(_) => {
+                    return serde_json::json!({
+                        "ok": false,
+                        "code": "chord_redo_restore_failed",
+                        "retryable": true,
+                        "undo_depth": depth_after_native,
+                    })
+                    .to_string();
                 }
             }
         }

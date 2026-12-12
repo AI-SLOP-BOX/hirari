@@ -5563,6 +5563,63 @@ fn marker_record_with_poisoned_history_preserves_redo() {
 }
 
 #[test]
+fn chord_record_with_poisoned_history_preserves_redo() {
+    // Round-35 P3 chord parity (batch 410 markers): a dropped
+    // snapshot (poisoned chord_history) must not clear chord redo.
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core must initialize");
+    drain_native_history(&core);
+    assert!(core.add_chord_event(0, 60, vec![0, 4, 7], "C"));
+    assert!(core.move_chord_event(0, 480));
+    core.undo();
+    assert_eq!(
+        core.chord_redo_history.lock().unwrap().len(),
+        1,
+        "seed: one chord redo entry armed"
+    );
+    poison_test_mutex(&core.chord_history);
+    // After the undo the chord is back at tick 0; moving it applies
+    // the edit (its snapshot recording is what the poison drops).
+    assert!(core.move_chord_event(0, 960), "the edit itself applies");
+    assert_eq!(
+        core.chord_redo_history.lock().unwrap().len(),
+        1,
+        "poisoned history drops the snapshot but must preserve redo"
+    );
+}
+
+#[test]
+fn chord_diagnostic_undo_with_poisoned_track_restores_entry_and_reports_failure() {
+    // Round-35 P3 chord parity: install failure at depth 0 returns
+    // the entry to history and reports chord_undo_restore_failed
+    // instead of ok:true over a stack-hop that did not happen.
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core must initialize");
+    drain_native_history(&core);
+    assert!(core.add_chord_event(0, 60, vec![0, 4, 7], "C"));
+    assert!(core.move_chord_event(0, 480));
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = core.chord_track.lock_recover();
+        panic!("intentional poison for chord install failure");
+    }));
+    let result: serde_json::Value =
+        serde_json::from_str(&core.undo_diagnostic_json()).unwrap();
+    assert_eq!(result["ok"], false, "diagnostic undo: {result}");
+    assert_eq!(result["code"], "chord_undo_restore_failed");
+    assert_eq!(result["retryable"], true);
+    assert_eq!(
+        core.chord_history.lock().unwrap().len(),
+        2,
+        "failed install must return the entry to chord history"
+    );
+    assert_eq!(
+        core.chord_redo_history.lock().unwrap().len(),
+        0,
+        "failed install must not stack-hop into redo"
+    );
+}
+
+#[test]
 fn marker_group_undo_with_poisoned_table_restores_group_and_purged_redo() {
     // Round-35 P3: install failure inside the bundled-group undo
     // restores both the popped group (to history) and the

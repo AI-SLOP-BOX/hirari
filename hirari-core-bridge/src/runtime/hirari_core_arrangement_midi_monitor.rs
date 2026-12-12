@@ -161,13 +161,22 @@ impl HirariCore {
         // regrows by undo pops moving entries out of this capped
         // history, so it can never exceed the history it came from.
         let cap = self.undo_max_depth();
-        if let Ok(mut history) = self.chord_history.lock() {
+        // Poison parity (round-35 P3, mirroring batch 410 markers):
+        // a poisoned history lock drops the snapshot WITHOUT
+        // clearing redo.
+        let recorded = if let Ok(mut history) = self.chord_history.lock() {
             history.push(crate::ChordHistoryEntry {
                 depth_after: 0,
                 before,
                 after,
             });
             Self::trim_chord_history_to_cap(&mut history, cap);
+            true
+        } else {
+            false
+        };
+        if !recorded {
+            return;
         }
         if let Ok(mut redo) = self.chord_redo_history.lock() {
             redo.clear();
