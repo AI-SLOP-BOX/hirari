@@ -1,6 +1,190 @@
 //! View cards for the AmeUI shell.
 use crate::ameui::*;
+
+/// Every palette special, in paint order. Shared by the button
+/// builder and Enter-to-run-first-match (batch 435).
+const SPOTLIGHT_COMMANDS: [(&str, SpotlightCommand); 13] = [
+    ("TOGGLE PLAY", SpotlightCommand::TogglePlay),
+    ("TOGGLE LOOP", SpotlightCommand::ToggleLoop),
+    ("TOGGLE METRONOME", SpotlightCommand::ToggleMetronome),
+    ("SAVE PROJECT", SpotlightCommand::Save),
+    ("NEW PROJECT", SpotlightCommand::New),
+    ("CYCLE SNAP", SpotlightCommand::SnapCycle),
+    ("ZOOM IN", SpotlightCommand::ZoomIn),
+    ("ZOOM OUT", SpotlightCommand::ZoomOut),
+    ("FIT ARRANGEMENT", SpotlightCommand::Fit),
+    ("RENDER MASTER", SpotlightCommand::RenderMaster),
+    ("EXPORT MIDI", SpotlightCommand::ExportMidi),
+    ("TOGGLE AUTO-LOCK", SpotlightCommand::LockToggle),
+    ("UNDO", SpotlightCommand::Undo),
+];
+
+/// Owned handles spotlight command execution needs. Button
+/// closures and the palette-Enter dispatch share
+/// `run_local_spotlight_command` (batch 435) instead of each
+/// cloning a dozen states into its own closure.
+#[derive(Clone)]
+struct SpotlightDeps {
+    core: Option<std::rc::Rc<hirari_core_bridge::HirariCore>>,
+    transport_commands: std::rc::Rc<std::cell::RefCell<Vec<TransportCommand>>>,
+    loop_enabled: ame_ui::app::State<bool>,
+    metronome_enabled: ame_ui::app::State<bool>,
+    transport_feedback: ame_ui::app::State<Option<String>>,
+    arrange_snap_division: ame_ui::app::State<f32>,
+    arrange_zoom: ame_ui::app::State<f32>,
+    arrange_locked: ame_ui::app::State<bool>,
+    dirty_layout: std::rc::Rc<std::cell::Cell<u64>>,
+    pending_midi: DialogSlot,
+    save_dialog_open: ame_ui::app::State<bool>,
+}
+
+/// Executes a locally dispatched spotlight command. Save, New and
+/// RenderMaster never reach here from their buttons (they are
+/// ActionOnly and dispatch centrally); their arms stay empty for
+/// exhaustiveness, as before.
+fn run_local_spotlight_command(deps: &SpotlightDeps, command: SpotlightCommand) {
+    let Some(core) = &deps.core else { return };
+    match command {
+        SpotlightCommand::TogglePlay => {
+            deps.transport_commands
+                .borrow_mut()
+                .push(TransportCommand::TogglePlay);
+        }
+        SpotlightCommand::ToggleLoop => {
+            // Transport-bar pattern: `set_loop` is
+            // void (and refuses during a recording
+            // preview), so re-read the engine truth
+            // after the set and only move the local
+            // mirror on a match.
+            let target = !deps.loop_enabled.get();
+            let accepted = {
+                core.set_loop(target);
+                core.is_loop_enabled() == target
+            };
+            let report = deps.transport_feedback.clone();
+            if engine_checked(accepted, "Toggle loop", move |msg| {
+                report.set(Some(msg));
+            }) {
+                deps.loop_enabled.set(target);
+            }
+        }
+        SpotlightCommand::ToggleMetronome => {
+            // Same re-read-verify as transport:
+            // `set_metronome_enabled` is void, so
+            // only move the mirror when the engine
+            // readback matches the target.
+            let target = !deps.metronome_enabled.get();
+            let accepted = {
+                core.set_metronome_enabled(target);
+                core.is_metronome_enabled() == target
+            };
+            let report = deps.transport_feedback.clone();
+            if engine_checked(accepted, "Toggle metronome", move |msg| {
+                report.set(Some(msg));
+            }) {
+                deps.metronome_enabled.set(target);
+            }
+        }
+        // Intentionally empty here: these dispatch
+        // centrally via the "spotlight.save project"
+        // / "spotlight.new project" action aliases in
+        // `view.rs`, which the framework fires
+        // alongside this press.
+        SpotlightCommand::Save | SpotlightCommand::New => {}
+        SpotlightCommand::SnapCycle => {
+            const DIVISIONS: [u32; 5] = [1, 2, 4, 8, 16];
+            let current = deps.arrange_snap_division.get() as u32;
+            let next = DIVISIONS
+                .iter()
+                .find(|division| **division > current)
+                .copied()
+                .unwrap_or(DIVISIONS[0]);
+            deps.arrange_snap_division.set(next as f32);
+        }
+        SpotlightCommand::ZoomIn => {
+            deps.arrange_zoom.set((deps.arrange_zoom.get() * 1.25).min(ARRANGE_ZOOM_MAX));
+        }
+        SpotlightCommand::ZoomOut => {
+            deps.arrange_zoom.set((deps.arrange_zoom.get() / 1.25).max(ARRANGE_ZOOM_MIN));
+        }
+        SpotlightCommand::Fit => {
+            deps.arrange_zoom.set(1.0);
+        }
+        // Intentionally empty here: this dispatches
+        // centrally via the "spotlight.render master"
+        // action alias in `view.rs`, which the
+        // framework fires alongside this press.
+        SpotlightCommand::RenderMaster => {}
+        SpotlightCommand::ExportMidi => {
+            // Same wired flow as the export card's
+            // MIDI button: defer while a save dialog
+            // is already open or a MIDI dialog is
+            // pending, otherwise launch into the
+            // shared pending slot the poll drains.
+            if deps.save_dialog_open.get() || dialog_slot_pending(&deps.pending_midi)
+            {
+                return;
+            }
+            let dialog = ame_ui::platform::NativeFileDialog::new()
+                .set_file_name("project.mid")
+                .add_filter("MIDI file", &["mid", "midi"]);
+            store_dialog_handle(&deps.pending_midi, dialog.save_file_handle());
+        }
+        SpotlightCommand::LockToggle => {
+            deps.arrange_locked.set(!deps.arrange_locked.get());
+            deps.dirty_layout.set(deps.dirty_layout.get().wrapping_add(1));
+        }
+        SpotlightCommand::Undo => {
+            let _ = core.undo();
+        }
+    }
+}
+
 impl HirariAmeApp {
+    fn spotlight_deps(&self) -> SpotlightDeps {
+        SpotlightDeps {
+            core: self.core.clone(),
+            transport_commands: self.transport_commands.clone(),
+            loop_enabled: self.loop_enabled.clone(),
+            metronome_enabled: self.metronome_enabled.clone(),
+            transport_feedback: self.transport_feedback.clone(),
+            arrange_snap_division: self.arrange_snap_division.clone(),
+            arrange_zoom: self.arrange_zoom.clone(),
+            arrange_locked: self.arrange_locked.clone(),
+            dirty_layout: self.dirty_layout.clone(),
+            pending_midi: self.pending_midi.clone(),
+            save_dialog_open: self.save_dialog_open.clone(),
+        }
+    }
+
+    /// Palette Enter (batch 435): runs the first command matching
+    /// the submitted query and closes the palette. Save/New/
+    /// RenderMaster take the same central dispatch their buttons
+    /// use; everything else runs locally. No match keeps the
+    /// palette open and reports through the transport feedback.
+    pub(in crate::ameui) fn run_first_spotlight_match(&mut self, query: &str) {
+        let filter = query.to_lowercase();
+        let command = SPOTLIGHT_COMMANDS
+            .into_iter()
+            .find(|(label, _)| filter.is_empty() || label.to_lowercase().contains(&filter))
+            .map(|(_, command)| command);
+        let Some(command) = command else {
+            self.transport_feedback
+                .set(Some("SPOTLIGHT: NO MATCHING COMMAND".to_owned()));
+            return;
+        };
+        self.show_spotlight.set(false);
+        match command {
+            SpotlightCommand::Save => self.request_project_save(),
+            SpotlightCommand::New => self.request_project_transition(ProjectTransition::New),
+            SpotlightCommand::RenderMaster => self.choose_audio_export(AudioExportKind::Mix),
+            other => {
+                let deps = self.spotlight_deps();
+                run_local_spotlight_command(&deps, other);
+            }
+        }
+    }
+
     pub(crate) fn spotlight_card_view(&self) -> View {
         let spotlight_card = {
             let query_state = self.spotlight_query.clone();
@@ -15,31 +199,12 @@ impl HirariAmeApp {
             // once per mount), so typing filters immediately
             // instead of needing a click first.
             .autofocus(true)
-            .on_change(move |value| query_state.set(value))
-            .on_submit(|| {});
-            let spotlight_core = self.core.clone();
-            let spotlight_midi_pending = self.pending_midi.clone();
-            let spotlight_midi_save_open = self.save_dialog_open.clone();
-            let transport_commands = self.transport_commands.clone();
-            let loop_toggle = self.loop_enabled.clone();
-            let metro_toggle = self.metronome_enabled.clone();
-            let toggle_feedback = self.transport_feedback.clone();
+            .on_change(move |value| query_state.set(value));
+            // Enter submits via submit_action_id above; the central
+            // "spotlight.query" arm runs the first match (batch 435).
+            let deps = self.spotlight_deps();
             let filter = self.spotlight_query.get().to_lowercase();
-            let commands: [(&str, SpotlightCommand); 13] = [
-                ("TOGGLE PLAY", SpotlightCommand::TogglePlay),
-                ("TOGGLE LOOP", SpotlightCommand::ToggleLoop),
-                ("TOGGLE METRONOME", SpotlightCommand::ToggleMetronome),
-                ("SAVE PROJECT", SpotlightCommand::Save),
-                ("NEW PROJECT", SpotlightCommand::New),
-                ("CYCLE SNAP", SpotlightCommand::SnapCycle),
-                ("ZOOM IN", SpotlightCommand::ZoomIn),
-                ("ZOOM OUT", SpotlightCommand::ZoomOut),
-                ("FIT ARRANGEMENT", SpotlightCommand::Fit),
-                ("RENDER MASTER", SpotlightCommand::RenderMaster),
-                ("EXPORT MIDI", SpotlightCommand::ExportMidi),
-                ("TOGGLE AUTO-LOCK", SpotlightCommand::LockToggle),
-                ("UNDO", SpotlightCommand::Undo),
-            ];
+            let commands = SPOTLIGHT_COMMANDS;
             let matches: Vec<(String, SpotlightCommand)> = if filter.is_empty() {
                 commands
                     .into_iter()
@@ -54,18 +219,7 @@ impl HirariAmeApp {
             };
             let mut buttons: Vec<View> = Vec::new();
             for (label, command) in matches {
-                let core = spotlight_core.clone();
-                let transport_commands = transport_commands.clone();
-                let loop_on = loop_toggle.clone();
-                let metro = metro_toggle.clone();
-                let loop_feedback = toggle_feedback.clone();
-                let metro_feedback = toggle_feedback.clone();
-                let snap_state = self.arrange_snap_division.clone();
-                let zoom_state = self.arrange_zoom.clone();
-                let lock_state = self.arrange_locked.clone();
-                let lock_layout = self.dirty_layout.clone();
-                let midi_pending = spotlight_midi_pending.clone();
-                let midi_save_dialog_open = spotlight_midi_save_open.clone();
+                let deps = deps.clone();
                 let button = ButtonView::new(label.to_owned())
                     .action_id(format!("spotlight.{}", label.to_lowercase()))
                     .secondary()
@@ -87,103 +241,7 @@ impl HirariAmeApp {
                             ame_ui::view::ButtonPressHandling::LocalOnly
                         },
                     )
-                    .on_press(move |_| {
-                        let Some(core) = &core else { return };
-                        match command {
-                            SpotlightCommand::TogglePlay => {
-                                transport_commands
-                                    .borrow_mut()
-                                    .push(TransportCommand::TogglePlay);
-                            }
-                            SpotlightCommand::ToggleLoop => {
-                                // Transport-bar pattern: `set_loop` is
-                                // void (and refuses during a recording
-                                // preview), so re-read the engine truth
-                                // after the set and only move the local
-                                // mirror on a match.
-                                let target = !loop_on.get();
-                                let accepted = {
-                                    core.set_loop(target);
-                                    core.is_loop_enabled() == target
-                                };
-                                let report = loop_feedback.clone();
-                                if engine_checked(accepted, "Toggle loop", move |msg| {
-                                    report.set(Some(msg));
-                                }) {
-                                    loop_on.set(target);
-                                }
-                            }
-                            SpotlightCommand::ToggleMetronome => {
-                                // Same re-read-verify as transport:
-                                // `set_metronome_enabled` is void, so
-                                // only move the mirror when the engine
-                                // readback matches the target.
-                                let target = !metro.get();
-                                let accepted = {
-                                    core.set_metronome_enabled(target);
-                                    core.is_metronome_enabled() == target
-                                };
-                                let report = metro_feedback.clone();
-                                if engine_checked(accepted, "Toggle metronome", move |msg| {
-                                    report.set(Some(msg));
-                                }) {
-                                    metro.set(target);
-                                }
-                            }
-                            // Intentionally empty here: these dispatch
-                            // centrally via the "spotlight.save project"
-                            // / "spotlight.new project" action aliases in
-                            // `view.rs`, which the framework fires
-                            // alongside this press.
-                            SpotlightCommand::Save | SpotlightCommand::New => {}
-                            SpotlightCommand::SnapCycle => {
-                                const DIVISIONS: [u32; 5] = [1, 2, 4, 8, 16];
-                                let current = snap_state.get() as u32;
-                                let next = DIVISIONS
-                                    .iter()
-                                    .find(|division| **division > current)
-                                    .copied()
-                                    .unwrap_or(DIVISIONS[0]);
-                                snap_state.set(next as f32);
-                            }
-                            SpotlightCommand::ZoomIn => {
-                                zoom_state.set((zoom_state.get() * 1.25).min(ARRANGE_ZOOM_MAX));
-                            }
-                            SpotlightCommand::ZoomOut => {
-                                zoom_state.set((zoom_state.get() / 1.25).max(ARRANGE_ZOOM_MIN));
-                            }
-                            SpotlightCommand::Fit => {
-                                zoom_state.set(1.0);
-                            }
-                            // Intentionally empty here: this dispatches
-                            // centrally via the "spotlight.render master"
-                            // action alias in `view.rs`, which the
-                            // framework fires alongside this press.
-                            SpotlightCommand::RenderMaster => {}
-                            SpotlightCommand::ExportMidi => {
-                                // Same wired flow as the export card's
-                                // MIDI button: defer while a save dialog
-                                // is already open or a MIDI dialog is
-                                // pending, otherwise launch into the
-                                // shared pending slot the poll drains.
-                                if midi_save_dialog_open.get() || dialog_slot_pending(&midi_pending)
-                                {
-                                    return;
-                                }
-                                let dialog = ame_ui::platform::NativeFileDialog::new()
-                                    .set_file_name("project.mid")
-                                    .add_filter("MIDI file", &["mid", "midi"]);
-                                store_dialog_handle(&midi_pending, dialog.save_file_handle());
-                            }
-                            SpotlightCommand::LockToggle => {
-                                lock_state.set(!lock_state.get());
-                                lock_layout.set(lock_layout.get().wrapping_add(1));
-                            }
-                            SpotlightCommand::Undo => {
-                                let _ = core.undo();
-                            }
-                        }
-                    });
+                    .on_press(move |_| run_local_spotlight_command(&deps, command));
                 buttons.push(button.into());
             }
             // Round-13 F9: every menu-table command is palette-reachable
@@ -467,6 +525,69 @@ mod tests {
             harness.focused_widget_id(),
             Some(field),
             "spotlight query must hold focus on open"
+        );
+    }
+
+    #[test]
+    fn spotlight_enter_runs_first_match_and_closes() {
+        // Batch 435: Enter in the palette runs the first matching
+        // command (same execution as its button) and closes.
+        let context = ame_ui::app::StateContext::default();
+        let app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        core.set_loop(false);
+        app.loop_enabled.set(false);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("MASTER".to_owned());
+        app.show_spotlight.set(true);
+        app.show_spectrum.set(false);
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 2200,
+                height: 1400,
+            },
+        )
+        .unwrap();
+        harness.type_text("toggle loop").unwrap();
+        harness.press_enter().unwrap();
+        assert!(core.is_loop_enabled(), "Enter must run TOGGLE LOOP");
+        assert_eq!(
+            harness.app().loop_enabled.get(),
+            core.is_loop_enabled(),
+            "mirror must follow the engine readback"
+        );
+        assert!(
+            !harness.app().show_spotlight.get(),
+            "a matched Enter closes the palette"
+        );
+    }
+
+    #[test]
+    fn spotlight_enter_no_match_stays_open_and_reports() {
+        let context = ame_ui::app::StateContext::default();
+        let app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("MASTER".to_owned());
+        app.show_spotlight.set(true);
+        app.show_spectrum.set(false);
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 2200,
+                height: 1400,
+            },
+        )
+        .unwrap();
+        harness.type_text("zzz-no-such-command").unwrap();
+        harness.press_enter().unwrap();
+        assert!(
+            harness.app().show_spotlight.get(),
+            "no-match Enter keeps the palette open for editing"
+        );
+        assert_eq!(
+            harness.app().transport_feedback.get().as_deref(),
+            Some("SPOTLIGHT: NO MATCHING COMMAND")
         );
     }
 }

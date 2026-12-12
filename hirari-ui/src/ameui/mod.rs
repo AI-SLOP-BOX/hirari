@@ -118,6 +118,7 @@ impl ButtonView {
     }
 }
 
+#[derive(Clone, Copy)]
 enum SpotlightCommand {
     TogglePlay,
     ToggleLoop,
@@ -1612,7 +1613,10 @@ pub struct HirariAmeApp {
     dirty_scroll: Cell<f32>,
     dirty_selected: Cell<Option<(u32, i32)>>,
     dirty_piano: Cell<(u32, u64)>,
-    dirty_layout: Cell<u64>,
+    // Rc-shared (batch 435): toolbar/spotlight closures clone this
+    // cell to bump it; a plain Cell clone copied the value, so those
+    // bumps never reached the app (latent lost-update).
+    dirty_layout: Rc<Cell<u64>>,
     dirty_layout_seen: Cell<u64>,
     /// Seen-state cells for the extended poll snapshot (round 9 A3):
     /// drum mode, note selection (primary + len/first/last), cycle
@@ -2150,7 +2154,7 @@ pub fn create_app(
         dirty_scroll: Cell::new(-1.0),
         dirty_selected: Cell::new(Some((u32::MAX, 0))),
         dirty_piano: Cell::new((0, 424_242)),
-        dirty_layout: Cell::new(424_242),
+        dirty_layout: Rc::new(Cell::new(424_242)),
         dirty_layout_seen: Cell::new(424_243),
         // Sentinels differ from every plausible first snapshot, so
         // the first poll bumps both scene revisions (as the cells

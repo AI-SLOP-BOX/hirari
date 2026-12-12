@@ -3796,7 +3796,16 @@ impl App for HirariAmeApp {
             }
         }
         match event {
-            AmeEvent::ActionInvoked { action_id, .. } => match action_id.as_str() {
+            AmeEvent::ActionInvoked {
+                action_id, value, ..
+            } => match action_id.as_str() {
+                // Palette Enter (batch 435): submit carries the field
+                // text as the action value; run the first match.
+                "spotlight.query" => {
+                    if let Some(ame_ui::event::ActionValue::Text(query)) = value {
+                        self.run_first_spotlight_match(query);
+                    }
+                }
                 "close.cancel" => self.confirm_close_cancel(),
                 "close.save" => self.confirm_close_save(),
                 "close.discard" => self.confirm_close_discard(),
