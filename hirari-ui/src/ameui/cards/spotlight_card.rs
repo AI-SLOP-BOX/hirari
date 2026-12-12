@@ -69,6 +69,24 @@ impl HirariAmeApp {
                 let button = ButtonView::new(label.to_owned())
                     .action_id(format!("spotlight.{}", label.to_lowercase()))
                     .secondary()
+                    // #131: exactly one dispatch path per entry.
+                    // Save/New/RenderMaster dispatch centrally (their
+                    // on_press arms above are intentionally empty), so
+                    // they are ActionOnly; every other special runs
+                    // locally and its spotlight.* id is not handled
+                    // centrally, so it is LocalOnly.
+                    .press_handling(
+                        if matches!(
+                            command,
+                            SpotlightCommand::Save
+                                | SpotlightCommand::New
+                                | SpotlightCommand::RenderMaster
+                        ) {
+                            ame_ui::view::ButtonPressHandling::ActionOnly
+                        } else {
+                            ame_ui::view::ButtonPressHandling::LocalOnly
+                        },
+                    )
                     .on_press(move |_| {
                         let Some(core) = &core else { return };
                         match command {

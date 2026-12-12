@@ -553,10 +553,12 @@ impl HirariAmeApp {
     }
 
     /// Folder-pick behind `library.scan` (AUDIO library SCAN button and
-    /// the browser footer `+`, both of which also carry an `on_press`
-    /// doing this same guarded launch). The pending-slot guard makes
-    /// the framework's double delivery (press closure + action event)
-    /// launch the dialog once, whichever path lands first.
+    /// the browser footer `+`). Both buttons are
+    /// `ButtonPressHandling::LocalOnly` (#131, batch 434): their
+    /// guarded `on_press` is the single click path and no longer
+    /// also delivers this action. This handler remains for direct
+    /// ActionInvoked dispatch (harness `invoke_action`, future menu
+    /// entries); the pending-slot guard still absorbs repeats.
     pub(in crate::ameui) fn open_library_scan_dialog(&self) {
         if dialog_slot_pending(&self.pending_library) {
             return;
@@ -2280,6 +2282,11 @@ impl HirariAmeApp {
         let scan_button = ButtonView::new("SCAN")
             .action_id("library.scan")
             .secondary()
+            // #131: the guarded on_press below is the only click
+            // path; ActionInvoked delivery would re-enter the same
+            // launch centrally (previously absorbed by the pending
+            // guard). invoke_action/harness dispatch is unaffected.
+            .press_handling(ame_ui::view::ButtonPressHandling::LocalOnly)
             .disabled(scan_busy)
             .on_press(move |_| {
                 if dialog_slot_pending(&scan_pending) {
@@ -2618,6 +2625,9 @@ impl HirariAmeApp {
                 .tooltip("Scan folder")
                 .small()
                 .ghost()
+                // #131: LocalOnly, same as the SCAN button above —
+                // the guarded on_press is the single click path.
+                .press_handling(ame_ui::view::ButtonPressHandling::LocalOnly)
                 .disabled(footer_busy)
                 .on_press(move |_| {
                     if dialog_slot_pending(&footer_pending) {
@@ -7374,6 +7384,31 @@ mod menu_table_tests {
             harness.app().pending_library.borrow().len(),
             1,
             "a second footer + activation must not stack behind the pending dialog"
+        );
+
+        // Batch 434 (#131): the real click path is LocalOnly — one
+        // click launches exactly one folder dialog through the
+        // guarded on_press, and a repeat click while pending does
+        // not stack another.
+        clear_dialog_slot(&harness.app().pending_library);
+        let footer = harness
+            .find_button_by_action("library.scan")
+            .expect("browser footer + must paint on ARRANGE");
+        assert!(harness.click_button(footer).unwrap());
+        assert_eq!(
+            harness.app().pending_library.borrow().len(),
+            1,
+            "one click must launch exactly one folder dialog"
+        );
+        let _ = harness.refresh();
+        let footer = harness
+            .find_button_by_action("library.scan")
+            .expect("browser footer + must repaint on ARRANGE");
+        let _ = harness.click_button(footer);
+        assert_eq!(
+            harness.app().pending_library.borrow().len(),
+            1,
+            "a second click while pending must not stack another dialog"
         );
     }
 
