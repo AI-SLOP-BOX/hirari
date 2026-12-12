@@ -876,6 +876,22 @@ impl SandboxHost {
         }
     }
 
+    /// Whether a harvest request is currently armed in the mailbox
+    /// (batch 454): the worker clears the flag after harvesting, so
+    /// pollers can tell "in flight" from "idle" without re-arming.
+    pub(in crate::plugin_sandbox_host) fn ara_harvest_requested(&self) -> bool {
+        let Some(access) = self.acquire_shared_access() else {
+            return false;
+        };
+        // SAFETY: `access` pins the mapping for this read.
+        unsafe {
+            (*access.ptr)
+                .ara_harvest_requested
+                .load(Ordering::Acquire)
+                != 0
+        }
+    }
+
     /// Asks the worker to harvest the plug-in's analyzed note segments
     /// into the mailbox staging snapshot on its next process block.
     pub(in crate::plugin_sandbox_host) fn request_ara_harvest(&self) -> bool {

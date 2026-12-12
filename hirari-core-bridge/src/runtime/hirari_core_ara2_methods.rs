@@ -874,9 +874,21 @@ impl HirariCore {
             return serde_json::json!({"ok": false, "code": "ara2_sandbox_slot_unavailable"})
                 .to_string();
         };
-        if !unsafe { hirari_effect_chain_sandbox_request_ara_harvest(chain, slot) } {
-            return serde_json::json!({"ok": false, "code": "ara2_harvest_failed"}).to_string();
-        }
+        // Batch 454: arm-once with re-arm on empty completion. The
+        // worker consumes the flag on its next process block and
+        // publishes whatever analysis exists THEN (empty while the
+        // async analysis is still running). Re-arming on EVERY poll
+        // starved tight pollers (each poll re-armed before analysis
+        // finished); never re-arming starved forever after that
+        // first empty publish. Rule: copy first; arm only when the
+        // snapshot is empty AND no harvest is in flight — the copy
+        // below still runs this call, so a just-armed request reads
+        // empty once and the next poll (after a process block) sees
+        // the completed analysis.
+        let already_requested = {
+            use crate::effect_chain_host::hirari_effect_chain_sandbox_ara_harvest_requested;
+            unsafe { hirari_effect_chain_sandbox_ara_harvest_requested(chain, slot) }
+        };
         let mut staging = vec![
             AraNoteSegmentOut {
                 start_sample: 0,
@@ -897,8 +909,22 @@ impl HirariCore {
             )
         } as usize;
         if copied == 0 {
+            // Empty snapshot: arm (again) only when nothing is in
+            // flight, then report honestly-empty for this call.
+            if !already_requested
+                && !unsafe { hirari_effect_chain_sandbox_request_ara_harvest(chain, slot) }
+            {
+                return serde_json::json!({"ok": false, "code": "ara2_harvest_failed"})
+                    .to_string();
+            }
             return serde_json::json!({"ok": false, "code": "ara2_no_harvested_segments"}).to_string();
         }
+        // The chain is no longer needed: release the tracks lock
+        // before applying. `ara2_apply_region_pitch_segments_json`
+        // takes the same non-recursive lock itself (sample-rate /
+        // segment-replace engine calls), so holding the session
+        // across it deadlocks (batch 454 real-fixture hang).
+        drop(session);
         let raw: Vec<(u64, u64, f32, f32, f32)> = staging[..copied]
             .iter()
             .map(|s| (s.start_sample, s.end_sample, s.pitch, s.gain_db, s.formant))

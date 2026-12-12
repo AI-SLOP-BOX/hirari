@@ -592,6 +592,26 @@ pub struct AraNoteSegmentOut {
     pub reserved: u32,
 }
 
+/// Whether one slot's worker currently has a harvest request armed
+/// in its mailbox (batch 454): lets pollers avoid re-arming an
+/// in-flight harvest (which starves the async analysis).
+#[no_mangle]
+pub unsafe extern "C" fn hirari_effect_chain_sandbox_ara_harvest_requested(
+    state: *mut c_void,
+    slot: usize,
+) -> bool {
+    let Some(host) = (unsafe { host(state) }) else {
+        return false;
+    };
+    let Some(node) = sandbox_slot(host, slot) else {
+        return false;
+    };
+    let Some(sandbox) = node.sandbox_node() else {
+        return false;
+    };
+    sandbox.ara_harvest_requested()
+}
+
 /// Asks one slot's worker to harvest analyzed note segments into its
 /// mailbox staging snapshot on the next process block.
 #[no_mangle]

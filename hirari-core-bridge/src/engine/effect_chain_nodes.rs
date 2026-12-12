@@ -341,6 +341,15 @@ impl ChainNode {
         }
     }
 
+    /// Whether a harvest request is currently armed (batch 454).
+    pub fn ara_harvest_requested(&self) -> bool {
+        if let NodeKind::Sandbox(node) = &self.kind {
+            node.ara_harvest_requested()
+        } else {
+            false
+        }
+    }
+
     /// Asks the sandbox worker to harvest analyzed note segments.
     pub fn request_ara_harvest(&self) -> bool {
         if let NodeKind::Sandbox(node) = &self.kind {

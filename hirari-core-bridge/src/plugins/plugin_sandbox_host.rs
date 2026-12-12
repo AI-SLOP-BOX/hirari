@@ -637,6 +637,11 @@ pub(crate) fn plugin_worker_environment_key_allowed(key: &std::ffi::OsStr) -> bo
             | "AMEKIT_PLUGIN_TEST_FAULTS"
             | "AMEKIT_PLUGIN_WORKER_CRASH_AFTER_BLOCKS"
             | "AMEKIT_PLUGIN_WORKER_DELAY_MS"
+            // ARA bring-up diagnostics (stderr only in the adapter);
+            // without forwarding, the live worker stayed silent while
+            // probes (no env scrub) printed them (batch 454).
+            | "HIRARI_ARA_DEBUG"
+            | "AMEKIT_ARA_DEBUG"
     )
 }
 

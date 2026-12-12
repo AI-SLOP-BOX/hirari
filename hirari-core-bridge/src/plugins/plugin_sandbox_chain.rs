@@ -557,6 +557,11 @@ impl SandboxNode {
         self.host.ara_session_active()
     }
 
+    /// Whether a harvest request is currently armed (batch 454).
+    pub fn ara_harvest_requested(&self) -> bool {
+        self.host.ara_harvest_requested()
+    }
+
     /// Asks the worker to harvest analyzed note segments.
     pub fn request_ara_harvest(&self) -> bool {
         self.host.request_ara_harvest()
