@@ -1599,6 +1599,23 @@ pub struct HirariAmeApp {
     audio_export_scratch: State<Option<std::path::PathBuf>>,
     audio_export_active: State<bool>,
     audio_export_cancelling: State<bool>,
+    /// In-flight single-WAV loudness settle (batch 439):
+    /// (generation, result receiver). The settle (decode + measure
+    /// + remeasure + rewrite) runs on a worker thread instead of
+    /// freezing the poll; completion is honoured only while its
+    /// generation is current, and `audio_export_busy` stays true
+    /// while the slot is occupied.
+    single_loudness_settle: Rc<
+        RefCell<
+            Option<(
+                u64,
+                std::sync::mpsc::Receiver<
+                    Result<hirari_core_bridge::export::LoudnessNormalizeOutcome, (bool, String)>,
+                >,
+            )>,
+        >,
+    >,
+    single_loudness_generation: Cell<u64>,
     library_assets: State<Vec<LibraryAsset>>,
     library_query: State<String>,
     /// Last arrange canvas bounds, to map a file drop to lane/beat.
@@ -2142,6 +2159,8 @@ pub fn create_app(
         audio_export_scratch: context.state(None),
         audio_export_active: context.state(false),
         audio_export_cancelling: context.state(false),
+        single_loudness_settle: Rc::new(RefCell::new(None)),
+        single_loudness_generation: Cell::new(0),
         library_assets: context.state(Vec::<LibraryAsset>::new()),
         library_query: context.state(String::new()),
         arrange_bounds: (0.0, 0.0, 0.0, 0.0),

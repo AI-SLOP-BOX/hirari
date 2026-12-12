@@ -233,6 +233,56 @@ fn normalize_published_wav_loudness_measured(
     )
 }
 
+/// Runs the measured single-WAV settle on a worker thread
+/// (batch 439): decode + measure + remeasure + rewrite used to
+/// freeze the poll thread for the whole file. The error crosses
+/// as `(silent_refusal, refusal_detail)` so the poll side keeps
+/// the exact caption/removal semantics without the error type.
+fn spawn_single_wav_loudness_settle(
+    path: std::path::PathBuf,
+    target_lufs: f32,
+    ceiling_dbtp: f32,
+) -> std::sync::mpsc::Receiver<
+    Result<hirari_core_bridge::export::LoudnessNormalizeOutcome, (bool, String)>,
+> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result =
+            normalize_published_wav_loudness_measured(&path, target_lufs, ceiling_dbtp).map_err(
+                |error| {
+                    let silent = matches!(
+                        error,
+                        hirari_core_bridge::export::WavExportError::SilentBuffer
+                    );
+                    (silent, loudness_normalize_refusal(&error))
+                },
+            );
+        let _ = sender.send(result);
+    });
+    receiver
+}
+
+/// Caption (and silent-refusal file removal) for a finished
+/// single-WAV settle thread result — the exact strings the
+/// synchronous settle produced before batch 439.
+fn single_wav_settle_caption(
+    result: &Result<hirari_core_bridge::export::LoudnessNormalizeOutcome, (bool, String)>,
+    destination: &std::path::Path,
+    target_lufs: f32,
+) -> String {
+    match result {
+        Ok(outcome) => loudness_normalized_caption(outcome, target_lufs),
+        Err((true, _)) => {
+            let _ = std::fs::remove_file(destination);
+            "Export failed: loudness normalize refused — silent programme has no loudness to normalize"
+                .to_owned()
+        }
+        Err((false, detail)) => {
+            format!("Audio exported (loudness normalize skipped: {detail})")
+        }
+    }
+}
+
 /// Caption for a single-WAV bounce whose loudness normalization
 /// succeeded, built from the achieved outcome so it claims only what
 /// the gain actually did (round-30 P2-1). The single-WAV settle feeds
@@ -506,6 +556,9 @@ impl HirariAmeApp {
             || self.audio_export_request.borrow().is_some()
             || self.render_in_place.borrow().is_some()
             || self.audio_export_active.get()
+            // Batch 439: a running single-WAV loudness settle keeps
+            // the export busy (its caption/file are not final yet).
+            || self.single_loudness_settle.borrow().is_some()
             || self.stem_export_active.get()
             || self
                 .core
@@ -696,6 +749,9 @@ impl HirariAmeApp {
                 destination.set_extension(extension);
             }
             self.audio_export_destination.set(Some(destination.clone()));
+            // Batch 439: a new export supersedes any in-flight
+            // loudness settle from the previous one.
+            self.single_loudness_settle.borrow_mut().take();
             if self.recording_active.get() || self.recording_processing.get() {
                 self.render_caption
                     .set("Finish recording before exporting audio".to_owned());
@@ -1135,10 +1191,89 @@ impl HirariAmeApp {
         }
     }
 
+    /// Spawns the single-WAV loudness settle thread for a finished
+    /// bounce (batch 439). Returns false for encoder formats (their
+    /// settle encodes the scratch in-poll and must not race this
+    /// thread on the destination file) — the caller then runs the
+    /// historical synchronous settle.
+    pub(in crate::ameui) fn try_spawn_single_wav_loudness_settle(
+        &self,
+        destination: std::path::PathBuf,
+        target_lufs: f32,
+        ceiling_dbtp: f32,
+    ) -> bool {
+        if single_export_codec(self.export_format.get()).is_some() {
+            return false;
+        }
+        let generation = self.single_loudness_generation.get() + 1;
+        self.single_loudness_generation.set(generation);
+        let receiver = spawn_single_wav_loudness_settle(destination, target_lufs, ceiling_dbtp);
+        *self.single_loudness_settle.borrow_mut() = Some((generation, receiver));
+        true
+    }
+
+    /// Harvests the single-WAV loudness settle thread (batch 439).
+    /// True while a settle owns this poll tick: pending captions
+    /// "Normalizing loudness…", finished captions the outcome (or
+    /// the silent removal) exactly as the synchronous settle did.
+    /// A cancel clears the slot and captions the cancellation; the
+    /// detached thread may still finish its rewrite, but its
+    /// result is discarded.
+    pub(in crate::ameui) fn drive_single_wav_loudness_settle(
+        &self,
+        core: &std::rc::Rc<HirariCore>,
+    ) -> bool {
+        let pending = {
+            let slot = self.single_loudness_settle.borrow();
+            slot.as_ref()
+                .map(|(generation, receiver)| (*generation, receiver.try_recv()))
+        };
+        let Some((generation, received)) = pending else {
+            return false;
+        };
+        if self.audio_export_cancelling.get() {
+            self.single_loudness_settle.borrow_mut().take();
+            self.render_caption.set("Export cancelled".to_owned());
+            return true;
+        }
+        match received {
+            Ok(result) => {
+                self.single_loudness_settle.borrow_mut().take();
+                if generation == self.single_loudness_generation.get() {
+                    let core_ptr = std::rc::Rc::as_ptr(core) as usize;
+                    if let (Some(preset), Some(destination)) = (
+                        crate::ameui::cards::queue_loudness_preset(core_ptr),
+                        self.audio_export_destination.get(),
+                    ) {
+                        let caption =
+                            single_wav_settle_caption(&result, &destination, preset.limits().0);
+                        self.render_caption.set(caption);
+                    }
+                }
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.render_caption.set("Normalizing loudness…".to_owned());
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.single_loudness_settle.borrow_mut().take();
+                self.render_caption
+                    .set("Export failed: loudness normalize skipped: worker lost".to_owned());
+                true
+            }
+        }
+    }
+
     pub(in crate::ameui) fn poll_render(&mut self) {
         self.poll_render_in_place_import();
         let stems = self.stem_export_active.get();
-        if !stems && !self.audio_export_active.get() {
+        // Batch 439: an in-flight loudness settle keeps the poll
+        // alive after the bounce flags clear (harvested below).
+        if !stems
+            && !self.audio_export_active.get()
+            && self.single_loudness_settle.borrow().is_none()
+        {
             return;
         }
         let Some(core) = self.core.clone() else {
@@ -1150,6 +1285,13 @@ impl HirariAmeApp {
         // bounce match (which would try to settle the finished batch
         // again) and needs no live bounce snapshot.
         if self.drive_stem_encode(&core) {
+            return;
+        }
+        // Batch 439: harvest a finished single-WAV loudness settle
+        // (or keep captioning its pending state) before the bounce
+        // match — by now the bounce itself is already terminal, so
+        // the settle's caption is the export's final word.
+        if self.drive_single_wav_loudness_settle(&core) {
             return;
         }
         let Some(snapshot) = core.bounce_snapshot() else {
@@ -1382,22 +1524,36 @@ impl HirariAmeApp {
                     ) {
                         (Some(preset), Some(destination)) => {
                             let (target, ceiling) = preset.limits();
-                            match normalize_published_wav_loudness_measured(
-                                &destination,
+                            // Batch 439: the measured settle runs on a
+                            // worker thread (this tick captions the
+                            // pending state; the harvest captions the
+                            // outcome). Encoder formats never spawn —
+                            // their in-poll settle owns the destination
+                            // file — and keep the synchronous path.
+                            if self.try_spawn_single_wav_loudness_settle(
+                                destination.clone(),
                                 target,
                                 ceiling,
                             ) {
-                                Ok(outcome) => loudness_normalized_caption(&outcome, target),
-                                Err(hirari_core_bridge::export::WavExportError::SilentBuffer) => {
-                                    let _ = std::fs::remove_file(&destination);
-                                    "Export failed: loudness normalize refused — silent \
-                                     programme has no loudness to normalize"
-                                        .to_owned()
+                                "Normalizing loudness…".to_owned()
+                            } else {
+                                match normalize_published_wav_loudness_measured(
+                                    &destination,
+                                    target,
+                                    ceiling,
+                                ) {
+                                    Ok(outcome) => loudness_normalized_caption(&outcome, target),
+                                    Err(hirari_core_bridge::export::WavExportError::SilentBuffer) => {
+                                        let _ = std::fs::remove_file(&destination);
+                                        "Export failed: loudness normalize refused — silent \
+                                         programme has no loudness to normalize"
+                                            .to_owned()
+                                    }
+                                    Err(error) => format!(
+                                        "Audio exported (loudness normalize skipped: {})",
+                                        loudness_normalize_refusal(&error)
+                                    ),
                                 }
-                                Err(error) => format!(
-                                    "Audio exported (loudness normalize skipped: {})",
-                                    loudness_normalize_refusal(&error)
-                                ),
                             }
                         }
                         _ => "Audio exported".to_owned(),
@@ -2627,6 +2783,56 @@ mod tests {
 
 
 
+
+    #[test]
+    fn spawned_settle_normalizes_and_captions_like_the_sync_path() {
+        // Batch 439: the worker-thread settle lands the same gain +
+        // caption as the synchronous measured settle, and the
+        // silent refusal crosses as (true, _) and removes the file.
+        use hirari_core_bridge::export::{integrated_lufs_for_export, write_wav_pcm16};
+
+        let dir = destination();
+        let path = dir.join("spawn-settle.wav");
+        let mut source = Vec::with_capacity(48_000 * 2);
+        for frame in 0..48_000 {
+            let sample = 0.1 * (2.0 * std::f64::consts::PI * 1000.0 * frame as f64 / 48_000.0).sin()
+                as f32;
+            source.push(sample);
+            source.push(sample);
+        }
+        write_wav_pcm16(&path, &source, 48_000, 2).unwrap();
+        let before = integrated_lufs_for_export(&source, 2, 48_000).unwrap();
+        let target = before - 3.0;
+        let receiver = spawn_single_wav_loudness_settle(path.clone(), target, -1.0);
+        let result = receiver
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("settle worker must answer");
+        let caption = single_wav_settle_caption(&result, &path, target);
+        assert!(result.is_ok(), "settle must succeed: {caption}");
+        assert!(
+            caption.contains("normalized to") && caption.contains("LUFS"),
+            "caption: {caption}"
+        );
+        assert!(path.exists(), "normalized file stays published");
+
+        let silent_path = dir.join("spawn-settle-silent.wav");
+        write_wav_pcm16(&silent_path, &vec![0.0; 4_800], 48_000, 1).unwrap();
+        let receiver = spawn_single_wav_loudness_settle(silent_path.clone(), -14.0, -1.0);
+        let result = receiver
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("silent settle worker must answer");
+        assert!(
+            matches!(&result, Err((true, _))),
+            "silent programme must cross as a silent refusal: {result:?}"
+        );
+        let caption = single_wav_settle_caption(&result, &silent_path, -14.0);
+        assert!(
+            caption.contains("loudness normalize refused"),
+            "caption: {caption}"
+        );
+        assert!(!silent_path.exists(), "silent refusal removes the file");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn loudness_caption_achieved_matches_remeasure_on_gate_straddle() {
