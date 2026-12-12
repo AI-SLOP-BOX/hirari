@@ -1360,17 +1360,38 @@ struct NotationRest {
 /// within tolerance of the picked value emits as one rest of the
 /// exact remaining length (the class snap in
 /// [`notation_duration_class`] paints it at that class).
+///
+/// Batch 468 alignment rule: a piece starting off the beat grid
+/// (non-integer beat position) may not cross the next integer
+/// beat boundary — the pick is capped at the room left to that
+/// boundary (when the room is itself a usable value) so rests
+/// show the beat structure instead of straddling it from an
+/// offbeat. Pieces starting on the beat keep the plain greedy
+/// pick (dotted values on the beat are standard).
 fn notation_rest_span_pieces(start_beat: f64, length_beats: f64) -> Vec<(f64, f64)> {
     const VALUES: [f64; 10] = [4.0, 3.0, 2.0, 1.5, 1.0, 0.75, 0.5, 0.375, 0.25, 0.125];
     let mut pieces: Vec<(f64, f64)> = Vec::new();
     let mut cursor = start_beat;
     let mut remaining = length_beats;
     while remaining > NOTATION_JOIN_TOLERANCE_BEATS {
-        let value = VALUES
+        let mut value = VALUES
             .iter()
             .copied()
             .find(|value| *value <= remaining + NOTATION_JOIN_TOLERANCE_BEATS)
             .unwrap_or(0.125);
+        let on_beat = (cursor - cursor.round()).abs() <= NOTATION_JOIN_TOLERANCE_BEATS;
+        if !on_beat {
+            let room = cursor.ceil() - cursor;
+            if room > NOTATION_JOIN_TOLERANCE_BEATS && value > room + NOTATION_JOIN_TOLERANCE_BEATS {
+                if let Some(fit) = VALUES
+                    .iter()
+                    .copied()
+                    .find(|candidate| *candidate <= room + NOTATION_JOIN_TOLERANCE_BEATS)
+                {
+                    value = fit;
+                }
+            }
+        }
         let take = value.min(remaining);
         pieces.push((cursor, take));
         cursor += take;
@@ -5275,9 +5296,21 @@ mod tests {
             .collect();
         assert_eq!(
             spans,
-            vec![(0.5, 2.0), (2.5, 0.5), (4.0, 4.0), (8.0, 1.0), (10.0, 4.0), (14.0, 2.0)],
-            "greedy decomposition + trailing close at bar 16: {rests:?}"
+            vec![(0.5, 0.5), (1.0, 2.0), (4.0, 4.0), (8.0, 1.0), (10.0, 4.0), (14.0, 2.0)],
+            "greedy decomposition (off-beat span caps at the beat) + trailing close at bar 16: {rests:?}"
         );
+        // Batch 468 alignment, directly: off-beat pieces stop at
+        // the next integer beat; on-beat dotted values keep the
+        // plain greedy pick.
+        assert_eq!(
+            notation_rest_span_pieces(1.5, 1.0),
+            vec![(1.5, 0.5), (2.0, 0.5)]
+        );
+        assert_eq!(
+            notation_rest_span_pieces(0.5, 2.5),
+            vec![(0.5, 0.5), (1.0, 2.0)]
+        );
+        assert_eq!(notation_rest_span_pieces(0.0, 3.0), vec![(0.0, 3.0)]);
         // The pieces sum back to the gaps and paint at the
         // expected classes (3.0 = dotted half, 4.0 = whole).
         assert_eq!(
