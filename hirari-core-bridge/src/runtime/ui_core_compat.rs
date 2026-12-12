@@ -354,6 +354,24 @@ impl HirariCore {
         encoded.map(|()| loudness_outcome)
     }
 
+    /// The `loudness` document carried on settle/execute responses
+    /// (batch 427 shape, shared with the synchronous executor in
+    /// batch 441): applied gain, achieved loudness when measured,
+    /// capped/fallback flags, ceiling, and the job's target.
+    fn loudness_outcome_document(
+        outcome: &crate::export::LoudnessNormalizeOutcome,
+        target_lufs: f32,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "applied_db": outcome.applied_db,
+            "achieved_lufs": outcome.achieved_lufs,
+            "ceiling_capped": outcome.ceiling_capped,
+            "peak_normalized_fallback": outcome.peak_normalized_fallback,
+            "ceiling_dbtp": outcome.ceiling_dbtp,
+            "target_lufs": target_lufs,
+        })
+    }
+
     fn export_codec_from_name(name: &str) -> Option<crate::export::Codec> {
         match name.to_ascii_uppercase().as_str() {
             "WAV" => Some(crate::export::Codec::WAV),
@@ -480,7 +498,11 @@ impl HirariCore {
     /// bounce to a PCM16 scratch WAV and encode through the existing
     /// writers to a codec-extension final path. When ffmpeg is absent
     /// an ffmpeg-backed job fails explicitly (naming ffmpeg) instead of
-    /// falling back to WAV or reporting fake success.
+    /// falling back to WAV or reporting fake success. Normalized
+    /// non-WAV jobs also record their loudness outcome in the
+    /// response's `loudness` array (batch 441, same document shape
+    /// as the async settle) — WAV jobs' outcomes remain the poll's
+    /// settle responsibility.
     pub fn execute_export_queue_json(&self, output_dir: &str) -> String {
         let output = std::path::Path::new(output_dir);
         if output.as_os_str().is_empty() || !output.is_dir() {
@@ -499,6 +521,11 @@ impl HirariCore {
         };
         let jobs = queue.jobs.clone();
         let mut completed = Vec::new();
+        // Batch 441: normalized non-WAV jobs record their outcome
+        // here ({name, path, loudness}) — previously the encode's
+        // outcome was discarded, so CLI consumers could not honest-
+        // caption a normalized sync execution.
+        let mut loudness_outcomes: Vec<serde_json::Value> = Vec::new();
         let mut completed_count = 0usize;
         for job in jobs {
             let safe: String = job
@@ -514,14 +541,14 @@ impl HirariCore {
                 .collect();
             if safe.is_empty() {
                 queue.last_error = Some("invalid export filename".into());
-                return serde_json::json!({"ok":false,"code":"invalid_export_filename","completed":completed}).to_string();
+                return serde_json::json!({"ok":false,"code":"invalid_export_filename","completed":completed,"loudness":loudness_outcomes}).to_string();
             }
             if !matches!(job.codec, crate::export::Codec::WAV) {
                 // Non-WAV: gate ffmpeg before spending a bounce, then
                 // bounce to scratch and encode to the codec path.
                 if let Some((code, message)) = Self::export_queue_ffmpeg_gate_for(&job.codec) {
                     queue.last_error = Some(message.clone());
-                    return serde_json::json!({"ok":false,"code":code,"error":message,"completed":completed}).to_string();
+                    return serde_json::json!({"ok":false,"code":code,"error":message,"completed":completed,"loudness":loudness_outcomes}).to_string();
                 }
                 let extension = Self::export_queue_codec_extension(&job.codec);
                 let mut path = output.join(format!("{safe}.{extension}"));
@@ -538,13 +565,21 @@ impl HirariCore {
                 if !engine.bounce_project(scratch.to_string_lossy().as_ref(), 0) {
                     let _ = std::fs::remove_file(&scratch);
                     queue.last_error = Some(format!("native bounce failed for {}", job.name));
-                    return serde_json::json!({"ok":false,"code":"bounce_failed","completed":completed}).to_string();
+                    return serde_json::json!({"ok":false,"code":"bounce_failed","completed":completed,"loudness":loudness_outcomes}).to_string();
                 }
-                if let Err(message) = Self::encode_export_queue_render(&job, &scratch, &path) {
+                let encoded = Self::encode_export_queue_render(&job, &scratch, &path);
+                if let Err(message) = &encoded {
                     let _ = std::fs::remove_file(&scratch);
                     let _ = std::fs::remove_file(&path);
                     queue.last_error = Some(message.clone());
-                    return serde_json::json!({"ok":false,"code":"encode_failed","error":message,"completed":completed}).to_string();
+                    return serde_json::json!({"ok":false,"code":"encode_failed","error":message,"completed":completed,"loudness":loudness_outcomes}).to_string();
+                }
+                if let Ok(Some(outcome)) = &encoded {
+                    loudness_outcomes.push(serde_json::json!({
+                        "name": job.name,
+                        "path": path.to_string_lossy(),
+                        "loudness": Self::loudness_outcome_document(outcome, job.lufs_target),
+                    }));
                 }
                 let _ = std::fs::remove_file(&scratch);
                 completed.push(path.to_string_lossy().to_string());
@@ -566,14 +601,14 @@ impl HirariCore {
             }
             if !engine.bounce_project(path.to_string_lossy().as_ref(), 0) {
                 queue.last_error = Some(format!("native bounce failed for {}", job.name));
-                return serde_json::json!({"ok":false,"code":"bounce_failed","completed":completed}).to_string();
+                return serde_json::json!({"ok":false,"code":"bounce_failed","completed":completed,"loudness":loudness_outcomes}).to_string();
             }
             completed.push(path.to_string_lossy().to_string());
             completed_count += 1;
         }
         queue.jobs.drain(..completed_count);
         queue.last_error = None;
-        serde_json::json!({"ok":true,"completed":completed}).to_string()
+        serde_json::json!({"ok":true,"completed":completed,"loudness":loudness_outcomes}).to_string()
     }
 
     /// Destination for one queued job: the sync executor's safe-name and
@@ -877,14 +912,8 @@ impl HirariCore {
                         // rides the settle response — the poll captions
                         // from it directly (no scratch recompute).
                         if let Some(outcome) = loudness {
-                            document["loudness"] = serde_json::json!({
-                                "applied_db": outcome.applied_db,
-                                "achieved_lufs": outcome.achieved_lufs,
-                                "ceiling_capped": outcome.ceiling_capped,
-                                "peak_normalized_fallback": outcome.peak_normalized_fallback,
-                                "ceiling_dbtp": outcome.ceiling_dbtp,
-                                "target_lufs": front_job.lufs_target,
-                            });
+                            document["loudness"] =
+                                Self::loudness_outcome_document(&outcome, front_job.lufs_target);
                         }
                         document.to_string()
                     }
@@ -2078,6 +2107,43 @@ mod export_queue_async_tests {
         let (samples, rate, channels) = decode_file(&produced);
         assert!(!samples.is_empty() && rate > 0.0 && channels >= 1);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn export_queue_sync_mp3_normalize_records_loudness_outcome() {
+        // Batch 441: the synchronous executor used to discard the
+        // encode's loudness outcome; it now records it per job in
+        // the response's `loudness` array (batch 427 document
+        // shape), so CLI consumers can honest-caption.
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = core_with_project();
+        let dir = queue_dir();
+        if !HirariCore::export_queue_ffmpeg_available() {
+            std::fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+        let job = crate::export::ExportJob {
+            name: "mp3 norm".to_owned(),
+            codec: crate::export::Codec::MP3,
+            bit_depth: 16,
+            sample_rate: 48_000,
+            normalize: true,
+            lufs_target: -18.0,
+            bitrate_kbps: 192,
+        };
+        core.enqueue_export_job_json(&serde_json::to_string(&job).unwrap());
+        let response: serde_json::Value =
+            serde_json::from_str(&core.execute_export_queue_json(&dir.to_string_lossy())).unwrap();
+        assert_eq!(response["ok"], true, "execute: {response}");
+        let loudness = response["loudness"].as_array().expect("loudness array");
+        assert_eq!(loudness.len(), 1, "normalized job must record: {response}");
+        assert_eq!(loudness[0]["name"], "mp3 norm");
+        let doc = &loudness[0]["loudness"];
+        assert!(doc["applied_db"].is_number(), "applied_db: {doc}");
+        assert_eq!(doc["target_lufs"], -18.0);
+        assert!(doc["ceiling_dbtp"].is_number());
+        assert!(dir.join("mp3_norm.mp3").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
