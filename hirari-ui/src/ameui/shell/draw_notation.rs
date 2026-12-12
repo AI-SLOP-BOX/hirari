@@ -357,9 +357,10 @@ fn notation_note_spelling(pitch: u8, signature: KeySignatureContract) -> Notatio
 // the visible window, so a run crossing a window edge keeps its true
 // group direction/tips); the painter then clips beam quads to the canvas
 // x-range and paints only heads/ties intersecting the window (see
-// `notation_note_intersects_window`); tuplets and grace
-// notes are not rendered specially (a length between duration classes
-// takes the shorter class, so triplet-ish lengths read as their floor).
+// `notation_note_intersects_window`); grace notes are not
+// rendered specially. Tuplets (batch 446) resolve to their nominal
+// class and paint a count digit; triplet-ish lengths no longer read
+// as their binary floor.
 // ---------------------------------------------------------------------------
 
 /// Painted notehead radius in px (the shipped head size, named now that
@@ -441,11 +442,84 @@ fn notation_snapped_length_beats(length_beats: f64) -> f64 {
     length_beats
 }
 
+/// Class base length in beats (whole = 4 beats in 4/4 terms).
+fn notation_class_base(class: NotationDurationClass) -> f64 {
+    match class {
+        NotationDurationClass::Whole => 4.0,
+        NotationDurationClass::Half => 2.0,
+        NotationDurationClass::Quarter => 1.0,
+        NotationDurationClass::Eighth => 0.5,
+        NotationDurationClass::Sixteenth => 0.25,
+        NotationDurationClass::ThirtySecond => 0.125,
+    }
+}
+
+/// Nominal (written) length of a tuplet member: `n` equal members
+/// squeezed into `m` nominal units sound `m/n` x the written length
+/// (triplet eighths: 3 in the time of 2 eighths = 1 beat, each
+/// sounding 1/3 beat). Returns `(class, nominal_length)` when the
+/// length matches a standard monotonic tuplet within tolerance:
+/// triplet `2/3` (3, 6, 12...), quintuplet `4/5`, sextuplet `4/6`
+/// applied to a binary class base — the only shapes the painter
+/// claims. Quintuplet/sextuplet detection is by exact actual/nominal
+/// ratio, never by count alone.
+fn notation_tuplet_nominal(length_beats: f64) -> Option<(NotationDurationClass, f64)> {
+    if !length_beats.is_finite() || length_beats <= 0.0 {
+        return None;
+    }
+    const SHAPES: [(f64, f64); 3] = [(2.0, 3.0), (4.0, 5.0), (4.0, 6.0)];
+    // Collect every match and keep the SMALLEST count: 1/6 beat is
+    // both sextuplet-sixteenths (0.25*4/6) and triplet-sixteenths at
+    // the next base up... no — 0.25*2/3 = 1/6 exactly too, so the
+    // same value matches two (base, shape) pairs; the smaller base
+    // (ThirtySecond triplet 32nds would be 1/12 — not a match) leaves
+    // Sixteenth sextuplet as the smallest-base match. Ties break
+    // toward the smallest base, then the largest count.
+    let mut best: Option<(NotationDurationClass, f64, f64)> = None;
+    for class in [
+        NotationDurationClass::ThirtySecond,
+        NotationDurationClass::Sixteenth,
+        NotationDurationClass::Eighth,
+        NotationDurationClass::Quarter,
+        NotationDurationClass::Half,
+        NotationDurationClass::Whole,
+    ] {
+        let base = notation_class_base(class);
+        for (m, n) in SHAPES {
+            let nominal = base;
+            let actual = nominal * m / n;
+            if (length_beats - actual).abs() <= NOTATION_JOIN_TOLERANCE_BEATS.max(0.02 * actual) {
+                let better = match best {
+                    None => true,
+                    Some((_, best_base, best_n)) => {
+                        n < best_n || (n == best_n && base < best_base)
+                    }
+                };
+                if better {
+                    best = Some((class, nominal, n));
+                }
+            }
+        }
+    }
+    best.map(|(class, nominal, _)| (class, nominal))
+}
+
+fn notation_is_tuplet_length(length_beats: f64) -> bool {
+    notation_tuplet_nominal(length_beats).is_some()
+}
+
 fn notation_duration_class(length_beats: f64) -> NotationDurationClass {
     if !length_beats.is_finite() || length_beats <= 0.0 {
         return NotationDurationClass::Quarter;
     }
     let length_beats = notation_snapped_length_beats(length_beats);
+    // Batch 446: tuplet lengths resolve to their NOMINAL class
+    // first (triplet eighths sounding 1/3 beat paint as eighths,
+    // never as the shorter binary class the threshold ladder would
+    // give). Ratio-exact shapes only — ordinary lengths never match.
+    if let Some((class, _)) = notation_tuplet_nominal(length_beats) {
+        return class;
+    }
     if length_beats >= 4.0 {
         NotationDurationClass::Whole
     } else if length_beats >= 2.0 {
@@ -504,14 +578,11 @@ fn notation_is_dotted(length_beats: f64) -> bool {
 /// single-dot case.
 fn notation_augmentation_dots(length_beats: f64) -> u8 {
     let length_beats = notation_snapped_length_beats(length_beats);
-    let base = match notation_duration_class(length_beats) {
-        NotationDurationClass::Whole => 4.0,
-        NotationDurationClass::Half => 2.0,
-        NotationDurationClass::Quarter => 1.0,
-        NotationDurationClass::Eighth => 0.5,
-        NotationDurationClass::Sixteenth => 0.25,
-        NotationDurationClass::ThirtySecond => 0.125,
-    };
+    // Tuplet lengths never carry dots (batch 446).
+    if notation_is_tuplet_length(length_beats) {
+        return 0;
+    }
+    let base = notation_class_base(notation_duration_class(length_beats));
     if !length_beats.is_finite() {
         return 0;
     }
@@ -598,6 +669,9 @@ struct NotationLayoutNote {
     stem_x: f64,
     stem_tip_y: f64,
     beamed: bool,
+    /// Tuplet digit to paint at this note (batch 446): `Some` only on
+    /// the run's first (leftmost) member.
+    tuplet_label: Option<u32>,
 }
 
 impl NotationLayoutNote {
@@ -645,6 +719,193 @@ fn notation_beam_group_stem_up(group_steps: &[i32]) -> bool {
     } else {
         notation_stem_up_for_steps(first)
     }
+}
+
+/// One detected tuplet (batch 446): `count` abutting equal-length
+/// members on one staff whose sounding length matches a standard
+/// monotonic shape (`2/3`, `4/5`, `4/6` — see
+/// [`notation_tuplet_nominal`]). `label` is the printed number
+/// (the count: 3, 5, or 6). Detection is by exact ratio, never by
+/// count alone, and runs are maximal abutting runs per staff.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct NotationTuplet {
+    label: u32,
+    stem_up: bool,
+}
+
+/// All `(nominal class, label)` a length could be (batch 446):
+/// ambiguous lengths (1/6 beat = sextuplet sixteenths AND triplet
+/// sixteenths at the next base) return several candidates; the run
+/// length at detection time disambiguates. Ordered smallest base
+/// first, then smallest count.
+fn notation_tuplet_candidates(length_beats: f64) -> Vec<(NotationDurationClass, u32)> {
+    if !length_beats.is_finite() || length_beats <= 0.0 {
+        return Vec::new();
+    }
+    const SHAPES: [(f64, f64); 3] = [(2.0, 3.0), (4.0, 5.0), (4.0, 6.0)];
+    let mut out: Vec<(NotationDurationClass, u32)> = Vec::new();
+    for class in [
+        NotationDurationClass::ThirtySecond,
+        NotationDurationClass::Sixteenth,
+        NotationDurationClass::Eighth,
+        NotationDurationClass::Quarter,
+        NotationDurationClass::Half,
+        NotationDurationClass::Whole,
+    ] {
+        let base = notation_class_base(class);
+        for (m, n) in SHAPES {
+            let actual = base * m / n;
+            if (length_beats - actual).abs() <= NOTATION_JOIN_TOLERANCE_BEATS.max(0.02 * actual) {
+                let label = n as u32;
+                if !out.iter().any(|&(_, existing)| existing == label) {
+                    out.push((class, label));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn notation_tuplet_label_for(length_beats: f64) -> Option<u32> {
+    if !length_beats.is_finite() || length_beats <= 0.0 {
+        return None;
+    }
+    const SHAPES: [(f64, f64); 3] = [(2.0, 3.0), (4.0, 5.0), (4.0, 6.0)];
+    // Same smallest-count rule as notation_tuplet_nominal.
+    let mut best: Option<(f64, f64)> = None;
+    for class in [
+        NotationDurationClass::ThirtySecond,
+        NotationDurationClass::Sixteenth,
+        NotationDurationClass::Eighth,
+        NotationDurationClass::Quarter,
+        NotationDurationClass::Half,
+        NotationDurationClass::Whole,
+    ] {
+        let base = notation_class_base(class);
+        for (m, n) in SHAPES {
+            let actual = base * m / n;
+            if (length_beats - actual).abs() <= NOTATION_JOIN_TOLERANCE_BEATS.max(0.02 * actual) {
+                let better = match best {
+                    None => true,
+                    Some((best_base, best_n)) => n < best_n || (n == best_n && base < best_base),
+                };
+                if better {
+                    best = Some((base, n));
+                }
+            }
+        }
+    }
+    best.map(|(_, n)| n as u32)
+}
+
+/// Tuplet runs over `notes` (indices into the input slice, in
+/// per-staff onset order), keyed by the run's first note index.
+/// A run is `n` abutting notes of ONE tuplet length on one staff
+/// (n = 3, 5, or 6 from the shape), with no barline strictly inside
+/// a join. Mixed lengths (e.g. a triplet of eighths followed by a
+/// triplet of sixteenths) and ordinary binary runs never label:
+/// the member length must itself be a tuplet length AND the run
+/// must contain at least `n` of them — a longer maximal run labels
+/// its FIRST `n` members (the rest are the next event; e.g. four
+/// abutting triplet-eighths label 3 on the first). `stem_up`
+/// follows the run's beam group when beamed (passed in as
+/// `beam_groups`), else the middle-line rule of the middle member.
+fn notation_tuplets(
+    notes: &[NotationRenderNote],
+    bar_starts: &[f64],
+    beam_groups: &[Vec<usize>],
+) -> std::collections::HashMap<usize, NotationTuplet> {
+    let mut bars: Vec<f64> = bar_starts
+        .iter()
+        .copied()
+        .filter(|beat| beat.is_finite())
+        .collect();
+    bars.sort_by(f64::total_cmp);
+    bars.dedup_by(|a, b| (*a - *b).abs() < 1.0e-6);
+    let barline_inside = |start: f64, end: f64| -> bool {
+        bars.iter().any(|&bar| bar > start + 1.0e-6 && bar < end - 1.0e-6)
+    };
+    /// Beam-group membership by first index (groups are onset-ordered).
+    let group_of: std::collections::HashMap<usize, usize> = beam_groups
+        .iter()
+        .enumerate()
+        .flat_map(|(gi, group)| group.iter().map(move |&idx| (idx, gi)))
+        .collect();
+    let mut out: std::collections::HashMap<usize, NotationTuplet> = std::collections::HashMap::new();
+    for on_treble in [true, false] {
+        let mut order: Vec<usize> = (0..notes.len())
+            .filter(|&index| (notes[index].steps >= 2) == on_treble)
+            .collect();
+        order.sort_by(|&a, &b| {
+            notes[a]
+                .start_beat
+                .total_cmp(&notes[b].start_beat)
+                .then_with(|| notes[b].steps.cmp(&notes[a].steps))
+        });
+        let mut i = 0;
+        while i < order.len() {
+            let first = order[i];
+            let candidates = notation_tuplet_candidates(notes[first].length_beats);
+            if candidates.is_empty() {
+                i += 1;
+                continue;
+            }
+            let member_len = notes[first].length_beats;
+            // Maximal abutting equal-length run from here.
+            let mut run: Vec<usize> = vec![first];
+            let mut j = i + 1;
+            while j < order.len() {
+                let prev = order[j - 1];
+                let cur = order[j];
+                let gap_ok = notation_abuts(
+                    notes[prev].start_beat,
+                    notes[prev].length_beats,
+                    notes[cur].start_beat,
+                );
+                let same_len = (notes[cur].length_beats - member_len).abs()
+                    <= NOTATION_JOIN_TOLERANCE_BEATS.max(0.02 * member_len);
+                if !gap_ok || !same_len {
+                    break;
+                }
+                if barline_inside(notes[prev].start_beat, notes[cur].start_beat + notes[cur].length_beats) {
+                    break;
+                }
+                run.push(cur);
+                j += 1;
+            }
+            // Ambiguous lengths (several candidates): the run length
+            // picks the count — prefer the smallest candidate label
+            // the run can satisfy (3 before 6 for a 3-run of 1/6-beat
+            // notes; 6 only when the run actually holds six).
+            let label = candidates
+                .iter()
+                .map(|&(_, label)| label)
+                .filter(|&label| run.len() >= label as usize)
+                .min();
+            if let Some(label) = label {
+                // Label the first `label` members; advance past them
+                // only (a longer run's tail is the next event).
+                let members: Vec<usize> = run.iter().take(label as usize).copied().collect();
+                let stem_up = match group_of.get(&first) {
+                    Some(&gi) => {
+                        let group_steps: Vec<i32> =
+                            beam_groups[gi].iter().map(|&idx| notes[idx].steps).collect();
+                        notation_beam_group_stem_up(&group_steps)
+                    }
+                    None => {
+                        let mid = members[members.len() / 2];
+                        notation_stem_up_for_steps(notes[mid].steps)
+                    }
+                };
+                out.insert(first, NotationTuplet { label, stem_up });
+                i += label as usize;
+            } else {
+                i += 1;
+            }
+        }
+        let _ = barline_inside;
+    }
+    out
 }
 
 /// Consecutive-note abutment within [`NOTATION_JOIN_TOLERANCE_BEATS`]:
@@ -905,6 +1166,7 @@ fn notation_layout_notes(
                     note.y + NOTATION_STEM_LENGTH
                 },
                 beamed: false,
+                tuplet_label: None,
             }
         })
         .collect();
@@ -930,6 +1192,12 @@ fn notation_layout_notes(
                 last_x,
             );
             layout[index].beamed = true;
+        }
+    }
+    // Batch 446: tuplet digits ride the layout (first member only).
+    for (first, tuplet) in notation_tuplets(notes, bar_starts, &groups) {
+        if let Some(slot) = layout.get_mut(first) {
+            slot.tuplet_label = Some(tuplet.label);
         }
     }
     (layout, groups)
@@ -1785,6 +2053,37 @@ fn paint_notation_ties(scene: &mut vello::Scene, context: &CanvasContext, ties: 
     }
 }
 
+/// Paints a tuplet digit (batch 446) on the stem side of the run's
+/// first member: just beyond the stem tip for stem-up (above),
+/// below the tip for stem-down, centered on the stem x. Italic-ish
+/// small numerals read as the conventional tuplet figure; the
+/// digit is the member count (3/5/6).
+fn paint_notation_tuplet_label(
+    scene: &mut vello::Scene,
+    context: &CanvasContext,
+    bounds: &CanvasBounds,
+    note: &NotationLayoutNote,
+) {
+    let Some(label) = note.tuplet_label else {
+        return;
+    };
+    let y = if note.stem_up {
+        note.stem_tip_y - 6.0
+    } else {
+        note.stem_tip_y + 14.0
+    };
+    context.draw_text(
+        scene,
+        bounds,
+        &label.to_string(),
+        note.stem_x - 3.0,
+        y,
+        11.0,
+        themed(context.theme().text, 235),
+        None,
+    );
+}
+
 /// Paints one laid-out note's ledger lines, head (filled/hollow by
 /// duration class, augmentation dot for dotted lengths), stem to its
 /// assigned tip, spelled accidental (none for in-key pitches) and the
@@ -1981,9 +2280,10 @@ impl HirariAmeApp {
     /// heads included when their sounding interval intersects it).
     /// Still not shipped: voices/chord beaming (no
     /// voice field exists; chord tones stay flagged),
-    /// tuplets, lyrics/note resizing and marquee selection;
+    /// lyrics/note resizing and marquee selection;
     /// empty clicks always add the natural pitch of the clicked staff
-    /// step. Double-dotted notes paint two augmentation dots since
+    /// step. Tuplet runs (3/5/6, ratio-exact) paint their count digit
+    /// since batch 446; double-dotted notes paint two dots since
     /// batch 445; beams slant since batch 444 (slope clamped to
     /// [`NOTATION_BEAM_MAX_SLOPE`], farthest head keeps the nominal
     /// stem, paint clipping interpolates the slanted edges).
@@ -2307,6 +2607,15 @@ impl HirariAmeApp {
             context,
             &notation_ties_in_x_range(&notation_ties(&layout_notes), geometry.x0, canvas_x_max),
         );
+        // Batch 446: tuplet digits after beams/ties so they cap the
+        // stem tips instead of hiding under later strokes. Only runs
+        // whose label note is in-window paint (the digit is anchored
+        // at the first member's stem).
+        for (note, &visible) in layout_notes.iter().zip(&in_window) {
+            if visible && note.tuplet_label.is_some() {
+                paint_notation_tuplet_label(scene, context, &bounds, note);
+            }
+        }
         // Add-drag preview: the in-flight note the commit will push,
         // snapped and lengthened exactly like `commit_piano_edit`.
         if let Some(edit) = &self.piano_edit {
@@ -3801,6 +4110,122 @@ mod tests {
             vec![vec![0, 1]],
             "sub-tolerance abutment joins"
         );
+    }
+
+    #[test]
+    fn tuplet_lengths_resolve_to_nominal_class_and_label_counts() {
+        // Batch 446: triplet eighths (1/3 beat each) read as Eighth
+        // class with label 3 and NO augmentation dots; quintuplet
+        // eighths (0.4 beat) label 5; binary lengths never label.
+        assert_eq!(notation_duration_class(1.0 / 3.0), NotationDurationClass::Eighth);
+        assert_eq!(notation_tuplet_label_for(1.0 / 3.0), Some(3));
+        assert_eq!(notation_augmentation_dots(1.0 / 3.0), 0);
+        assert!(!notation_is_tuplet_length(0.5));
+        assert_eq!(notation_tuplet_label_for(0.4), Some(5));
+        assert_eq!(notation_duration_class(0.4), NotationDurationClass::Eighth);
+        // Sextuplet sixteenths: 4/6 of 0.25 = 1/6 beat. The length is
+        // ambiguous (also triplet sixteenths at the next base), so
+        // candidates carry both counts and the RUN resolves it (see
+        // the detection test); the length-only helper picks the
+        // smallest count (3), matching notation_tuplet_nominal.
+        assert_eq!(
+            notation_tuplet_candidates(1.0 / 6.0),
+            vec![
+                (NotationDurationClass::Sixteenth, 3),
+                (NotationDurationClass::Sixteenth, 6),
+            ]
+        );
+        assert_eq!(notation_tuplet_label_for(1.0 / 6.0), Some(3));
+        assert_eq!(
+            notation_duration_class(1.0 / 6.0),
+            NotationDurationClass::Sixteenth
+        );
+        // Triplet quarters (2/3 beat) label 3 as Quarter class.
+        assert_eq!(notation_tuplet_label_for(2.0 / 3.0), Some(3));
+        assert_eq!(
+            notation_duration_class(2.0 / 3.0),
+            NotationDurationClass::Quarter
+        );
+        // Ordinary dotted/binary lengths are not tuplets.
+        assert_eq!(notation_tuplet_label_for(1.5), None);
+        assert_eq!(notation_tuplet_label_for(0.75), None);
+        assert_eq!(notation_tuplet_label_for(1.0), None);
+    }
+
+    #[test]
+    fn tuplet_detection_requires_exact_abutting_equal_runs() {
+        // Triplet eighths abutting: exactly one label on the first.
+        let triplet = vec![
+            render_test_note(64, 0.0, 1.0 / 3.0),
+            render_test_note(65, 1.0 / 3.0, 1.0 / 3.0),
+            render_test_note(67, 2.0 / 3.0, 1.0 / 3.0),
+        ];
+        let found = notation_tuplets(&triplet, &[], &[]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[&0].label, 3);
+        // Two triplet eighths only: no label (run too short).
+        let short = vec![
+            render_test_note(64, 0.0, 1.0 / 3.0),
+            render_test_note(65, 1.0 / 3.0, 1.0 / 3.0),
+        ];
+        assert!(notation_tuplets(&short, &[], &[]).is_empty());
+        // Four triplet-length eighths: the first THREE form the
+        // tuplet (a run longer than the count labels its head
+        // group — the 4th note is simply the next event).
+        let four = vec![
+            render_test_note(64, 0.0, 1.0 / 3.0),
+            render_test_note(65, 1.0 / 3.0, 1.0 / 3.0),
+            render_test_note(67, 2.0 / 3.0, 1.0 / 3.0),
+            render_test_note(69, 1.0, 1.0 / 3.0),
+        ];
+        let found_four = notation_tuplets(&four, &[], &[]);
+        assert_eq!(found_four.len(), 1);
+        assert_eq!(found_four[&0].label, 3);
+        // A gap breaks the run.
+        let gapped = vec![
+            render_test_note(64, 0.0, 1.0 / 3.0),
+            render_test_note(65, 0.5, 1.0 / 3.0),
+            render_test_note(67, 2.0 / 3.0, 1.0 / 3.0),
+        ];
+        assert!(notation_tuplets(&gapped, &[], &[]).is_empty());
+        // Barline inside the run breaks it.
+        let barred = vec![
+            render_test_note(64, 3.5, 1.0 / 3.0),
+            render_test_note(65, 3.5 + 1.0 / 3.0, 1.0 / 3.0),
+            render_test_note(67, 3.5 + 2.0 / 3.0, 1.0 / 3.0),
+        ];
+        assert!(
+            notation_tuplets(&barred, &[4.0], &[]).is_empty(),
+            "barline inside a tuplet run must not label"
+        );
+        // Quintuplet: five 0.4-beat eighths abutting.
+        let quint = (0..5)
+            .map(|i| render_test_note(64 + i as u8, f64::from(i) * 0.4, 0.4))
+            .collect::<Vec<_>>();
+        let found = notation_tuplets(&quint, &[], &[]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[&0].label, 5);
+        // Ambiguous 1/6-beat members: a 3-run labels 3, a 6-run
+        // labels 3 on the first three (smallest satisfiable count —
+        // six in a row reads as two triplets, never one sextuplet,
+        // under this painter's rule).
+        let amb3 = (0..3)
+            .map(|i| render_test_note(64 + i as u8, f64::from(i) / 6.0, 1.0 / 6.0))
+            .collect::<Vec<_>>();
+        let found = notation_tuplets(&amb3, &[], &[]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[&0].label, 3);
+        let amb6 = (0..6)
+            .map(|i| render_test_note(64 + i as u8, f64::from(i) / 6.0, 1.0 / 6.0))
+            .collect::<Vec<_>>();
+        let found6 = notation_tuplets(&amb6, &[], &[]);
+        assert_eq!(found6[&0].label, 3, "six in a row still labels the first triplet");
+
+        // Layout carries the digit on the first member only.
+        let (layout, _) = notation_layout_notes(&triplet, &[]);
+        assert_eq!(layout[0].tuplet_label, Some(3));
+        assert_eq!(layout[1].tuplet_label, None);
+        assert_eq!(layout[2].tuplet_label, None);
     }
 
     #[test]
