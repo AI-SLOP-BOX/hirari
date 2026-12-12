@@ -255,8 +255,17 @@ pub(in crate::dawproject) fn build_project_xml(
                 track.id
             ));
             for (start, end, note) in positioned {
+                // Notation authorship rides along only when set
+                // (batch 462), so plain notes keep the historical
+                // byte shape; other DAWs ignore the attributes.
+                let voice_attr = if note.voice > 0 {
+                    format!(" voice=\"{}\"", note.voice)
+                } else {
+                    String::new()
+                };
+                let grace_attr = if note.grace { " grace=\"true\"" } else { "" };
                 lanes.push_str(&format!(
-                    "<Note time=\"{:.9}\" duration=\"{:.9}\" channel=\"{}\" key=\"{}\" vel=\"{:.6}\" rel=\"0.5\"/>",
+                    "<Note time=\"{:.9}\" duration=\"{:.9}\" channel=\"{}\" key=\"{}\" vel=\"{:.6}\" rel=\"0.5\"{voice_attr}{grace_attr}/>",
                     start - clip_start,
                     (end - start).max(0.000_001),
                     note.midi_channel,
@@ -689,6 +698,12 @@ mod tests {
         assert!(
             early < late,
             "notes must be written chronologically: {project_xml}"
+        );
+        // Batch 462: plain notes carry no notation-authorship
+        // attributes (historical byte shape preserved).
+        assert!(
+            !project_xml.contains("voice=") && !project_xml.contains("grace="),
+            "plain notes must not serialize voice/grace: {project_xml}"
         );
         let _ = fs::remove_dir_all(root);
     }

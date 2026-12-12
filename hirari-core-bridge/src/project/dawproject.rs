@@ -628,6 +628,11 @@ mod tests {
             },
         ];
         document.midi_notes = vec![note(9, 64, 4_800), note(9, 60, 0)];
+        // Batch 462: notation authorship rides the DAWproject note
+        // (voice 3 + grace on the later note; the plain note must
+        // stay attribute-free for byte stability).
+        document.midi_notes[0].voice = 2;
+        document.midi_notes[0].grace = true;
         document.markers = vec![MarkerContract {
             id: 1,
             label: "Intro".to_string(),
@@ -669,6 +674,20 @@ mod tests {
             .all(|marker| marker.region_id == region.id));
         let pitches: Vec<u8> = loaded.midi_notes.iter().map(|note| note.pitch).collect();
         assert_eq!(pitches, vec![60, 64]);
+        let authored = loaded
+            .midi_notes
+            .iter()
+            .find(|note| note.pitch == 64)
+            .expect("authored note survives the round trip");
+        assert_eq!(authored.voice, 2, "voice 3 must round-trip: {authored:?}");
+        assert!(authored.grace, "grace must round-trip: {authored:?}");
+        let plain = loaded
+            .midi_notes
+            .iter()
+            .find(|note| note.pitch == 60)
+            .expect("plain note survives the round trip");
+        assert_eq!(plain.voice, 0);
+        assert!(!plain.grace);
         assert_eq!(loaded.markers.len(), 1);
         assert_eq!(loaded.markers[0].label, "Intro");
         assert_eq!(loaded.markers[0].beat, 0.0);

@@ -586,6 +586,19 @@ let mut media_path_by_source = HashMap::<String, String>::new();
                             .attribute("key")
                             .and_then(|value| value.parse::<u8>().ok())
                             .context("DAWproject MIDI note key is invalid")?;
+                        // Notation authorship (batch 462): forgiving
+                        // parse (clamped to the contract range,
+                        // garbage reads as the plain default) since
+                        // these attributes are Hirari extensions
+                        // other DAWs never write.
+                        let voice = note
+                            .attribute("voice")
+                            .and_then(|value| value.parse::<u8>().ok())
+                            .map(|value| value.min(3))
+                            .unwrap_or(0);
+                        let grace = note.attribute("grace").is_some_and(|value| {
+                            value == "true" || value == "1"
+                        });
                         let id_velocity = (velocity * 127.0).round().clamp(1.0, 127.0) as u8;
                         midi_notes.push(MidiNoteContract {
                             region_id: 0,
@@ -605,8 +618,8 @@ let mut media_path_by_source = HashMap::<String, String>::new();
                             probability: 100,
                             repeat_count: 1,
                             take_id: 0,
-                            voice: 0,
-                            grace: false,
+                            voice,
+                            grace,
                         });
                     }
                 }
