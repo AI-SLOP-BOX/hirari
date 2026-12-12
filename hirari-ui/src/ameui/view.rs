@@ -106,12 +106,11 @@ fn panel_toggle(label: &str, glyph: &str, action: &str, active: bool, state: Sta
 
 /// Elide a plain-string label to at most `max_chars` characters (counted
 /// in `char`s, not bytes), appending a single `…` when truncating.
-/// Widget ellipsization via `max_lines`/`text_overflow` exists
-/// (#130) but inside button content its paint path truncates far
-/// below the layout-allocated width (batch 437 trial, reverted;
-/// AmeUI #202), so bounded row labels keep this char
-/// budget for now. A budget of 0 yields an empty string; a
-/// budget of 1 yields just `…`.
+/// Browser rows widget-ellipsize instead (batch 458, after the
+/// AmeUI #202 paint-width fix in #203); this char budget remains
+/// for plain-string labels (menu history entries, undo toasts)
+/// that have no widget bounds to ellipsize against. A budget of
+/// 0 yields an empty string; a budget of 1 yields just `…`.
 fn elide_browser_label(label: &str, max_chars: usize) -> String {
     if label.chars().count() <= max_chars {
         return label.to_owned();
@@ -2561,23 +2560,25 @@ impl HirariAmeApp {
                 let indent_width = if indent { 11 } else { 0 };
                 // Room left for the 12pt label inside the frosted panel:
                 // 6px panel padding on both sides, the 16px icon, and the
-                // HStack's default 10px gaps around it. At ~7px per 12pt
-                // character this budget keeps every row on one line inside
-                // its fixed 21px frame instead of wrapping over the divider.
-                // (Widget max_lines/text_overflow ellipsization was tried
-                // in batch 437 and reverted: inside button content it
-                // paints far below the layout-allocated width — see the
-                // AmeUI #202; the char budget stays until
-                // the paint path honors the allocated bounds.)
+                // HStack's default 10px gaps around it. The label is
+                // widget-ellipsized to this pixel budget inside its
+                // fixed 21px frame (batch 458: the batch-437 trial was
+                // reverted on AmeUI #202 — ellipsis paint truncated far
+                // below the layout width — which upstream fixed in
+                // #203, picked up by the batch-457 pin bump).
                 let overhead = 12 + indent_width + 16 + 20;
-                let max_chars = ((browser_width.saturating_sub(overhead) / 7).max(1)) as usize;
+                let label_width = browser_width.saturating_sub(overhead).max(1);
                 let query_state = browser_row_query.clone();
                 let term = label.to_owned();
                 let button: View = ButtonView::new(term.clone())
                     .content(View::HStack(vec![
                         View::Spacer.frame(Some(indent_width), None),
                         icon(glyph).frame(Some(16), Some(16)),
-                        View::Text(elide_browser_label(&term, max_chars)).font_size(12),
+                        View::Text(term.clone())
+                            .font_size(12)
+                            .max_lines(1)
+                            .text_overflow(ame_ui::view::TextOverflow::Ellipsis)
+                            .frame(Some(label_width), None),
                     ]))
                     .action_id(format!("browser.query.{term}"))
                     .small()
