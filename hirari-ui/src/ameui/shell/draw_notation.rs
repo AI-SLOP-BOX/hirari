@@ -388,6 +388,12 @@ const NOTATION_BEAM_STUB_WIDTH: f64 = 8.0;
 const NOTATION_BEAM_MAX_SLOPE: f64 = 0.25;
 /// Along-stem spacing of stacked flags (16th/32nd), in px.
 const NOTATION_FLAG_SPACING: f64 = 7.0;
+/// Vertical gap between a staff's bottom line and its lyric row
+/// (batch 449), in px.
+const NOTATION_LYRIC_GAP_BELOW_STAFF: f64 = 8.0;
+/// Minimum lyric paint width in px (batch 449): even a vanishingly
+/// short note still gets a readable one-word cell.
+const NOTATION_LYRIC_MIN_WIDTH: f64 = 24.0;
 /// Onset/end abutment tolerance in beats for beams and ties, also the
 /// duration-class snap tolerance below. MIDI lengths arrive via a
 /// samples<->beats round trip, so exact equality would miss real
@@ -642,7 +648,7 @@ fn notation_ledger_line_steps(steps: i32) -> Vec<i32> {
 
 /// One note as the painter sees it before layout: spelled pitch row,
 /// onset/length from the model, and canvas position from the geometry.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct NotationRenderNote {
     pitch: u8,
     steps: i32,
@@ -651,12 +657,43 @@ struct NotationRenderNote {
     length_beats: f64,
     x: f64,
     y: f64,
+    /// Authoring lyric, trimmed for paint (batch 449); `None` when
+    /// the note carries no printable lyric. Owned because lyrics
+    /// are text, unlike the copied scalar fields above.
+    lyric: Option<String>,
+}
+
+/// Printable lyric for paint (batch 449): trims authoring
+/// whitespace and newlines at the edges, keeps interior text
+/// as-is (the canvas elides to the note width at paint time), and
+/// rejects control characters the text metrics cannot show.
+/// Pure so the painter and tests share one definition.
+fn notation_lyric_for_paint(lyric: &str) -> Option<String> {
+    let trimmed = lyric.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+/// Lyric baseline offset below a notehead (batch 449), in px from
+/// the head center y: far enough under the staff the note rides
+/// on that ledger lines and stems never cross the text. Treble
+/// lyrics sit below the treble staff; bass lyrics below the bass
+/// staff. Pure geometry helper for the painter and tests.
+fn notation_lyric_offset_y(geometry: &NotationGeometry, steps: i32) -> f64 {
+    if steps >= 2 {
+        geometry.treble_bottom() + NOTATION_LYRIC_GAP_BELOW_STAFF - geometry.y_for_steps(steps)
+    } else {
+        geometry.bass_top + 4.0 * geometry.line_w + NOTATION_LYRIC_GAP_BELOW_STAFF
+            - geometry.y_for_steps(steps)
+    }
 }
 
 /// A render note with its stem assigned: direction (individual or beam
 /// group), the stem-tip y every member of a beam group shares (flat
 /// beam), and whether a beam claims this stem (suppressing its flags).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct NotationLayoutNote {
     pitch: u8,
     steps: i32,
@@ -672,6 +709,9 @@ struct NotationLayoutNote {
     /// Tuplet digit to paint at this note (batch 446): `Some` only on
     /// the run's first (leftmost) member.
     tuplet_label: Option<u32>,
+    /// Lyric to paint under this note (batch 449), already trimmed;
+    /// `None` paints nothing.
+    lyric: Option<String>,
 }
 
 impl NotationLayoutNote {
@@ -1167,6 +1207,7 @@ fn notation_layout_notes(
                 },
                 beamed: false,
                 tuplet_label: None,
+                lyric: note.lyric.clone(),
             }
         })
         .collect();
@@ -2164,6 +2205,42 @@ fn paint_notation_tuplet_label(
     );
 }
 
+/// Paints one note's lyric (batch 449) under its staff, centered
+/// on the head and elided to the note's sounding width (at least
+/// [`NOTATION_LYRIC_MIN_WIDTH`]). Called after beams/ties so the
+/// text caps every stem; color follows the note text at reduced
+/// alpha so lyrics read as annotation, not as staff content.
+fn paint_notation_lyric(
+    scene: &mut vello::Scene,
+    context: &CanvasContext,
+    bounds: &CanvasBounds,
+    geometry: &NotationGeometry,
+    note: &NotationLayoutNote,
+) {
+    let Some(lyric) = &note.lyric else {
+        return;
+    };
+    if lyric.is_empty() {
+        return;
+    }
+    let width = ((note.length_beats * geometry.px_per_beat).max(NOTATION_LYRIC_MIN_WIDTH))
+        .max(1.0);
+    let y = note.y + notation_lyric_offset_y(geometry, note.steps);
+    context.draw_text_in_rect(
+        scene,
+        bounds,
+        lyric,
+        note.x - width / 2.0,
+        y,
+        width,
+        11.0,
+        10.0,
+        themed(context.theme().text, 190),
+        None,
+        ame_ui::app::CanvasTextVAlign::Top,
+    );
+}
+
 /// Paints one laid-out note's ledger lines, head (filled/hollow by
 /// duration class, augmentation dot for dotted lengths), stem to its
 /// assigned tip, spelled accidental (none for in-key pitches) and the
@@ -2302,6 +2379,7 @@ fn paint_notation_note(
         length_beats,
         x: geometry.x_for_beat(start_beat),
         y: geometry.y_for_steps(spelling.steps),
+        lyric: None,
     };
     let (layout, _) = notation_layout_notes(std::slice::from_ref(&render), &[]);
     let note = &layout[0];
@@ -2359,7 +2437,9 @@ impl HirariAmeApp {
     /// their true grouping; only the painting is clipped to the window,
     /// heads included when their sounding interval intersects it).
     /// Still not shipped: voices/chord beaming (no
-    /// voice field exists; chord tones stay flagged) and lyrics.
+    /// voice field exists; chord tones stay flagged). Lyrics paint
+    /// since batch 449 (trimmed authoring text under the note's
+    /// staff, elided to its sounding width);
     /// Shift-drag marquee selection ships since batch 448 (adds to
     /// the existing selection, first hit primary); end-edge resize
     /// drag ships since batch 447;
@@ -2628,6 +2708,7 @@ impl HirariAmeApp {
                 length_beats: f64::from(length_beats),
                 x: geometry.x_for_beat(start),
                 y: geometry.y_for_steps(spelling.steps),
+                lyric: notation_lyric_for_paint(&note.lyric),
             });
             render_selected.push(selected);
         }
@@ -2714,6 +2795,14 @@ impl HirariAmeApp {
                     f64::from(edit.delta_beats.max(step)),
                     false,
                 );
+            }
+        }
+        // Batch 449: lyrics after beams/ties/marquee so the text
+        // caps stems instead of hiding under later strokes. Only
+        // in-window notes paint (same filter as heads/flags).
+        for (note, &visible) in layout_notes.iter().zip(&in_window) {
+            if visible && note.lyric.is_some() {
+                paint_notation_lyric(scene, context, &bounds, &geometry, note);
             }
         }
         // Batch 448: live Shift-marquee rectangle over the staves
@@ -4382,6 +4471,7 @@ mod tests {
             length_beats,
             x: geometry.x_for_beat(start_beat),
             y: geometry.y_for_steps(spelling.steps),
+            lyric: None,
         }
     }
 
@@ -4705,6 +4795,108 @@ mod tests {
         assert_eq!(layout[0].tuplet_label, Some(3));
         assert_eq!(layout[1].tuplet_label, None);
         assert_eq!(layout[2].tuplet_label, None);
+    }
+
+    #[test]
+    fn lyric_paint_normalization_and_row_offsets() {
+        // Batch 449: printable-lyric normalization + staff-row offsets.
+        assert_eq!(notation_lyric_for_paint("la"), Some("la".to_owned()));
+        assert_eq!(notation_lyric_for_paint("  hello world  "), Some("hello world".to_owned()));
+        assert_eq!(notation_lyric_for_paint(""), None);
+        assert_eq!(notation_lyric_for_paint("   \n\t  "), None);
+        assert_eq!(notation_lyric_for_paint("bad\0lyric"), None);
+        assert_eq!(notation_lyric_for_paint("line\nbreak"), None);
+        // Interior spaces survive.
+        assert_eq!(notation_lyric_for_paint("a b"), Some("a b".to_owned()));
+
+        let geometry = test_geometry();
+        // Treble: lyric row is a fixed gap below the treble bottom
+        // line, independent of which treble step the note sits on.
+        let treble_row = geometry.y_for_steps(6)
+            + notation_lyric_offset_y(&geometry, 6);
+        assert_eq!(treble_row, geometry.treble_bottom() + NOTATION_LYRIC_GAP_BELOW_STAFF);
+        for steps in [2, 6, 10, 14] {
+            let y = geometry.y_for_steps(steps) + notation_lyric_offset_y(&geometry, steps);
+            assert_eq!(y, treble_row, "treble step {steps} shares the lyric row");
+        }
+        // Bass: fixed gap below the bass staff.
+        let bass_row = geometry.y_for_steps(-6)
+            + notation_lyric_offset_y(&geometry, -6);
+        assert_eq!(
+            bass_row,
+            geometry.bass_top + 4.0 * geometry.line_w + NOTATION_LYRIC_GAP_BELOW_STAFF
+        );
+        for steps in [-10, -6, -2] {
+            let y = geometry.y_for_steps(steps) + notation_lyric_offset_y(&geometry, steps);
+            assert_eq!(y, bass_row, "bass step {steps} shares the lyric row");
+        }
+    }
+
+    #[test]
+    fn lyric_rides_layout_and_export_png() {
+        // Batch 449: lyric text flows Render -> Layout unchanged,
+        // and a note carrying one exports a real raster (the empty
+        // staff-paper byte floor alone cannot prove the glyphs drew;
+        // compare against the same note without a lyric).
+        let mut with_lyric = render_test_note(64, 4.0, 1.0);
+        with_lyric.lyric = Some("hello".to_owned());
+        let plain = render_test_note(64, 4.0, 1.0);
+        let (layout, _) = notation_layout_notes(&[with_lyric, plain], &[]);
+        assert_eq!(layout[0].lyric.as_deref(), Some("hello"));
+        assert_eq!(layout[1].lyric, None);
+
+        let context = ame_ui::app::StateContext::default();
+        let app = create_app(&context, None, None);
+        let core = app.core.clone().expect("offline core must exist");
+        let track = core.add_instrument_track();
+        assert_ne!(track, 0);
+        for (lyric, beat) in [("hello", 4.0f64), ("", 6.0f64)] {
+            let start = core.beats_to_samples(beat);
+            let end = core.beats_to_samples(beat + 1.0);
+            core.set_midi_note(track, 64, 100, start, end - start);
+            if !lyric.is_empty() {
+                assert!(
+                    core.set_midi_note_lyric(track, 64, 100, start, end - start, lyric),
+                    "lyric must land on the authoring contract"
+                );
+            }
+        }
+        app.piano_track.set(track);
+        app.refresh_arrange_state(&core);
+        // The exported score must differ from the same score with no
+        // lyrics (proves the glyphs actually drew, not just bytes).
+        let dir = std::env::temp_dir().join(format!(
+            "hirari-lyric-png-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let with_path = dir.join("with.png");
+        match app.export_score_png(&with_path) {
+            Ok(()) => {
+                let with_bytes = std::fs::read(&with_path).unwrap();
+                assert!(with_bytes.len() > 5_000, "score raster must be substantive");
+                let s4 = core.beats_to_samples(4.0);
+                let e4 = core.beats_to_samples(5.0);
+                assert!(core.set_midi_note_lyric(track, 64, 100, s4, e4 - s4, ""));
+                app.refresh_arrange_state(&core);
+                let without_path = dir.join("without.png");
+                app.export_score_png(&without_path).unwrap();
+                let without_bytes = std::fs::read(&without_path).unwrap();
+                assert_ne!(
+                    with_bytes, without_bytes,
+                    "lyric glyphs must change the exported raster"
+                );
+            }
+            Err(error) if error.contains("no wgpu adapter") => {
+                eprintln!("lyric PNG proof skipped: {error}");
+            }
+            Err(error) => panic!("score PNG export failed: {error}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -5035,6 +5227,7 @@ mod tests {
                 length_beats,
                 x: geometry.x_for_beat(start_beat),
                 y: geometry.y_for_steps(spelling.steps),
+                lyric: None,
             }
         };
         let notes = vec![
