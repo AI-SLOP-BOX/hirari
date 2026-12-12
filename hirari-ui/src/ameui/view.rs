@@ -3596,6 +3596,9 @@ impl HirariAmeApp {
         if self.piano_marquee.take().is_some() {
             cancelled = true;
         }
+        if self.notation_marquee.take().is_some() {
+            cancelled = true;
+        }
         if self.piano_edit.take().is_some() {
             cancelled = true;
         }

@@ -1481,6 +1481,9 @@ pub struct HirariAmeApp {
     /// Live Shift-drag marquee on the piano roll: (down_x, down_y,
     /// current_x, current_y) in canvas-local pixels.
     piano_marquee: Option<(f64, f64, f64, f64)>,
+    /// Live Shift-drag marquee on the notation canvas, same shape
+    /// (batch 448; shares the piano mirrors, not the piano slot).
+    notation_marquee: Option<(f64, f64, f64, f64)>,
     /// Live Shift-drag marquee on the arrange canvas, same shape.
     arrange_marquee: Option<(f64, f64, f64, f64)>,
     /// The roll canvas height the last paint used (pointer events are
@@ -2094,6 +2097,7 @@ pub fn create_app(
         piano_edit: None,
         piano_velocity_drag: None,
         piano_marquee: None,
+        notation_marquee: None,
         arrange_marquee: None,
         piano_canvas_height: 0.0,
         auto_edit: None,

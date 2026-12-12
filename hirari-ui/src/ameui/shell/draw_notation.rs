@@ -2026,6 +2026,57 @@ fn notation_resize_hit(
     (click_x - end_x).abs() <= handle_px.max(0.0)
 }
 
+/// Indices (into `visible`) whose painted head/body intersects the
+/// marquee rect (batch 448), in `visible` order. Pure so the pointer
+/// handler and tests share one definition.
+///
+/// A note is hit when its sounding span `[start, start+length)` in
+/// canvas x overlaps the rect's x span AND its spelled row
+/// (`notation_note_spelling(...).steps`, key-aware — the same row
+/// `notation_note_at` resolves) falls within the rect's step span
+/// between the two corner rows. Non-finite corners/lengths never
+/// hit; a zero-length note still hits on its head point when the
+/// point lies inside the rect. Track filtering is the caller's
+/// `visible` set (already track-scoped), exactly like
+/// `notation_note_at`.
+fn notation_notes_in_marquee(
+    geometry: &NotationGeometry,
+    key_signature: KeySignatureContract,
+    visible: &[(usize, PianoNote)],
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+) -> Vec<usize> {
+    if !x1.is_finite() || !y1.is_finite() || !x2.is_finite() || !y2.is_finite() {
+        return Vec::new();
+    }
+    let (min_x, max_x) = (x1.min(x2), x1.max(x2));
+    let step_i = geometry.steps_at_local_y(y1);
+    let step_j = geometry.steps_at_local_y(y2);
+    let (min_step, max_step) = (step_i.min(step_j), step_i.max(step_j));
+    let rect_left_beat = f64::from(geometry.beat_at_local_x(min_x));
+    let rect_right_beat = f64::from(geometry.beat_at_local_x(max_x));
+    visible
+        .iter()
+        .filter_map(|(index, note)| {
+            let steps = notation_note_spelling(note.pitch, key_signature).steps;
+            if steps < min_step || steps > max_step {
+                return None;
+            }
+            let start = f64::from(note.start_beat.max(0.0));
+            let end = start + f64::from(note.length_beats.max(0.0));
+            let overlaps_x = if note.length_beats > 0.0 {
+                start < rect_right_beat && end > rect_left_beat
+            } else {
+                // Zero/negative length: the head point itself.
+                start >= rect_left_beat && start <= rect_right_beat
+            };
+            overlaps_x.then_some(*index)
+        })
+        .collect()
+}
+
 /// Paints the flags of one unbeamed flagged note (see
 /// [`notation_flag_outline`]) in the note color.
 fn paint_notation_flags(
@@ -2308,8 +2359,10 @@ impl HirariAmeApp {
     /// their true grouping; only the painting is clipped to the window,
     /// heads included when their sounding interval intersects it).
     /// Still not shipped: voices/chord beaming (no
-    /// voice field exists; chord tones stay flagged),
-    /// lyrics/note resizing and marquee selection;
+    /// voice field exists; chord tones stay flagged) and lyrics.
+    /// Shift-drag marquee selection ships since batch 448 (adds to
+    /// the existing selection, first hit primary); end-edge resize
+    /// drag ships since batch 447;
     /// empty clicks always add the natural pitch of the clicked staff
     /// step. Tuplet runs (3/5/6, ratio-exact) paint their count digit
     /// since batch 446; double-dotted notes paint two dots since
@@ -2663,6 +2716,30 @@ impl HirariAmeApp {
                 );
             }
         }
+        // Batch 448: live Shift-marquee rectangle over the staves
+        // (same accent fill/stroke idiom as the piano roll).
+        if let Some((x1, y1, x2, y2)) = self.notation_marquee {
+            let marquee = Rect::new(
+                x0 + x1.min(x2),
+                y0 + y1.min(y2),
+                x0 + x1.max(x2),
+                y0 + y1.max(y2),
+            );
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                themed(context.theme().accent, 60),
+                None,
+                &marquee,
+            );
+            scene.stroke(
+                &Stroke::new(1.0),
+                Affine::IDENTITY,
+                themed(context.theme().accent, 220),
+                None,
+                &marquee,
+            );
+        }
         // Tempo marks above the treble staff, after the notes so stems
         // cannot paint over the labels: plain BPM number text (with
         // ` RAMP` for ramp events) and a short tick at the event beat,
@@ -2727,6 +2804,14 @@ impl HirariAmeApp {
             },
         )?;
         ame_ui::save_png_rgba(image.width(), image.height(), image.as_raw(), path)
+    }
+
+    /// Key signature for marquee resolution (batch 448): same
+    /// core read the Down arm uses, factored out for the Up arm.
+    fn notation_key_signature(&self) -> KeySignatureContract {
+        self.core
+            .as_ref()
+            .map_or_else(KeySignatureContract::default, |core| core.key_signature())
     }
 
     pub(in crate::ameui) fn on_notation_pointer(&mut self, event: CanvasPointerEvent) -> bool {
@@ -2939,9 +3024,12 @@ impl HirariAmeApp {
                             return true;
                         }
                         if event.modifiers.shift {
-                            // No marquee on the notation canvas in v1:
-                            // a Shift press on empty space arms nothing
-                            // (and must not accidentally add a note).
+                            // Batch 448: Shift-drag on empty staff
+                            // space marquees notes (selection-only, so
+                            // it also works under the arrange lock);
+                            // it must not accidentally add a note.
+                            self.notation_marquee =
+                                Some((event.x, event.y, event.x, event.y));
                             return true;
                         }
                         if self.arrange_locked.get() {
@@ -2976,6 +3064,13 @@ impl HirariAmeApp {
                 }
             }
             CanvasPointerPhase::Moved => {
+                // Batch 448: a live marquee owns the drag (no edit is
+                // armed alongside it).
+                if let Some(marquee) = &mut self.notation_marquee {
+                    marquee.2 = event.x;
+                    marquee.3 = event.y;
+                    return true;
+                }
                 let Some(edit) = self.piano_edit.as_mut() else {
                     return false;
                 };
@@ -2997,6 +3092,58 @@ impl HirariAmeApp {
                 true
             }
             CanvasPointerPhase::Up => {
+                // Batch 448: finish a Shift-drag marquee (selection
+                // only — no edit, no undo). Hits ADD to the existing
+                // selection (Shift semantics, piano-roll parity); the
+                // first hit becomes primary. An empty rect preserves
+                // the selection (the piano/arrange marquee behaviour).
+                if let Some((x1, y1, x2, y2)) = self.notation_marquee.take() {
+                    // Rebuild the same window-filtered visible set the
+                    // Down arm hit-tested (track + window scope), so a
+                    // note scrolled out of the window mid-drag cannot
+                    // be selected by a stale rect.
+                    let notes_now = self.piano_notes.get();
+                    let visible_now: Vec<(usize, PianoNote)> = notes_now
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, note)| {
+                            let beat = f64::from(note.start_beat.max(0.0));
+                            note.track_id == track_id
+                                && notation_note_intersects_window(
+                                    beat,
+                                    f64::from(note.length_beats),
+                                    geometry.window_start,
+                                    geometry.window_end(),
+                                )
+                        })
+                        .map(|(index, note)| (index, note.clone()))
+                        .collect();
+                    let hits = notation_notes_in_marquee(
+                        &geometry,
+                        self.notation_key_signature(),
+                        &visible_now,
+                        x1,
+                        y1,
+                        x2,
+                        y2,
+                    );
+                    let mut effective = self.selected_notes.get();
+                    if let Some(primary) = self.selected_note.get() {
+                        if !effective.contains(&primary) {
+                            effective.push(primary);
+                        }
+                    }
+                    effective.extend(hits.iter().copied());
+                    effective.sort_unstable();
+                    effective.dedup();
+                    if let Some(first) = hits.first() {
+                        self.selected_note.set(Some(*first));
+                    }
+                    self.selected_notes.set(effective.clone());
+                    self.status
+                        .set(format!("{} NOTES SELECTED", effective.len()));
+                    return true;
+                }
                 // A no-delta press is a click-select: discard the armed
                 // edit without committing (a commit would clear the
                 // selection the click just made), so the shared
@@ -3018,6 +3165,7 @@ impl HirariAmeApp {
             }
             CanvasPointerPhase::Cancelled => {
                 self.piano_edit = None;
+                self.notation_marquee = None;
                 true
             }
         }
@@ -3229,6 +3377,29 @@ mod tests {
         )
     }
 
+    /// Like [`app_with_one_note`] but with two notes the marquee
+    /// tests share: E4 at beat 4 and G4 at beat 6 (both quarters).
+    fn app_with_two_notes() -> (HirariAmeApp, std::rc::Rc<HirariCore>, u32) {
+        let context = StateContext::default();
+        let app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        let core = app.core.clone().expect("offline core must exist");
+        let track = core.add_instrument_track();
+        assert_ne!(track, 0);
+        for (pitch, beat) in [(64u8, 4.0f64), (67u8, 6.0f64)] {
+            let start = core.beats_to_samples(beat);
+            let end = core.beats_to_samples(beat + 1.0);
+            core.set_midi_note(track, pitch, 100, start, end - start);
+        }
+        app.workspace_screen.set("MIDI".to_owned());
+        app.piano_track.set(track);
+        app.refresh_arrange_state(&core);
+        assert_eq!(app.piano_notes.get().len(), 2);
+        std::mem::forget(context);
+        store_notation_geometry(test_geometry());
+        (app, core, track)
+    }
+
     fn core_notes(core: &HirariCore, track: u32) -> Vec<PianoNote> {
         parse_midi_notes(&core.midi_notes_json(), |samples| {
             core.samples_to_beats(samples)
@@ -3376,6 +3547,96 @@ mod tests {
         assert!(app.on_canvas_pointer_event("notation", pointer(CanvasPointerPhase::Up, end_x, hy)));
         assert!(app.piano_edit.is_none());
         assert_eq!(core_notes(&core, track).len(), 1, "no note may be added at the end beat");
+    }
+
+    #[test]
+    fn marquee_hit_uses_spelled_rows_and_body_spans() {
+        // Batch 448 pure-function pin: row = spelled step (key-aware),
+        // x = sounding span overlap; reversed corners normalize.
+        let geometry = test_geometry();
+        let key = KeySignatureContract::default();
+        let visible = vec![
+            (3usize, test_note(64, 4.0, 1.0)),
+            (5usize, test_note(67, 6.0, 1.0)),
+            (9usize, test_note(60, 4.0, 1.0)),
+        ];
+        let (x64, y64) = head_at(&geometry, 64, 4.0);
+        let (x67, y67) = head_at(&geometry, 67, 6.0);
+        let (x60, y60) = head_at(&geometry, 60, 4.0);
+        // Rect over E4+G4 only (rows 64..67 in pitch space, x 3..8 beats).
+        let (x_lo, _) = head_at(&geometry, 64, 3.0);
+        let (x_hi, _) = head_at(&geometry, 64, 8.0);
+        let hits = notation_notes_in_marquee(
+            &geometry,
+            key,
+            &visible,
+            x_lo,
+            y67 - 2.0,
+            x_hi,
+            y64 + 2.0,
+        );
+        assert_eq!(hits, vec![3, 5], "E4+G4 inside, C4 below the rect");
+        // Reversed corners give the same set.
+        let hits_rev = notation_notes_in_marquee(&geometry, key, &visible, x_hi, y64, x_lo, y67);
+        assert_eq!(hits_rev, vec![3, 5]);
+        // A rect on C4's row only.
+        let hits_c = notation_notes_in_marquee(&geometry, key, &visible, x_lo, y60 - 1.0, x_hi, y60 + 1.0);
+        assert_eq!(hits_c, vec![9]);
+        // Non-finite corners never hit.
+        assert!(notation_notes_in_marquee(&geometry, key, &visible, f64::NAN, y64, x_hi, y67).is_empty());
+        let _ = (x64, x67, x60);
+    }
+
+    #[test]
+    fn shift_marquee_selects_notes_and_preserves_existing() {
+        // Batch 448 end-to-end: Shift-drag over empty staff space
+        // selects both notes (adds to prior selection), a plain
+        // Shift-click toggle still works, and no note is added.
+        let (mut app, core, track) = app_with_two_notes();
+        let geometry = test_geometry();
+        let shift_pointer = |phase: CanvasPointerPhase, x: f64, y: f64| {
+            let mut event = pointer(phase, x, y);
+            event.modifiers.shift = true;
+            event
+        };
+        let notes = app.piano_notes.get();
+        let g64 = notes.iter().position(|n| n.pitch == 64).unwrap();
+        let g67 = notes.iter().position(|n| n.pitch == 67).unwrap();
+        let (x_lo, _) = head_at(&geometry, 64, 3.0);
+        let (x_hi, y64) = head_at(&geometry, 64, 8.0);
+        let (_, y67) = head_at(&geometry, 67, 6.0);
+        // Pre-select nothing; marquee from above-right to below-left
+        // (reversed corners) over both notes.
+        assert!(app.on_canvas_pointer_event(
+            "notation",
+            shift_pointer(CanvasPointerPhase::Down, x_hi, y67 - 4.0)
+        ));
+        assert!(app.notation_marquee.is_some(), "marquee must be live mid-drag");
+        assert!(app.piano_edit.is_none(), "marquee must not arm an edit");
+        assert!(app.on_canvas_pointer_event(
+            "notation",
+            shift_pointer(CanvasPointerPhase::Moved, x_lo, y64 + 4.0)
+        ));
+        assert!(app.on_canvas_pointer_event(
+            "notation",
+            shift_pointer(CanvasPointerPhase::Up, x_lo, y64 + 4.0)
+        ));
+        assert!(app.notation_marquee.is_none());
+        let selected = app.selected_notes.get();
+        assert!(selected.contains(&g64) && selected.contains(&g67), "both notes selected: {selected:?}");
+        assert_eq!(app.selected_note.get(), Some(g64), "first hit is primary");
+        assert_eq!(core_notes(&core, track).len(), 2, "marquee adds no note");
+        // Shift-click on G4 toggles it back out.
+        let (gx, gy) = head_at(&geometry, 67, 6.0);
+        assert!(app.on_canvas_pointer_event("notation", shift_pointer(CanvasPointerPhase::Down, gx, gy)));
+        assert!(app.on_canvas_pointer_event("notation", shift_pointer(CanvasPointerPhase::Up, gx, gy)));
+        assert_eq!(app.selected_notes.get(), vec![g64]);
+        // Empty marquee preserves the selection.
+        let (ex, ey) = head_at(&geometry, 64, 20.0);
+        assert!(app.on_canvas_pointer_event("notation", shift_pointer(CanvasPointerPhase::Down, ex, ey - 30.0)));
+        assert!(app.on_canvas_pointer_event("notation", shift_pointer(CanvasPointerPhase::Moved, ex + 10.0, ey - 10.0)));
+        assert!(app.on_canvas_pointer_event("notation", shift_pointer(CanvasPointerPhase::Up, ex + 10.0, ey - 10.0)));
+        assert_eq!(app.selected_notes.get(), vec![g64], "empty marquee preserves selection");
     }
 
     #[test]
