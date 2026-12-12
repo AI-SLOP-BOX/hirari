@@ -352,8 +352,8 @@ fn notation_note_spelling(pitch: u8, signature: KeySignatureContract) -> Notatio
 // pitches at one onset) beam as single-stem events since batch 450;
 // beams slant with the head heights since batch 444 and break at
 // barlines; grace notes (batch 456) paint small/slashed and never
-// beam, chord or tuplet; interior per-voice rests paint since
-// batch 460 (leading silence before a line's first note does not);
+// beam, chord or tuplet; per-voice rests paint since batch 460
+// (leading/trailing bar-bounded since batch 463);
 // ties join
 // same-pitch notes whose end/start abut within tolerance. Beam/tie
 // grouping is computed over the FULL track note list (never truncated to
@@ -1353,8 +1353,10 @@ fn notation_rest_span_pieces(start_beat: f64, length_beats: f64) -> Vec<(f64, f6
 /// [`NOTATION_JOIN_TOLERANCE_BEATS`]. Chords/overlaps extend the
 /// cursor to the furthest end (tones never mint rests); grace
 /// notes occupy their authored span in the sweep (they paint,
-/// so no rest paints under them); leading silence before a
-/// line's first note is not rested (declared v1 cut). Non-finite
+/// so no rest paints under them); since batch 463 each line's
+/// timeline runs from its first note's barline to its last
+/// note's bar end (leading/trailing rests, barline endings
+/// excluded). Non-finite
 /// spans are skipped like everywhere else in the layout. Since
 /// batch 461 each gap is split at barlines and decomposed into
 /// standard values (see [`notation_rest_span_pieces`]) so no
@@ -1384,7 +1386,24 @@ fn notation_rests(
                     .total_cmp(&notes[b].start_beat)
                     .then_with(|| notes[b].steps.cmp(&notes[a].steps))
             });
-            let mut cursor: Option<f64> = None;
+            // Leading rest (batch 463): the line's timeline starts
+            // at its first note's barline, so a voice entering
+            // mid-bar rests from the bar start. Trailing rest
+            // (below) closes the line at its last note's bar end.
+            let mut cursor: Option<f64> = order
+                .iter()
+                .map(|&index| notes[index].start_beat)
+                .filter(|start| start.is_finite())
+                .fold(None::<f64>, |acc: Option<f64>, start| {
+                    Some(acc.map_or(start, |current: f64| current.min(start)))
+                })
+                .and_then(|first_start| {
+                    bars
+                        .iter()
+                        .copied()
+                        .filter(|bar| *bar <= first_start + 1.0e-6)
+                        .next_back()
+                });
             for &index in &order {
                 let note = &notes[index];
                 if !note.start_beat.is_finite() || !note.length_beats.is_finite() {
@@ -1422,6 +1441,31 @@ fn notation_rests(
                     Some(current) => current.max(end),
                     None => end,
                 });
+            }
+            // Trailing rest (batch 463): close the line at the end
+            // of the bar its last note ends in — unless the note
+            // ends (within tolerance) on a barline, which closes
+            // the line with no rest, or past the last known
+            // barline, which mints nothing.
+            if let Some(cursor_end) = cursor {
+                let on_barline = bars
+                    .iter()
+                    .any(|bar| (*bar - cursor_end).abs() <= NOTATION_JOIN_TOLERANCE_BEATS);
+                if !on_barline {
+                    if let Some(bar_end) =
+                        bars.iter().copied().find(|bar| *bar > cursor_end)
+                    {
+                        for (piece_start, piece_len) in
+                            notation_rest_span_pieces(cursor_end, bar_end - cursor_end)
+                        {
+                            out.push(NotationRest {
+                                start_beat: piece_start,
+                                length_beats: piece_len,
+                                on_treble,
+                            });
+                        }
+                    }
+                }
             }
         }
     }
@@ -5035,7 +5079,7 @@ mod tests {
         // treble rest either.
         let mut grace = render_test_note(69, 1.25, 0.25);
         grace.grace = true;
-        let mut voice2 = render_test_note(62, 1.0, 1.0);
+        let mut voice2 = render_test_note(65, 1.0, 1.0);
         voice2.voice = 1;
         let notes = vec![
             render_test_note(64, 0.0, 1.0),
@@ -5045,41 +5089,52 @@ mod tests {
             render_test_note(48, 1.0, 1.0),
         ];
         let rests = notation_rests(&notes, &[0.0, 4.0]);
-        let treble: Vec<(f64, f64)> = rests
+        let spans: Vec<(f64, f64, bool)> = rests
             .iter()
-            .filter(|rest| rest.on_treble)
-            .map(|rest| (rest.start_beat, rest.length_beats))
+            .map(|rest| (rest.start_beat, rest.length_beats, rest.on_treble))
             .collect();
+        // Batch 463: every line runs barline-to-barline. Voice 2
+        // (treble) and the bass line each lead with (0,1) and trail
+        // with (2,2); voice 1 treble rests around the grace span
+        // and trails (3,1). Sorted by (start, treble first).
         assert_eq!(
-            treble,
-            vec![(1.0, 0.25), (1.5, 0.5)],
-            "voice-1 treble rests around the grace span: {rests:?}"
-        );
-        // Bass line has a single note: no leading rest, no interior
-        // rest.
-        assert!(
-            rests.iter().all(|rest| rest.on_treble),
-            "bass line stays rest-free: {rests:?}"
+            spans,
+            vec![
+                (0.0, 1.0, true),
+                (0.0, 1.0, false),
+                (1.0, 0.25, true),
+                (1.5, 0.5, true),
+                (2.0, 2.0, true),
+                (2.0, 2.0, false),
+                (3.0, 1.0, true),
+            ],
+            "per-line leading/interior/trailing rests: {rests:?}"
         );
         // Classes/dots ride the shared duration machinery.
         assert_eq!(
-            notation_duration_class(treble[0].1),
+            notation_duration_class(0.25),
             NotationDurationClass::Sixteenth
         );
         assert_eq!(
-            notation_duration_class(treble[1].1),
+            notation_duration_class(0.5),
             NotationDurationClass::Eighth
         );
-        // Abutting/chorded lines mint nothing; a line whose first
-        // note starts late mints no leading rest.
+        // A chord + abutting run filling its bar mints only the
+        // leading rest before the bar's first onset; ending
+        // exactly on the barline mints no trailing rest.
         let filled = vec![
             render_test_note(64, 2.0, 1.0),
             render_test_note(67, 2.0, 1.0),
             render_test_note(69, 3.0, 1.0),
         ];
-        assert!(
-            notation_rests(&filled, &[0.0, 4.0]).is_empty(),
-            "chord + abutting run has no rests"
+        let filled_rests = notation_rests(&filled, &[0.0, 4.0]);
+        assert_eq!(
+            filled_rests
+                .iter()
+                .map(|rest| (rest.start_beat, rest.length_beats))
+                .collect::<Vec<_>>(),
+            vec![(0.0, 2.0)],
+            "only the leading half rest: {filled_rests:?}"
         );
     }
 
@@ -5113,8 +5168,8 @@ mod tests {
             .collect();
         assert_eq!(
             spans,
-            vec![(0.5, 2.0), (2.5, 0.5), (4.0, 4.0), (8.0, 1.0)],
-            "greedy decomposition: {rests:?}"
+            vec![(0.5, 2.0), (2.5, 0.5), (4.0, 4.0), (8.0, 1.0), (10.0, 4.0), (14.0, 2.0)],
+            "greedy decomposition + trailing close at bar 16: {rests:?}"
         );
         // The pieces sum back to the gaps and paint at the
         // expected classes (3.0 = dotted half, 4.0 = whole).
