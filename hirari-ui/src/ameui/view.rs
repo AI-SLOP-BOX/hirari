@@ -3724,6 +3724,16 @@ impl App for HirariAmeApp {
     }
 
     fn native_menus(&self) -> Vec<ame_ui::app::NativeMenu> {
+        // Linux (batch 436): AmeUI #151 (PR #201) wraps the root view
+        // in an in-window menu bar built from this table. Hirari
+        // already ships its in-app menu bar in the view tree, so
+        // returning the table here would paint a second bar above it
+        // on Linux windows — return empty and let the in-app bar be
+        // the only Linux menu (the pre-#151 Linux behavior).
+        // macOS/Windows keep the real native table.
+        if cfg!(target_os = "linux") {
+            return Vec::new();
+        }
         // AmeUI #120 degrades unsupported native menus at the call
         // site (Linux winit reports NativeMenu unsupported without
         // aborting startup), so the real table is returned on every
@@ -7418,6 +7428,26 @@ mod menu_table_tests {
             harness.app().pending_library.borrow().len(),
             1,
             "a second click while pending must not stack another dialog"
+        );
+    }
+
+    #[test]
+    fn native_menus_empty_on_linux_so_no_duplicate_fallback_bar() {
+        // Batch 436 (#151/#201): on Linux AmeUI wraps the root view
+        // in a menu bar built from native_menus(); Hirari's in-app
+        // bar already serves Linux, so the native table must be
+        // empty there (and remain the real table elsewhere).
+        let context = StateContext::default();
+        let app = create_app(&context, None, None);
+        #[cfg(target_os = "linux")]
+        assert!(
+            app.native_menus().is_empty(),
+            "Linux must not feed the in-window fallback bar (in-app bar only)"
+        );
+        #[cfg(not(target_os = "linux"))]
+        assert!(
+            !app.native_menus().is_empty(),
+            "non-Linux platforms keep the real native menu table"
         );
     }
 
