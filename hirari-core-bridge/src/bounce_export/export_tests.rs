@@ -5,6 +5,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn freeze_audio_detailed_distinguishes_completed_and_before_rename() {
+        // Round-35 P3: completed streams report Completed; a cancel
+        // before finish reports FailedBeforeRename and leaves a
+        // pre-existing output byte-identical (the writer's temp is
+        // cleaned, its rename never happens). FailedAfterRename
+        // (post-rename dir-sync failure) has no fault-injection seam
+        // for the parent-dir sync, so it is pinned by construction
+        // (consumed temp detection in finish_with_policy) only.
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let path = std::env::temp_dir().join(format!(
+            "hirari-freeze-audio-outcome-{}-{stamp}.wav",
+            std::process::id()
+        ));
+        let left = vec![0.25f32; 8192];
+        let right = vec![-0.25f32; 8192];
+
+        // Cancel on the first keep_writing call: before any rename.
+        std::fs::write(&path, b"previous-complete-freeze").unwrap();
+        assert_eq!(
+            write_freeze_audio_detailed(&path, 48_000, &left, &right, |_| false),
+            FreezeAudioWrite::FailedBeforeRename
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"previous-complete-freeze",
+            "a before-rename failure must preserve the pre-existing file"
+        );
+        assert!(
+            !write_freeze_audio(&path, 48_000, &left, &right, |_| false),
+            "legacy bool form reports the cancelled stream as false"
+        );
+
+        // Full run completes and replaces the file; the bool legacy
+        // form agrees.
+        assert_eq!(
+            write_freeze_audio_detailed(&path, 48_000, &left, &right, |_| true),
+            FreezeAudioWrite::Completed
+        );
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert!(write_freeze_audio(&path, 48_000, &left, &right, |_| true));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn writes_valid_pcm16_wav_atomically() {
         let path = std::env::temp_dir().join(format!("hirari-export-{}.wav", std::process::id()));
         write_wav_pcm16(&path, &[0.0, 0.5, -0.5, 1.0], 48_000, 2).unwrap();

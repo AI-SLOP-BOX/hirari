@@ -1671,6 +1671,32 @@ fn a_failed_disk_freeze_leaves_no_orphan_artifact() {
 }
 
 #[test]
+fn checked_is_frozen_distinguishes_missing_session_from_unfrozen() {
+    // Round-35 P3: the checked probe returns None when the track
+    // session cannot be opened (unknown track), Some(false) for a
+    // real unfrozen track — the sync classifier's no-evidence case
+    // must be reachable, unlike the collapsing bool FFI.
+    // (No outer native_engine_test_guard: the fixture takes and holds
+    // it — taking it here too would self-deadlock.)
+    let fixture = TrackFreezeEngine::new();
+    let host = fixture.host();
+    assert_eq!(
+        unsafe { crate::track_freeze_host::hirari_track_is_frozen_checked(host, fixture.track) },
+        Some(false),
+        "a real unfrozen track probes Some(false)"
+    );
+    assert_eq!(
+        unsafe { crate::track_freeze_host::hirari_track_is_frozen_checked(host, 999_999) },
+        None,
+        "an unknown track has no session to probe: None, not a false verdict"
+    );
+    // The bool FFI keeps its historical collapse for external callers.
+    assert!(!unsafe {
+        crate::track_freeze_host::hirari_track_is_frozen(host, 999_999)
+    });
+}
+
+#[test]
 fn cancel_during_freeze_write_preserves_preexisting_artifact() {
     // Host-level companion to the worker mid-write cancel test: the
     // artifact path is pre-populated with a complete earlier file, and

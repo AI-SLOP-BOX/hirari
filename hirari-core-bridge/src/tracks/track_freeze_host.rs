@@ -782,12 +782,13 @@ fn publish_audio(
 /// the snapshot under that path. A failed stream (cancel or IO error
 /// mid-write), a failed wet-marker append, or a rejected publication leaves
 /// neither an orphan file nor a half-published freeze behind: every failure
-/// after the stream completes removes the file at `path`, and a failed
-/// stream removes it only when this stream created it (the writer renames
-/// its temp over `path` before the final directory sync, so a post-rename
-/// failure can leave a fresh file there; a pre-existing file the writer
-/// never replaced is untouched). Either way the caller's unique render
-/// directory is empty again and its `remove_dir` cleanup succeeds.
+/// after the stream completes removes the file at `path`; a stream that
+/// failed after its rename (post-rename dir-sync failure) also removes
+/// it — `path` then holds this stream's unpublished content; and a
+/// stream that failed before any rename removes the file only when this
+/// stream created it (a pre-existing file the writer never replaced is
+/// untouched). Either way the caller's unique render directory is empty
+/// again and its `remove_dir` cleanup succeeds.
 fn freeze_impl(
     ops: &HirariTrackFreezeHostOps,
     host: *mut c_void,
@@ -909,34 +910,46 @@ fn render_and_publish(
         };
         let artifact_path = Path::new(OsStr::from_bytes(path));
         // The streaming writer writes a temp sibling and renames it over
-        // `path` only in `finish()`, so on a mid-write cancel/IO failure
-        // `path` still holds whatever was there before: nothing (unique
-        // render directories), or a pre-existing file an arbitrary-path
-        // caller supplied. Only the post-rename directory-sync failure
-        // inside `finish()` leaves a fresh file at `path`.
+        // `path` only in `finish()`. The detailed outcome separates the
+        // two failure shapes (round-35 P3): FailedBeforeRename (cancel/
+        // IO mid-write — `path` still holds whatever was there before:
+        // nothing in unique render directories, or a pre-existing file
+        // an arbitrary-path caller supplied) from FailedAfterRename
+        // (rename landed, parent-dir sync failed — `path` now holds
+        // THIS stream's unpublished content).
         let artifact_existed_before = artifact_path.symlink_metadata().is_ok();
-        let streamed = crate::export::write_freeze_audio(
+        match crate::export::write_freeze_audio_detailed(
             artifact_path,
             sample_rate,
             left,
             right,
             write_progress,
-        );
-        if !streamed {
-            // Remove the artifact only when this stream created it: a
-            // fresh file left by a post-rename sync failure would strand
-            // the caller's unique render directory (its non-recursive
-            // `remove_dir` cleanup on the Rejected outcome silently
-            // fails on a non-empty directory — one leaked directory per
-            // occurrence). A pre-existing file must survive: the writer
-            // never renamed over it, and an existing snapshot may still
-            // reference it. (The wet-marker and publish failures below
-            // remove unconditionally because by then the stream has
-            // completed and `path` holds this freeze's own output.)
-            if !artifact_existed_before {
+        ) {
+            crate::export::FreezeAudioWrite::Completed => {}
+            crate::export::FreezeAudioWrite::FailedAfterRename => {
+                // This stream's own unpublished output replaced whatever
+                // was at `path`: removing it is correct in both caller
+                // shapes (unique-dir cleanup; arbitrary-path snapshot
+                // must not point at unpublished content).
                 let _ = std::fs::remove_file(artifact_path);
+                return false;
             }
-            return false;
+            crate::export::FreezeAudioWrite::FailedBeforeRename => {
+                // Remove the artifact only when this stream created it: a
+                // fresh file left by a post-rename sync failure would strand
+                // the caller's unique render directory (its non-recursive
+                // `remove_dir` cleanup on the Rejected outcome silently
+                // fails on a non-empty directory — one leaked directory per
+                // occurrence). A pre-existing file must survive: the writer
+                // never renamed over it, and an existing snapshot may still
+                // reference it. (The wet-marker and publish failures below
+                // remove unconditionally because by then the stream has
+                // completed and `path` holds this freeze's own output.)
+                if !artifact_existed_before {
+                    let _ = std::fs::remove_file(artifact_path);
+                }
+                return false;
+            }
         }
         if wet && !append_wet_marker(path) {
             let _ = std::fs::remove_file(Path::new(OsStr::from_bytes(path)));
@@ -1557,11 +1570,22 @@ fn unfreeze_impl(ops: &HirariTrackFreezeHostOps, host: *mut c_void, track_id: u3
 }
 
 fn is_frozen_impl(ops: &HirariTrackFreezeHostOps, host: *mut c_void, track_id: u32) -> bool {
-    let Some(_pin) = acquire(ops, host, track_id, false) else {
-        return false;
-    };
-    TrackSession::open(host, track_id)
-        .is_some_and(|session| unsafe { hirari_track_frozen_store_is_frozen(session.frozen()) })
+    is_frozen_impl_checked(ops, host, track_id).unwrap_or(false)
+}
+
+/// Evidence-preserving probe (round-35 P3): `None` when the pin or
+/// the track session is unavailable, so callers that must distinguish
+/// "not frozen" from "could not look" (the sync freeze classifier)
+/// never mistake a failed probe for a genuine `false`. The FFI
+/// bool above keeps its historical collapse (`None` → `false`).
+fn is_frozen_impl_checked(
+    ops: &HirariTrackFreezeHostOps,
+    host: *mut c_void,
+    track_id: u32,
+) -> Option<bool> {
+    let _pin = acquire(ops, host, track_id, false)?;
+    let session = TrackSession::open(host, track_id)?;
+    Some(unsafe { hirari_track_frozen_store_is_frozen(session.frozen()) })
 }
 
 fn path_slice<'a>(path: *const u8, length: usize) -> &'a [u8] {
@@ -1676,6 +1700,18 @@ pub unsafe extern "C" fn hirari_track_is_frozen(host: *mut c_void, track_id: u32
     match host_ops() {
         Some(ops) => is_frozen_impl(&ops, host, track_id),
         None => false,
+    }
+}
+
+/// Checked internal probe: `None` = pin/session unavailable (see
+/// `is_frozen_impl_checked`). Internal Rust callers only.
+pub(crate) unsafe fn hirari_track_is_frozen_checked(
+    host: *mut c_void,
+    track_id: u32,
+) -> Option<bool> {
+    match host_ops() {
+        Some(ops) => is_frozen_impl_checked(&ops, host, track_id),
+        None => None,
     }
 }
 

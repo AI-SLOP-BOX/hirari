@@ -33,10 +33,11 @@ fn classify_sync_freeze_outcome(
 /// applied (`Rejected`), while `AppliedUnrecorded` (history record and
 /// rollback both failed) must not be collapsed into a plain failure by
 /// synchronous callers — the track stands in its post-edit state. The
-/// host's post-edit-snapshot failure collapses into `Rejected` the
-/// same way; `classify_sync_freeze_outcome` reclassifies it here,
-/// in the synchronous wrapper, since the host itself is shared with
-/// the batch worker.
+/// host's post-edit-snapshot failure returns `AppliedUnrecorded`
+/// directly since batch 391; `classify_sync_freeze_outcome` remains
+/// here as defense-in-depth for any other Rejected-after-applied
+/// path, probing with the evidence-preserving checked query so a
+/// failed probe never masquerades as a genuine state.
 fn edit_with_freeze_history_sync(
     engine: &crate::HirariUnifiedEngine,
     track_id: u32,
@@ -61,10 +62,16 @@ fn edit_with_freeze_history_sync(
     // Probe the published state only where the classification turns on
     // it — host `Rejected` after the edit applied — still under the
     // format lock, so no other freeze can interleave the verdict.
+    // The checked probe keeps "could not look" (None) distinct from a
+    // genuine false (round-35 P3): with the collapsing bool probe the
+    // classifier's no-evidence case was dead in production — an
+    // unfreeze + probe failure upgraded on Some(false), a freeze +
+    // probe failure stayed Rejected. Now None genuinely never upgrades.
     let post_frozen = (host_outcome == FreezeEditOutcome::Rejected && edit_applied.get())
         .then(|| unsafe {
-            crate::track_freeze_host::hirari_track_is_frozen(engine.host(), track_id)
-        });
+            crate::track_freeze_host::hirari_track_is_frozen_checked(engine.host(), track_id)
+        })
+        .flatten();
     let outcome = classify_sync_freeze_outcome(
         host_outcome,
         edit_applied.get(),

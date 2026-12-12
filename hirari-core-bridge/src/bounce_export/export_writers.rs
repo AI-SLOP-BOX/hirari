@@ -131,27 +131,59 @@ pub(crate) fn write_stereo_float32_stream(
     write_freeze_audio(output, sample_rate, left, right, |_| true)
 }
 
+/// How a freeze-audio stream ended (round-35 P3): the caller must
+/// know whether a failure happened before the writer's rename
+/// (any pre-existing file at `output` is untouched) or after it
+/// (the rename landed but the parent-dir sync failed, so `output`
+/// now holds this stream's unpublished content).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FreezeAudioWrite {
+    Completed,
+    FailedBeforeRename,
+    FailedAfterRename,
+}
+
 pub(crate) fn write_freeze_audio(
     output: &Path,
     sample_rate: u32,
     left: &[f32],
     right: &[f32],
-    mut keep_writing: impl FnMut(usize) -> bool,
+    keep_writing: impl FnMut(usize) -> bool,
 ) -> bool {
+    write_freeze_audio_detailed(output, sample_rate, left, right, keep_writing)
+        == FreezeAudioWrite::Completed
+}
+
+pub(crate) fn write_freeze_audio_detailed(
+    output: &Path,
+    sample_rate: u32,
+    left: &[f32],
+    right: &[f32],
+    mut keep_writing: impl FnMut(usize) -> bool,
+) -> FreezeAudioWrite {
     let Ok(mut writer) = Float32WavStream::create(output, sample_rate, 2) else {
-        return false;
+        return FreezeAudioWrite::FailedBeforeRename;
     };
     for offset in (0..left.len()).step_by(4096) {
         if !keep_writing(offset) {
-            return false;
+            return FreezeAudioWrite::FailedBeforeRename;
         }
         let end = (offset + 4096).min(left.len());
         let channels = [left[offset..end].as_ptr(), right[offset..end].as_ptr()];
         if !writer.write_frames(channels.as_ptr(), (end - offset) as u32) {
-            return false;
+            return FreezeAudioWrite::FailedBeforeRename;
         }
     }
-    keep_writing(left.len()) && writer.finish()
+    if !keep_writing(left.len()) {
+        return FreezeAudioWrite::FailedBeforeRename;
+    }
+    if writer.finish() {
+        FreezeAudioWrite::Completed
+    } else if writer.renamed_over_output() {
+        FreezeAudioWrite::FailedAfterRename
+    } else {
+        FreezeAudioWrite::FailedBeforeRename
+    }
 }
 
 /// Runs the bounded-memory WAV bounce loop in Rust. The host callback remains

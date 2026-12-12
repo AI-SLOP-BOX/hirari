@@ -11,6 +11,12 @@ pub(crate) struct Float32WavStream {
     frames: u64,
     finished: bool,
     published: bool,
+    /// Set when `publish_wav_stream` failed AFTER its rename moved the
+    /// temp over the output (post-rename parent-dir sync failure): the
+    /// output then holds this stream's unpublished content even though
+    /// `finish` reports failure (round-35 P3). Detected structurally —
+    /// a failed rename leaves the temp in place; the rename consumes it.
+    renamed_over_output: bool,
 }
 
 pub(crate) static WAV_STREAM_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -56,6 +62,7 @@ impl Float32WavStream {
             frames: 0,
             finished: false,
             published: false,
+            renamed_over_output: false,
         })
     }
 
@@ -145,12 +152,24 @@ impl Float32WavStream {
         }
         self.file.take();
         if publish_wav_stream(&self.temporary, &self.output, replace_existing).is_err() {
+            // publish = rename temp→output, then parent-dir sync. A
+            // consumed temp means the rename landed and only the sync
+            // failed: the output already holds this stream's content.
+            self.renamed_over_output = !self.temporary.exists();
             return self.fail();
         }
         self.finished = true;
         self.published = true;
         self._publication_lock.take();
         true
+    }
+
+    /// Whether a failed `finish` had already renamed the temp over the
+    /// output (post-rename dir-sync failure): the output file then
+    /// holds this stream's unpublished content and must be treated as
+    /// this stream's own output, not a pre-existing file to preserve.
+    pub(crate) fn renamed_over_output(&self) -> bool {
+        self.renamed_over_output
     }
 
     pub(crate) fn fail(&mut self) -> bool {
