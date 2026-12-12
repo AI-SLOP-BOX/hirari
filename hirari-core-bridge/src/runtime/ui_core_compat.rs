@@ -265,7 +265,7 @@ impl HirariCore {
         job: &crate::export::ExportJob,
         scratch_wav: &std::path::Path,
         final_path: &std::path::Path,
-    ) -> Result<(), String> {
+    ) -> Result<Option<crate::export::LoudnessNormalizeOutcome>, String> {
         let (samples, sample_rate, channels, _) =
             crate::preview_audio_runtime::decode_audio_channels(scratch_wav).map_err(|error| {
                 format!("could not decode rendered WAV for {:?} export: {error}", job.codec)
@@ -280,20 +280,33 @@ impl HirariCore {
                 job.codec
             ));
         }
-        let prepared = if job.normalize {
-            crate::export::prepare_loudness_normalized_export_buffer(
-                &samples,
-                job.bit_depth,
-                sample_rate,
-                channels,
-                job.lufs_target,
-                false,
-            )
+        // Batch 427: the outcome-returning prepare — the settle JSON
+        // carries the loudness outcome to the poll caption, so the UI
+        // no longer recomputes it measure-only from the scratch.
+        let (prepared, loudness_outcome) = if job.normalize {
+            let (prepared, outcome) =
+                crate::export::prepare_loudness_normalized_export_buffer_with_outcome(
+                    &samples,
+                    job.bit_depth,
+                    sample_rate,
+                    channels,
+                    job.lufs_target,
+                    false,
+                )
+                .map_err(|error| {
+                    format!("{:?} export preparation failed: {error:?}", job.codec)
+                })?;
+            (prepared, Some(outcome))
         } else {
-            crate::export::prepare_export_buffer(&samples, job.bit_depth, false, false)
-        }
-        .map_err(|error| format!("{:?} export preparation failed: {error:?}", job.codec))?;
-        match job.codec {
+            (
+                crate::export::prepare_export_buffer(&samples, job.bit_depth, false, false)
+                    .map_err(|error| {
+                        format!("{:?} export preparation failed: {error:?}", job.codec)
+                    })?,
+                None,
+            )
+        };
+        let encoded = match job.codec {
             crate::export::Codec::WAV => Err("WAV queue jobs do not encode".into()),
             crate::export::Codec::AIFF => {
                 crate::export::write_aiff_pcm16(final_path, &prepared, sample_rate, channels)
@@ -337,7 +350,8 @@ impl HirariCore {
                 )
                 .map_err(|error| format!("ffmpeg {:?} encoding failed: {error:?}", job.codec))
             }
-        }
+        };
+        encoded.map(|()| loudness_outcome)
     }
 
     fn export_codec_from_name(name: &str) -> Option<crate::export::Codec> {
@@ -431,7 +445,7 @@ impl HirariCore {
         let result = Self::encode_export_queue_render(&job, scratch, target);
         let _ = std::fs::remove_file(scratch);
         match result {
-            Ok(()) => serde_json::json!({
+            Ok(_loudness) => serde_json::json!({
                 "ok": true, "codec": format!("{codec:?}"), "path": final_path
             })
             .to_string(),
@@ -458,13 +472,7 @@ impl HirariCore {
         let Ok(queue) = self.export_queue.lock() else {
             return r#"{"ok":false,"code":"export_queue_unavailable","retryable":true}"#.into();
         };
-        // `pending_scratch_wav` (additive, null when no encoder job is
-        // in flight): the exact scratch the settle will encode, so
-        // caption-time consumers measure THAT file instead of guessing
-        // by directory mtime (round-35 P3 — a stale/concurrent scratch
-        // could otherwise win and the caption would describe the
-        // wrong programme).
-        serde_json::json!({"ok":true,"jobs":queue.jobs,"last_error":queue.last_error,"pending_scratch_wav":queue.pending_encode.as_ref().map(|pending| pending.scratch_wav.to_string_lossy().into_owned())}).to_string()
+        serde_json::json!({"ok":true,"jobs":queue.jobs,"last_error":queue.last_error}).to_string()
     }
 
     /// Runs queued jobs through the native project bounce graph. WAV
@@ -855,17 +863,30 @@ impl HirariCore {
                 }
                 queue.jobs.remove(0);
                 return match result {
-                    Ok(()) => {
+                    Ok(loudness) => {
                         queue.last_error = None;
-                        serde_json::json!({
+                        let mut document = serde_json::json!({
                             "ok": true,
                             "removed": true,
                             "outcome": outcome,
                             "queued": queue.jobs.len(),
                             "destination": pending.final_path.to_string_lossy(),
                             "encoded": true
-                        })
-                        .to_string()
+                        });
+                        // Batch 427: the encode's own loudness outcome
+                        // rides the settle response — the poll captions
+                        // from it directly (no scratch recompute).
+                        if let Some(outcome) = loudness {
+                            document["loudness"] = serde_json::json!({
+                                "applied_db": outcome.applied_db,
+                                "achieved_lufs": outcome.achieved_lufs,
+                                "ceiling_capped": outcome.ceiling_capped,
+                                "peak_normalized_fallback": outcome.peak_normalized_fallback,
+                                "ceiling_dbtp": outcome.ceiling_dbtp,
+                                "target_lufs": front_job.lufs_target,
+                            });
+                        }
+                        document.to_string()
                     }
                     Err(message) => {
                         let _ = std::fs::remove_file(&pending.final_path);
@@ -1735,38 +1756,6 @@ mod export_queue_async_tests {
         let length = core.beats_to_samples(1.0);
         core.set_midi_note(track, 60, 100, start, length);
         core
-    }
-
-    #[test]
-    fn export_queue_snapshot_names_pending_scratch_wav_exactly_when_pending() {
-        let _guard = crate::tests::native_engine_test_guard();
-        let core = core_with_project();
-        let idle: serde_json::Value =
-            serde_json::from_str(&core.export_queue_snapshot_json()).unwrap();
-        assert_eq!(
-            idle["pending_scratch_wav"],
-            serde_json::Value::Null,
-            "idle queue must name no pending scratch: {idle}"
-        );
-        {
-            let mut queue = core.export_queue.lock().unwrap();
-            queue.pending_encode = Some(crate::export::PendingQueueEncode {
-                job_name: "job".to_owned(),
-                scratch_wav: std::path::PathBuf::from("/tmp/.hirari-queue-test.wav"),
-                final_path: std::path::PathBuf::from("/tmp/final.flac"),
-            });
-        }
-        let pending: serde_json::Value =
-            serde_json::from_str(&core.export_queue_snapshot_json()).unwrap();
-        assert_eq!(
-            pending["pending_scratch_wav"].as_str(),
-            Some("/tmp/.hirari-queue-test.wav"),
-            "snapshot must name the exact pending scratch: {pending}"
-        );
-        core.export_queue.lock().unwrap().pending_encode = None;
-        let cleared: serde_json::Value =
-            serde_json::from_str(&core.export_queue_snapshot_json()).unwrap();
-        assert_eq!(cleared["pending_scratch_wav"], serde_json::Value::Null);
     }
 
     #[test]
