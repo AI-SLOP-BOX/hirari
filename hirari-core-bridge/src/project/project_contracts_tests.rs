@@ -507,6 +507,62 @@ fn plugin_editor_open_stamp_and_seed_follow_the_slot_set() {
 }
 
 #[test]
+fn editor_open_stamp_writeback_merges_without_resurrecting_closes() {
+    // Round-33 P3-2: a close landing between the stamp clone and
+    // the writeback must survive it; prune decisions apply only to
+    // the exact identities the stamp evaluated.
+    let identity = |plugin_id: &str, binary_hash: &str| {
+        crate::project_contracts::PluginEditorOpenIdentity {
+            plugin_id: plugin_id.to_owned(),
+            binary_hash: binary_hash.to_owned(),
+        }
+    };
+    // Base clone the stamp computed against: slot A matched, slot B
+    // pruned (identity mismatch in the document being saved).
+    let mut stamp_base = std::collections::HashMap::from([
+        ((1, 0), identity("FooSynth", "aa")),
+        ((2, 0), identity("BarSynth", "bb")),
+    ]);
+    // Stamped clone: B pruned, C union-added and matched.
+    let stamped = std::collections::HashMap::from([
+        ((1, 0), identity("FooSynth", "aa")),
+        ((3, 0), identity("BazSynth", "cc")),
+    ]);
+    let mut live = std::collections::HashMap::from([
+        // A untouched during the window.
+        ((1, 0), identity("FooSynth", "aa")),
+        // B untouched: prune lands.
+        ((2, 0), identity("BarSynth", "bb")),
+        // D closed during the window — absent here, must stay absent.
+        // E replaced during the window (identity changed): survives
+        // for the next save to evaluate.
+        ((5, 0), identity("NewSynth", "ee")),
+    ]);
+    stamp_base.insert((5, 0), identity("OldSynth", "dd"));
+    crate::project_contracts::apply_editor_open_stamp_writeback(&mut live, &stamp_base, &stamped);
+    assert_eq!(
+        live.get(&(1, 0)),
+        Some(&identity("FooSynth", "aa")),
+        "matched entry stays"
+    );
+    assert!(
+        !live.contains_key(&(2, 0)),
+        "stamp-pruned exact identity is dropped from live"
+    );
+    assert_eq!(
+        live.get(&(3, 0)),
+        Some(&identity("BazSynth", "cc")),
+        "union addition that survived the stamp joins live"
+    );
+    assert_eq!(
+        live.get(&(5, 0)),
+        Some(&identity("NewSynth", "ee")),
+        "identity replaced during the window is not pruned by a stale decision"
+    );
+    assert_eq!(live.len(), 3, "closed slot D must not be resurrected: {live:?}");
+}
+
+#[test]
 fn editor_open_stamp_requires_the_seeded_plugin_identity() {
     // Round-25 P3-9 residue: the stash is keyed by slot, so a
     // plug-in removed/replaced/moved out of a seeded slot must not

@@ -731,6 +731,35 @@ pub(crate) fn union_live_editor_open(
 /// intent does not travel with a moved plug-in (the entry stays
 /// at the seeded slot) — at its new slot the plug-in is closed
 /// unless the live-attached union added it this save.
+/// Merges a stamp's prune decisions into the LIVE editor-open stash
+/// (round-33 P3-2): `stamp_base` is the stash clone the stamp was
+/// computed against, `stamped` is that clone after
+/// `stamp_plugin_editor_open` pruned it. A live entry is dropped
+/// only when the stamp pruned that exact identity (same identity in
+/// the base, absent from the stamped clone); entries closed during
+/// the compute window are already absent (never resurrected),
+/// entries added or replaced during the window keep their current
+/// identity for the next save to evaluate, and union additions that
+/// survived the stamp join the live stash without overwriting a
+/// concurrent live entry. Pure so the merge table is testable
+/// without a concurrent-close fault seam.
+pub(crate) fn apply_editor_open_stamp_writeback(
+    live: &mut std::collections::HashMap<(u32, u32), PluginEditorOpenIdentity>,
+    stamp_base: &std::collections::HashMap<(u32, u32), PluginEditorOpenIdentity>,
+    stamped: &std::collections::HashMap<(u32, u32), PluginEditorOpenIdentity>,
+) {
+    live.retain(|key, identity| {
+        let pruned_by_stamp = stamp_base.get(key) == Some(identity)
+            && !stamped.contains_key(key);
+        !pruned_by_stamp
+    });
+    for (key, identity) in stamped {
+        if !stamp_base.contains_key(key) {
+            live.entry(*key).or_insert_with(|| identity.clone());
+        }
+    }
+}
+
 pub(crate) fn stamp_plugin_editor_open(
     plugins: &mut [PluginInstanceContract],
     open: &mut std::collections::HashMap<(u32, u32), PluginEditorOpenIdentity>,

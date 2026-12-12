@@ -809,20 +809,29 @@ impl HirariCore {
         // bit behind `ara2_editor_view_state_json`), keep the union
         // as the active stash, and stamp it onto the instances.
         // The union only *adds* slots with no seeded entry (never
-        // overwrites one, never removes): there is no
-        // close/detach affordance today, and a headless save must
+        // overwrites one, never removes), so a headless save must
         // not erase the open intent a loaded document carried.
         // Entries are keyed by the plug-in identity they were
         // seeded for, and the stamp below prunes any entry whose
         // slot is gone or now holds a different plug-in
         // (remove/replace/move), so the intent can never stamp
-        // onto a replacement instance.
+        // onto a replacement instance. The writeback MERGES the
+        // stamp's prune decisions into the live stash instead of
+        // replacing it wholesale (round-33 P3-2): a concurrent
+        // editor close (stable-API thread) removing a slot while
+        // this save computes must not be resurrected by the
+        // writeback, and entries added/replaced in the window
+        // survive for the next save to evaluate.
         {
             let mut open = self
                 .plugin_editor_open_stash
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone();
+            // Identity snapshot the stamp decision is computed
+            // against; the writeback only prunes live entries that
+            // still carry exactly this identity.
+            let stamp_base = open.clone();
             let mut attached = Vec::new();
             for snapshot in self.sandbox_snapshots() {
                 let state: serde_json::Value = serde_json::from_str(
@@ -845,10 +854,16 @@ impl HirariCore {
                 &mut document.plugin_instances,
                 &mut open,
             );
-            *self
+            // Merge-prune writeback (see block comment + the pure
+            // helper): the stamp's prune decisions land on the live
+            // stash without resurrecting concurrent closes.
+            let mut stash = self
                 .plugin_editor_open_stash
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = open;
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            crate::project_contracts::apply_editor_open_stamp_writeback(
+                &mut stash, &stamp_base, &open,
+            );
         }
         Ok(document)
     }
