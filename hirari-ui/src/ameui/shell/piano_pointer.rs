@@ -329,6 +329,7 @@ impl HirariAmeApp {
                             delta_pitches: 0,
                             copy: copy_drag,
                             others,
+                            voice: 0,
                         });
                         true
                     }
@@ -356,6 +357,7 @@ impl HirariAmeApp {
                             delta_pitches: 0,
                             copy: false,
                             others: Vec::new(),
+                            voice: 0,
                         });
                         true
                     }

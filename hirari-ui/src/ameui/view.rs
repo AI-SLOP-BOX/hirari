@@ -1800,6 +1800,29 @@ impl HirariAmeApp {
                     // the same note list/track/selection (one undo
                     // entry; other-track selections skipped loudly).
                     let mut notation_voice_views: Vec<View> = Vec::new();
+                    // Input-voice selector (batch 459): cycles the
+                    // voice stamped on notes added from the score.
+                    {
+                        let input_voice_state = self.notation_input_voice.clone();
+                        let input_voice_status = self.status.clone();
+                        notation_voice_views.push(
+                            ButtonView::new(format!(
+                                "IN V{}",
+                                self.notation_input_voice.get().min(3) + 1
+                            ))
+                            .small()
+                            .secondary()
+                            .tooltip("Notation input voice for new notes (click to cycle V1-V4)")
+                            .action_id("notation.input_voice_cycle")
+                            .on_press(move |_| {
+                                let next = (input_voice_state.get().min(3) + 1) % 4;
+                                input_voice_state.set(next);
+                                input_voice_status
+                                    .set(format!("NOTATION INPUT VOICE {}", next + 1));
+                            })
+                            .into(),
+                        );
+                    }
                     for voice in 0..4u8 {
                         let voice_core = self.core.clone();
                         let voice_notes = self.piano_notes.clone();

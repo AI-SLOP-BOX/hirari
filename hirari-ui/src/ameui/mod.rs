@@ -415,6 +415,11 @@ struct PianoEdit {
     /// (global index, orig pitch, orig start); empty for single-note
     /// edits and for Resize/Add.
     others: Vec<(usize, u8, f32)>,
+    /// Notation voice for an Add (batch 459): stamped at press
+    /// from the notation input-voice selector (score presses) or
+    /// 0 (piano-roll presses, which have no input-voice concept).
+    /// Ignored for Move/Resize.
+    voice: u8,
 }
 
 /// External-sync cycler tables: `(configure_external_sync_json protocol
@@ -1318,6 +1323,10 @@ pub struct HirariAmeApp {
     piano_notes_clipboard: State<Vec<PianoNote>>,
     /// Drum mode: the roll shows GM drum lanes instead of pitch rows.
     drum_mode: State<bool>,
+    /// Notation input voice (batch 459): voice 0..=3 stamped on
+    /// notes added from the score. The piano roll always adds
+    /// voice 1.
+    notation_input_voice: State<u8>,
     /// Chord-insert settings (piano roll chord controls).
     chord_root: State<u32>,
     chord_quality: State<u32>,
@@ -2028,6 +2037,7 @@ pub fn create_app(
         piano_notes: context.state(Vec::<PianoNote>::new()),
         piano_notes_clipboard: context.state(Vec::<PianoNote>::new()),
         drum_mode: context.state(false),
+        notation_input_voice: context.state(0u8),
         chord_root: context.state(60u32),
         chord_quality: context.state(0u32),
         chord_length: context.state(4.0f32),

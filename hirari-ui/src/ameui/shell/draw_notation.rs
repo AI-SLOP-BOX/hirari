@@ -3285,6 +3285,7 @@ impl HirariAmeApp {
                                 delta_pitches: 0,
                                 copy: false,
                                 others: Vec::new(),
+                                voice: 0,
                             });
                             return true;
                         }
@@ -3316,6 +3317,7 @@ impl HirariAmeApp {
                             delta_pitches: 0,
                             copy: copy_drag,
                             others,
+                            voice: 0,
                         });
                         true
                     }
@@ -3346,6 +3348,7 @@ impl HirariAmeApp {
                                 delta_pitches: 0,
                                 copy: false,
                                 others: Vec::new(),
+                                voice: 0,
                             });
                             return true;
                         }
@@ -3384,6 +3387,9 @@ impl HirariAmeApp {
                             delta_pitches: 0,
                             copy: false,
                             others: Vec::new(),
+                            // Batch 459: score adds take the input
+                            // voice selector's current voice.
+                            voice: self.notation_input_voice.get().min(3),
                         });
                         true
                     }
@@ -4061,6 +4067,37 @@ mod tests {
             (added.length_beats - 1.0).abs() < 0.001,
             "dragging right sets the length"
         );
+    }
+
+    #[test]
+    fn notation_input_voice_stamps_added_notes() {
+        let (mut app, core, track) = app_with_one_note();
+        let geometry = test_geometry();
+
+        // With the input selector on V3, a score click-add lands in
+        // voice 3 (stored 2).
+        app.notation_input_voice.set(2);
+        let (ax, ay) = head_at(&geometry, 67, 8.1);
+        assert!(app.on_canvas_pointer_event("notation", pointer(CanvasPointerPhase::Down, ax, ay)));
+        assert!(app.on_canvas_pointer_event("notation", pointer(CanvasPointerPhase::Up, ax, ay)));
+        let notes = core_notes(&core, track);
+        let added = notes
+            .iter()
+            .find(|note| note.pitch == 67)
+            .expect("G4 added");
+        assert_eq!(added.voice, 2, "score adds take the input voice: {added:?}");
+
+        // Back on V1 the next add is a plain voice-1 note.
+        app.notation_input_voice.set(0);
+        let (bx, by) = head_at(&geometry, 69, 9.1);
+        assert!(app.on_canvas_pointer_event("notation", pointer(CanvasPointerPhase::Down, bx, by)));
+        assert!(app.on_canvas_pointer_event("notation", pointer(CanvasPointerPhase::Up, bx, by)));
+        let notes = core_notes(&core, track);
+        let added = notes
+            .iter()
+            .find(|note| note.pitch == 69)
+            .expect("A4 added");
+        assert_eq!(added.voice, 0, "V1 adds stay voice 1: {added:?}");
     }
 
     #[test]

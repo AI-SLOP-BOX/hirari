@@ -3220,6 +3220,7 @@ mod navigation_tests {
             delta_pitches: 2,
             copy: true,
             others: Vec::new(),
+            voice: 0,
         });
         app.commit_piano_edit();
 
