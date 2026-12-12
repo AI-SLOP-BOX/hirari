@@ -889,6 +889,7 @@ impl MidiRecordingSession {
                 portamento_samples: 0,
                 probability: 100,
                 repeat_count: 1,
+                take_id: 0,
             });
         }
     }
@@ -1838,9 +1839,19 @@ impl HirariCore {
         let committed = notes.len();
         // Index-aligned by construction (`push_completed` pushes both
         // vecs together; quantize above only moves starts). This is
-        // the per-pass partition a future MIDI comp registration
-        // consumes here, before the folded publish below.
+        // the per-pass partition the MIDI lane-take registration
+        // consumes here, before the folded publish below (batch 420):
+        // multi-pass commits stamp each note with its pass's take id;
+        // the takes themselves register after the commit lands.
         debug_assert_eq!(notes.len(), note_passes.len());
+        let lane_plan = self.plan_midi_lane_takes(&notes, &note_passes);
+        if let Some((_, mapping)) = &lane_plan {
+            for (note, pass) in notes.iter_mut().zip(note_passes.iter()) {
+                if let Some(take_id) = mapping.get(&(note.track_id, *pass)) {
+                    note.take_id = *take_id;
+                }
+            }
+        }
         // One undo step for the whole take, mirroring the
         // retrospective-insert commit: explicit transaction around a
         // single contract mutation.
@@ -1862,6 +1873,20 @@ impl HirariCore {
                 "midi_recording_commit_rejected",
                 "MIDI recording undo commit failed".to_owned(),
             ));
+        }
+        // Lane takes register after the commit lands (batch 420):
+        // at the new native depth their comping-history entry bundles
+        // with this recording's undo step, so one undo removes the
+        // notes and their takes together. Registration failure only
+        // warns — the notes stay committed (tagged with unregistered
+        // ids, which the future comp filter treats as untagged).
+        if let Some((takes, _)) = &lane_plan {
+            if !self.register_midi_lane_takes(takes) {
+                log::warn!(
+                    "MIDI lane takes for committed cycle recording could not be registered; \
+                     notes keep their take tags without registry entries"
+                );
+            }
         }
         if let Ok(mut slot) = self.midi_recording_session.lock() {
             if let Some(session) = slot.as_mut() {
@@ -2458,6 +2483,114 @@ mod midi_recording_tests {
     }
 
     #[test]
+    fn midi_cycle_recording_stamps_lane_takes_and_undo_removes_them() {
+        // Batch 420 foundation: a two-pass cycle commit stamps each
+        // note with its pass's lane take id and registers one lane
+        // take per pass; the recording's single undo removes notes
+        // and takes together (comping bundles at the same depth),
+        // and redo restores both. Playback is unchanged (no filter
+        // yet — registration alone is inaudible by design).
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let track = core.add_midi_track();
+        assert_ne!(track, 0);
+        let (cycle_start, cycle_end, beat) = cycle_fixture(&core);
+        let span = cycle_end - cycle_start;
+        let diagnostic: serde_json::Value = serde_json::from_str(
+            &core.start_midi_recording_tracks_with_cycle_diagnostic_json(
+                &[track],
+                cycle_start,
+                None,
+                None,
+                Some((cycle_start, cycle_end)),
+            ),
+        )
+        .expect("start diagnostic must be JSON");
+        assert_eq!(diagnostic["ok"], true, "diagnostic: {diagnostic}");
+        assert_eq!(
+            feed(
+                &core,
+                vec![
+                    packet(BASE_HOST_TIME, "b00100"),
+                    packet(host_at(&core, beat), "903c5a"),
+                    packet(host_at(&core, 2 * beat), "803c00"),
+                    packet(host_at(&core, span + beat), "903e46"),
+                    packet(host_at(&core, 2 * beat + span), "803e00"),
+                    packet(host_at(&core, span + beat), "903c64"),
+                    packet(host_at(&core, 2 * beat + span), "803c00"),
+                ],
+            ),
+            6
+        );
+        let diagnostic: serde_json::Value =
+            serde_json::from_str(&core.stop_midi_recording_diagnostic_json(true))
+                .expect("stop diagnostic must be JSON");
+        assert_eq!(diagnostic["passes"], 2, "diagnostic: {diagnostic}");
+
+        let comp: serde_json::Value =
+            serde_json::from_str(&core.comping_snapshot_json()).unwrap();
+        let takes = comp["takes"].as_array().expect("takes array");
+        assert_eq!(takes.len(), 2, "one lane take per pass: {takes:?}");
+        assert!(takes.iter().all(|take| take["lane"] == true));
+        assert!(takes
+            .iter()
+            .all(|take| take["regions"][0]["region_id"] == 0
+                && take["regions"][0]["track_id"] == track as u64));
+        assert!(
+            comp["current_comp"].as_array().is_some_and(|s| s.is_empty()),
+            "foundation registers takes only — no segments yet: {comp}"
+        );
+
+        let mut landed = notes_on(&core, track);
+        landed.sort_by_key(|note| (note.pitch, note.velocity));
+        assert_eq!(landed.len(), 3);
+        let pass0_take = landed
+            .iter()
+            .find(|note| note.pitch == 60 && note.velocity == 90)
+            .expect("pass-0 note")
+            .take_id;
+        let pass1_notes: Vec<u32> = landed
+            .iter()
+            .filter(|note| (note.pitch == 62 && note.velocity == 70)
+                || (note.pitch == 60 && note.velocity == 100))
+            .map(|note| note.take_id)
+            .collect();
+        assert_ne!(pass0_take, 0, "pass-0 note must be tagged");
+        assert!(
+            pass1_notes.iter().all(|id| *id != 0 && *id != pass0_take),
+            "pass-1 notes share one distinct take id: {pass1_notes:?}"
+        );
+        assert_eq!(
+            takes
+                .iter()
+                .map(|take| take["id"].as_u64().unwrap() as u32)
+                .collect::<std::collections::HashSet<_>>(),
+            std::collections::HashSet::from([pass0_take, pass1_notes[0]]),
+            "registry ids match the note tags"
+        );
+
+        core.undo();
+        assert!(notes_on(&core, track).is_empty(), "undo removes the notes");
+        let comp: serde_json::Value =
+            serde_json::from_str(&core.comping_snapshot_json()).unwrap();
+        assert_eq!(
+            comp["takes"].as_array().unwrap().len(),
+            0,
+            "one undo removes the lane takes with the recording: {comp}"
+        );
+
+        core.redo();
+        assert_eq!(notes_on(&core, track).len(), 3, "redo restores the notes");
+        let comp: serde_json::Value =
+            serde_json::from_str(&core.comping_snapshot_json()).unwrap();
+        assert_eq!(
+            comp["takes"].as_array().unwrap().len(),
+            2,
+            "redo restores the lane takes: {comp}"
+        );
+    }
+
+    #[test]
     fn midi_cycle_pass_buckets_partition_completed_notes() {
         let _guard = crate::tests::native_engine_test_guard();
         let core = HirariCore::new_offline().expect("offline core must initialize");
@@ -2518,7 +2651,7 @@ mod midi_recording_tests {
     }
 
     #[test]
-    fn midi_cycle_two_passes_register_no_fake_comp_take() {
+    fn midi_cycle_two_passes_register_lane_takes_without_segments_or_playback_effect() {
         // Blocker-map pin (see the session docs): until note-level
         // comp filtering exists, a two-pass MIDI cycle commit must
         // leave the comp registry untouched — no take, no segment
@@ -2568,19 +2701,33 @@ mod midi_recording_tests {
         assert_eq!(diagnostic["passes"], 2);
         assert_eq!(core.undo_depth(), depth_before + 1);
 
-        // Folded lane unchanged, registry untouched, no active take
-        // resolves anywhere in the cycle span.
+        // Folded lane unchanged. Batch 420 foundation: the two
+        // passes DO register lane takes now (tagged notes), but with
+        // no segments — so no active take resolves anywhere in the
+        // cycle span and playback is unchanged (no fake comp: the
+        // note filter is the remaining increment).
         let landed = notes_on(&core, track);
         assert_eq!(landed.len(), 2);
         for note in &landed {
             assert_eq!(note.region_id, 0, "folded lane stays track-scoped");
             assert_eq!(note.start_sample, cycle_start + beat);
         }
+        assert_ne!(landed[0].take_id, landed[1].take_id, "pass tags differ");
         let comping_after: crate::comping::CompingOrchestrator =
             serde_json::from_str(&core.comping_snapshot_json()).expect("comping snapshot");
-        assert_eq!(comping_after, comping_before);
-        assert!(comping_after.takes.is_empty());
-        assert!(comping_after.current_comp.is_empty());
+        assert_eq!(comping_after.takes.len(), 2, "one lane take per pass");
+        assert!(
+            comping_after.takes.iter().all(|take| take.lane
+                && take.regions.len() == 1
+                && take.regions[0].region_id == 0
+                && take.regions[0].track_id == track),
+            "lane takes bind the track lane only: {:?}",
+            comping_after.takes
+        );
+        assert!(
+            comping_after.current_comp.is_empty(),
+            "foundation registers takes only — no segments, no fake comp"
+        );
         assert_eq!(core.resolve_comp_at(cycle_start + beat), (0, 0));
 
         core.undo();

@@ -285,6 +285,7 @@
                 start_sample: 0,
                 end_sample: 10,
                 regions: Vec::new(),
+                lane: false,
             }],
             current_comp: Vec::new(),
         };

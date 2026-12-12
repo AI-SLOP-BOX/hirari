@@ -843,6 +843,12 @@ pub struct MidiNoteContract {
     pub probability: u8,
     #[serde(default = "default_note_repeat_count")]
     pub repeat_count: u16,
+    /// Comp-lane take that captured this note during cycle recording
+    /// (batch 420 foundation). Zero = untagged (legacy notes,
+    /// single-pass recordings, or a since-removed take); playback
+    /// ignores it until the comp note filter lands.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub take_id: u32,
 }
 
 /// MIDI messages emitted for an articulation at note-on or note-off.
@@ -2204,6 +2210,11 @@ pub struct CompTakeContract {
     pub end_sample: u64,
     #[serde(default)]
     pub regions: Vec<CompTakeRegionContract>,
+    /// MIDI comp-lane form (batch 420): exactly one region binding
+    /// `{track_id, region_id: 0}` (the track-scoped lane). Audio
+    /// takes keep `lane == false` with native-region links only.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub lane: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2214,15 +2225,21 @@ pub struct CompTakeRegionContract {
 
 impl CompTakeContract {
     pub fn validate(&self) -> Result<()> {
+        let regions_valid = if self.lane {
+            self.regions.len() == 1
+                && self.regions[0].track_id != 0
+                && self.regions[0].region_id == 0
+        } else {
+            self.regions
+                .iter()
+                .all(|region| region.track_id != 0 && region.region_id != 0)
+        };
         if self.id == 0
             || self.name.trim().is_empty()
             || self.name.contains('\0')
             || self.name.len() > 128
             || self.end_sample <= self.start_sample
-            || self
-                .regions
-                .iter()
-                .any(|region| region.track_id == 0 || region.region_id == 0)
+            || !regions_valid
             || self.regions.iter().enumerate().any(|(index, region)| {
                 self.regions[..index]
                     .iter()

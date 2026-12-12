@@ -634,6 +634,7 @@ mod undo_checked_tests {
             portamento_samples: 0,
             probability: 100,
             repeat_count: 1,
+            take_id: 0,
         };
         assert!(replace_notes(
             &core,
@@ -860,6 +861,7 @@ fn notes_to_contracts(core: &HirariCore, notes: &[PianoNote]) -> Vec<MidiNoteCon
                     .min(length.min(u64::from(u32::MAX)) as u32),
                 probability: note.probability.clamp(0, 100),
                 repeat_count: note.repeat_count.max(1),
+                take_id: note.take_id,
             }
         })
         .collect()

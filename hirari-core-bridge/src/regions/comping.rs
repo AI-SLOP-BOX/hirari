@@ -3,27 +3,26 @@
 //!
 //! MIDI comp-lane blocker map (investigated, intentionally not faked):
 //! a cycle-recorded MIDI pass lives on the track-scoped lane
-//! (`MidiNoteContract.region_id == 0`), and this registry cannot
-//! represent that lane today:
-//! * [`CompingOrchestrator::add_take`] and `audit_comping` refuse any
-//!   `TakeRegion` with `region_id == 0`, so a lane take cannot be
-//!   registered, restored (`restore_comping_snapshot_json` audits), or
-//!   saved through the comping sidecar. Regionless takes audit clean
-//!   and segments resolve, but they carry no playable source.
-//! * The only playback consumer of segments is the audio mask path
+//! (`MidiNoteContract.region_id == 0`).
+//! * (1) Lane-take form — LANDED (batch 420, foundation only):
+//!   `Take::lane` with exactly one `{track_id, region_id: 0}` binding
+//!   inserts/audits/saves/restores like audio takes; the public
+//!   `register_comp_take_with_regions` still refuses region-0 takes
+//!   (only the recording commit registers lane takes, internally).
+//!   Cycle commits stamp each note's `take_id` and register one lane
+//!   take per (track, pass); no segments are created yet.
+//! * (2) Playback note filter — THE remaining blocker. The only
+//!   playback consumer of segments is the audio mask path
 //!   (`apply_comping_audio_masks` -> per-region `NativeCompRange`
 //!   buffer masks). Scheduled-note playback never consults comp
 //!   state: the packed snapshot carries `region_id` for identity and
 //!   the probability hash only, and every published note is emitted
-//!   regardless of take or segment. Registering MIDI takes here
-//!   would therefore record segments that playback ignores — a fake
-//!   comp. The folded single-lane commit in the MIDI recording
-//!   session remains the behavior until all of these land together:
-//!   (1) a lane-take form in this registry (region 0 permitted for
-//!   note takes, audited as such), (2) a note filter at snapshot
-//!   schedule/publish time that follows the active segment's take
-//!   (including the undo/redo/load restore funnels), and (3) the
-//!   arrange-canvas lane attach for MIDI clips.
+//!   regardless of take or segment. Until a note filter at snapshot
+//!   schedule/publish time follows the active segment's take
+//!   (including the undo/redo/load restore funnels), registered lane
+//!   takes change nothing audible — deliberately: no fake comp.
+//!   (3) The arrange-canvas lane attach for MIDI clips follows the
+//!   filter.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -146,6 +145,35 @@ pub struct Take {
     pub end_sample: u64,
     #[serde(default)]
     pub regions: Vec<TakeRegion>,
+    /// MIDI comp-lane form (batch 420 foundation): exactly one
+    /// `TakeRegion { track_id, region_id: 0 }` binding the
+    /// track-scoped MIDI lane. Audio takes keep `lane == false` and
+    /// region_id != 0 regions. Playback does not consume lane takes
+    /// yet (note filter is the next increment) — registration here
+    /// only makes the registry/save/restore path represent them
+    /// honestly instead of refusing.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub lane: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Region-link validity shared by `add_take` and `audit_comping`:
+/// audio takes carry only native regions (`region_id != 0`); a lane
+/// take (`lane == true`) carries exactly one track-lane binding
+/// (`region_id == 0`, the track-scoped MIDI lane sentinel).
+fn take_regions_valid(take: &Take) -> bool {
+    if take.lane {
+        take.regions.len() == 1
+            && take.regions[0].track_id != 0
+            && take.regions[0].region_id == 0
+    } else {
+        take.regions
+            .iter()
+            .all(|region| region.track_id != 0 && region.region_id != 0)
+    }
 }
 
 /// Native arrangement regions that carry the recorded audio for a take.
@@ -303,10 +331,7 @@ impl CompingOrchestrator {
         if take.id == 0
             || take.name.trim().is_empty()
             || take.start_sample >= take.end_sample
-            || take
-                .regions
-                .iter()
-                .any(|region| region.track_id == 0 || region.region_id == 0)
+            || !take_regions_valid(&take)
             || take.regions.iter().enumerate().any(|(index, region)| {
                 take.regions[..index]
                     .iter()
@@ -510,10 +535,7 @@ impl CompingOrchestrator {
             take.id != 0
                 && !take.name.trim().is_empty()
                 && take.start_sample < take.end_sample
-                && take
-                    .regions
-                    .iter()
-                    .all(|region| region.track_id != 0 && region.region_id != 0)
+                && take_regions_valid(take)
                 && take.regions.iter().enumerate().all(|(index, region)| {
                     take.regions[..index]
                         .iter()
@@ -624,6 +646,7 @@ mod tests {
             start_sample: 0,
             end_sample: 1000,
             regions: Vec::new(),
+            lane: false,
         });
         comp.add_take(Take {
             id: 2,
@@ -631,6 +654,7 @@ mod tests {
             start_sample: 0,
             end_sample: 1000,
             regions: Vec::new(),
+            lane: false,
         });
         comp
     }
@@ -772,6 +796,7 @@ mod tests {
                 track_id: 7,
                 region_id: 0,
             }],
+            lane: false,
         });
         assert!(comp.takes.is_empty(), "lane take must not be inserted");
 
@@ -785,10 +810,77 @@ mod tests {
                     track_id: 7,
                     region_id: 0,
                 }],
+                lane: false,
             }],
             current_comp: Vec::new(),
         };
         assert!(!unaudited.audit_comping());
+
+        // Batch 420 lane form: `lane: true` with exactly one
+        // track-lane binding inserts and audits clean; every other
+        // lane shape is refused by both gates.
+        let lane_take = |id: u32, regions: Vec<TakeRegion>| Take {
+            id,
+            name: format!("MIDI Lane Pass {id}"),
+            start_sample: 0,
+            end_sample: 1000,
+            regions,
+            lane: true,
+        };
+        let mut comp = CompingOrchestrator::new();
+        comp.add_take(lane_take(
+            1,
+            vec![TakeRegion {
+                track_id: 7,
+                region_id: 0,
+            }],
+        ));
+        assert_eq!(comp.takes.len(), 1, "lane form must insert");
+        assert!(comp.audit_comping(), "lane form must audit clean");
+        for bad in [
+            // Lane=true but a native region instead of the lane binding.
+            lane_take(2, vec![TakeRegion { track_id: 7, region_id: 9 }]),
+            // Lane=true with two bindings.
+            lane_take(
+                3,
+                vec![
+                    TakeRegion { track_id: 7, region_id: 0 },
+                    TakeRegion { track_id: 8, region_id: 0 },
+                ],
+            ),
+            // Lane=true with no binding at all.
+            lane_take(4, Vec::new()),
+            // Lane=true binding a zero track.
+            lane_take(5, vec![TakeRegion { track_id: 0, region_id: 0 }]),
+        ] {
+            let mut probe = CompingOrchestrator::new();
+            let id = bad.id;
+            probe.add_take(bad.clone());
+            assert!(probe.takes.is_empty(), "bad lane shape {id} must be refused");
+            let unaudited = CompingOrchestrator {
+                takes: vec![bad],
+                current_comp: Vec::new(),
+            };
+            assert!(!unaudited.audit_comping(), "bad lane shape {id} must fail audit");
+        }
+        // Serde round-trip: lane flag survives only when true
+        // (false stays byte-identical to the pre-lane shape).
+        let lane_json = serde_json::to_string(&comp.takes[0]).unwrap();
+        assert!(lane_json.contains("\"lane\":true"), "{lane_json}");
+        let back: Take = serde_json::from_str(&lane_json).unwrap();
+        assert_eq!(back, comp.takes[0]);
+        let audio = Take {
+            id: 9,
+            name: "Audio".into(),
+            start_sample: 0,
+            end_sample: 10,
+            regions: Vec::new(),
+            lane: false,
+        };
+        assert!(
+            !serde_json::to_string(&audio).unwrap().contains("lane"),
+            "audio takes serialize exactly as before (byte-stable)"
+        );
     }
 
     #[test]
@@ -805,6 +897,7 @@ mod tests {
             start_sample: 0,
             end_sample: 1000,
             regions: Vec::new(),
+            lane: false,
         });
         comp.add_take(Take {
             id: 2,
@@ -812,6 +905,7 @@ mod tests {
             start_sample: 0,
             end_sample: 1000,
             regions: Vec::new(),
+            lane: false,
         });
         comp.set_segments(vec![CompSegment {
             take_id: 1,

@@ -1441,6 +1441,7 @@ fn an_expression_map_articulation_above_127_survives_a_project_reload() {
         portamento_samples: 0,
         probability: 100,
         repeat_count: 1,
+        take_id: 0,
     });
     document.save_atomic(&fixture.path).unwrap();
 
@@ -1468,6 +1469,7 @@ fn a_comp_segment_outside_its_take_is_refused_before_the_write() {
         start_sample: 0,
         end_sample: 1_000,
         regions: Vec::new(),
+        lane: false,
     });
     document.comp_segments.push(CompSegmentContract {
         take_id: 1,
@@ -1498,6 +1500,7 @@ fn out_of_order_comp_segments_are_refused_before_the_write() {
         start_sample: 0,
         end_sample: 1_000,
         regions: Vec::new(),
+        lane: false,
     });
     document.comp_segments = vec![
         CompSegmentContract {
@@ -1691,6 +1694,7 @@ fn duplicate_comp_take_names_are_refused_before_the_write() {
             start_sample: 0,
             end_sample: 4_800,
             regions: Vec::new(),
+            lane: false,
         });
     }
     let error = document

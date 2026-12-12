@@ -325,6 +325,7 @@ impl HirariAmeApp {
                                         portamento_samples: 0,
                                         probability,
                                         repeat_count: 1,
+                                        take_id: 0,
                                     });
                                 }
                                 if let Some(core) = &cell_core {

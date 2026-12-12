@@ -813,6 +813,7 @@ impl HirariCore {
                 start_sample: take_start,
                 end_sample: take_end,
                 regions: take_regions_by_pass[pass].clone(),
+                lane: false,
             });
         }
         Ok(recorded_takes)

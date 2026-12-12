@@ -604,6 +604,7 @@ let mut media_path_by_source = HashMap::<String, String>::new();
                             portamento_samples: 0,
                             probability: 100,
                             repeat_count: 1,
+                            take_id: 0,
                         });
                     }
                 }

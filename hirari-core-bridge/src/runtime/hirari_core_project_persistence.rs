@@ -685,7 +685,12 @@ impl HirariCore {
                 .regions
                 .iter()
                 .filter(|region| {
-                    region_owners.get(&region.region_id) == Some(&region.track_id)
+                    // Lane binding (region 0) has no region owner to
+                    // check: it survives verbatim (finalize validates
+                    // the track exists); audio regions must still be
+                    // owned by the named track.
+                    (take.lane && region.region_id == 0)
+                        || region_owners.get(&region.region_id) == Some(&region.track_id)
                 })
                 .map(|region| crate::project_contracts::CompTakeRegionContract {
                     track_id: region.track_id,
@@ -702,6 +707,7 @@ impl HirariCore {
                 start_sample: take.start_sample,
                 end_sample: take.end_sample,
                 regions,
+                lane: take.lane,
             });
         }
         document.comp_takes = comp_takes;

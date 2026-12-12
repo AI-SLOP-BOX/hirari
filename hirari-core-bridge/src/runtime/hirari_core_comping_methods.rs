@@ -62,6 +62,7 @@ impl HirariCore {
                     start_sample,
                     end_sample,
                     regions,
+                    lane: false,
                 });
                 comp.takes.last().is_some_and(|take| take.id == take_id)
             })
@@ -72,6 +73,110 @@ impl HirariCore {
             }
         }
         changed
+    }
+
+    /// Plans MIDI lane-take registration for a folded cycle commit
+    /// (batch 420 foundation): when the committed notes span more
+    /// than one unwrapped pass, returns one lane take per
+    /// (track, pass) group plus the (track_id, pass) -> take_id
+    /// mapping used to stamp notes before publish. Single-pass
+    /// commits return `None` (historical untagged behavior,
+    /// unchanged). Registration itself happens after the note
+    /// commit lands (`register_midi_lane_takes`), so a rejected
+    /// note commit never leaves orphan takes; a failed registration
+    /// after commit leaves notes tagged with unregistered ids,
+    /// which the future comp filter treats as untagged.
+    pub(crate) fn plan_midi_lane_takes(
+        &self,
+        notes: &[crate::project_contracts::MidiNoteContract],
+        note_passes: &[u64],
+    ) -> Option<(Vec<comping::Take>, std::collections::HashMap<(u32, u64), u32>)> {
+        if notes.is_empty() || notes.len() != note_passes.len() {
+            return None;
+        }
+        let mut spans: std::collections::BTreeMap<(u32, u64), (u64, u64)> =
+            std::collections::BTreeMap::new();
+        let mut distinct_passes = std::collections::HashSet::new();
+        for (note, pass) in notes.iter().zip(note_passes.iter()) {
+            distinct_passes.insert(*pass);
+            let end = note
+                .start_sample
+                .saturating_add(note.length_samples.max(1));
+            let entry = spans
+                .entry((note.track_id, *pass))
+                .or_insert((note.start_sample, end));
+            entry.0 = entry.0.min(note.start_sample);
+            entry.1 = entry.1.max(end);
+        }
+        if distinct_passes.len() <= 1 {
+            return None;
+        }
+        let base = self.next_comp_take_id();
+        if base == 0 {
+            return None;
+        }
+        let mut takes = Vec::with_capacity(spans.len());
+        let mut mapping = std::collections::HashMap::with_capacity(spans.len());
+        for (index, ((track_id, pass), (start, end))) in spans.into_iter().enumerate() {
+            let take_id = base.checked_add(index as u32)?;
+            mapping.insert((track_id, pass), take_id);
+            takes.push(comping::Take {
+                id: take_id,
+                name: format!("MIDI Pass {} · Track {} · #{take_id}", pass + 1, track_id),
+                start_sample: start,
+                end_sample: end.max(start + 1),
+                regions: vec![comping::TakeRegion {
+                    track_id,
+                    region_id: 0,
+                }],
+                lane: true,
+            });
+        }
+        Some((takes, mapping))
+    }
+
+    /// Registers planned MIDI lane takes in one comping-history step
+    /// (batch 420): all-or-nothing like the audio cycle path (clone,
+    /// add each, assign under lock only if unchanged meanwhile,
+    /// record history once). No segments are created — playback does
+    /// not consume lane takes yet (the note filter is the next
+    /// increment), so registration alone changes nothing audible.
+    pub(crate) fn register_midi_lane_takes(&self, takes: &[comping::Take]) -> bool {
+        if takes.is_empty()
+            || takes.iter().any(|take| {
+                !take.lane
+                    || take.id == 0
+                    || take.start_sample >= take.end_sample
+                    || take.name.trim().is_empty()
+            })
+        {
+            return false;
+        }
+        let before = {
+            let Ok(comp) = self.comping.lock() else {
+                return false;
+            };
+            comp.clone()
+        };
+        let mut candidate = before.clone();
+        for take in takes {
+            let previous_len = candidate.takes.len();
+            candidate.add_take(take.clone());
+            if candidate.takes.len() != previous_len + 1 {
+                return false;
+            }
+        }
+        let Ok(mut current) = self.comping.lock() else {
+            return false;
+        };
+        if *current != before {
+            drop(current);
+            return false;
+        }
+        *current = candidate;
+        drop(current);
+        self.record_comping_history(before);
+        true
     }
 
     /// Applies every audio-cycle pass to the comp registry while the caller's
@@ -376,6 +481,14 @@ impl HirariCore {
         };
         let mut linked = std::collections::BTreeMap::new();
         for take in &state.takes {
+            // Lane takes (batch 420) have no audio regions to mask:
+            // their `{track, 0}` binding must not enter the audio
+            // mask map (two passes on one track would collide on the
+            // key, and region 0 does not exist natively). The note
+            // filter that will consume lane segments is future work.
+            if take.lane {
+                continue;
+            }
             for region in &take.regions {
                 let key = (region.track_id, region.region_id);
                 if linked.insert(key, Vec::<Range>::new()).is_some() {
@@ -389,6 +502,11 @@ impl HirariCore {
                 let Some(take) = state.takes.iter().find(|take| take.id == segment.take_id) else {
                     return false;
                 };
+                // Lane segments produce no audio masks (note filter
+                // is future work — see regions/comping.rs blocker map).
+                if take.lane {
+                    continue;
+                }
                 let segment_end = match segment.start.checked_add(segment.len) {
                     Some(end) => end,
                     None => return false,
@@ -489,10 +607,16 @@ impl HirariCore {
         let retained = next
             .takes
             .iter()
+            .filter(|take| !take.lane)
             .flat_map(|take| take.regions.iter())
             .map(|region| (region.track_id, region.region_id))
             .collect::<std::collections::BTreeSet<_>>();
-        for region in previous.takes.iter().flat_map(|take| take.regions.iter()) {
+        for region in previous
+            .takes
+            .iter()
+            .filter(|take| !take.lane)
+            .flat_map(|take| take.regions.iter())
+        {
             if !retained.contains(&(region.track_id, region.region_id)) {
                 let _ = self.set_region_comp_ranges(region.track_id, region.region_id, &[], false);
             }

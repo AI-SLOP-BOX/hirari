@@ -918,6 +918,7 @@ impl HirariCore {
                 portamento_samples: 0,
                 probability: 100,
                 repeat_count: 1,
+                take_id: 0,
             });
         }
         let count = extracted.len();

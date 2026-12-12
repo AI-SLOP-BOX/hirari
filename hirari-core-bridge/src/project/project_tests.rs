@@ -548,6 +548,7 @@ mod tests {
             start_sample: 0,
             end_sample: 2_000,
             regions: Vec::new(),
+            lane: false,
         });
         document.comp_segments = vec![
             CompSegmentContract {
@@ -1046,6 +1047,7 @@ mod tests {
             vibrato_rate_millihz: 5_000,
             probability: 100,
             repeat_count: 1,
+            take_id: 0,
         });
         document.midi_events = vec![
             crate::midi::MIDIEvent {

@@ -143,6 +143,16 @@ impl HirariCore {
                         "loaded comp take references an unknown track"
                     )));
                 };
+                // Lane binding (batch 420): region 0 is the
+                // track-scoped MIDI lane sentinel — no native region
+                // to remap or owner-check; the track must still exist.
+                if take.lane && region.region_id == 0 {
+                    regions.push(crate::comping::TakeRegion {
+                        track_id,
+                        region_id: 0,
+                    });
+                    continue;
+                }
                 let Some(region_id) = native_region_ids.get(&region.region_id).copied() else {
                     return Err(rollback_error(anyhow::anyhow!(
                         "loaded comp take references an unknown region"
@@ -169,6 +179,7 @@ impl HirariCore {
                 start_sample: take.start_sample,
                 end_sample: take.end_sample,
                 regions,
+                lane: take.lane,
             });
         }
         restored_comping.set_segments(

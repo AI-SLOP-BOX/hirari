@@ -1827,6 +1827,7 @@ mod tests {
             portamento_samples: 0,
             probability: 0,
             repeat_count: 0,
+            take_id: 0,
         }
     }
 

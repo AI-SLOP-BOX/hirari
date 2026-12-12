@@ -21,6 +21,7 @@ fn note(track_id: u32, start_sample: u64) -> MidiNoteContract {
         portamento_samples: 0,
         probability: 100,
         repeat_count: 1,
+        take_id: 0,
     }
 }
 

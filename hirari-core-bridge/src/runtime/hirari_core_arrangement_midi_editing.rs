@@ -80,6 +80,7 @@ fn midi_contracts_from_packed(
                 .min(chunk[5].min(u64::from(u32::MAX)) as u32),
             probability: chunk[6] as u8,
             repeat_count: previous.map(|note| note.repeat_count).unwrap_or(1),
+            take_id: 0,
         };
         if note.validate().is_err() {
             return None;

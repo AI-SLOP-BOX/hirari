@@ -386,6 +386,10 @@ pub struct PianoNote {
     pub portamento_samples: u32,
     pub probability: u8,
     pub repeat_count: u16,
+    /// Comp-lane take tag mirrored from the contract (batch 420);
+    /// 0 = untagged. Carried through notes_to_contracts so UI edits
+    /// do not silently strip lane tags.
+    pub take_id: u32,
 }
 
 /// Formats a MIDI pitch without underflowing at note 0 (`C-1`). Values above
@@ -462,6 +466,8 @@ pub(crate) fn try_parse_midi_notes_with_onsets(
         probability: u8,
         #[serde(default = "default_repeat_count")]
         repeat_count: u16,
+        #[serde(default)]
+        take_id: u32,
     }
     let layouts = serde_json::from_str::<Vec<NoteLayout>>(notes_json).ok()?;
     let mut notes = layouts
@@ -491,6 +497,7 @@ pub(crate) fn try_parse_midi_notes_with_onsets(
                     portamento_samples: layout.portamento_samples,
                     probability: layout.probability.min(100),
                     repeat_count: layout.repeat_count.max(1),
+                    take_id: layout.take_id,
                 },
                 layout.start_sample,
             ))

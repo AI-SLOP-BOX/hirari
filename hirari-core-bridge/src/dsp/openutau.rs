@@ -133,6 +133,7 @@ pub fn notes_as_midi(
             portamento_samples: 0,
             probability: 100,
             repeat_count: 1,
+            take_id: 0,
         };
         contract.validate().map_err(|error| error.to_string())?;
         result.push(contract);

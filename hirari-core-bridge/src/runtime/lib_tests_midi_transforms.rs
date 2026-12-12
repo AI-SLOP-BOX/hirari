@@ -16,6 +16,7 @@ fn authored_transform_note(start_sample: u64) -> crate::project_contracts::MidiN
         portamento_samples: 120,
         probability: 75,
         repeat_count: 2,
+        take_id: 0,
     }
 }
 
