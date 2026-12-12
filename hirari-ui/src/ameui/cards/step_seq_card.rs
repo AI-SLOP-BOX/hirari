@@ -1,6 +1,67 @@
 //! View cards for the AmeUI shell.
 use crate::ameui::*;
 
+/// One built-in step-sequencer preset (batch 473): lane pitches
+/// plus per-lane windows. Resolution/feel stay with the current
+/// pattern (a preset describes the grid contents, not tempo).
+pub(in crate::ameui) struct StepSeqPreset {
+    pub name: &'static str,
+    pub lane_pitches: [u8; 6],
+    pub lane_steps: [u8; 6],
+}
+
+pub(in crate::ameui) const STEP_SEQ_PRESETS: &[StepSeqPreset] = &[
+    StepSeqPreset {
+        name: "default kit",
+        lane_pitches: [36, 38, 42, 46, 40, 45],
+        lane_steps: [128; 6],
+    },
+    StepSeqPreset {
+        name: "breakbeat",
+        lane_pitches: [36, 38, 42, 46, 39, 51],
+        lane_steps: [16, 16, 128, 32, 32, 64],
+    },
+    StepSeqPreset {
+        name: "one bar",
+        lane_pitches: [36, 38, 42, 46, 40, 45],
+        lane_steps: [16; 6],
+    },
+    StepSeqPreset {
+        name: "melodic",
+        lane_pitches: [48, 50, 52, 55, 57, 60],
+        lane_steps: [128; 6],
+    },
+    StepSeqPreset {
+        name: "sparse",
+        lane_pitches: [36, 38, 42, 46, 40, 45],
+        lane_steps: [8; 6],
+    },
+];
+
+/// The preset a pattern currently matches exactly (pitches +
+/// lane steps), if any (batch 473).
+pub(in crate::ameui) fn step_seq_preset_match(
+    pattern: &hirari_core_bridge::project::StepSequencerPatternContract,
+) -> Option<usize> {
+    STEP_SEQ_PRESETS.iter().position(|preset| {
+        preset.lane_pitches == pattern.lane_pitches && preset.lane_steps == pattern.lane_steps
+    })
+}
+
+/// Applies a preset to a pattern in place; returns whether the
+/// pattern actually changed (batch 473).
+pub(in crate::ameui) fn apply_step_seq_preset(
+    pattern: &mut hirari_core_bridge::project::StepSequencerPatternContract,
+    preset: &StepSeqPreset,
+) -> bool {
+    if pattern.lane_pitches == preset.lane_pitches && pattern.lane_steps == preset.lane_steps {
+        return false;
+    }
+    pattern.lane_pitches = preset.lane_pitches;
+    pattern.lane_steps = preset.lane_steps;
+    true
+}
+
 /// Next per-lane length in the card cycler (batch 472):
 /// 4 -> 8 -> 16 -> 32 -> 64 -> 128 -> 4. Values outside the
 /// table advance to the next table step above them (or wrap).
@@ -251,6 +312,72 @@ impl HirariAmeApp {
                             reverse_status.set(format!("STEP SEQ REVERSED: {count} NOTES"));
                         }
                     });
+                // Preset cycler (batch 473): applies the next
+                // built-in preset (pitches + lane windows) to the
+                // pattern through the checked commit; an unmatched
+                // pattern reads CUSTOM and starts at the first.
+                let preset_state = self.step_seq_patterns.clone();
+                let preset_core = self.core.clone();
+                let preset_feedback = self.transport_feedback.clone();
+                let preset_status = self.status.clone();
+                let current_preset_name = patterns
+                    .iter()
+                    .find(|p| p.track_id == track_id && p.region_id == 0)
+                    .and_then(step_seq_preset_match)
+                    .map(|index| STEP_SEQ_PRESETS[index].name)
+                    .unwrap_or("custom");
+                let preset_button = ButtonView::new(format!(
+                    "PRESET {}",
+                    current_preset_name.to_uppercase()
+                ))
+                .action_id("step_seq.preset_cycle")
+                .secondary()
+                .tooltip("Apply the next step-sequencer preset (lane pitches + lengths)")
+                .on_press(move |_| {
+                    let mut patterns = preset_state.get();
+                    // Materialize the card's fallback default first
+                    // so an unstored pattern advances from the
+                    // preset it displays (the default kit).
+                    let existing = match patterns
+                        .iter()
+                        .position(|p| p.track_id == track_id && p.region_id == 0)
+                    {
+                        Some(index) => index,
+                        None => {
+                            patterns.push(
+                                hirari_core_bridge::project::StepSequencerPatternContract {
+                                    track_id,
+                                    region_id: 0,
+                                    lane_pitches: STEP_SEQ_PRESETS[0].lane_pitches,
+                                    resolution: 16,
+                                    feel: 0,
+                                    lane_steps: STEP_SEQ_PRESETS[0].lane_steps,
+                                },
+                            );
+                            patterns.len() - 1
+                        }
+                    };
+                    let index = match step_seq_preset_match(&patterns[existing]) {
+                        Some(current) => (current + 1) % STEP_SEQ_PRESETS.len(),
+                        None => 0,
+                    };
+                    apply_step_seq_preset(&mut patterns[existing], &STEP_SEQ_PRESETS[index]);
+                    let name = STEP_SEQ_PRESETS[index].name;
+                    if let Some(core) = &preset_core {
+                        let report = preset_feedback.clone();
+                        if engine_checked(
+                            core.set_step_sequencer_patterns_json(
+                                &serde_json::to_string(&patterns).unwrap_or_default(),
+                            ),
+                            "Set step sequencer preset",
+                            move |msg| report.set(Some(msg)),
+                        ) {
+                            preset_state.set(patterns);
+                            preset_status
+                                .set(format!("STEP SEQ PRESET {}", name.to_uppercase()));
+                        }
+                    }
+                });
                 // Page cycler.
                 let page_back_state = self.step_page.clone();
                 let page_back = ButtonView::new("‹")
@@ -522,6 +649,7 @@ impl HirariAmeApp {
                     resolution_button.into(),
                     feel_button.into(),
                     reverse_button.into(),
+                    preset_button.into(),
                     page_back.into(),
                     View::Caption(format!("PAGE {page}/8")),
                     page_forward.into(),
@@ -636,6 +764,79 @@ mod tests {
             reverse_step_pattern_notes(&[step_note(1, 60, 0.0)], 1, &lanes, &full, 0.25),
             None
         );
+    }
+
+    #[test]
+    fn step_seq_preset_match_and_apply() {
+        let mut pattern = hirari_core_bridge::project::StepSequencerPatternContract {
+            track_id: 1,
+            region_id: 0,
+            lane_pitches: [36, 38, 42, 46, 40, 45],
+            resolution: 32,
+            feel: 2,
+            lane_steps: [128; 6],
+        };
+        assert_eq!(step_seq_preset_match(&pattern), Some(0), "defaults match preset 0");
+        // Applying the matched preset changes nothing; resolution
+        // and feel always survive a preset apply.
+        assert!(!apply_step_seq_preset(&mut pattern, &STEP_SEQ_PRESETS[0]));
+        assert!(apply_step_seq_preset(&mut pattern, &STEP_SEQ_PRESETS[1]));
+        assert_eq!(pattern.lane_pitches, [36, 38, 42, 46, 39, 51]);
+        assert_eq!(pattern.lane_steps, [16, 16, 128, 32, 32, 64]);
+        assert_eq!((pattern.resolution, pattern.feel), (32, 2));
+        assert_eq!(step_seq_preset_match(&pattern), Some(1));
+        pattern.lane_pitches[0] = 35;
+        assert_eq!(step_seq_preset_match(&pattern), None, "customized is custom");
+    }
+
+    #[test]
+    fn preset_button_applies_next_preset_and_commits() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let track_id = core.add_midi_track();
+                assert_ne!(track_id, 0);
+                app.workspace_screen.set("MIDI".to_owned());
+                app.show_step_seq.set(true);
+                app.show_genesis.set(false);
+                for _ in 0..12 {
+                    app.poll_engine();
+                }
+                app.piano_track.set(track_id);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1200,
+                    },
+                )
+                .unwrap();
+                harness.refresh().unwrap();
+                let preset = harness
+                    .find_button_by_action("step_seq.preset_cycle")
+                    .expect("preset button must paint");
+                assert!(harness.click_button(preset).unwrap());
+                assert_eq!(
+                    harness.app().status.get(),
+                    "STEP SEQ PRESET BREAKBEAT"
+                );
+                let stored: Vec<hirari_core_bridge::project::StepSequencerPatternContract> =
+                    serde_json::from_str(&core.step_sequencer_patterns_json()).unwrap();
+                assert_eq!(stored.len(), 1);
+                assert_eq!(stored[0].lane_pitches, [36, 38, 42, 46, 39, 51]);
+                assert_eq!(stored[0].lane_steps, [16, 16, 128, 32, 32, 64]);
+                assert_eq!(
+                    harness.app().step_seq_patterns.get()[0].lane_steps,
+                    [16, 16, 128, 32, 32, 64],
+                    "mirror moves only after the checked commit"
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]
