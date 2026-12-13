@@ -94,6 +94,23 @@ impl HirariCore {
             .is_some_and(|ext| ext.eq_ignore_ascii_case("mxl"));
         let key_signature = self.key_signature();
         let key_signature_events = self.key_signature_events_snapshot();
+        // Batch 505: chord-lane symbols ride part 0 as
+        // <harmony> elements (960 PPQN ticks to beats).
+        let chord_events: Vec<crate::musicxml::MusicXmlChordEvent> = self
+            .chord_track
+            .lock()
+            .map(|track| {
+                track
+                    .iter()
+                    .map(|event| crate::musicxml::MusicXmlChordEvent {
+                        beat: event.tick as f64 / 960.0,
+                        root: event.root,
+                        intervals: event.intervals.clone(),
+                        name: event.name.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         if is_mxl {
             let bytes = crate::musicxml::export_musicxml_mxl(
                 &export_parts,
@@ -102,6 +119,7 @@ impl HirariCore {
                 title,
                 &key_signature_events,
                 &key_signature,
+                &chord_events,
             )
             .map_err(anyhow::Error::msg)?;
             std::fs::write(path, &bytes)
@@ -114,6 +132,7 @@ impl HirariCore {
                 title,
                 &key_signature_events,
                 &key_signature,
+                &chord_events,
             )
             .map_err(anyhow::Error::msg)?;
             crate::musicxml::write_musicxml(std::path::Path::new(path), &xml)

@@ -228,6 +228,9 @@ struct ParsedNoteImport {
     signatures: Option<Vec<crate::project_contracts::TimeSignatureEventContract>>,
     /// MusicXML only (batch 465): SMF carries no key signature.
     key_signature_events: Vec<crate::project_contracts::KeySignatureEventContract>,
+    /// MusicXML only (batch 505): chord-lane symbols from
+    /// `<harmony>` elements; SMF carries none.
+    chord_events: Vec<crate::harmonic::ChordEvent>,
 }
 
 fn sanitize_import_name(name: &str) -> String {
@@ -397,6 +400,7 @@ impl HirariCore {
                 signatures: (!parsed.time_signature_map.is_empty())
                     .then_some(parsed.time_signature_map),
                 key_signature_events: Vec::new(),
+                chord_events: Vec::new(),
             },
             "Import MIDI",
         )?)
@@ -476,6 +480,16 @@ impl HirariCore {
                 tempo,
                 signatures,
                 key_signature_events: score.key_signature_events,
+                chord_events: score
+                    .chord_events
+                    .iter()
+                    .map(|event| crate::harmonic::ChordEvent {
+                        tick: (event.beat * 960.0).round().max(0.0) as u64,
+                        root: event.root,
+                        intervals: event.intervals.clone(),
+                        name: event.name.clone(),
+                    })
+                    .collect(),
             },
             "Import MusicXML Score",
         )
@@ -741,6 +755,21 @@ impl HirariCore {
                     controllers_dropped_lane_cap += rows.len();
                 }
             }
+        }
+
+        // Batch 505: chord-lane symbols merge in ONE chord-history
+        // entry after the note publish (the chord stack is
+        // separate from the native note transaction — declared;
+        // a poisoned chord lock reports retryable with notes
+        // already published, mirroring the controller-lane
+        // degrade path's honesty boundary).
+        if !parsed.chord_events.is_empty()
+            && !self.merge_chord_events(parsed.chord_events.clone())
+        {
+            return Err(fail(NoteImportFailure::retryable(
+                "chord_lane_unavailable",
+                "the imported chord symbols could not be merged",
+            )));
         }
 
         if !self.end_undo_transaction() {
@@ -1508,6 +1537,43 @@ mod import_tests {
     }
 
     #[test]
+    fn musicxml_import_merges_harmony_chord_symbols() {
+        // Batch 505: <harmony> symbols land on the chord lane in
+        // one merge; the native undo removes the imported notes
+        // (chord history is its own stack — declared).
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1"><part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+<part id="P1">
+<measure number="1"><attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+<harmony><root><root-step>C</root-step></root><kind>major</kind></harmony>
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice></note>
+</measure>
+<measure number="2">
+<harmony><root><root-step>G</root-step></root><kind>dominant</kind></harmony>
+<note><pitch><step>G</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice></note>
+</measure>
+</part></score-partwise>"#;
+        let path = temp_path("score_harmony.musicxml");
+        std::fs::write(&path, xml).expect("fixture must write");
+        let report = core
+            .import_musicxml_file(path.to_str().unwrap())
+            .expect("harmony import must succeed");
+        assert_eq!(report.notes, 2);
+        let chords: serde_json::Value =
+            serde_json::from_str(&core.chord_track_json()).expect("chord JSON");
+        let chords = chords.as_array().expect("chord array");
+        assert_eq!(chords.len(), 2, "chords: {chords:?}");
+        assert_eq!(chords[0]["name"], "C");
+        assert_eq!(chords[0]["tick"], 0);
+        assert_eq!(chords[1]["name"], "G7");
+        assert_eq!(chords[1]["tick"], 3840);
+        assert_eq!(chords[1]["intervals"], serde_json::json!([0, 4, 7, 10]));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn musicxml_import_reads_compressed_mxl_exports() {
         let _guard = crate::tests::native_engine_test_guard();
         let core = HirariCore::new_offline().expect("offline core must initialize");
@@ -1540,6 +1606,7 @@ mod import_tests {
                 minor: false,
             }],
             &crate::project_contracts::KeySignatureContract::default(),
+            &[],
         )
             .expect("mxl fixture must export");
         let path = temp_path("score.mxl");

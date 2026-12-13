@@ -124,6 +124,44 @@ impl HirariCore {
         true
     }
 
+    /// Merges many chord events in one chord-history entry
+    /// (batch 505, for MusicXML harmony import): upsert by tick
+    /// (later events in the batch win same-tick ties), invalid
+    /// rows (empty name, interval > 127) skipped. Returns false
+    /// only on a poisoned lock.
+    pub fn merge_chord_events(&self, events: Vec<crate::harmonic::ChordEvent>) -> bool {
+        let Ok(mut track) = self.chord_track.lock() else {
+            return false;
+        };
+        let before = track.clone();
+        let mut incoming_ticks = std::collections::HashSet::new();
+        let mut accepted: Vec<crate::harmonic::ChordEvent> = Vec::new();
+        for event in events {
+            if event.name.trim().is_empty() || event.intervals.iter().any(|i| *i > 127) {
+                continue;
+            }
+            if !incoming_ticks.insert(event.tick) {
+                accepted.retain(|existing| existing.tick != event.tick);
+            }
+            accepted.push(crate::harmonic::ChordEvent {
+                tick: event.tick,
+                root: event.root.min(127),
+                intervals: event.intervals,
+                name: event.name.chars().take(128).collect(),
+            });
+        }
+        if accepted.is_empty() {
+            return true;
+        }
+        track.retain(|event| !incoming_ticks.contains(&event.tick));
+        track.extend(accepted);
+        track.sort_by_key(|event| event.tick);
+        let after = track.clone();
+        drop(track);
+        self.record_chord_snapshot(before, after);
+        true
+    }
+
     pub fn chord_track_json(&self) -> String {
         let track = self
             .chord_track

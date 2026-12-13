@@ -73,6 +73,22 @@ pub struct MusicXmlScore {
     /// event per actual signature change at its measure start,
     /// in beat order. Empty when the file declares no key.
     pub key_signature_events: Vec<crate::project_contracts::KeySignatureEventContract>,
+    /// Chord symbols from `<harmony>` elements (batch 505), in
+    /// beat order across all parts.
+    pub chord_events: Vec<MusicXmlChordEvent>,
+}
+
+/// One chord symbol (batch 505): `root` is a pitch class
+/// (0..=11), `intervals` the semitone offsets from the root.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MusicXmlChordEvent {
+    pub beat: f64,
+    pub root: u8,
+    pub intervals: Vec<u8>,
+    /// Synthesized display name on import (root step/alter +
+    /// kind suffix); unused on export (kind derives from
+    /// intervals — declared).
+    pub name: String,
 }
 
 fn child<'a, 'input>(node: Node<'a, 'input>, name: &str) -> Option<Node<'a, 'input>> {
@@ -232,6 +248,165 @@ fn direction_octave_change_type<'input>(
     octave_change.attribute("type")
 }
 
+/// Semitone base of a diatonic degree (1-based, wraps by
+/// octave): degree 1 -> 0, 2 -> 2, ..., 8 -> 12, 9 -> 14.
+fn degree_semitone(degree: u8, alter: i32) -> Option<i32> {
+    if degree == 0 || degree > 22 {
+        return None;
+    }
+    let d = i32::from(degree - 1);
+    let base = (d / 7) * 12 + [0, 2, 4, 5, 7, 9, 11][(d % 7) as usize];
+    let semitone = base + alter;
+    (0..=48).contains(&semitone).then_some(semitone)
+}
+
+/// Base chord intervals for a MusicXML harmony kind
+/// (batch 505 import table; unknown kinds read as a bare
+/// root and rely on `<degree>` elements — declared).
+fn harmony_kind_intervals(kind: &str) -> Vec<u8> {
+    let base: &[u8] = match kind {
+        "major" => &[0, 4, 7],
+        "minor" => &[0, 3, 7],
+        "augmented" => &[0, 4, 8],
+        "diminished" => &[0, 3, 6],
+        "dominant" | "major-minor" => &[0, 4, 7, 10],
+        "major-seventh" => &[0, 4, 7, 11],
+        "minor-seventh" => &[0, 3, 7, 10],
+        "diminished-seventh" => &[0, 3, 6, 9],
+        "augmented-seventh" => &[0, 4, 8, 10],
+        "half-diminished" => &[0, 3, 6, 10],
+        "minor-major" => &[0, 3, 7, 11],
+        "major-sixth" => &[0, 4, 7, 9],
+        "minor-sixth" => &[0, 3, 7, 9],
+        "dominant-ninth" => &[0, 4, 7, 10, 14],
+        "major-ninth" => &[0, 4, 7, 11, 14],
+        "minor-ninth" => &[0, 3, 7, 10, 14],
+        "suspended-fourth" => &[0, 5, 7],
+        "suspended-second" => &[0, 2, 7],
+        "power" => &[0, 7],
+        _ => &[0],
+    };
+    base.to_vec()
+}
+
+/// Name suffix for a harmony kind on import (batch 505).
+fn harmony_kind_suffix(kind: &str) -> &'static str {
+    match kind {
+        "minor" => "m",
+        "augmented" => "aug",
+        "diminished" => "dim",
+        "dominant" | "major-minor" => "7",
+        "major-seventh" => "maj7",
+        "minor-seventh" => "m7",
+        "diminished-seventh" => "dim7",
+        "augmented-seventh" => "aug7",
+        "half-diminished" => "m7b5",
+        "minor-major" => "mmaj7",
+        "major-sixth" => "6",
+        "minor-sixth" => "m6",
+        "dominant-ninth" => "9",
+        "major-ninth" => "maj9",
+        "minor-ninth" => "m9",
+        "suspended-fourth" => "sus4",
+        "suspended-second" => "sus2",
+        "power" => "5",
+        _ => "",
+    }
+}
+
+/// Parses one `<harmony>` element at `beat` (batch 505).
+/// Rootless harmonies (numeral/function forms) are skipped
+/// (declared); `<degree>` elements adjust the kind's base
+/// intervals (add/alter by computed semitone).
+fn harmony_chord_event(element: Node<'_, '_>, beat: f64) -> Option<MusicXmlChordEvent> {
+    if !beat.is_finite() || beat < 0.0 || beat > MAX_SCORE_BEATS {
+        return None;
+    }
+    let root = child(element, "root")?;
+    let step_name = child_text(root, "root-step")?;
+    let step_base = match step_name.trim() {
+        "C" => 0,
+        "D" => 2,
+        "E" => 4,
+        "F" => 5,
+        "G" => 7,
+        "A" => 9,
+        "B" => 11,
+        _ => return None,
+    };
+    let alter: i32 = child_text(root, "root-alter")
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .map(|value| value.round() as i32)
+        .unwrap_or(0)
+        .clamp(-2, 2);
+    let root_pc = (step_base + alter).rem_euclid(12) as u8;
+    let kind = child_text(element, "kind").unwrap_or_default();
+    let kind = kind.trim();
+    let mut intervals = harmony_kind_intervals(kind);
+    for degree in element
+        .children()
+        .filter(|node| node.is_element() && node.tag_name().name() == "degree")
+    {
+        let degree_number = child_text(degree, "degree-value")
+            .and_then(|value| value.trim().parse::<u8>().ok())?;
+        let degree_alter: i32 = child_text(degree, "degree-alter")
+            .and_then(|value| value.trim().parse::<f64>().ok())
+            .map(|value| value.round() as i32)
+            .unwrap_or(0)
+            .clamp(-2, 2);
+        let degree_type = child_text(degree, "degree-type")
+            .map(|value| value.trim().to_owned())
+            .unwrap_or_default();
+        let Some(semitone) = degree_semitone(degree_number, degree_alter) else {
+            continue;
+        };
+        let value = semitone as u8;
+        match degree_type.as_str() {
+            // "alter" rewrites the nearest base tone a semitone
+            // step away: drop the unaltered degree tone if the
+            // degree is in the base set, then add the new one.
+            "alter" => {
+                if let Some(unaltered) = degree_semitone(degree_number, 0) {
+                    intervals.retain(|interval| *interval != unaltered as u8);
+                }
+                if !intervals.contains(&value) {
+                    intervals.push(value);
+                }
+            }
+            "subtract" => intervals.retain(|interval| *interval != value),
+            _ => {
+                if !intervals.contains(&value) {
+                    intervals.push(value);
+                }
+            }
+        }
+    }
+    intervals.sort_unstable();
+    intervals.dedup();
+    if !intervals.contains(&0) {
+        intervals.insert(0, 0);
+    }
+    let alter_suffix = match alter {
+        1 => "#",
+        -1 => "b",
+        2 => "x",
+        -2 => "bb",
+        _ => "",
+    };
+    let name = format!(
+        "{}{}{}",
+        step_name.trim(),
+        alter_suffix,
+        harmony_kind_suffix(kind)
+    );
+    Some(MusicXmlChordEvent {
+        beat,
+        root: root_pc,
+        intervals,
+        name,
+    })
+}
+
 fn direction_dynamic_velocity(direction: Node<'_, '_>) -> Option<u8> {
     let dynamics = child(child(direction, "direction-type")?, "dynamics")?;
     dynamics
@@ -365,6 +540,7 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
     let mut parts = Vec::with_capacity(xml_parts.len());
     let mut score_time_signatures = Vec::new();
     let mut score_tempo_events = Vec::new();
+    let mut score_chord_events: Vec<MusicXmlChordEvent> = Vec::new();
     let mut score_key_signature_events: Vec<
         crate::project_contracts::KeySignatureEventContract,
     > = Vec::new();
@@ -564,6 +740,19 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
                             }
                         }
                     }
+                    // Batch 505: <harmony> chord symbols at the
+                    // current cursor (plus <offset>), collected
+                    // across parts in file order.
+                    "harmony" => {
+                        let offset = child_text(element, "offset")
+                            .and_then(|value| value.trim().parse::<i64>().ok())
+                            .unwrap_or(0);
+                        let beat =
+                            measure_start + cursor + offset as f64 / divisions as f64;
+                        if let Some(event) = harmony_chord_event(element, beat) {
+                            score_chord_events.push(event);
+                        }
+                    }
                     "backup" | "forward" => {
                         flush_pending_graces!();
                         let duration = child_text(element, "duration")
@@ -758,12 +947,14 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
     }
     score_tempo_events.sort_by(|a, b| a.beat.total_cmp(&b.beat));
     score_tempo_events.dedup_by(|a, b| (a.beat - b.beat).abs() < 0.000001);
+    score_chord_events.sort_by(|a, b| a.beat.total_cmp(&b.beat));
     Ok(MusicXmlScore {
         title,
         parts,
         time_signatures: score_time_signatures,
         tempo_events: score_tempo_events,
         key_signature_events: score_key_signature_events,
+        chord_events: score_chord_events,
     })
 }
 
@@ -939,6 +1130,99 @@ pub struct MusicXmlExportTempoEvent {
     pub bpm: f64,
 }
 
+/// Derives the MusicXML harmony kind (and `<degree>` list for
+/// the `other` fallback) from chord intervals (batch 505).
+/// Superset matching: extensions beyond the kind's tones are
+/// dropped on export (declared).
+fn musicxml_chord_kind(intervals: &[u8]) -> (&'static str, Vec<(u8, i32)>) {
+    let has = |semitone: u8| intervals.contains(&semitone);
+    let kind = if has(3) && has(6) && has(9) {
+        "diminished-seventh"
+    } else if has(3) && has(6) && has(10) {
+        "half-diminished"
+    } else if has(4) && has(8) && has(10) {
+        "augmented-seventh"
+    } else if has(3) && has(7) && has(11) {
+        "minor-major"
+    } else if has(4) && has(7) && has(11) {
+        "major-seventh"
+    } else if has(3) && has(7) && has(10) {
+        "minor-seventh"
+    } else if has(4) && has(7) && has(10) {
+        "dominant"
+    } else if !has(3) && !has(4) && has(5) {
+        "suspended-fourth"
+    } else if !has(3) && !has(4) && has(2) {
+        "suspended-second"
+    } else if has(4) && has(8) {
+        "augmented"
+    } else if has(3) && has(6) {
+        "diminished"
+    } else if has(4) {
+        "major"
+    } else if has(3) {
+        "minor"
+    } else if has(7) {
+        "power"
+    } else {
+        "other"
+    };
+    if kind != "other" {
+        return (kind, Vec::new());
+    }
+    let mut unique: Vec<u8> = intervals.to_vec();
+    unique.sort_unstable();
+    unique.dedup();
+    let degrees = unique
+        .into_iter()
+        .filter(|semitone| *semitone != 0)
+        .map(|semitone| {
+            let wrap = u8::from(semitone / 12) * 7;
+            let (degree, alter) = match semitone % 12 {
+                1 => (2, -1),
+                2 => (2, 0),
+                3 => (3, -1),
+                4 => (3, 0),
+                5 => (4, 0),
+                6 => (5, -1),
+                7 => (5, 0),
+                8 => (6, -1),
+                9 => (6, 0),
+                10 => (7, -1),
+                11 => (7, 0),
+                _ => (1, 0),
+            };
+            (degree + wrap, alter)
+        })
+        .collect();
+    (kind, degrees)
+}
+
+/// One `<harmony>` element for a chord event (batch 505):
+/// sharp-spelled root (matching export pitch spelling), kind
+/// derived from intervals, `<offset>` in export divisions.
+fn musicxml_harmony_xml(event: &MusicXmlChordEvent, offset: i64) -> String {
+    let pc = event.root % 12;
+    let step = ["C", "C", "D", "D", "E", "F", "F", "G", "G", "A", "A", "B"][pc as usize];
+    let alter_xml = if matches!(pc, 1 | 3 | 6 | 8 | 10) {
+        "<root-alter>1</root-alter>"
+    } else {
+        ""
+    };
+    let (kind, degrees) = musicxml_chord_kind(&event.intervals);
+    let degree_xml = degrees
+        .iter()
+        .map(|(degree, alter)| {
+            format!(
+                "<degree><degree-value>{degree}</degree-value><degree-alter>{alter}</degree-alter><degree-type>add</degree-type></degree>"
+            )
+        })
+        .collect::<String>();
+    format!(
+        "<harmony><root><root-step>{step}</root-step>{alter_xml}</root><kind>{kind}</kind>{degree_xml}<offset>{offset}</offset></harmony>"
+    )
+}
+
 pub fn export_musicxml(
     parts: &[MusicXmlExportPart],
     time_signatures: &[MusicXmlTimeSignature],
@@ -946,6 +1230,7 @@ pub fn export_musicxml(
     title: &str,
     key_signature_events: &[crate::project_contracts::KeySignatureEventContract],
     fallback_key_signature: &KeySignatureContract,
+    chord_events: &[MusicXmlChordEvent],
 ) -> Result<String, String> {
     if parts.is_empty() || parts.len() > MAX_PARTS || title.trim().is_empty() || title.len() > 256 {
         return Err("MusicXML export needs a title and 1–256 parts".into());
@@ -983,6 +1268,18 @@ pub fn export_musicxml(
         })
     {
         return Err("MusicXML tempo map is invalid".into());
+    }
+    let mut sorted_chords = chord_events.to_vec();
+    sorted_chords.sort_by(|a, b| a.beat.total_cmp(&b.beat));
+    if sorted_chords.len() > 100_000
+        || sorted_chords.iter().any(|event| {
+            !event.beat.is_finite()
+                || event.beat < 0.0
+                || event.beat > MAX_SCORE_BEATS
+                || event.intervals.len() > 64
+        })
+    {
+        return Err("MusicXML chord map is invalid".into());
     }
     let mut max_end = 0.0f64;
     for part in parts {
@@ -1095,6 +1392,15 @@ pub fn export_musicxml(
                         "<direction><direction-type><words>Tempo</words></direction-type><offset>{offset}</offset><sound tempo=\"{:.3}\"/></direction>",
                         event.bpm
                     ));
+                }
+                // Batch 505: chord symbols ride part 0's bars
+                // with the same offset placement as tempo marks.
+                for event in sorted_chords.iter().filter(|event| {
+                    event.beat >= *bar_start - 0.000001 && event.beat < bar_end - 0.000001
+                }) {
+                    let offset =
+                        ((event.beat - bar_start).max(0.0) * DIVISIONS as f64).round() as i64;
+                    xml.push_str(&musicxml_harmony_xml(event, offset));
                 }
             }
             let mut segments = Vec::new();
@@ -1287,6 +1593,7 @@ pub fn export_musicxml_mxl(
     title: &str,
     key_signature_events: &[crate::project_contracts::KeySignatureEventContract],
     fallback_key_signature: &KeySignatureContract,
+    chord_events: &[MusicXmlChordEvent],
 ) -> Result<Vec<u8>, String> {
     use std::io::Write as _;
     let xml = export_musicxml(
@@ -1296,6 +1603,7 @@ pub fn export_musicxml_mxl(
         title,
         key_signature_events,
         fallback_key_signature,
+        chord_events,
     )?;
     let container = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<container><rootfiles><rootfile full-path=\"score.xml\" media-type=\"application/vnd.recordare.musicxml+xml\"/></rootfiles></container>\n";
     let cursor = std::io::Cursor::new(Vec::<u8>::new());
@@ -1423,7 +1731,7 @@ mod tests {
             "Round Trip",
             &[ev(0.0, 2, true)],
             &KeySignatureContract::default(),
-        )
+        &[])
         .unwrap();
         assert!(
             xml.contains("<key><fifths>2</fifths><mode>minor</mode></key>"),
@@ -1440,7 +1748,7 @@ mod tests {
             "Round Trip",
             &[],
             &KeySignatureContract::default(),
-        )
+        &[])
         .unwrap();
         assert!(xml.contains("<fifths>0</fifths>"), "{xml}");
         let score = parse_musicxml(&xml).unwrap();
@@ -1490,7 +1798,7 @@ mod tests {
             "Key Change",
             &events,
             &KeySignatureContract::default(),
-        )
+        &[])
         .unwrap();
         assert!(xml.contains("<key><fifths>1</fifths>"), "{xml}");
         assert!(xml.contains("<key><fifths>-3</fifths>"), "{xml}");
@@ -1601,7 +1909,7 @@ mod tests {
             "Grace Trip",
             &[],
             &KeySignatureContract::default(),
-        )
+        &[])
         .unwrap();
         let grace_at = xml.find("<grace/>").expect("grace element exported");
         assert!(
@@ -1633,7 +1941,7 @@ mod tests {
 
     #[test]
     fn plain_xml_round_trip_preserves_notes_and_emits_dynamics() {
-        let xml = export_musicxml(&export_part(), &[], &[], "Round Trip", &[], &KeySignatureContract::default()).unwrap();
+        let xml = export_musicxml(&export_part(), &[], &[], "Round Trip", &[], &KeySignatureContract::default(), &[]).unwrap();
         // Velocities 84/100/52 map exactly onto mf/f/p markings.
         assert!(xml.contains("<dynamics><mf/></dynamics>"), "{xml}");
         assert!(xml.contains("<dynamics><f/></dynamics>"), "{xml}");
@@ -1645,10 +1953,10 @@ mod tests {
     #[test]
     fn mxl_round_trip_via_bytes_and_file_and_is_deterministic() {
         let parts = export_part();
-        let bytes = export_musicxml_mxl(&parts, &[], &[], "Round Trip", &[], &KeySignatureContract::default()).unwrap();
+        let bytes = export_musicxml_mxl(&parts, &[], &[], "Round Trip", &[], &KeySignatureContract::default(), &[]).unwrap();
         assert!(bytes.starts_with(b"PK\x03\x04"));
         // Deterministic: fixed timestamps, same input, same bytes.
-        let again = export_musicxml_mxl(&parts, &[], &[], "Round Trip", &[], &KeySignatureContract::default()).unwrap();
+        let again = export_musicxml_mxl(&parts, &[], &[], "Round Trip", &[], &KeySignatureContract::default(), &[]).unwrap();
         assert_eq!(bytes, again);
 
         let score = parse_musicxml_bytes(&bytes).unwrap();
@@ -1662,7 +1970,7 @@ mod tests {
         let _ = fs::remove_file(&path);
 
         // Plain XML through the bytes entry point behaves the same.
-        let xml = export_musicxml(&parts, &[], &[], "Round Trip", &[], &KeySignatureContract::default()).unwrap();
+        let xml = export_musicxml(&parts, &[], &[], "Round Trip", &[], &KeySignatureContract::default(), &[]).unwrap();
         assert_round_tripped(&parse_musicxml_bytes(xml.as_bytes()).unwrap());
     }
 
@@ -1738,7 +2046,7 @@ mod tests {
                 },
             ],
         });
-        let xml = export_musicxml(&parts, &[], &[], "Wedges", &[], &KeySignatureContract::default()).unwrap();
+        let xml = export_musicxml(&parts, &[], &[], "Wedges", &[], &KeySignatureContract::default(), &[]).unwrap();
         assert!(xml.contains("<wedge type=\"crescendo\"/>"), "{xml}");
         assert!(xml.contains("<wedge type=\"decrescendo\"/>"), "{xml}");
         assert_eq!(xml.matches("<wedge type=\"stop\"/>").count(), 2, "{xml}");
@@ -1753,7 +2061,7 @@ mod tests {
         assert_eq!(roles(0), vec![1, 0, 2]);
         assert_eq!(roles(1), vec![3, 4]);
 
-        let plain = export_musicxml(&export_part(), &[], &[], "Plain", &[], &KeySignatureContract::default()).unwrap();
+        let plain = export_musicxml(&export_part(), &[], &[], "Plain", &[], &KeySignatureContract::default(), &[]).unwrap();
         assert!(!plain.contains("wedge"), "hairpin-free export:\n{plain}");
     }
 
@@ -1797,7 +2105,7 @@ mod tests {
         parts[0].notes[1].breath = true;
         parts[0].notes[2].slur_start = true;
         parts[0].notes[2].slur_end = true;
-        let xml = export_musicxml(&parts, &[], &[], "Marks", &[], &KeySignatureContract::default()).unwrap();
+        let xml = export_musicxml(&parts, &[], &[], "Marks", &[], &KeySignatureContract::default(), &[]).unwrap();
         assert!(xml.contains("<fermata/>"), "{xml}");
         assert!(xml.contains("<breath-mark/>"), "{xml}");
         assert!(xml.contains("<slur type=\"stop\"/>"), "{xml}");
@@ -1817,7 +2125,7 @@ mod tests {
             ]
         );
 
-        let plain = export_musicxml(&export_part(), &[], &[], "Plain", &[], &KeySignatureContract::default()).unwrap();
+        let plain = export_musicxml(&export_part(), &[], &[], "Plain", &[], &KeySignatureContract::default(), &[]).unwrap();
         assert!(
             !plain.contains("fermata") && !plain.contains("breath-mark") && !plain.contains("<slur"),
             "mark-free export:\n{plain}"
@@ -1895,7 +2203,7 @@ mod tests {
                 },
             ],
         });
-        let xml = export_musicxml(&parts, &[], &[], "Ottava", &[], &KeySignatureContract::default()).unwrap();
+        let xml = export_musicxml(&parts, &[], &[], "Ottava", &[], &KeySignatureContract::default(), &[]).unwrap();
         assert!(xml.contains("<octave-change type=\"up\"/>"), "{xml}");
         assert!(xml.contains("<octave-change type=\"down\"/>"), "{xml}");
         assert_eq!(xml.matches("<octave-change type=\"stop\"/>").count(), 2, "{xml}");
@@ -1910,7 +2218,7 @@ mod tests {
         assert_eq!(roles(0), vec![1, 0, 2]);
         assert_eq!(roles(1), vec![3, 4]);
 
-        let plain = export_musicxml(&export_part(), &[], &[], "Plain", &[], &KeySignatureContract::default()).unwrap();
+        let plain = export_musicxml(&export_part(), &[], &[], "Plain", &[], &KeySignatureContract::default(), &[]).unwrap();
         assert!(!plain.contains("octave-change"), "ottava-free export:\n{plain}");
     }
 
@@ -1942,6 +2250,111 @@ mod tests {
         // C..E; down start + stop both land on F and the stop
         // wins the shared boundary (one role per note).
         assert_eq!(roles, vec![1, 0, 2, 4, 0]);
+    }
+
+    #[test]
+    fn harmony_round_trip_and_plain_export_emits_none() {
+        // Batch 505: chord symbols export as <harmony> on part 0
+        // and parse back with root/kind-derived intervals+names.
+        let chords = vec![
+            MusicXmlChordEvent {
+                beat: 0.0,
+                root: 60,
+                intervals: vec![0, 4, 7],
+                name: "C".to_owned(),
+            },
+            MusicXmlChordEvent {
+                beat: 2.0,
+                root: 69,
+                intervals: vec![0, 3, 7],
+                name: "Am".to_owned(),
+            },
+            MusicXmlChordEvent {
+                beat: 3.0,
+                root: 67,
+                intervals: vec![0, 4, 7, 10],
+                name: "G7".to_owned(),
+            },
+        ];
+        let xml = export_musicxml(
+            &export_part(),
+            &[],
+            &[],
+            "Chords",
+            &[],
+            &KeySignatureContract::default(),
+            &chords,
+        )
+        .unwrap();
+        assert!(xml.contains("<harmony><root><root-step>C</root-step></root><kind>major</kind>"), "{xml}");
+        assert!(xml.contains("<root-step>A</root-step></root><kind>minor</kind>"), "{xml}");
+        assert!(xml.contains("<root-step>G</root-step></root><kind>dominant</kind>"), "{xml}");
+        let score = parse_musicxml(&xml).unwrap();
+        let round_tripped: Vec<(f64, u8, Vec<u8>, &str)> = score
+            .chord_events
+            .iter()
+            .map(|event| (event.beat, event.root, event.intervals.clone(), event.name.as_str()))
+            .collect();
+        assert_eq!(
+            round_tripped,
+            vec![
+                (0.0, 0, vec![0, 4, 7], "C"),
+                (2.0, 9, vec![0, 3, 7], "Am"),
+                (3.0, 7, vec![0, 4, 7, 10], "G7"),
+            ]
+        );
+
+        let plain = export_musicxml(
+            &export_part(),
+            &[],
+            &[],
+            "Plain",
+            &[],
+            &KeySignatureContract::default(),
+            &[],
+        )
+        .unwrap();
+        assert!(!plain.contains("<harmony>"), "chord-free export:\n{plain}");
+    }
+
+    #[test]
+    fn harmony_import_reads_degrees_skips_rootless_and_honors_offset() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1"><part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+<part id="P1">
+<measure number="1"><attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+<harmony><function>ii</function><kind>minor</kind></harmony>
+<harmony><root><root-step>F</root-step><root-alter>1</root-alter></root><kind>other</kind><degree><degree-value>7</degree-value><degree-alter>-1</degree-alter><degree-type>add</degree-type></degree></harmony>
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice></note>
+<harmony><root><root-step>G</root-step></root><kind>dominant</kind><offset>1</offset></harmony>
+<note><pitch><step>D</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice></note>
+<note><pitch><step>E</step><octave>4</octave></pitch><duration>2</duration><voice>1</voice></note>
+</measure>
+</part></score-partwise>"#;
+        let score = parse_musicxml(xml).unwrap();
+        let events: Vec<(f64, u8, Vec<u8>, &str)> = score
+            .chord_events
+            .iter()
+            .map(|event| (event.beat, event.root, event.intervals.clone(), event.name.as_str()))
+            .collect();
+        // Rootless <function> harmony skipped; F# other + b7
+        // degree at beat 0; G7 at cursor 1 + offset 1 = beat 2.
+        assert_eq!(
+            events,
+            vec![
+                (0.0, 6, vec![0, 10], "F#"),
+                (2.0, 7, vec![0, 4, 7, 10], "G7"),
+            ]
+        );
+        // Kind derivation pins (superset matching, extensions drop).
+        assert_eq!(musicxml_chord_kind(&[0, 4, 7, 10, 14]).0, "dominant");
+        assert_eq!(musicxml_chord_kind(&[0, 3, 6, 10]).0, "half-diminished");
+        assert_eq!(musicxml_chord_kind(&[0, 5, 7]).0, "suspended-fourth");
+        assert_eq!(musicxml_chord_kind(&[0, 7]).0, "power");
+        assert_eq!(
+            musicxml_chord_kind(&[0, 1, 6]),
+            ("other", vec![(2, -1), (5, -1)])
+        );
     }
 
     #[test]
