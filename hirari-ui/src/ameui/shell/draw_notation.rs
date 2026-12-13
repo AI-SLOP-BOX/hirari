@@ -1099,6 +1099,9 @@ struct NotationLayoutNote {
     /// Tuplet digit to paint at this note (batch 446): `Some` only on
     /// the run's first (leftmost) member.
     tuplet_label: Option<u32>,
+    /// Tuplet bracket span (batch 525): `(x0, x1, y)` on the
+    /// run's first member only.
+    tuplet_bracket: Option<(f64, f64, f64)>,
     /// Lyric to paint under this note (batch 449), already trimmed;
     /// `None` paints nothing.
     lyric: Option<String>,
@@ -1228,10 +1231,13 @@ fn notation_beam_group_stem_up_for(notes: &[NotationRenderNote], group: &[usize]
 /// [`notation_tuplet_nominal`]). `label` is the printed number
 /// (the count: 3, 5, or 6). Detection is by exact ratio, never by
 /// count alone, and runs are maximal abutting runs per staff.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct NotationTuplet {
     label: u32,
     stem_up: bool,
+    /// Member indexes in onset order (batch 525, for the
+    /// bracket span; the first entry is the digit's note).
+    members: Vec<usize>,
 }
 
 /// All `(nominal class, label)` a length could be (batch 446):
@@ -1407,7 +1413,14 @@ fn notation_tuplets(
                         notation_stem_up_for_steps(notes[mid].steps)
                     }
                 };
-                out.insert(first, NotationTuplet { label, stem_up });
+                out.insert(
+                    first,
+                    NotationTuplet {
+                        label,
+                        stem_up,
+                        members,
+                    },
+                );
                 i += label as usize;
             } else {
                 i += 1;
@@ -1996,6 +2009,7 @@ fn notation_layout_notes(
                 },
                 beamed: false,
                 tuplet_label: None,
+                tuplet_bracket: None,
                 lyric: note.lyric.clone(),
                 chord_stem_shared: None,
                 voice: note.voice,
@@ -2113,9 +2127,17 @@ fn notation_layout_notes(
         }
     }
     // Batch 446: tuplet digits ride the layout (first member only).
+    // Batch 525: the bracket span rides along on the same note.
     for (first, tuplet) in notation_tuplets(notes, bar_starts, &groups) {
+        let member_notes: Vec<NotationLayoutNote> = tuplet
+            .members
+            .iter()
+            .filter_map(|&index| layout.get(index).cloned())
+            .collect();
+        let bracket = notation_tuplet_bracket(&member_notes);
         if let Some(slot) = layout.get_mut(first) {
             slot.tuplet_label = Some(tuplet.label);
+            slot.tuplet_bracket = bracket;
         }
     }
     // Batch 481: within-bar accidental carry (standard engraving
@@ -3841,6 +3863,57 @@ fn paint_notation_ties(scene: &mut vello::Scene, context: &CanvasContext, ties: 
 /// below the tip for stem-down, centered on the stem x. Italic-ish
 /// small numerals read as the conventional tuplet figure; the
 /// digit is the member count (3/5/6).
+/// Tuplet bracket span (batch 525): `(x0, x1, y)` from the
+/// first member's stem to the last member's stem, 10px beyond
+/// the extreme stem tip on the digit side. Pure so layout and
+/// tests share one definition.
+fn notation_tuplet_bracket(members: &[NotationLayoutNote]) -> Option<(f64, f64, f64)> {
+    let (first, last) = (members.first()?, members.last()?);
+    let y = if first.stem_up {
+        members.iter().map(|m| m.stem_tip_y).fold(f64::INFINITY, f64::min) - 10.0
+    } else {
+        members.iter().map(|m| m.stem_tip_y).fold(f64::NEG_INFINITY, f64::max) + 10.0
+    };
+    Some((first.stem_x, last.stem_x, y))
+}
+
+/// Strokes one tuplet bracket (batch 525): the span line plus
+/// 4px end hooks toward the heads. The digit paints after, so
+/// it caps the line near the first stem.
+fn paint_notation_tuplet_bracket(
+    scene: &mut vello::Scene,
+    context: &CanvasContext,
+    note: &NotationLayoutNote,
+) {
+    let Some((x0, x1, y)) = note.tuplet_bracket else {
+        return;
+    };
+    let stroke = Stroke::new(1.0);
+    let color = themed(context.theme().text, 235);
+    let hook = if note.stem_up { 4.0 } else { -4.0 };
+    scene.stroke(
+        &stroke,
+        Affine::IDENTITY,
+        color,
+        None,
+        &Line::new((x0, y), (x1, y)),
+    );
+    scene.stroke(
+        &stroke,
+        Affine::IDENTITY,
+        color,
+        None,
+        &Line::new((x0, y), (x0, y + hook)),
+    );
+    scene.stroke(
+        &stroke,
+        Affine::IDENTITY,
+        color,
+        None,
+        &Line::new((x1, y), (x1, y + hook)),
+    );
+}
+
 fn paint_notation_tuplet_label(
     scene: &mut vello::Scene,
     context: &CanvasContext,
@@ -5216,6 +5289,13 @@ impl HirariAmeApp {
             geometry.x0,
             canvas_x_max,
         );
+        // Batch 525: tuplet brackets under the digits (same
+        // in-window filter: anchored at the first member).
+        for (note, &visible) in layout_notes.iter().zip(&in_window) {
+            if visible && note.tuplet_bracket.is_some() {
+                paint_notation_tuplet_bracket(scene, context, note);
+            }
+        }
         // Batch 446: tuplet digits after beams/ties so they cap the
         // stem tips instead of hiding under later strokes. Only runs
         // whose label note is in-window paint (the digit is anchored
@@ -8286,6 +8366,43 @@ mod tests {
         assert!(notation_pedal_spans(&[], 0.0, 16.0).is_empty());
         assert!(notation_pedal_spans(&[(1.0, false)], 0.0, 16.0).is_empty());
         assert!(notation_pedal_spans(&[(20.0, true)], 0.0, 16.0).is_empty());
+    }
+
+    #[test]
+    fn tuplet_bracket_spans_members_on_digit_side() {
+        // Batch 525: the bracket rides the first member, spans
+        // first-to-last stem x, and sits 10px beyond the tips
+        // on the digit side (below for stem-down groups).
+        let notes: Vec<NotationRenderNote> = [79u8, 77, 76]
+            .into_iter()
+            .enumerate()
+            .map(|(i, pitch)| render_test_note(pitch, i as f64 / 3.0, 1.0 / 3.0))
+            .collect();
+        let (layout, _) = notation_layout_notes(&notes, &[0.0, 4.0]);
+        assert_eq!(layout[0].tuplet_label, Some(3));
+        let (x0, x1, y) = layout[0].tuplet_bracket.expect("bracket rides first member");
+        assert_eq!(x0, layout[0].stem_x);
+        assert_eq!(x1, layout[2].stem_x);
+        assert!(!layout[0].stem_up, "high triplet stems down");
+        assert_eq!(
+            y,
+            layout.iter().map(|n| n.stem_tip_y).fold(f64::NEG_INFINITY, f64::max) + 10.0
+        );
+        assert!(layout[1].tuplet_bracket.is_none() && layout[2].tuplet_bracket.is_none());
+
+        // Stem-up triplet: bracket above the tips.
+        let notes: Vec<NotationRenderNote> = [64u8, 65, 67]
+            .into_iter()
+            .enumerate()
+            .map(|(i, pitch)| render_test_note(pitch, i as f64 / 3.0, 1.0 / 3.0))
+            .collect();
+        let (layout, _) = notation_layout_notes(&notes, &[0.0, 4.0]);
+        let (_, _, y) = layout[0].tuplet_bracket.expect("stem-up bracket");
+        assert!(layout[0].stem_up, "low triplet stems up");
+        assert_eq!(
+            y,
+            layout.iter().map(|n| n.stem_tip_y).fold(f64::INFINITY, f64::min) - 10.0
+        );
     }
 
     #[test]
