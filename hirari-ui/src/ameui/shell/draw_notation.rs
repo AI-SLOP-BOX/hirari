@@ -390,6 +390,32 @@ fn notation_pedal_spans(
     spans
 }
 
+/// Final-barline beat (batch 534): the end of the last
+/// measure (its start plus the prevailing meter length),
+/// when it falls inside the window. Pure so placement policy
+/// is testable without a scene.
+fn notation_final_barline(
+    meters: &[(f64, u8, u8)],
+    measures: &[MeasureStart],
+    window_start: f64,
+    window_beats: f64,
+) -> Option<f64> {
+    let last = measures.last()?;
+    let start = f64::from(last.beat);
+    if !start.is_finite() {
+        return None;
+    }
+    let (num, den) = crate::ui_shared::arrange_model::time_signature_at(meters, last.beat);
+    let end = start + f64::from(num) * 4.0 / f64::from(den);
+    let window_start = if window_start.is_finite() {
+        window_start.max(0.0)
+    } else {
+        0.0
+    };
+    let window_end = window_start + sanitize_notation_window_beats(window_beats);
+    (end > window_start + 1.0e-6 && end <= window_end).then_some(end)
+}
+
 /// Measure numbers to paint (batch 529): every measure start
 /// inside `[window_start, window_end)` with its project
 /// number. Pure so placement policy is testable.
@@ -5134,6 +5160,37 @@ impl HirariAmeApp {
                 &Line::new((x, treble_top), (x, geometry.treble_bottom())),
             );
         }
+        // Batch 534: final barline (thin-thick) at the project
+        // end when the window reaches it.
+        {
+            let meter_events = self.core.as_ref().map_or_else(Vec::new, |core| {
+                crate::ui_shared::arrange_model::valid_time_signatures(
+                    &core.get_time_signature_events(),
+                )
+            });
+            if let Some(end_beat) =
+                notation_final_barline(&meter_events, &measure_starts, window_start, window_beats)
+            {
+                let x = geometry.x_for_beat(end_beat);
+                let thick = Stroke::new(2.5);
+                for (dx, stroke) in [(0.0, &bar_s), (3.5, &thick)] {
+                    scene.stroke(
+                        stroke,
+                        Affine::IDENTITY,
+                        bar_color,
+                        None,
+                        &Line::new((x + dx, treble_top), (x + dx, geometry.treble_bottom())),
+                    );
+                    scene.stroke(
+                        stroke,
+                        Affine::IDENTITY,
+                        bar_color,
+                        None,
+                        &Line::new((x + dx, bass_top), (x + dx, bass_top + 4.0 * geometry.line_w)),
+                    );
+                }
+            }
+        }
         // Batch 529: measure numbers above the staff at each
         // barline in the window (canvas clips on short canvases,
         // declared — the row sits above the chord-symbol row).
@@ -8851,6 +8908,23 @@ mod tests {
         let plain = render_test_note(64, 1.0, 1.0);
         let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0]);
         assert!(layout[0].parenthesized && !layout[1].parenthesized);
+    }
+
+    #[test]
+    fn final_barline_ends_last_measure_inside_window() {
+        // Batch 534: end = last measure start + prevailing
+        // meter length; outside the window it does not paint.
+        let measure = |beat: f32, number: i32| MeasureStart { beat, number };
+        let measures = vec![measure(0.0, 1), measure(4.0, 2), measure(8.0, 3)];
+        assert_eq!(notation_final_barline(&[(0.0, 4, 4)], &measures, 0.0, 64.0), Some(12.0));
+        assert_eq!(
+            notation_final_barline(&[(0.0, 4, 4), (8.0, 3, 4)], &measures, 0.0, 64.0),
+            Some(11.0),
+            "prevailing meter at the last measure decides the length"
+        );
+        assert_eq!(notation_final_barline(&[], &measures, 0.0, 64.0), Some(12.0), "4/4 default");
+        assert_eq!(notation_final_barline(&[(0.0, 4, 4)], &measures, 16.0, 32.0), None);
+        assert_eq!(notation_final_barline(&[(0.0, 4, 4)], &[], 0.0, 64.0), None);
     }
 
     #[test]
