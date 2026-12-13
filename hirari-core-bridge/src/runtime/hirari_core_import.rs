@@ -573,8 +573,23 @@ impl HirariCore {
                 // Batch 572: the imported repeat also lands as an
                 // authored section (best-effort: skipped when it
                 // would overlap an existing authored section).
-                let section_id = self.next_repeat_section_id();
-                let _ = self.upsert_repeat_section(section_id, start_beat, end_beat);
+                // Batch 573: bulk-restore path — the import's own
+                // undo transaction owns this change, so no repeat
+                // history entry is recorded for it.
+                let mut sections: Vec<crate::project_contracts::RepeatSectionContract> =
+                    serde_json::from_str(&self.repeat_sections_json()).unwrap_or_default();
+                if !sections.iter().any(|existing| {
+                    existing.start_beat < end_beat && start_beat < existing.end_beat
+                }) {
+                    sections.push(crate::project_contracts::RepeatSectionContract {
+                        id: self.next_repeat_section_id(),
+                        start_beat,
+                        end_beat,
+                    });
+                    let _ = self.restore_repeat_sections_json(
+                        &serde_json::to_string(&sections).unwrap_or_default(),
+                    );
+                }
             }
         }
         Ok(report)

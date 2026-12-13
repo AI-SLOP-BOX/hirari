@@ -257,6 +257,8 @@ pub struct HirariCore {
     marker_redo_history: std::sync::Mutex<Vec<MarkerHistoryEntry>>,
     key_event_history: std::sync::Mutex<Vec<KeyEventHistoryEntry>>,
     key_event_redo_history: std::sync::Mutex<Vec<KeyEventHistoryEntry>>,
+    repeat_section_history: std::sync::Mutex<Vec<RepeatSectionHistoryEntry>>,
+    repeat_section_redo_history: std::sync::Mutex<Vec<RepeatSectionHistoryEntry>>,
     comping_history: std::sync::Mutex<Vec<CompingHistoryEntry>>,
     comping_redo_history: std::sync::Mutex<Vec<CompingHistoryEntry>>,
     plugin_parameter_events: std::sync::Mutex<Vec<PluginParameterEvent>>,
@@ -327,8 +329,8 @@ pub struct HirariCore {
     markers: RevisionedMutex<Vec<MarkerContract>>,
     /// Authored repeat sections mirror (batch 572): canonical
     /// (start, end, id) order, persisted in the document like
-    /// markers. Edits are not undo-recorded in v1 (declared;
-    /// bulk restore records nothing either).
+    /// markers. Edits are undo-recorded since batch 573
+    /// (bulk restore records nothing either).
     repeat_sections:
         RevisionedMutex<Vec<crate::project_contracts::RepeatSectionContract>>,
     /// Key-signature timeline mirror (batch 477): strictly
@@ -431,6 +433,13 @@ pub(crate) struct KeyEventHistoryEntry {
     pub depth_after: u32,
     pub before: Vec<crate::project_contracts::KeySignatureEventContract>,
     pub after: Vec<crate::project_contracts::KeySignatureEventContract>,
+}
+
+#[derive(Clone)]
+pub(crate) struct RepeatSectionHistoryEntry {
+    pub depth_after: u32,
+    pub before: Vec<crate::project_contracts::RepeatSectionContract>,
+    pub after: Vec<crate::project_contracts::RepeatSectionContract>,
 }
 
 #[derive(Clone)]

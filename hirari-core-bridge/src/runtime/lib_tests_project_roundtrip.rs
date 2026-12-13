@@ -5245,6 +5245,35 @@ fn restore_canonicalizes_repeat_sections_and_rejects_overlap() {
 }
 
 #[test]
+fn repeat_section_edits_are_undo_recorded() {
+    // Batch 573: upsert/delete/clear each record one repeat
+    // history entry; undo/redo replay them at native depth 0.
+    let fixture = CoreProjectLoadFixture::new("repeat-undo");
+    let sections = |core: &crate::HirariCore| -> Vec<crate::project_contracts::RepeatSectionContract> {
+        serde_json::from_str(&core.repeat_sections_json()).unwrap()
+    };
+    assert!(fixture.core.upsert_repeat_section(1, 4.0, 12.0));
+    assert!(fixture.core.upsert_repeat_section(2, 16.0, 32.0));
+    assert_eq!(sections(&fixture.core).len(), 2);
+
+    fixture.core.undo();
+    assert_eq!(sections(&fixture.core).len(), 1, "undo removes the last upsert");
+    fixture.core.redo();
+    assert_eq!(sections(&fixture.core).len(), 2, "redo restores it");
+
+    assert!(fixture.core.delete_repeat_section(1));
+    assert_eq!(sections(&fixture.core).len(), 1);
+    fixture.core.undo();
+    assert_eq!(sections(&fixture.core).len(), 2, "undo restores the deletion");
+
+    assert!(fixture.core.clear_repeat_sections());
+    assert!(sections(&fixture.core).is_empty(), "clear empties the table");
+    assert!(!fixture.core.clear_repeat_sections(), "second clear is a no-op");
+    fixture.core.undo();
+    assert_eq!(sections(&fixture.core).len(), 2, "one undo restores the whole clear");
+}
+
+#[test]
 fn repeat_sections_round_trip_through_save_and_load() {
     // Batch 572: authored sections persist in the document and
     // restore on load; an empty table stays out of the file.

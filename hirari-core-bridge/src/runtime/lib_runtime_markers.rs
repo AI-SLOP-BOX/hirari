@@ -561,8 +561,47 @@ impl HirariCore {
     /// `restore_markers_json` it records no history of its own.
     // Batch 572: authored repeat sections mirror. Canonical
     // order is (start_beat, end_beat, id); sections may touch
-    // but never overlap. Edits record no undo history in v1
-    // (declared — the bulk restore below records nothing either).
+    // but never overlap. Edits are undo-recorded since batch
+    // 573 (the bulk restore below records nothing, like the
+    // marker restore).
+
+    /// Records one repeat-section snapshot pair (batch 573):
+    /// the key-event pattern verbatim (depth_after = native
+    /// undo depth, same-depth entries bundle, capped by the
+    /// live undo-depth preference, recording clears redo;
+    /// poisoned history lock drops the snapshot without
+    /// clearing redo).
+    fn record_repeat_section_snapshot(
+        &self,
+        before: Vec<crate::project_contracts::RepeatSectionContract>,
+        after: Vec<crate::project_contracts::RepeatSectionContract>,
+    ) {
+        if before == after {
+            return;
+        }
+        let depth_after = self.engine_opt().map_or(0, |e| e.get_undo_count());
+        let cap = self.undo_max_depth();
+        let recorded = if let Ok(mut history) = self.repeat_section_history.lock() {
+            history.push(crate::RepeatSectionHistoryEntry {
+                depth_after,
+                before,
+                after,
+            });
+            if history.len() > cap {
+                let excess = history.len() - cap;
+                history.drain(..excess);
+            }
+            true
+        } else {
+            false
+        };
+        if !recorded {
+            return;
+        }
+        if let Ok(mut redo) = self.repeat_section_redo_history.lock() {
+            redo.clear();
+        }
+    }
     pub fn repeat_sections_json(&self) -> String {
         self.repeat_sections
             .lock()
@@ -623,6 +662,7 @@ impl HirariCore {
         {
             return false;
         }
+        let before = current.clone();
         current.retain(|existing| existing.id != id);
         current.push(section);
         current.sort_by(|a, b| {
@@ -631,6 +671,9 @@ impl HirariCore {
                 .then_with(|| a.end_beat.total_cmp(&b.end_beat))
                 .then_with(|| a.id.cmp(&b.id))
         });
+        let after = current.clone();
+        drop(current);
+        self.record_repeat_section_snapshot(before, after);
         true
     }
 
@@ -638,9 +681,31 @@ impl HirariCore {
         let Ok(mut current) = self.repeat_sections.lock() else {
             return false;
         };
-        let before = current.len();
+        let before = current.clone();
         current.retain(|section| section.id != id);
-        current.len() != before
+        let changed = current.len() != before.len();
+        let after = current.clone();
+        drop(current);
+        if changed {
+            self.record_repeat_section_snapshot(before, after);
+        }
+        changed
+    }
+
+    /// Clears every authored repeat section as one history
+    /// entry (batch 573). Returns false when already empty.
+    pub fn clear_repeat_sections(&self) -> bool {
+        let Ok(mut current) = self.repeat_sections.lock() else {
+            return false;
+        };
+        if current.is_empty() {
+            return false;
+        }
+        let before = current.clone();
+        current.clear();
+        drop(current);
+        self.record_repeat_section_snapshot(before, Vec::new());
+        true
     }
 
     pub fn reset_repeat_sections(&self) {

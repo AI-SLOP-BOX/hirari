@@ -2066,6 +2066,90 @@ impl HirariAmeApp {
                                 .into(),
                         );
                     }
+                    // Authored repeat sections (batch 573): add
+                    // the current cycle range as a persisted
+                    // authored section, or clear all of them.
+                    // Both are single repeat-history entries.
+                    {
+                        let repeat_core = self.core.clone();
+                        let repeat_start = self.cycle_start_beats.clone();
+                        let repeat_end = self.cycle_end_beats.clone();
+                        let repeat_locked = self.arrange_locked.clone();
+                        let repeat_feedback = self.transport_feedback.clone();
+                        let repeat_status = self.status.clone();
+                        notation_voice_views.push(
+                            ButtonView::new("ADD REPEAT")
+                                .small()
+                                .secondary()
+                                .tooltip("Author the current cycle range as a persisted repeat section (one undo entry)")
+                                .action_id("notation.add_repeat_section")
+                                .on_press(move |_| {
+                                    let Some(core) = &repeat_core else { return };
+                                    if repeat_locked.get() {
+                                        repeat_feedback.set(Some(
+                                            "Arrange locked: repeat section refused".to_owned(),
+                                        ));
+                                        return;
+                                    }
+                                    let start = f64::from(repeat_start.get());
+                                    let end = f64::from(repeat_end.get());
+                                    if !(end > start) {
+                                        repeat_feedback.set(Some(
+                                            "No active cycle range to author as a repeat section"
+                                                .to_owned(),
+                                        ));
+                                        return;
+                                    }
+                                    let id = core.next_repeat_section_id();
+                                    if core.upsert_repeat_section(id, start, end) {
+                                        repeat_status.set(format!(
+                                            "REPEAT SECTION ADDED {start:.0}-{end:.0}"
+                                        ));
+                                    } else {
+                                        repeat_feedback.set(Some(
+                                            "Repeat section refused (overlaps an authored section)"
+                                                .to_owned(),
+                                        ));
+                                    }
+                                })
+                                .into(),
+                        );
+                        let clear_core = self.core.clone();
+                        let clear_locked = self.arrange_locked.clone();
+                        let clear_feedback = self.transport_feedback.clone();
+                        let clear_status = self.status.clone();
+                        notation_voice_views.push(
+                            ButtonView::new("CLR REPEAT")
+                                .small()
+                                .secondary()
+                                .tooltip("Clear every authored repeat section (one undo entry)")
+                                .action_id("notation.clear_repeat_sections")
+                                .on_press(move |_| {
+                                    let Some(core) = &clear_core else { return };
+                                    if clear_locked.get() {
+                                        clear_feedback.set(Some(
+                                            "Arrange locked: repeat clear refused".to_owned(),
+                                        ));
+                                        return;
+                                    }
+                                    let count = serde_json::from_str::<Vec<serde_json::Value>>(
+                                        &core.repeat_sections_json(),
+                                    )
+                                    .map(|sections| sections.len())
+                                    .unwrap_or(0);
+                                    if count == 0 || !core.clear_repeat_sections() {
+                                        clear_feedback.set(Some(
+                                            "No authored repeat sections to clear".to_owned(),
+                                        ));
+                                        return;
+                                    }
+                                    clear_status.set(format!(
+                                        "REPEAT SECTIONS CLEARED ({count})"
+                                    ));
+                                })
+                                .into(),
+                        );
+                    }
                     // Slur toggle (batch 496): same button and
                     // semantics as the piano-roll toolbar's.
                     {
@@ -8299,6 +8383,74 @@ mod menu_table_tests {
         assert_eq!(events[0]["beat"], 0.0);
         assert_eq!(events[0]["fifths"], 1);
         assert_eq!(events[0]["minor"], false);
+    }
+
+    #[test]
+    fn notation_repeat_buttons_author_clear_and_undo_sections() {
+        // Batch 573: ADD REPEAT authors the cycle range as a
+        // persisted section (overlap refused), CLR REPEAT
+        // clears all, and both edits undo through core history.
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        app.show_notation.set(true);
+        app.workspace_screen.set("MIDI".to_owned());
+        app.cycle_start_beats.set(4.0);
+        app.cycle_end_beats.set(12.0);
+        let core = app.core.clone().expect("headless core must exist");
+        let section_count = |core: &HirariCore| -> usize {
+            serde_json::from_str::<Vec<serde_json::Value>>(&core.repeat_sections_json())
+                .map(|sections| sections.len())
+                .unwrap_or(usize::MAX)
+        };
+        assert_eq!(section_count(&core), 0);
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1600,
+                height: 1200,
+            },
+        )
+        .unwrap();
+        harness.refresh().unwrap();
+        let add_button = harness
+            .find_button_by_action("notation.add_repeat_section")
+            .expect("add-repeat button must paint in the notation header");
+        assert!(harness.click_button(add_button).unwrap());
+        assert_eq!(
+            harness.app().status.get(),
+            "REPEAT SECTION ADDED 4-12"
+        );
+        assert_eq!(section_count(&core), 1);
+        let stored: Vec<serde_json::Value> =
+            serde_json::from_str(&core.repeat_sections_json()).unwrap();
+        assert_eq!(stored[0]["start_beat"], 4.0);
+        assert_eq!(stored[0]["end_beat"], 12.0);
+
+        // Same range again: overlap refused, table unchanged.
+        harness.refresh().unwrap();
+        let add_again = harness
+            .find_button_by_action("notation.add_repeat_section")
+            .expect("add-repeat button must repaint");
+        assert!(harness.click_button(add_again).unwrap());
+        assert_eq!(section_count(&core), 1, "overlap refusal leaves the table intact");
+
+        harness.refresh().unwrap();
+        let clear_button = harness
+            .find_button_by_action("notation.clear_repeat_sections")
+            .expect("clear-repeat button must paint in the notation header");
+        assert!(harness.click_button(clear_button).unwrap());
+        assert_eq!(
+            harness.app().status.get(),
+            "REPEAT SECTIONS CLEARED (1)"
+        );
+        assert_eq!(section_count(&core), 0);
+
+        // One undo restores the clear; the next undoes the add.
+        core.undo();
+        assert_eq!(section_count(&core), 1, "undo restores the cleared section");
+        core.undo();
+        assert_eq!(section_count(&core), 0, "second undo removes the added section");
     }
 
     #[test]
