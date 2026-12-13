@@ -2545,6 +2545,7 @@ impl HirariAmeApp {
                     let score_export_open = self.score_export_dialog_open.clone();
                     let score_export_project_open = self.save_dialog_open.clone();
                     let score_export_png_pdf = self.score_export_pdf.clone();
+                    let score_export_png_all = self.score_export_all_pages.clone();
                     let score_export_button =
                         ButtonView::new("PNG")
                             .small()
@@ -2561,6 +2562,7 @@ impl HirariAmeApp {
                                 }
                                 score_export_open.set(true);
                                 score_export_png_pdf.set(false);
+                                score_export_png_all.set(false);
                                 let dialog =
                                     ame_ui::platform::NativeFileDialog::new()
                                         .set_file_name("score.png")
@@ -2577,6 +2579,7 @@ impl HirariAmeApp {
                     let score_pdf_export_open = self.score_export_dialog_open.clone();
                     let score_pdf_export_project_open = self.save_dialog_open.clone();
                     let score_pdf_export_pdf = self.score_export_pdf.clone();
+                    let score_pdf_export_all = self.score_export_all_pages.clone();
                     let score_pdf_export_button =
                         ButtonView::new("PDF")
                             .small()
@@ -2597,6 +2600,7 @@ impl HirariAmeApp {
                                 }
                                 score_pdf_export_open.set(true);
                                 score_pdf_export_pdf.set(true);
+                                score_pdf_export_all.set(false);
                                 let dialog =
                                     ame_ui::platform::NativeFileDialog::new()
                                         .set_file_name("score.pdf")
@@ -2606,6 +2610,42 @@ impl HirariAmeApp {
                                     dialog.save_file_handle(),
                                 );
                                 score_pdf_export_status
+                                    .set("CHOOSE SCORE PDF DESTINATION".to_owned());
+                            });
+                    let score_all_status = self.status.clone();
+                    let score_all_slot = self.pending_score_export.clone();
+                    let score_all_open = self.score_export_dialog_open.clone();
+                    let score_all_project_open = self.save_dialog_open.clone();
+                    let score_all_pdf = self.score_export_pdf.clone();
+                    let score_all_pages = self.score_export_all_pages.clone();
+                    let score_all_button =
+                        ButtonView::new("PDF ALL")
+                            .small()
+                            .secondary()
+                            .tooltip(
+                                "Export the whole score as a multi-page PDF (one window-span page at a time, raster images, 3x)",
+                            )
+                            .action_id("notation.export_pdf_all")
+                            .on_press(move |_| {
+                                if score_all_open.get() || score_all_project_open.get() {
+                                    score_all_status.set(
+                                        "SCORE EXPORT: ANOTHER FILE DIALOG IS OPEN"
+                                            .to_owned(),
+                                    );
+                                    return;
+                                }
+                                score_all_open.set(true);
+                                score_all_pdf.set(true);
+                                score_all_pages.set(true);
+                                let dialog =
+                                    ame_ui::platform::NativeFileDialog::new()
+                                        .set_file_name("score.pdf")
+                                        .add_filter("PDF document", &["pdf"]);
+                                crate::ameui::store_dialog_handle(
+                                    &score_all_slot,
+                                    dialog.save_file_handle(),
+                                );
+                                score_all_status
                                     .set("CHOOSE SCORE PDF DESTINATION".to_owned());
                             });
                     page_views.push(View::Card(vec![View::VStack(vec![
@@ -2629,6 +2669,7 @@ impl HirariAmeApp {
                             View::Spacer,
                             View::from(score_export_button).frame(Some(84), Some(30)),
                             View::from(score_pdf_export_button).frame(Some(84), Some(30)),
+                            View::from(score_all_button).frame(Some(96), Some(30)),
                         ]),
                         View::canvas("notation").frame(None, Some(260)),
                     ])]));

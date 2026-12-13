@@ -466,6 +466,7 @@ impl HirariAmeApp {
         // loudly.
         if self.score_export_dialog_open.get() {
             let pdf = self.score_export_pdf.get();
+            let all_pages = pdf && self.score_export_all_pages.get();
             let format = if pdf { "PDF" } else { "PNG" };
             let mut exported = false;
             for (handle, outcomes) in drain_dialog_outcome_groups(&self.pending_score_export) {
@@ -478,6 +479,7 @@ impl HirariAmeApp {
                     }
                     self.score_export_dialog_open.set(false);
                     self.score_export_pdf.set(false);
+                    self.score_export_all_pages.set(false);
                     match dialog_picked_path(outcome) {
                         Ok(Some(mut path)) => {
                             discard_dialog_queue(&handle);
@@ -486,7 +488,9 @@ impl HirariAmeApp {
                             if path.extension().is_none() {
                                 path.set_extension(if pdf { "pdf" } else { "png" });
                             }
-                            let result = if pdf {
+                            let result = if all_pages {
+                                self.export_score_pdf_all(&path)
+                            } else if pdf {
                                 self.export_score_pdf(&path)
                             } else {
                                 self.export_score_png(&path)

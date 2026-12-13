@@ -20,7 +20,7 @@
 - MIDIデバイス列挙: ALSAの実エンドポイント（Midi Through Port-0 入出力2件）を列挙できることを確認（`host_devices_enumerate_on_this_machine`）。
 - JACK実ストリーム: PipeWire上のJACK duplexテスト（再生＋録音入力をエンジン経由で搬送）が同ホストで通過（`jack_duplex_carries_engine_playback_and_recording_input`、ignored・単独実行）。
 - オーディオカタログ列挙: 上記プローブでは空を返すが、これは `cfg(test)` のLinux向けにエンジン生成が意図的にデバイス起動を抑制するため（`engine_native.rs` の `!cfg!(all(test, target_os = "linux"))`）であり、バックエンド故障ではないことを確認済み。
-- 譜面PDF出力: 第540弾でEXPORT PDFを追加し、Linuxスライスで実譜面入りのPDFを生成して検証した。`pdfinfo` は1ページ・960x390pts・PDF 1.4・44,726 bytesと報告し、`pdftoppm` で正立描画を確認した。埋め込みは3倍ラスター画像であり、ベクター組版・ページ分割ではない。
+- 譜面PDF出力: 第540弾でEXPORT PDFを追加し、Linuxスライスで実譜面入りのPDFを生成して検証した。`pdfinfo` は1ページ・960x390pts・PDF 1.4・44,726 bytesと報告し、`pdftoppm` で正立描画を確認した。第542弾でPDF ALL（全ページ版）を追加し、2ページPDF（81,150 bytes）で `pdfinfo` のPages: 2 と2ページ目の描画を確認した。埋め込みは3倍ラスター画像であり、ベクター組版ではない。ページ分割はスパン境界の時間スライス方式（最大32ページ）で、用紙設定・段組みではない。
 
 Windows ASIO・第三者プラグイン網羅・ARAパートナー製品・実オーディオデバイスでの録音再生は引き続き未検証。
 

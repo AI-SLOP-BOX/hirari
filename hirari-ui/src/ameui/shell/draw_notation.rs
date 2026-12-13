@@ -25,6 +25,9 @@ const NOTATION_EXPORT_SCALE: f32 = 2.0;
 const NOTATION_PDF_EXPORT_SCALE: f32 = 3.0;
 const NOTATION_PDF_PAGE_WIDTH_PT: u32 = 960;
 const NOTATION_PDF_PAGE_HEIGHT_PT: u32 = 390;
+/// All-pages PDF cap (batch 542): 32 pages of the selected span
+/// (2048 beats at the 64-beat default) — declared v1 bound.
+const NOTATION_PDF_MAX_PAGES: usize = 32;
 
 /// Selectable notation window spans, in beats. The header zoom cycler
 /// steps through these (32 -> 64 -> 128 -> 32); `px_per_beat` is always
@@ -5310,11 +5313,34 @@ fn paint_notation_note(
     }
 }
 
-/// Builds a one-page PDF embedding an RGBA8 raster (batch 540).
-/// Alpha is discarded (the score painter fills an opaque paper
-/// background); rows use PNG predictor 15 with filter 0. Pure so
-/// the writer contract is testable without a GPU adapter.
+/// Page starts for the all-pages PDF (batch 542): beat 0 and
+/// every span multiple strictly below `end_beat`, capped at
+/// [`NOTATION_PDF_MAX_PAGES`]. Pure so paging is pinned in tests.
+fn notation_pdf_page_starts(end_beat: f64, span_beats: f64) -> Vec<f64> {
+    let span = sanitize_notation_window_beats(span_beats);
+    let mut starts = vec![0.0];
+    let mut next = span;
+    while next.is_finite()
+        && end_beat.is_finite()
+        && next < end_beat
+        && starts.len() < NOTATION_PDF_MAX_PAGES
+    {
+        starts.push(next);
+        next += span;
+    }
+    starts
+}
+
+/// Builds a PDF embedding RGBA8 raster pages (batch 540 wrote the
+/// one-page form; batch 542 adds multi-page). Alpha is discarded
+/// (the score painter fills an opaque paper background); rows use
+/// PNG predictor 15 with filter 0. Pure so the writer contract is
+/// testable without a GPU adapter.
 fn score_pdf_bytes(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    score_pdf_bytes_multi(&[(width, height, rgba)])
+}
+
+fn score_pdf_image_object(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
     use std::io::Write as _;
 
     if width == 0 || height == 0 {
@@ -5358,9 +5384,6 @@ fn score_pdf_bytes(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, Stri
     let image_stream = encoder
         .finish()
         .map_err(|error| format!("PDF image compression failed: {error}"))?;
-    let content = format!(
-        "q\n{NOTATION_PDF_PAGE_WIDTH_PT} 0 0 {NOTATION_PDF_PAGE_HEIGHT_PT} 0 0 cm\n/Im1 Do\nQ\n"
-    );
     let mut image_object = format!(
         "<< /Type /XObject /Subtype /Image /Width {width} /Height {height} \
 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode \
@@ -5371,22 +5394,50 @@ fn score_pdf_bytes(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, Stri
     .into_bytes();
     image_object.extend_from_slice(&image_stream);
     image_object.extend_from_slice(b"\nendstream\n");
-    let objects: Vec<Vec<u8>> = vec![
+    Ok(image_object)
+}
+
+fn score_pdf_bytes_multi(images: &[(u32, u32, &[u8])]) -> Result<Vec<u8>, String> {
+    if images.is_empty() {
+        return Err("PDF needs at least one page".to_owned());
+    }
+    let mut image_objects: Vec<Vec<u8>> = Vec::with_capacity(images.len());
+    for &(width, height, rgba) in images {
+        image_objects.push(score_pdf_image_object(width, height, rgba)?);
+    }
+    let content = format!(
+        "q\n{NOTATION_PDF_PAGE_WIDTH_PT} 0 0 {NOTATION_PDF_PAGE_HEIGHT_PT} 0 0 cm\n/Im1 Do\nQ\n"
+    );
+    let kids = (0..images.len())
+        .map(|i| format!("{} 0 R", 3 + i * 3))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut objects: Vec<Vec<u8>> = vec![
         b"<< /Type /Catalog /Pages 2 0 R >>\n".to_vec(),
-        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>\n".to_vec(),
-        format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {NOTATION_PDF_PAGE_WIDTH_PT} {NOTATION_PDF_PAGE_HEIGHT_PT}] \
-/Resources << /XObject << /Im1 4 0 R >> >> /Contents 5 0 R >>\n"
-        )
-        .into_bytes(),
-        image_object,
-        format!(
-            "<< /Length {} >>\nstream\n{content}endstream\n",
-            content.len()
-        )
-        .into_bytes(),
-        b"<< /Producer (Hirari) /Title (Hirari score) >>\n".to_vec(),
+        format!("<< /Type /Pages /Kids [{kids}] /Count {} >>\n", images.len()).into_bytes(),
     ];
+    for (index, image_object) in image_objects.into_iter().enumerate() {
+        let page_id = 3 + index * 3;
+        let image_id = page_id + 1;
+        let contents_id = page_id + 2;
+        objects.push(
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {NOTATION_PDF_PAGE_WIDTH_PT} {NOTATION_PDF_PAGE_HEIGHT_PT}] \
+/Resources << /XObject << /Im1 {image_id} 0 R >> >> /Contents {contents_id} 0 R >>\n"
+            )
+            .into_bytes(),
+        );
+        objects.push(image_object);
+        objects.push(
+            format!(
+                "<< /Length {} >>\nstream\n{content}endstream\n",
+                content.len()
+            )
+            .into_bytes(),
+        );
+    }
+    objects.push(b"<< /Producer (Hirari) /Title (Hirari score) >>\n".to_vec());
+    let info_id = objects.len();
 
     let mut pdf = b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n".to_vec();
     let mut offsets = Vec::with_capacity(objects.len());
@@ -5408,7 +5459,7 @@ fn score_pdf_bytes(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, Stri
     }
     pdf.extend_from_slice(
         format!(
-            "trailer\n<< /Size {} /Root 1 0 R /Info 6 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+            "trailer\n<< /Size {} /Root 1 0 R /Info {info_id} 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
             objects.len() + 1
         )
         .as_bytes(),
@@ -6409,6 +6460,49 @@ impl HirariAmeApp {
     pub(in crate::ameui) fn export_score_pdf(&self, path: &std::path::Path) -> Result<(), String> {
         let image = self.render_score_image(NOTATION_PDF_EXPORT_SCALE)?;
         let bytes = score_pdf_bytes(image.width(), image.height(), image.as_raw())?;
+        std::fs::write(path, bytes).map_err(|error| format!("PDF write failed: {error}"))
+    }
+
+    /// Exports the whole score as a multi-page PDF (batch 542):
+    /// successive windows at the selected span (32/64/128 beats,
+    /// capped at [`NOTATION_PDF_MAX_PAGES`] pages) starting at
+    /// beat 0, one raster page each. Pages slice at span
+    /// boundaries (notes sounding across a boundary follow the
+    /// window paint's intersection rule — declared v1). The
+    /// session view state is restored afterwards.
+    pub(in crate::ameui) fn export_score_pdf_all(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<(), String> {
+        let view = notation_view_snapshot();
+        let span = sanitize_notation_window_beats(view.window_beats);
+        let track_id = self.piano_track.get();
+        let end_beat = self
+            .piano_notes
+            .get()
+            .iter()
+            .filter(|note| note.track_id == track_id)
+            .map(|note| f64::from(note.start_beat) + f64::from(note.length_beats))
+            .fold(0.0f64, |a, b| a.max(b));
+        let starts = notation_pdf_page_starts(end_beat, span);
+        let saved = notation_view_snapshot();
+        let mut images: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(starts.len());
+        for start in &starts {
+            NOTATION_VIEW.with(|cell| {
+                let mut view = cell.borrow_mut();
+                view.follow = false;
+                view.manual_start = Some(*start);
+                view.window_beats = span;
+            });
+            let image = self.render_score_image(NOTATION_PDF_EXPORT_SCALE)?;
+            images.push((image.width(), image.height(), image.as_raw().to_vec()));
+        }
+        NOTATION_VIEW.with(|cell| *cell.borrow_mut() = saved);
+        let refs: Vec<(u32, u32, &[u8])> = images
+            .iter()
+            .map(|(w, h, raw)| (*w, *h, raw.as_slice()))
+            .collect();
+        let bytes = score_pdf_bytes_multi(&refs)?;
         std::fs::write(path, bytes).map_err(|error| format!("PDF write failed: {error}"))
     }
 
@@ -7865,6 +7959,79 @@ mod tests {
                 eprintln!("score PDF export skipped: {error}");
             }
             Err(error) => panic!("score PDF export failed: {error}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn score_pdf_all_pages_slices_windows_and_counts_pages() {
+        // Batch 542: page starts are span multiples strictly
+        // below the end (capped), and the multi writer emits one
+        // Page object per image with a matching /Count.
+        assert_eq!(notation_pdf_page_starts(0.0, 64.0), vec![0.0]);
+        assert_eq!(notation_pdf_page_starts(64.0, 64.0), vec![0.0]);
+        assert_eq!(notation_pdf_page_starts(65.0, 64.0), vec![0.0, 64.0]);
+        assert_eq!(notation_pdf_page_starts(130.0, 64.0), vec![0.0, 64.0, 128.0]);
+        assert_eq!(
+            notation_pdf_page_starts(100_000.0, 64.0).len(),
+            NOTATION_PDF_MAX_PAGES
+        );
+        assert_eq!(notation_pdf_page_starts(65.0, f64::NAN), vec![0.0, 64.0]);
+
+        let red = vec![255u8, 0, 0, 255];
+        let blue = vec![0u8, 0, 255, 255];
+        let pdf = score_pdf_bytes_multi(&[(1, 1, &red), (1, 1, &blue)]).expect("2-page PDF");
+        let contains = |needle: &[u8]| {
+            pdf.windows(needle.len())
+                .any(|window| window == needle)
+        };
+        assert!(contains(b"/Count 2"), "two pages counted");
+        assert!(contains(b"/Kids [3 0 R 6 0 R]"), "page kids pinned: {pdf:?}");
+        assert!(score_pdf_bytes_multi(&[]).is_err(), "empty page list rejected");
+    }
+
+    #[test]
+    fn score_pdf_all_export_renders_every_window() {
+        // Batch 542: a note past the first 64-beat window makes
+        // the all-pages export produce a 2-page PDF. Skips only
+        // when the box has no wgpu adapter at all.
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let dir = std::env::temp_dir().join(format!(
+            "hirari-score-pdf-all-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("score-all.pdf");
+        let Some(core) = app.core.clone() else {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        let track = core.add_midi_track();
+        let s = core.beats_to_samples(70.0);
+        core.set_midi_note(track, 64, 90, s, core.beats_to_samples(71.0) - s);
+        app.piano_track.set(track);
+        app.refresh_arrange_state(&core);
+        match app.export_score_pdf_all(&path) {
+            Ok(()) => {
+                let bytes = std::fs::read(&path).expect("exported PDF exists");
+                assert!(bytes.starts_with(b"%PDF-1.4\n"), "PDF signature");
+                let contains = |needle: &[u8]| {
+                    bytes
+                        .windows(needle.len())
+                        .any(|window| window == needle)
+                };
+                assert!(contains(b"/Count 2"), "note at beat 70 needs page 2");
+                assert!(contains(b"/Width 3840"), "3x image width");
+            }
+            Err(error) if error.contains("no wgpu adapter") => {
+                eprintln!("score PDF all export skipped: {error}");
+            }
+            Err(error) => panic!("score PDF all export failed: {error}"),
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
