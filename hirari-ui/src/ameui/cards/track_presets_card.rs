@@ -688,7 +688,8 @@ impl HirariAmeApp {
                         View::HStack(vec![
                             View::Caption(String::new()),
                             View::Spacer,
-                            ButtonView::new("").ghost().disabled(true).into(),
+                            View::from(ButtonView::new("").ghost().disabled(true))
+                                .with_accessibility_name("Empty track preset slot"),
                         ])
                         .frame(None, Some(TRACK_PRESET_ROW_HEIGHT)),
                     );

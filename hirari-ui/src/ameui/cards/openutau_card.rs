@@ -175,13 +175,13 @@ impl HirariAmeApp {
             ]),
             View::HStack(vec![
                 View::Caption("SCOOP".to_owned()),
-                scoop_slider.into(),
+                View::from(scoop_slider).with_accessibility_name("OpenUTAU scoop"),
                 View::Caption("VIBRATO".to_owned()),
-                vibrato_slider.into(),
+                View::from(vibrato_slider).with_accessibility_name("OpenUTAU vibrato"),
                 View::Caption("DYNAMICS".to_owned()),
-                dynamics_slider.into(),
+                View::from(dynamics_slider).with_accessibility_name("OpenUTAU dynamics"),
                 View::Caption("CONSONANTS".to_owned()),
-                consonants_slider.into(),
+                View::from(consonants_slider).with_accessibility_name("OpenUTAU consonants"),
                 apply_button.into(),
             ]),
         ])]);

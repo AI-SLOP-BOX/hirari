@@ -67,7 +67,7 @@ impl HirariAmeApp {
                 });
             let remove_id = *id;
             let remove_core = self.core.clone();
-            let remove_button = ButtonView::new("")
+            let remove_button = ButtonView::new("Remove VCA group")
                 .content(icon("close").frame(Some(12), Some(12)))
                 .small()
                 .ghost()

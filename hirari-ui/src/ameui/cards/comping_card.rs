@@ -101,7 +101,7 @@ impl HirariAmeApp {
         comp_rows.push(View::HStack(vec![
             icon("waveform"),
             View::Caption("CROSSFADE".to_owned()),
-            comp_crossfade_slider.into(),
+            View::from(comp_crossfade_slider).with_accessibility_name("Comp crossfade"),
         ]));
         // FLATTEN: render the current comp (Core-side in
         // `flatten_comp_to_region`) to a new, non-destructive audio region

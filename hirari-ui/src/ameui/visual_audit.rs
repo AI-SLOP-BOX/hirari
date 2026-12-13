@@ -9,37 +9,45 @@
 #[cfg(test)]
 mod tests {
     use ame_ui::app::App as _;
-    /// Batch 559: accessibility smoke over the PROJECT surface
-    /// (export card included): every interactive node in the
+    /// Batch 559/560: accessibility smoke over every
+    /// workspace surface: every interactive node in the
     /// AccessKit tree must expose a non-empty accessible
-    /// label. Covers the tempo/stack sliders and the empty
-    /// pad slots in history/versions/pool cards.
+    /// label. Covers sliders (tempo/stack/comp/openutau/
+    /// synth macros) and the empty pad slots in
+    /// history/versions/pool/plugin-manager/track-preset cards.
     #[test]
-    fn project_surface_accessibility_smoke() {
+    fn all_surfaces_accessibility_smoke() {
         let context = ame_ui::app::StateContext::default();
         let mut app = crate::ameui::create_app(&context, None, None);
         app.show_genesis.set(false);
-        app.workspace_screen.set("PROJECT".to_owned());
         let mut harness = ame_ui::testing::UiTestHarness::new(
             app,
             ame_ui::app::Viewport {
-                width: 1240,
+                width: 1600,
                 height: 1400,
             },
         )
         .expect("harness must build");
-        let report = harness.audit_accessibility();
-        eprintln!(
-            "a11y-smoke: total={} interactive={} unlabeled={}",
-            report.total_nodes,
-            report.interactive_nodes,
-            report.unlabeled_interactive_count
-        );
-        assert_eq!(
-            report.unlabeled_interactive_count, 0,
-            "PROJECT surface must have no unlabeled interactive controls (roles: {:?})",
-            report.unlabeled_roles
-        );
+        for screen in ["ARRANGE", "MIXER", "MIDI", "AUDIO", "PLUGINS", "PROJECT"] {
+            harness
+                .app_mut()
+                .workspace_screen
+                .set(screen.to_owned());
+            harness.refresh().expect("surface refresh must succeed");
+            let _ = harness.advance_time_by(std::time::Duration::from_millis(120));
+            let report = harness.audit_accessibility();
+            eprintln!(
+                "a11y-smoke {screen}: total={} interactive={} unlabeled={}",
+                report.total_nodes,
+                report.interactive_nodes,
+                report.unlabeled_interactive_count
+            );
+            assert_eq!(
+                report.unlabeled_interactive_count, 0,
+                "{screen} surface must have no unlabeled interactive controls (roles: {:?})",
+                report.unlabeled_roles
+            );
+        }
     }
 
     #[test]

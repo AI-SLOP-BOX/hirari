@@ -159,7 +159,7 @@ impl HirariAmeApp {
             let tracks_state = self.tracks.clone();
             let status = self.status.clone();
             let track_id = track.id;
-            let button = ButtonView::new("")
+            let button = ButtonView::new("Toggle parametric EQ")
                 .content(icon("eq_power"))
                 .small()
                 .tooltip(if bypassed {
@@ -194,7 +194,7 @@ impl HirariAmeApp {
             let status = self.status.clone();
             let track_id = track.id;
             let plugin_index = track.plugin_types.len() as u32;
-            ButtonView::new("")
+            ButtonView::new("Insert parametric EQ")
                 .content(icon("power"))
                 .small()
                 .secondary()
@@ -216,7 +216,7 @@ impl HirariAmeApp {
         // status pill at the far edge.
         let focus_mode = self.focus_mode.clone();
         let focus_status = self.status.clone();
-        let expand_eq = ButtonView::new("")
+        let expand_eq = ButtonView::new("Expand EQ workspace")
             .content(icon("focus").frame(Some(14), Some(14)))
             .small()
             .ghost()

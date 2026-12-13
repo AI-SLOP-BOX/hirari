@@ -56,7 +56,7 @@ impl HirariAmeApp {
             let delete_core = self.core.clone();
             let delete_snapshots = self.mixer_snapshots.clone();
             let delete_status = self.status.clone();
-            let delete_button = ButtonView::new("")
+            let delete_button = ButtonView::new("Delete snapshot")
                 .content(icon("close").frame(Some(11), Some(11)))
                 .small()
                 .ghost()

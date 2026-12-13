@@ -1574,7 +1574,7 @@ impl HirariAmeApp {
                         View::HStack(vec![
                             View::Caption(String::new()),
                             View::Spacer,
-                            ButtonView::new("").ghost().disabled(true).into(),
+                            View::from(ButtonView::new("").ghost().disabled(true)).with_accessibility_name("Empty scan folder slot"),
                         ])
                         .frame(None, Some(PLUGIN_MANAGER_ROW_HEIGHT)),
                     );
@@ -1712,7 +1712,7 @@ impl HirariAmeApp {
                         View::HStack(vec![
                             View::Caption(String::new()),
                             View::Spacer,
-                            ButtonView::new("").ghost().disabled(true).into(),
+                            View::from(ButtonView::new("").ghost().disabled(true)).with_accessibility_name("Empty missing-plugin slot"),
                         ])
                         .frame(None, Some(PLUGIN_MANAGER_ROW_HEIGHT)),
                     );
@@ -1795,7 +1795,7 @@ impl HirariAmeApp {
                         View::HStack(vec![
                             View::Caption(String::new()),
                             View::Spacer,
-                            ButtonView::new("").ghost().disabled(true).into(),
+                            View::from(ButtonView::new("").ghost().disabled(true)).with_accessibility_name("Empty changed-plugin slot"),
                         ])
                         .frame(None, Some(PLUGIN_MANAGER_ROW_HEIGHT)),
                     );
@@ -1913,7 +1913,7 @@ impl HirariAmeApp {
                         View::HStack(vec![
                             View::Caption(String::new()),
                             View::Spacer,
-                            ButtonView::new("").ghost().disabled(true).into(),
+                            View::from(ButtonView::new("").ghost().disabled(true)).with_accessibility_name("Empty blocklist slot"),
                         ])
                         .frame(None, Some(PLUGIN_MANAGER_ROW_HEIGHT)),
                     );
