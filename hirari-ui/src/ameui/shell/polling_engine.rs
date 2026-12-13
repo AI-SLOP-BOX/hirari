@@ -79,6 +79,23 @@ impl HirariAmeApp {
         }
     }
 
+    /// Batch 493: harvests the finished core import worker and
+    /// reports its diagnostic exactly like the synchronous drain.
+    fn poll_project_import_harvest(&self, core: &hirari_core_bridge::HirariCore) {
+        let Some(result) = core.poll_project_import() else {
+            return;
+        };
+        let Some(kind_label) = self.note_import_request.get() else {
+            return;
+        };
+        self.note_import_request.set(None);
+        match result {
+            Ok(diagnostic) => self.report_note_import_result(core, &diagnostic, kind_label),
+            Err(error) => self
+                .set_transport_feedback(format!("{kind_label} import failed: {error}")),
+        }
+    }
+
     pub(in crate::ameui) fn poll_engine(&mut self) {
         let Some(core) = self.core.clone() else {
             return;
@@ -92,6 +109,7 @@ impl HirariAmeApp {
         self.poll_project_save_harvest(&core);
         self.poll_project_archive_harvest(&core);
         self.poll_project_export_harvest(&core);
+        self.poll_project_import_harvest(&core);
         if self.poll_project_load(&core) {
             return;
         }
@@ -769,9 +787,18 @@ impl HirariAmeApp {
                             if self.arrange_locked.get() {
                                 self.set_transport_feedback("Arrange is locked".to_owned());
                             } else {
-                                let diagnostic =
-                                    core.import_midi_file_diagnostic_json(&path.to_string_lossy());
-                                self.report_note_import_result(&core, &diagnostic, "MIDI");
+                                // Batch 493: parse + publish run on
+                                // the core import worker; the harvest
+                                // below reports the diagnostic.
+                                match core.start_project_import(
+                                    hirari_core_bridge::ProjectImportKind::Midi,
+                                    &path.to_string_lossy(),
+                                ) {
+                                    Ok(()) => self.note_import_request.set(Some("MIDI")),
+                                    Err(error) => self.set_transport_feedback(format!(
+                                        "MIDI import failed: {error}"
+                                    )),
+                                }
                             }
                         }
                         Ok(None) => {}
@@ -802,9 +829,15 @@ impl HirariAmeApp {
                             if self.arrange_locked.get() {
                                 self.set_transport_feedback("Arrange is locked".to_owned());
                             } else {
-                                let diagnostic = core
-                                    .import_musicxml_file_diagnostic_json(&path.to_string_lossy());
-                                self.report_note_import_result(&core, &diagnostic, "MusicXML");
+                                match core.start_project_import(
+                                    hirari_core_bridge::ProjectImportKind::MusicXml,
+                                    &path.to_string_lossy(),
+                                ) {
+                                    Ok(()) => self.note_import_request.set(Some("MusicXML")),
+                                    Err(error) => self.set_transport_feedback(format!(
+                                        "MusicXML import failed: {error}"
+                                    )),
+                                }
                             }
                         }
                         Ok(None) => {}
@@ -2391,6 +2424,15 @@ mod peak_hold_tests {
             ame_ui::platform::DialogOutcome::Picked(mid_path.clone()),
         );
         app.poll_engine();
+        // Batch 493: the import runs on the core worker now; pump
+        // polls until the harvest lands.
+        for _ in 0..500 {
+            if app.note_import_request.get().is_none() && !core.project_import_active() {
+                break;
+            }
+            app.poll_engine();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         assert!(
             app.status
                 .get()

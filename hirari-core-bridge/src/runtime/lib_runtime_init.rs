@@ -94,6 +94,7 @@ impl HirariCore {
             project_save_worker: Default::default(),
             project_archive_worker: Default::default(),
             project_export_worker: Default::default(),
+            project_import_worker: Default::default(),
             backup_restore_worker: Default::default(),
             plugin_gui_state_stash: Default::default(),
             plugin_gui_state_stash_pending: Default::default(),
