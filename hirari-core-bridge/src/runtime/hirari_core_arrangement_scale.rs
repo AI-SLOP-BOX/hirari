@@ -222,6 +222,7 @@ impl HirariCore {
                         voice: 0,
                         grace: false,
                         stem_up: None,
+                        fermata: false,
                     },
                 );
             }
@@ -277,6 +278,7 @@ impl HirariCore {
                         voice: 0,
                         grace: false,
                         stem_up: None,
+                        fermata: false,
                     },
                 );
             }

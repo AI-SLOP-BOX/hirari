@@ -1446,6 +1446,7 @@ fn an_expression_map_articulation_above_127_survives_a_project_reload() {
         voice: 0,
         grace: false,
         stem_up: None,
+        fermata: false,
     });
     document.save_atomic(&fixture.path).unwrap();
 
@@ -8113,6 +8114,7 @@ fn note_voice_persists_and_validates() {
         voice: 0,
         grace: false,
         stem_up: None,
+        fermata: false,
     };
     assert!(note.validate().is_ok());
     // Voice 1 (0) is skipped on serialize — legacy bytes unchanged.
@@ -8163,6 +8165,7 @@ fn note_grace_persists_and_legacy_loads_plain() {
         voice: 0,
         grace: false,
         stem_up: None,
+        fermata: false,
     };
     let plain = serde_json::to_string(&note).unwrap();
     assert!(!plain.contains("\"grace\""), "plain note must not serialize grace: {plain}");
@@ -8205,6 +8208,7 @@ fn note_stem_up_persists_and_legacy_loads_none() {
         voice: 0,
         grace: false,
         stem_up: None,
+        fermata: false,
     };
     let plain = serde_json::to_string(&note).unwrap();
     assert!(!plain.contains("\"stem_up\""), "auto must not serialize: {plain}");
@@ -8221,6 +8225,49 @@ fn note_stem_up_persists_and_legacy_loads_none() {
     let legacy_note: crate::project_contracts::MidiNoteContract =
         serde_json::from_str(&legacy).unwrap();
     assert_eq!(legacy_note.stem_up, None);
+}
+
+// Batch 495: the fermata flag persists on the note contract
+// (additive field): fermata notes serialize with
+// `"fermata":true`, plain notes (and legacy documents without
+// the field) stay byte-identical and load as unmarked.
+#[test]
+fn note_fermata_persists_and_legacy_loads_unmarked() {
+    let mut note = crate::project_contracts::MidiNoteContract {
+        track_id: 1,
+        region_id: 0,
+        pitch: 64,
+        midi_channel: 0,
+        articulation: 0,
+        velocity: 100,
+        start_sample: 0,
+        length_samples: 600,
+        lyric: String::new(),
+        phoneme: String::new(),
+        pitch_curve_cents: Vec::new(),
+        vibrato_depth_cents: 0,
+        vibrato_rate_millihz: 5_000,
+        portamento_samples: 0,
+        probability: 100,
+        repeat_count: 1,
+        take_id: 0,
+        voice: 0,
+        grace: false,
+        stem_up: None,
+        fermata: false,
+    };
+    let plain = serde_json::to_string(&note).unwrap();
+    assert!(!plain.contains("\"fermata\""), "plain note must not serialize fermata: {plain}");
+    note.fermata = true;
+    let marked = serde_json::to_string(&note).unwrap();
+    assert!(marked.contains("\"fermata\":true"), "{marked}");
+    let back: crate::project_contracts::MidiNoteContract =
+        serde_json::from_str(&marked).unwrap();
+    assert!(back.fermata);
+    let legacy = marked.replace(",\"fermata\":true", "");
+    let legacy_note: crate::project_contracts::MidiNoteContract =
+        serde_json::from_str(&legacy).unwrap();
+    assert!(!legacy_note.fermata);
 }
 
 // ARA2 region binding: the endpoint binds to a live engine region's

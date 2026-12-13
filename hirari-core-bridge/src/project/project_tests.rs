@@ -1053,6 +1053,7 @@ mod tests {
             voice: 0,
             grace: false,
             stem_up: None,
+            fermata: false,
         });
         document.midi_events = vec![
             crate::midi::MIDIEvent {

@@ -4887,6 +4887,7 @@ mod navigation_tests {
                 voice: 0,
                 grace: false,
                 stem_up: None,
+                fermata: false,
             }
         };
         assert!(core.replace_midi_note_contracts(

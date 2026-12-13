@@ -175,6 +175,7 @@ fn midi_contracts_from_packed(
             voice: 0,
             grace: false,
             stem_up: None,
+            fermata: false,
         };
         if note.validate().is_err() {
             return None;

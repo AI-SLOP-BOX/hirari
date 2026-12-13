@@ -402,6 +402,9 @@ pub struct PianoNote {
     /// contract (batch 479): `None` = follow the rules.
     /// Carried through notes_to_contracts like take_id.
     pub stem_up: Option<bool>,
+    /// Fermata (hold) mark mirrored from the contract (batch 495).
+    /// Carried through notes_to_contracts like take_id.
+    pub fermata: bool,
 }
 
 /// Formats a MIDI pitch without underflowing at note 0 (`C-1`). Values above
@@ -486,6 +489,8 @@ pub(crate) fn try_parse_midi_notes_with_onsets(
         grace: bool,
         #[serde(default)]
         stem_up: Option<bool>,
+        #[serde(default)]
+        fermata: bool,
     }
     let layouts = serde_json::from_str::<Vec<NoteLayout>>(notes_json).ok()?;
     let mut notes = layouts
@@ -519,6 +524,7 @@ pub(crate) fn try_parse_midi_notes_with_onsets(
                     voice: layout.voice.min(3),
                     grace: layout.grace,
                     stem_up: layout.stem_up,
+                    fermata: layout.fermata,
                 },
                 layout.start_sample,
             ))

@@ -308,6 +308,7 @@ impl MidiTake {
                 voice: 0,
                 grace: false,
                 stem_up: None,
+                fermata: false,
             });
         }
     }

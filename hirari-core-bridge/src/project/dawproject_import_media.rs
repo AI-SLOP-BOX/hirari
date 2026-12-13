@@ -621,6 +621,7 @@ let mut media_path_by_source = HashMap::<String, String>::new();
                             voice,
                             grace,
                             stem_up: None,
+                            fermata: false,
                         });
                     }
                 }

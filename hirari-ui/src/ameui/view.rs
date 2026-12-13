@@ -1996,6 +1996,39 @@ impl HirariAmeApp {
                                 .into(),
                         );
                     }
+                    // Fermata toggle (batch 495): same button and
+                    // semantics as the piano-roll toolbar's.
+                    {
+                        let fermata_core = self.core.clone();
+                        let fermata_notes = self.piano_notes.clone();
+                        let fermata_selected = self.selected_note.clone();
+                        let fermata_multi = self.selected_notes.clone();
+                        let fermata_track = self.piano_track.clone();
+                        let fermata_locked = self.arrange_locked.clone();
+                        let fermata_feedback = self.transport_feedback.clone();
+                        let fermata_status = self.status.clone();
+                        notation_voice_views.push(
+                            ButtonView::new("FERMATA")
+                                .small()
+                                .secondary()
+                                .tooltip("Mark the selected note(s) on this track with fermata holds (press again to clear; one undo entry)")
+                                .action_id("notation.toggle_fermata")
+                                .on_press(move |_| {
+                                    let Some(core) = &fermata_core else { return };
+                                    crate::ameui::shell::draw_piano::toggle_fermata_on_selected_notes(
+                                        core,
+                                        &fermata_notes,
+                                        &fermata_selected,
+                                        &fermata_multi,
+                                        &fermata_track,
+                                        &fermata_locked,
+                                        &fermata_feedback,
+                                        &fermata_status,
+                                    );
+                                })
+                                .into(),
+                        );
+                    }
                     let score_export_status = self.status.clone();
                     let score_export_slot = self.pending_score_export.clone();
                     let score_export_open = self.score_export_dialog_open.clone();

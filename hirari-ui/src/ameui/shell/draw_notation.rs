@@ -806,6 +806,8 @@ struct NotationRenderNote {
     alter: i8,
     /// Signature alteration for that letter (batch 487).
     key_alter: i8,
+    /// Fermata (hold) mark (batch 495).
+    fermata: bool,
 }
 
 /// Articulation name for one note (batch 482): the trimmed
@@ -897,6 +899,8 @@ struct NotationLayoutNote {
     alter: i8,
     /// Signature alteration for that letter (batch 487).
     key_alter: i8,
+    /// Fermata (hold) mark (batch 495).
+    fermata: bool,
 }
 
 impl NotationLayoutNote {
@@ -1723,6 +1727,7 @@ fn notation_layout_notes(
                 articulation_mark: note.articulation_mark.clone(),
                 alter: note.alter,
                 key_alter: note.key_alter,
+                fermata: note.fermata,
             }
         })
         .collect();
@@ -3022,6 +3027,45 @@ fn paint_notation_tuplet_label(
 /// [`NOTATION_LYRIC_MIN_WIDTH`]). Called after beams/ties so the
 /// text caps every stem; color follows the note text at reduced
 /// alpha so lyrics read as annotation, not as staff content.
+/// Fermata geometry (batch 495): `(start, control, end, dot)`
+/// for the arc+dot glyph opposite the stem — below the head
+/// for stem-up notes, above for stem-down. Pure so the painter
+/// and tests share one definition.
+fn notation_fermata_geometry(
+    x: f64,
+    y: f64,
+    stem_up: bool,
+) -> ((f64, f64), (f64, f64), (f64, f64), (f64, f64)) {
+    if stem_up {
+        ((x - 5.5, y + 14.0), (x, y + 21.0), (x + 5.5, y + 14.0), (x, y + 16.5))
+    } else {
+        ((x - 5.5, y - 14.0), (x, y - 21.0), (x + 5.5, y - 14.0), (x, y - 16.5))
+    }
+}
+
+/// Paints one fermata (batch 495): arc + filled dot opposite
+/// the stem, clear of the head ellipse.
+fn paint_notation_fermata(scene: &mut vello::Scene, context: &CanvasContext, note: &NotationLayoutNote) {
+    if !note.fermata {
+        return;
+    }
+    let note_color = themed(context.theme().text, 235);
+    let (start, control, end, dot) = notation_fermata_geometry(note.x, note.y, note.stem_up);
+    let mut path = vello::kurbo::BezPath::new();
+    path.move_to(start);
+    path.quad_to(control, end);
+    scene.stroke(
+        &Stroke::new(1.25),
+        Affine::IDENTITY,
+        note_color,
+        None,
+        &path,
+    );
+    let dot_shape =
+        vello::kurbo::Ellipse::new(dot, vello::kurbo::Vec2::new(1.8, 1.8), 0.0);
+    scene.fill(Fill::NonZero, Affine::IDENTITY, note_color, None, &dot_shape);
+}
+
 /// Paints one articulation name (batch 482) beyond the stem
 /// tip, centered on the stem — clear of the tuplet digit row,
 /// which sits closer to the tip.
@@ -3294,6 +3338,7 @@ fn paint_notation_note(
         articulation_mark: None,
         alter: spelling.alter,
         key_alter: spelling.key_alter,
+        fermata: false,
     };
     let (layout, _) = notation_layout_notes(std::slice::from_ref(&render), &[]);
     let note = &layout[0];
@@ -3664,6 +3709,7 @@ impl HirariAmeApp {
                 ),
                 alter: spelling.alter,
                 key_alter: spelling.key_alter,
+                fermata: note.fermata,
             });
             render_selected.push(selected);
         }
@@ -3829,6 +3875,12 @@ impl HirariAmeApp {
         for (note, &visible) in layout_notes.iter().zip(&in_window) {
             if visible && note.articulation_mark.is_some() {
                 paint_notation_articulation(scene, context, &bounds, note);
+            }
+        }
+        // Batch 495: fermatas opposite the stem.
+        for (note, &visible) in layout_notes.iter().zip(&in_window) {
+            if visible && note.fermata {
+                paint_notation_fermata(scene, context, note);
             }
         }
         // Batch 448: live Shift-marquee rectangle over the staves
@@ -4336,6 +4388,7 @@ mod tests {
             voice: 0,
             grace: false,
             stem_up: None,
+            fermata: false,
         }
     }
 
@@ -4620,6 +4673,7 @@ mod tests {
             voice: 0,
             grace: false,
             stem_up: None,
+            fermata: false,
         };
         let (hx, hy) = head_at(&geometry, 64, 4.0);
         let end_x = geometry.x_for_beat(5.0) - geometry.x0;
@@ -5644,6 +5698,7 @@ mod tests {
             articulation_mark: None,
             alter: spelling.alter,
             key_alter: spelling.key_alter,
+            fermata: false,
         }
     }
 
@@ -6029,6 +6084,28 @@ mod tests {
         let plain = vec![render_test_note(65, 4.0, 1.0)];
         let (layout, _) = notation_layout_notes(&plain, &[0.0, 4.0, 8.0]);
         assert_eq!(layout[0].accidental, None);
+    }
+
+    #[test]
+    fn fermata_geometry_sits_opposite_the_stem() {
+        // Batch 495: stem-up notes carry the fermata below the
+        // head (arc bulging down, dot inside); stem-down above.
+        let (start, control, end, dot) = notation_fermata_geometry(100.0, 50.0, true);
+        assert_eq!(start, (94.5, 64.0));
+        assert_eq!(control, (100.0, 71.0));
+        assert_eq!(end, (105.5, 64.0));
+        assert_eq!(dot, (100.0, 66.5));
+        let (start, control, end, dot) = notation_fermata_geometry(100.0, 50.0, false);
+        assert_eq!(start, (94.5, 36.0));
+        assert_eq!(control, (100.0, 29.0));
+        assert_eq!(end, (105.5, 36.0));
+        assert_eq!(dot, (100.0, 33.5));
+        // Layout carries the flag through untouched.
+        let mut marked = render_test_note(64, 0.0, 1.0);
+        marked.fermata = true;
+        let plain = render_test_note(64, 1.0, 1.0);
+        let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0]);
+        assert!(layout[0].fermata && !layout[1].fermata);
     }
 
     #[test]
@@ -6899,6 +6976,7 @@ mod tests {
                 articulation_mark: None,
                 alter: spelling.alter,
                 key_alter: spelling.key_alter,
+                fermata: false,
             }
         };
         let notes = vec![

@@ -20,6 +20,7 @@ fn authored_transform_note(start_sample: u64) -> crate::project_contracts::MidiN
         voice: 0,
         grace: false,
         stem_up: None,
+        fermata: false,
     }
 }
 

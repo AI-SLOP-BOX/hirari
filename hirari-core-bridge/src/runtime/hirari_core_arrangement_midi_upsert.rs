@@ -36,6 +36,7 @@ fn default_legacy_note(
         voice: 0,
         grace: false,
         stem_up: None,
+        fermata: false,
     }
 }
 

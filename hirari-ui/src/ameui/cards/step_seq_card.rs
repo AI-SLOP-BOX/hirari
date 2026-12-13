@@ -784,6 +784,7 @@ impl HirariAmeApp {
                                         voice: 0,
                                         grace: false,
                                         stem_up: None,
+                                        fermata: false,
                                     });
                                     changed = true;
                                 }
@@ -893,6 +894,7 @@ mod tests {
             voice: 0,
             grace: false,
             stem_up: None,
+            fermata: false,
         }
     }
 

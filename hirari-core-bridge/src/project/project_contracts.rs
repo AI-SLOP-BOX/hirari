@@ -872,6 +872,11 @@ pub struct MidiNoteContract {
     /// legacy documents stay byte-identical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stem_up: Option<bool>,
+    /// Fermata (hold) mark (batch 495): notation authorship only
+    /// (playback ignores it, like `voice`). Serialized only when
+    /// true, so legacy documents stay byte-identical.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fermata: bool,
 }
 
 /// MIDI messages emitted for an articulation at note-on or note-off.
