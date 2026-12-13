@@ -1,6 +1,29 @@
 //! Stems-batch workflow for HirariCore, split out of hirari_core_project_plugins.rs.
 use super::*;
 
+/// Shared stereo decode for the offline separation paths
+/// (batches 554/556): mono duplicates to dual-mono, more
+/// than 2 channels and invalid rates are refused.
+fn decode_stereo_for_separation(input_path: &str) -> Result<(Vec<f32>, u32), String> {
+    let (samples, sample_rate_f64, channels, _bits) =
+        crate::preview_audio_runtime::decode_wav(std::path::Path::new(input_path))?;
+    if channels == 0 || channels > 2 {
+        return Err(format!(
+            "separation needs mono or stereo input, got {channels} channels"
+        ));
+    }
+    let sample_rate = sample_rate_f64.round() as u32;
+    if sample_rate == 0 {
+        return Err("separation: invalid sample rate".to_owned());
+    }
+    let stereo: Vec<f32> = if channels == 1 {
+        samples.iter().flat_map(|s| [*s, *s]).collect()
+    } else {
+        samples
+    };
+    Ok((stereo, sample_rate))
+}
+
 impl HirariCore {
     /// Phase 1 of a stems export: validate the whole batch, derive every
     /// destination through the one shared naming policy, and park the queue
@@ -449,24 +472,9 @@ impl HirariCore {
         let fail = |error: String| {
             serde_json::json!({ "ok": false, "error": error }).to_string()
         };
-        let (samples, sample_rate_f64, channels, _bits) =
-            match crate::preview_audio_runtime::decode_wav(std::path::Path::new(input_path)) {
-                Ok(decoded) => decoded,
-                Err(error) => return fail(error),
-            };
-        if channels == 0 || channels > 2 {
-            return fail(format!(
-                "center separation needs mono or stereo input, got {channels} channels"
-            ));
-        }
-        let sample_rate = sample_rate_f64.round() as u32;
-        if sample_rate == 0 {
-            return fail("center separation: invalid sample rate".to_owned());
-        }
-        let stereo: Vec<f32> = if channels == 1 {
-            samples.iter().flat_map(|s| [*s, *s]).collect()
-        } else {
-            samples
+        let (stereo, sample_rate) = match decode_stereo_for_separation(input_path) {
+            Ok(decoded) => decoded,
+            Err(error) => return fail(error),
         };
         let (vocal, accompaniment) = match crate::center_stem_separation::separate_center_stems(
             &stereo,
@@ -512,6 +520,85 @@ impl HirariCore {
             "accompaniment_path": accompaniment_path,
             "vocal_rms_dbfs": rms_dbfs(&vocal),
             "accompaniment_rms_dbfs": rms_dbfs(&accompaniment),
+        })
+        .to_string()
+    }
+
+    /// Batch 556: explicit offline four-stem separation of a
+    /// WAV file via the classical STFT separator
+    /// (`crate::center_stem_separation::separate_four_stems`),
+    /// writing `<stem>_vocals.wav`, `_drums.wav`, `_bass.wav`
+    /// and `_other.wav` beside the input. Same input rules as
+    /// the center separation. Returns a diagnostic JSON
+    /// document with per-plane RMS levels.
+    pub fn separate_four_stems_diagnostic_json(&self, input_path: &str) -> String {
+        let fail = |error: String| {
+            serde_json::json!({ "ok": false, "error": error }).to_string()
+        };
+        let (stereo, sample_rate) = match decode_stereo_for_separation(input_path) {
+            Ok(decoded) => decoded,
+            Err(error) => return fail(error),
+        };
+        let planes = match crate::center_stem_separation::separate_four_stems(
+            &stereo,
+            f64::from(sample_rate),
+            &crate::center_stem_separation::CenterSeparationOptions::default(),
+        ) {
+            Ok(planes) => planes,
+            Err(error) => return fail(error),
+        };
+        let input = std::path::Path::new(input_path);
+        let dir = input.parent().unwrap_or_else(|| std::path::Path::new("."));
+        let stem = input
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("mix");
+        let rms_dbfs = |signal: &[f32]| -> f64 {
+            if signal.is_empty() {
+                return -120.0;
+            }
+            let energy = signal
+                .iter()
+                .map(|v| f64::from(*v) * f64::from(*v))
+                .sum::<f64>()
+                / signal.len() as f64;
+            if energy <= 0.0 {
+                -120.0
+            } else {
+                (10.0 * energy.log10() * 10.0).round() / 10.0
+            }
+        };
+        let mut paths = serde_json::Map::new();
+        let mut levels = serde_json::Map::new();
+        for (name, signal) in [
+            ("vocals", &planes.vocals),
+            ("drums", &planes.drums),
+            ("bass", &planes.bass),
+            ("other", &planes.other),
+        ] {
+            let out_path = dir.join(format!("{stem}_{name}.wav"));
+            if let Err(error) =
+                crate::export::write_wav_pcm16(&out_path, signal, sample_rate, 2)
+            {
+                return fail(format!("{name} write failed: {error:?}"));
+            }
+            paths.insert(
+                name.to_owned(),
+                serde_json::Value::String(out_path.to_string_lossy().into_owned()),
+            );
+            levels.insert(
+                name.to_owned(),
+                serde_json::json!((10.0 * rms_dbfs(signal)).round() / 10.0),
+            );
+        }
+        serde_json::json!({
+            "ok": true,
+            "backend": "classical_four_stem_v1",
+            "frames": stereo.len() / 2,
+            "sample_rate": sample_rate,
+            "paths": paths,
+            "rms_dbfs": levels,
         })
         .to_string()
     }

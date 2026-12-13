@@ -61,6 +61,37 @@ impl HirariAmeApp {
             .action_id("export.stems")
             .secondary()
             .disabled(busy);
+        // Batch 556: classical center-stem separation of a
+        // picked mix WAV (core writes the four plane files
+        // beside the input; see poll_project_dialogs drain).
+        let center_pending = self.pending_center_stem.clone();
+        let center_busy = dialog_slot_pending(&center_pending);
+        let center_save_open = self.save_dialog_open.clone();
+        let center_status = self.status.clone();
+        let center_open = self.center_stem_dialog_open.clone();
+        let separate_button = ButtonView::new("Separate stems…")
+            .content(export_action("Separate stems", "mixer"))
+            .action_id("export.separate_stems")
+            .secondary()
+            .disabled(busy || center_busy)
+            .tooltip(
+                "Separate a WAV mix into vocals/drums/bass/other WAVs beside it (classical center-mask separation)",
+            )
+            .on_press(move |_| {
+                if center_open.get()
+                    || center_save_open.get()
+                    || dialog_slot_pending(&center_pending)
+                {
+                    center_status
+                        .set("SEPARATE STEMS: ANOTHER FILE DIALOG IS OPEN".to_owned());
+                    return;
+                }
+                center_open.set(true);
+                let dialog =
+                    ame_ui::platform::NativeFileDialog::new().add_filter("WAV audio", &["wav"]);
+                store_dialog_handle(&center_pending, dialog.pick_file_handle());
+                center_status.set("CHOOSE MIX WAV FOR CENTER SEPARATION".to_owned());
+            });
         let musicxml_pending = self.pending_musicxml.clone();
         let musicxml_busy = dialog_slot_pending(&musicxml_pending);
         let musicxml_save_dialog_open = self.save_dialog_open.clone();
@@ -341,6 +372,7 @@ impl HirariAmeApp {
             render_button.into(),
             cycle_button.into(),
             stems_button.into(),
+            separate_button.into(),
             View::Spacer,
             midi_button.into(),
             musicxml_button.into(),
@@ -463,6 +495,29 @@ mod tests {
         assert_eq!(queue_loudness_preset(4243), None);
         set_queue_loudness_preset(4242, None);
         assert_eq!(queue_loudness_preset(4242), None);
+    }
+
+    #[test]
+    fn export_card_paints_separate_stems_button() {
+        // Batch 556: the classical center-stem separation entry
+        // point paints in the export card's action row.
+        let context = ame_ui::app::StateContext::default();
+        let mut app = crate::ameui::create_app(&context, None, None);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("PROJECT".to_owned());
+        let harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1240,
+                height: 1400,
+            },
+        )
+        .unwrap();
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|t| t == "Separate stems"),
+            "separate-stems button must paint: {texts:?}"
+        );
     }
 
     #[test]

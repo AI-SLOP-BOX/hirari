@@ -537,6 +537,71 @@ impl HirariAmeApp {
                 }
             }
         }
+        // Center-stem separation outcomes (batch 556): one WAV
+        // pick separates beside the input via the core's
+        // classical four-stem diagnostic; cancel/error close
+        // the session loudly.
+        if self.center_stem_dialog_open.get() {
+            let mut separated = false;
+            for (handle, outcomes) in drain_dialog_outcome_groups(&self.pending_center_stem) {
+                if separated {
+                    break;
+                }
+                for outcome in outcomes {
+                    if separated {
+                        break;
+                    }
+                    self.center_stem_dialog_open.set(false);
+                    match dialog_picked_path(outcome) {
+                        Ok(Some(path)) => {
+                            discard_dialog_queue(&handle);
+                            clear_dialog_slot(&self.pending_center_stem);
+                            separated = true;
+                            let Some(core) = &self.core else {
+                                self.status
+                                    .set("CENTER SEPARATION FAILED: no engine".to_owned());
+                                continue;
+                            };
+                            let document: serde_json::Value = serde_json::from_str(
+                                &core.separate_four_stems_diagnostic_json(
+                                    &path.to_string_lossy(),
+                                ),
+                            )
+                            .unwrap_or_default();
+                            if document["ok"].as_bool() == Some(true) {
+                                let vocals = document["paths"]["vocals"]
+                                    .as_str()
+                                    .unwrap_or_default();
+                                self.status
+                                    .set(format!("CENTER STEMS SEPARATED: {vocals}"));
+                                self.set_transport_feedback(
+                                    "Center stems separated beside the mix (classical separation)"
+                                        .to_owned(),
+                                );
+                            } else {
+                                let error =
+                                    document["error"].as_str().unwrap_or("unknown error");
+                                self.status
+                                    .set(format!("CENTER SEPARATION FAILED: {error}"));
+                                self.set_transport_feedback(format!(
+                                    "Center separation failed: {error}"
+                                ));
+                            }
+                        }
+                        Ok(None) => {
+                            self.status.set("CENTER SEPARATION CANCELLED".to_owned());
+                        }
+                        Err(error) => {
+                            self.status
+                                .set(format!("CENTER SEPARATION FAILED: {error}"));
+                            self.set_transport_feedback(format!(
+                                "Center separation failed: {error}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn save_to_path(&self, path: String) {

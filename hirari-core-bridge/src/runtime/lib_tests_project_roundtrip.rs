@@ -9273,6 +9273,97 @@ fn center_stem_separation_writes_vocal_and_accompaniment_wavs() {
     assert_eq!(failure["ok"], false, "missing input refused: {failure}");
 }
 
+// Batch 556: the four-plane separator wired as an offline
+// file separation beside the input, measured through the
+// PCM16 round trip on the synthetic band/click mix.
+#[test]
+fn four_stem_separation_writes_plane_wavs_beside_input() {
+    let fixture = CoreProjectLoadFixture::new("four-sep");
+    let core = &fixture.core;
+    let frames = 16384usize;
+    let click_starts = [2048usize, 6144, 10240, 14336];
+    let mut mix = vec![0.0f32; frames * 2];
+    let mut noise_state = 0x1234_5678u32;
+    for i in 0..frames {
+        let t = i as f64;
+        let bass = 0.5 * (2.0 * std::f64::consts::PI * 2.0 * t / 2048.0).sin();
+        let vocal = 0.5 * (2.0 * std::f64::consts::PI * 32.0 * t / 2048.0).sin();
+        let side = 0.5 * (2.0 * std::f64::consts::PI * 96.0 * t / 2048.0).sin();
+        let mut click = 0.0f64;
+        for &cs in &click_starts {
+            if i >= cs && i < cs + 128 {
+                noise_state = noise_state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let n = ((noise_state >> 8) & 0xFFFF) as f64 / 32768.0 - 1.0;
+                click += n * (1.0 - (i - cs) as f64 / 128.0);
+            }
+        }
+        mix[2 * i] = (bass + vocal + side + click) as f32;
+        mix[2 * i + 1] = (bass + vocal - side + click) as f32;
+    }
+    // Scale below PCM16 clipping so the file round trip is
+    // quantization-only (the unscaled sum peaks near 2.5).
+    for sample in &mut mix {
+        *sample *= 0.3;
+    }
+    let input_path = fixture.directory.join("mix.wav");
+    crate::export::write_wav_pcm16(&input_path, &mix, 48_000, 2).expect("mix wav writes");
+    let document: serde_json::Value = serde_json::from_str(
+        &core.separate_four_stems_diagnostic_json(&input_path.to_string_lossy()),
+    )
+    .expect("diagnostic JSON parses");
+    assert_eq!(document["ok"], true, "separation succeeds: {document}");
+    assert_eq!(document["backend"], "classical_four_stem_v1");
+    assert_eq!(document["frames"], frames);
+
+    let decode = |name: &str| {
+        let path_str = document["paths"][name].as_str().expect("plane path present");
+        let (samples, rate, channels, _) =
+            crate::preview_audio_runtime::decode_wav(std::path::Path::new(path_str))
+                .expect("plane wav decodes");
+        assert_eq!((rate.round() as u32, channels), (48_000, 2), "{name} header");
+        samples
+    };
+    let vocals = decode("vocals");
+    let drums = decode("drums");
+    let bass = decode("bass");
+    let other = decode("other");
+    for plane in [&vocals, &drums, &bass, &other] {
+        assert_eq!(plane.len(), mix.len());
+    }
+    let mut max_err = 0.0f32;
+    for i in 0..mix.len() {
+        max_err = max_err.max((vocals[i] + drums[i] + bass[i] + other[i] - mix[i]).abs());
+    }
+    assert!(max_err < 0.01, "four-plane reconstruction error {max_err}");
+
+    let band_energy = |samples: &[f32], bin: usize| -> f64 {
+        let lo = frames / 4;
+        let hi = frames - frames / 4;
+        let mut total = 0.0f64;
+        for ch in 0..2 {
+            let (mut re, mut im) = (0.0f64, 0.0f64);
+            for i in lo..hi {
+                let phase = 2.0 * std::f64::consts::PI * bin as f64 * i as f64 / 2048.0;
+                let v = f64::from(samples[i * 2 + ch]);
+                re += v * phase.cos();
+                im -= v * phase.sin();
+            }
+            total += re * re + im * im;
+        }
+        total
+    };
+    let db = |a: f64, b: f64| 10.0 * (a / b.max(1.0e-30)).log10();
+    let bass_db = db(band_energy(&bass, 2), band_energy(&vocals, 2));
+    let vocal_db = db(band_energy(&vocals, 32), band_energy(&other, 32));
+    let other_db = db(band_energy(&other, 96), band_energy(&vocals, 96));
+    eprintln!(
+        "four-sep-file: bass {bass_db:.1} dB, vocal {vocal_db:.1} dB, other {other_db:.1} dB, max_err {max_err:e}"
+    );
+    assert!(bass_db > 13.0, "bass tone in bass file: {bass_db} dB");
+    assert!(vocal_db > 13.0, "vocal tone in vocals file: {vocal_db} dB");
+    assert!(other_db > 13.0, "side tone in other file: {other_db} dB");
+}
+
 // Batch 520/521: host audio/MIDI device enumeration probe
 // (ignored by default; run explicitly with --ignored on a host
 // with devices). Pins only the catalog contract (JSON arrays

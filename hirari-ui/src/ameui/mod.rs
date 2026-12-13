@@ -1624,6 +1624,10 @@ pub struct HirariAmeApp {
     /// paths + image strips decoded from the vello encoding;
     /// only consulted when `score_export_pdf` is set.
     score_export_vector: State<bool>,
+    /// Center-stem separation input dialog (batch 556): a WAV
+    /// pick slot + open flag, drained in poll_project_dialogs.
+    pending_center_stem: DialogSlot,
+    center_stem_dialog_open: State<bool>,
     recovery_results: std::sync::mpsc::Receiver<RecordingRecoveryResult>,
     recovery_sender: std::sync::mpsc::Sender<RecordingRecoveryResult>,
     recovery_import: RefCell<Option<PendingRecordingRecovery>>,
@@ -2224,6 +2228,8 @@ pub fn create_app(
         score_export_pdf: context.state(false),
         score_export_all_pages: context.state(false),
         score_export_vector: context.state(false),
+        pending_center_stem: new_dialog_slot(),
+        center_stem_dialog_open: context.state(false),
         recovery_results,
         recovery_sender,
         recovery_import: RefCell::new(None),
