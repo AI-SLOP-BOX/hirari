@@ -559,6 +559,103 @@ impl HirariCore {
     /// Seeds the fresh-project table only. `new_project` clears the
     /// marker histories around this call, and like
     /// `restore_markers_json` it records no history of its own.
+    // Batch 572: authored repeat sections mirror. Canonical
+    // order is (start_beat, end_beat, id); sections may touch
+    // but never overlap. Edits record no undo history in v1
+    // (declared — the bulk restore below records nothing either).
+    pub fn repeat_sections_json(&self) -> String {
+        self.repeat_sections
+            .lock()
+            .ok()
+            .and_then(|value| serde_json::to_string(&*value).ok())
+            .unwrap_or_else(|| "[]".to_owned())
+    }
+
+    pub fn restore_repeat_sections_json(&self, snapshot: &str) -> bool {
+        let Ok(mut candidate) =
+            serde_json::from_str::<Vec<crate::project_contracts::RepeatSectionContract>>(snapshot)
+        else {
+            return false;
+        };
+        if candidate.len() > 1024 {
+            return false;
+        }
+        let mut ids = HashSet::with_capacity(candidate.len());
+        if candidate
+            .iter()
+            .any(|section| section.validate().is_err() || !ids.insert(section.id))
+        {
+            return false;
+        }
+        candidate.sort_by(|a, b| {
+            a.start_beat
+                .total_cmp(&b.start_beat)
+                .then_with(|| a.end_beat.total_cmp(&b.end_beat))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        if candidate.windows(2).any(|pair| pair[1].start_beat < pair[0].end_beat) {
+            return false;
+        }
+        let Ok(mut current) = self.repeat_sections.lock() else {
+            return false;
+        };
+        *current = candidate;
+        true
+    }
+
+    pub fn upsert_repeat_section(&self, id: u32, start_beat: f64, end_beat: f64) -> bool {
+        let section = crate::project_contracts::RepeatSectionContract {
+            id,
+            start_beat,
+            end_beat,
+        };
+        if section.validate().is_err() {
+            return false;
+        }
+        let Ok(mut current) = self.repeat_sections.lock() else {
+            return false;
+        };
+        if current.iter().any(|existing| {
+            existing.id != id
+                && existing.start_beat < end_beat
+                && start_beat < existing.end_beat
+        }) || (current.len() >= 1024 && !current.iter().any(|existing| existing.id == id))
+        {
+            return false;
+        }
+        current.retain(|existing| existing.id != id);
+        current.push(section);
+        current.sort_by(|a, b| {
+            a.start_beat
+                .total_cmp(&b.start_beat)
+                .then_with(|| a.end_beat.total_cmp(&b.end_beat))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        true
+    }
+
+    pub fn delete_repeat_section(&self, id: u32) -> bool {
+        let Ok(mut current) = self.repeat_sections.lock() else {
+            return false;
+        };
+        let before = current.len();
+        current.retain(|section| section.id != id);
+        current.len() != before
+    }
+
+    pub fn reset_repeat_sections(&self) {
+        if let Ok(mut current) = self.repeat_sections.lock() {
+            current.clear();
+        }
+    }
+
+    pub fn next_repeat_section_id(&self) -> u32 {
+        self.repeat_sections
+            .lock()
+            .map(|sections| sections.iter().map(|section| section.id).max().unwrap_or(0) + 1)
+            .unwrap_or(1)
+    }
+
     pub fn reset_markers(&self) {
         if let Ok(mut markers) = self.markers.lock() {
             markers.clear();

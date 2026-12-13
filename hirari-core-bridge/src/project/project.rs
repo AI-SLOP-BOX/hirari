@@ -174,6 +174,11 @@ pub struct ProjectDocument {
     pub track_stack_base_volumes: Vec<TrackStackBaseVolumeContract>,
     #[serde(default)]
     pub markers: Vec<MarkerContract>,
+    /// Authored repeat sections (batch 572), independent of the
+    /// transport cycle. Empty in legacy documents; skipped on
+    /// serialize while empty so those files stay byte-identical.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repeat_sections: Vec<crate::project_contracts::RepeatSectionContract>,
     /// Key-signature timeline (batch 477): strictly increasing
     /// beats; empty in legacy documents (the derived single
     /// project signature applies everywhere) and skipped on

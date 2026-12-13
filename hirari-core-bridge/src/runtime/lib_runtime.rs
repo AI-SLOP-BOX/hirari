@@ -325,6 +325,12 @@ pub struct HirariCore {
     /// multiplying an already-scaled native fader.
     track_stack_base_volumes: std::sync::Arc<std::sync::Mutex<HashMap<u32, f32>>>,
     markers: RevisionedMutex<Vec<MarkerContract>>,
+    /// Authored repeat sections mirror (batch 572): canonical
+    /// (start, end, id) order, persisted in the document like
+    /// markers. Edits are not undo-recorded in v1 (declared;
+    /// bulk restore records nothing either).
+    repeat_sections:
+        RevisionedMutex<Vec<crate::project_contracts::RepeatSectionContract>>,
     /// Key-signature timeline mirror (batch 477): strictly
     /// increasing beats, persisted in the document like markers.
     /// Undo-recorded since batch 483 (marker-style snapshot

@@ -443,6 +443,16 @@ impl HirariCore {
                 "loaded project contains invalid arrangement markers"
             )));
         }
+        let repeat_sections_json = serde_json::to_string(&document.repeat_sections).map_err(|error| {
+            rollback_error(anyhow::anyhow!(
+                "repeat section snapshot serialization failed: {error}"
+            ))
+        })?;
+        if !self.restore_repeat_sections_json(&repeat_sections_json) {
+            return Err(rollback_error(anyhow::anyhow!(
+                "loaded project contains invalid repeat sections"
+            )));
+        }
         let key_events_json =
             serde_json::to_string(&document.key_signature_events).map_err(|error| {
                 rollback_error(anyhow::anyhow!(

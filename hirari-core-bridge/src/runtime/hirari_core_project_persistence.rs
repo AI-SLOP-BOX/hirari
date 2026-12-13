@@ -429,6 +429,11 @@ impl HirariCore {
             .lock()
             .map_err(|_| anyhow::anyhow!("Arrangement marker lock poisoned"))?
             .clone();
+        document.repeat_sections = self
+            .repeat_sections
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Repeat section lock poisoned"))?
+            .clone();
         document.arranger_sections = self
             .arranger_sections
             .lock()

@@ -475,6 +475,47 @@ fn notation_repeat_barlines(
         .collect()
 }
 
+/// Repeat barlines to paint (batch 572): `(beat, is_start)`
+/// spans from the derived cycle range plus every authored
+/// repeat section, deduplicated by (beat, direction) within
+/// 1e-6 and window-filtered. A beat that is both an end and a
+/// start keeps both entries (painted forward then backward —
+/// declared v1). Pure so span policy is testable.
+fn notation_repeat_barline_spans(
+    cycle_start: f64,
+    cycle_end: f64,
+    authored: &[(f64, f64)],
+    window_start: f64,
+    window_end: f64,
+) -> Vec<(f64, bool)> {
+    let mut spans: Vec<(f64, bool)> = Vec::new();
+    let mut push = |beat: f64, is_start: bool, spans: &mut Vec<(f64, bool)>| {
+        if beat.is_finite() && beat >= window_start && beat < window_end {
+            if !spans
+                .iter()
+                .any(|(existing, existing_start)| *existing_start == is_start && (existing - beat).abs() <= 1.0e-6)
+            {
+                spans.push((beat, is_start));
+            }
+        }
+    };
+    if cycle_end > cycle_start {
+        push(cycle_start, true, &mut spans);
+        push(cycle_end, false, &mut spans);
+    }
+    for &(start, end) in authored {
+        if end > start {
+            push(start, true, &mut spans);
+            push(end, false, &mut spans);
+        }
+    }
+    spans.sort_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then_with(|| b.1.cmp(&a.1))
+    });
+    spans
+}
+
 /// Volta brackets to paint (batch 566): one span per volta
 /// start, per (staff, voice), ending at the earliest of the
 /// next volta start, the cycle end, or the end of the start
@@ -7132,17 +7173,25 @@ impl HirariAmeApp {
         // Batch 566: repeat barlines at the active cycle
         // endpoints (forward at the start, backward at the
         // end) on both staves, like the final barline.
+        // Batch 572: authored repeat sections paint too,
+        // deduplicated against the cycle endpoints.
         {
             let cycle_start = f64::from(self.cycle_start_beats.get());
             let cycle_end = f64::from(self.cycle_end_beats.get());
-            for beat in notation_repeat_barlines(
+            let authored: Vec<(f64, f64)> = self
+                .repeat_sections
+                .get()
+                .iter()
+                .map(|section| (section.start_beat, section.end_beat))
+                .collect();
+            for (beat, is_start) in notation_repeat_barline_spans(
                 cycle_start,
                 cycle_end,
+                &authored,
                 window_start,
                 window_start + window_beats,
             ) {
                 let x = geometry.x_for_beat(beat);
-                let is_start = (beat - cycle_start).abs() <= 1.0e-6;
                 for staff_top in [treble_top, bass_top] {
                     let staff_bottom = staff_top + 4.0 * geometry.line_w;
                     if is_start {
@@ -12064,6 +12113,24 @@ mod tests {
         assert!(notation_repeat_barlines(12.0, 4.0, 0.0, 64.0).is_empty(), "inverted");
         assert!(notation_repeat_barlines(f64::NAN, 12.0, 0.0, 64.0).is_empty(), "NaN");
         assert_eq!(notation_repeat_barlines(0.0, 8.0, 0.0, 64.0), vec![0.0, 8.0], "start at beat 0 paints");
+        // Batch 572: authored sections join the cycle spans,
+        // deduplicated by (beat, direction); inverted rows drop.
+        assert_eq!(
+            notation_repeat_barline_spans(4.0, 12.0, &[(4.0, 12.0), (20.0, 28.0), (30.0, 30.0)], 0.0, 64.0),
+            vec![(4.0, true), (12.0, false), (20.0, true), (28.0, false)],
+            "cycle twin dedupes, authored section paints"
+        );
+        assert_eq!(
+            notation_repeat_barline_spans(0.0, 0.0, &[(8.0, 16.0)], 0.0, 64.0),
+            vec![(8.0, true), (16.0, false)],
+            "authored-only paints with an inactive cycle"
+        );
+        assert!(
+            notation_repeat_barline_spans(0.0, 0.0, &[(8.0, 16.0)], 16.0, 64.0)
+                .iter()
+                .all(|(beat, _)| *beat >= 16.0),
+            "window filter applies to authored spans too"
+        );
     }
 
     #[test]

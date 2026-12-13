@@ -1466,6 +1466,50 @@ pub fn try_parse_markers(markers_json: &str) -> Option<Vec<ArrangeMarker>> {
     Some(markers)
 }
 
+/// One authored repeat section mirrored from the engine
+/// (batch 572): an id plus its beat range.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArrangeRepeatSection {
+    pub id: u32,
+    pub start_beat: f64,
+    pub end_beat: f64,
+}
+
+/// Parses the engine repeat-section snapshot, dropping invalid
+/// rows (non-finite, inverted, or zero-id). Returns None only
+/// on a malformed snapshot, like [`try_parse_markers`].
+pub fn try_parse_repeat_sections(repeat_json: &str) -> Option<Vec<ArrangeRepeatSection>> {
+    #[derive(Deserialize)]
+    struct RepeatLayout {
+        id: u32,
+        start_beat: f64,
+        end_beat: f64,
+    }
+    let sections = serde_json::from_str::<Vec<RepeatLayout>>(repeat_json).ok()?;
+    let mut sections = sections
+        .into_iter()
+        .filter(|section| {
+            section.id != 0
+                && section.start_beat.is_finite()
+                && section.start_beat >= 0.0
+                && section.end_beat.is_finite()
+                && section.end_beat > section.start_beat
+        })
+        .map(|section| ArrangeRepeatSection {
+            id: section.id,
+            start_beat: section.start_beat,
+            end_beat: section.end_beat,
+        })
+        .collect::<Vec<_>>();
+    sections.sort_by(|a, b| {
+        a.start_beat
+            .total_cmp(&b.start_beat)
+            .then_with(|| a.end_beat.total_cmp(&b.end_beat))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    Some(sections)
+}
+
 pub fn parse_markers(markers_json: &str) -> Vec<ArrangeMarker> {
     try_parse_markers(markers_json).unwrap_or_default()
 }

@@ -1860,6 +1860,32 @@ pub struct KeySignatureEventContract {
     pub minor: bool,
 }
 
+/// One authored repeat section (batch 572): a repeat range
+/// stored as project data, independent of the single transport
+/// cycle. Sections are kept in canonical `(start_beat,
+/// end_beat, id)` order and may not overlap (touching is fine).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RepeatSectionContract {
+    pub id: u32,
+    pub start_beat: f64,
+    pub end_beat: f64,
+}
+
+impl RepeatSectionContract {
+    pub fn validate(&self) -> Result<()> {
+        if self.id == 0 {
+            bail!("repeat section id must be nonzero");
+        }
+        if !self.start_beat.is_finite() || self.start_beat < 0.0 {
+            bail!("repeat section start beat must be finite and non-negative");
+        }
+        if !self.end_beat.is_finite() || self.end_beat <= self.start_beat {
+            bail!("repeat section end beat must be finite and after the start");
+        }
+        Ok(())
+    }
+}
+
 impl KeySignatureEventContract {
     pub fn validate(&self) -> Result<()> {
         if !self.beat.is_finite() || self.beat < 0.0 {

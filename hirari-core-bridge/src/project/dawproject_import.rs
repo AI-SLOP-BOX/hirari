@@ -307,6 +307,7 @@ pub fn import_dawproject_file(
         track_stacks: Vec::new(),
         track_stack_base_volumes: Vec::new(),
         markers,
+        repeat_sections: Vec::new(),
         arranger_sections: Vec::new(),
         groove_templates: Vec::new(),
         hitpoints: Vec::new(),

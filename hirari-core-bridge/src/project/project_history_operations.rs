@@ -137,6 +137,7 @@ impl ProjectHistoryStore {
             "track_stacks",
             "track_stack_base_volumes",
             "markers",
+            "repeat_sections",
             "arranger_sections",
             "groove_templates",
             "vca_groups",
@@ -227,6 +228,9 @@ impl ProjectHistoryStore {
                     result.track_stack_base_volumes = source.track_stack_base_volumes.clone()
                 }
                 "markers" => result.markers = source.markers.clone(),
+                "repeat_sections" => {
+                    result.repeat_sections = source.repeat_sections.clone()
+                }
                 "arranger_sections" => {
                     result.arranger_sections = source.arranger_sections.clone()
                 }

@@ -5181,6 +5181,116 @@ fn restore_canonicalizes_marker_and_arranger_order() {
 }
 
 #[test]
+fn overlapping_repeat_sections_refused_before_the_write() {
+    // Batch 572: overlapping (or out-of-canonical-order) repeat
+    // sections are refused at save time, before any file lands.
+    let fixture = CoreProjectLoadFixture::new("repeat-overlap");
+    let section = |id, start_beat, end_beat| crate::project_contracts::RepeatSectionContract {
+        id,
+        start_beat,
+        end_beat,
+    };
+    let mut document = fixture.document();
+    document.repeat_sections = vec![section(1, 4.0, 16.0), section(2, 12.0, 20.0)];
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("overlapping repeat sections must be refused");
+    assert!(
+        error.to_string().contains("overlap"),
+        "the refusal must name the overlap: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+
+    let mut document = fixture.document();
+    document.repeat_sections = vec![section(2, 16.0, 32.0), section(1, 4.0, 12.0)];
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("out-of-order repeat sections must be refused");
+    assert!(
+        error.to_string().contains("canonical order"),
+        "the refusal must name the order: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
+#[test]
+fn restore_canonicalizes_repeat_sections_and_rejects_overlap() {
+    // Batch 572: restore sorts canonically; overlapping sets and
+    // overlapping upserts are refused without touching the store.
+    let fixture = CoreProjectLoadFixture::new("repeat-restore");
+    assert!(fixture.core.restore_repeat_sections_json(
+        "[{\"id\":2,\"start_beat\":16.0,\"end_beat\":32.0},\
+         {\"id\":1,\"start_beat\":4.0,\"end_beat\":12.0}]"
+    ));
+    let sections: Vec<serde_json::Value> =
+        serde_json::from_str(&fixture.core.repeat_sections_json()).unwrap();
+    let ids: Vec<u64> = sections
+        .iter()
+        .map(|section| section["id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(ids, vec![1, 2], "restore canonicalizes to timeline order");
+
+    assert!(!fixture.core.restore_repeat_sections_json(
+        "[{\"id\":1,\"start_beat\":4.0,\"end_beat\":16.0},\
+         {\"id\":2,\"start_beat\":12.0,\"end_beat\":20.0}]"
+    ));
+    let sections: Vec<serde_json::Value> =
+        serde_json::from_str(&fixture.core.repeat_sections_json()).unwrap();
+    assert_eq!(sections.len(), 2, "refused restore leaves the store intact");
+
+    assert!(!fixture.core.upsert_repeat_section(3, 10.0, 18.0), "overlapping upsert refused");
+    assert!(fixture.core.upsert_repeat_section(3, 32.0, 40.0), "touching upsert allowed");
+    assert!(fixture.core.delete_repeat_section(3));
+    assert!(!fixture.core.delete_repeat_section(3), "second delete is a no-op");
+}
+
+#[test]
+fn repeat_sections_round_trip_through_save_and_load() {
+    // Batch 572: authored sections persist in the document and
+    // restore on load; an empty table stays out of the file.
+    let fixture = CoreProjectLoadFixture::new("repeat-roundtrip");
+    assert!(fixture.core.upsert_repeat_section(1, 4.0, 12.0));
+    assert!(fixture.core.upsert_repeat_section(2, 16.0, 32.0));
+    let mut document = fixture.document();
+    assert_eq!(document.repeat_sections.len(), 2, "snapshot carries the sections");
+    document
+        .save_atomic(&fixture.path)
+        .expect("project with repeat sections must save");
+
+    let mut legacy = fixture.document();
+    legacy.repeat_sections.clear();
+    let legacy_value = serde_json::to_value(&legacy).expect("document serializes");
+    assert!(
+        legacy_value.get("repeat_sections").is_none(),
+        "empty table stays byte-identical for legacy files"
+    );
+
+    assert!(fixture.core.restore_repeat_sections_json("[]"));
+    assert_eq!(fixture.core.repeat_sections_json(), "[]");
+    assert!(
+        fixture.core.load_project(&fixture.path),
+        "project with repeat sections must load"
+    );
+    let sections: Vec<crate::project_contracts::RepeatSectionContract> =
+        serde_json::from_str(&fixture.core.repeat_sections_json()).unwrap();
+    assert_eq!(
+        sections,
+        vec![
+            crate::project_contracts::RepeatSectionContract {
+                id: 1,
+                start_beat: 4.0,
+                end_beat: 12.0,
+            },
+            crate::project_contracts::RepeatSectionContract {
+                id: 2,
+                start_beat: 16.0,
+                end_beat: 32.0,
+            },
+        ]
+    );
+}
+
+#[test]
 fn marker_range_refused_before_the_write() {
     let fixture = CoreProjectLoadFixture::new("marker-range-refused");
     let audio = fixture.core.add_audio_track();

@@ -4,6 +4,7 @@ use crate::ui_shared::arrange_model::{
     attach_comp_takes, attach_region_hitpoints, attach_track_visuals, group_midi_spans,
     parse_comping_takes, parse_track_visuals, try_parse_arrange_tracks,
     try_parse_arranger_sections, try_parse_grooves, try_parse_markers,
+    try_parse_repeat_sections,
     try_parse_midi_notes_with_onsets, ArrangeClip,
 };
 
@@ -360,6 +361,18 @@ impl HirariAmeApp {
                 self.markers.set(markers);
             }
             None => self.note_poll_mirror_error("markers", "markers parse failed".to_owned()),
+        }
+        // Batch 572: authored repeat sections mirror, gated
+        // like markers above.
+        match try_parse_repeat_sections(&core.repeat_sections_json()) {
+            Some(sections) => {
+                self.clear_poll_mirror_error("repeat sections");
+                self.repeat_sections.set(sections);
+            }
+            None => self.note_poll_mirror_error(
+                "repeat sections",
+                "repeat sections parse failed".to_owned(),
+            ),
         }
         match try_parse_grooves(&core.grooves_json()) {
             Some(grooves) => {

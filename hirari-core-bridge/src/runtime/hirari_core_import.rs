@@ -570,6 +570,11 @@ impl HirariCore {
                     self.beats_to_samples(end_beat),
                     true,
                 );
+                // Batch 572: the imported repeat also lands as an
+                // authored section (best-effort: skipped when it
+                // would overlap an existing authored section).
+                let section_id = self.next_repeat_section_id();
+                let _ = self.upsert_repeat_section(section_id, start_beat, end_beat);
             }
         }
         Ok(report)
@@ -1666,6 +1671,12 @@ mod import_tests {
             "backward repeat at beat 12 becomes the cycle end"
         );
         assert!(core.is_loop_enabled(), "cycle is enabled after import");
+        // Batch 572: the imported repeat is also authored.
+        let sections: Vec<serde_json::Value> =
+            serde_json::from_str(&core.repeat_sections_json()).unwrap();
+        assert_eq!(sections.len(), 1, "imported repeat becomes a section: {sections:?}");
+        assert_eq!(sections[0]["start_beat"].as_f64(), Some(4.0));
+        assert_eq!(sections[0]["end_beat"].as_f64(), Some(12.0));
         let _ = std::fs::remove_file(&path);
     }
 

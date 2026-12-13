@@ -847,6 +847,39 @@ impl ProjectDocument {
             }
             previous_marker = Some(marker);
         }
+        // Batch 572: authored repeat sections — valid ranges,
+        // unique ids, canonical (start, end, id) order, and no
+        // overlaps (touching is fine), mirroring the restore
+        // path's admission rules.
+        if self.repeat_sections.len() > 1024 {
+            bail!("too many repeat sections");
+        }
+        {
+            let mut repeat_ids = HashSet::with_capacity(self.repeat_sections.len());
+            let mut previous: Option<&crate::project_contracts::RepeatSectionContract> = None;
+            for section in &self.repeat_sections {
+                section.validate()?;
+                if !repeat_ids.insert(section.id) {
+                    bail!("duplicate repeat section id {}", section.id);
+                }
+                if let Some(previous) = previous {
+                    let key = (section.start_beat, section.end_beat, section.id);
+                    let prev_key = (previous.start_beat, previous.end_beat, previous.id);
+                    let descending = key.0.total_cmp(&prev_key.0) == std::cmp::Ordering::Less
+                        || (key.0.total_cmp(&prev_key.0) == std::cmp::Ordering::Equal
+                            && (key.1.total_cmp(&prev_key.1) == std::cmp::Ordering::Less
+                                || (key.1.total_cmp(&prev_key.1) == std::cmp::Ordering::Equal
+                                    && key.2 <= prev_key.2)));
+                    if descending {
+                        bail!("repeat sections are not in canonical order");
+                    }
+                    if section.start_beat < previous.end_beat {
+                        bail!("repeat sections overlap");
+                    }
+                }
+                previous = Some(section);
+            }
+        }
         // `restore_arranger_sections_json` rejects the whole snapshot for any
         // of these, and hydration rolls back the project when it does. Apply
         // the same admission rules while saving instead of at open time.
