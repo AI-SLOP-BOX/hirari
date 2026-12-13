@@ -204,6 +204,56 @@ mod tests {
     }
 }
 
+/// Authored repeat-section jump evaluation (batch 574): given
+/// the current playhead, sorted non-overlapping `(start, end)`
+/// sample sections, and their per-section "already jumped"
+/// latches, returns the jump target when the playhead has
+/// reached an unlatched section end. Reaching the end latches
+/// the section (one jump per pass); moving the playhead back
+/// before a section start re-arms it. Sections are evaluated
+/// in order, so the earliest reached end wins.
+pub fn repeat_jump_target(
+    playhead: u64,
+    sections: &[(u64, u64)],
+    latched: &mut [bool],
+) -> Option<u64> {
+    for (index, (start, _)) in sections.iter().enumerate() {
+        if playhead < *start {
+            if let Some(slot) = latched.get_mut(index) {
+                *slot = false;
+            }
+        }
+    }
+    for (index, (start, end)) in sections.iter().enumerate() {
+        let already = latched.get(index).copied().unwrap_or(false);
+        if playhead >= *end && !already {
+            if let Some(slot) = latched.get_mut(index) {
+                *slot = true;
+            }
+            return Some(*start);
+        }
+    }
+    None
+}
+
+/// Nearest future authored-repeat boundary a chunk must stop
+/// at (batch 574): the smallest section end strictly ahead of
+/// the playhead whose section has not latched yet. Pure.
+pub fn repeat_next_boundary(
+    playhead: u64,
+    sections: &[(u64, u64)],
+    latched: &[bool],
+) -> Option<u64> {
+    sections
+        .iter()
+        .enumerate()
+        .filter(|(index, (_, end))| {
+            *end > playhead && !latched.get(*index).copied().unwrap_or(false)
+        })
+        .map(|(_, (_, end))| *end)
+        .min()
+}
+
 #[cfg(test)]
 mod chunk_plan_tests {
     use super::*;
@@ -230,6 +280,45 @@ mod chunk_plan_tests {
         assert_eq!(plan(4096, true, true, 0, 10_000, 9_000), 1000);
         assert_eq!(plan(4096, true, false, 0, 10_000, 9_000), 4096);
         assert_eq!(plan(4096, true, true, 10_000, 10_000, 9_000), 4096);
+    }
+
+    #[test]
+    fn authored_repeat_jumps_once_per_pass_and_rearms_before_start() {
+        // Batch 574: reaching a section end jumps to its start
+        // exactly once; seeking before the start re-arms it.
+        let sections = [(100u64, 200u64), (300, 400)];
+        let mut latched = [false, false];
+        assert_eq!(repeat_jump_target(150, &sections, &mut latched), None);
+        assert_eq!(repeat_jump_target(200, &sections, &mut latched), Some(100));
+        assert_eq!(
+            repeat_jump_target(200, &sections, &mut latched),
+            None,
+            "latched: second arrival falls through"
+        );
+        assert_eq!(repeat_jump_target(250, &sections, &mut latched), None);
+        assert_eq!(repeat_jump_target(99, &sections, &mut latched), None);
+        assert_eq!(
+            repeat_jump_target(200, &sections, &mut latched),
+            Some(100),
+            "seeking before the start re-armed the section"
+        );
+        assert_eq!(repeat_jump_target(400, &sections, &mut latched), Some(300));
+        assert_eq!(
+            repeat_next_boundary(150, &sections, &latched),
+            None,
+            "both ends latched or passed: no boundary"
+        );
+    }
+
+    #[test]
+    fn repeat_boundary_is_the_nearest_unlatched_end() {
+        let sections = [(100u64, 200u64), (300, 400)];
+        let latched = [false, false];
+        assert_eq!(repeat_next_boundary(150, &sections, &latched), Some(200));
+        assert_eq!(repeat_next_boundary(50, &sections, &latched), Some(200));
+        let latched = [true, false];
+        assert_eq!(repeat_next_boundary(150, &sections, &latched), Some(400));
+        assert_eq!(repeat_next_boundary(400, &sections, &latched), None);
     }
 
     #[test]

@@ -5274,6 +5274,54 @@ fn repeat_section_edits_are_undo_recorded() {
 }
 
 #[test]
+fn authored_repeat_jumps_in_engine_chunk_plan() {
+    // Batch 574: the published section window drives realtime
+    // chunk planning — clamp at the boundary, jump once at the
+    // end, fall through when latched, re-arm after a seek back.
+    let fixture = CoreProjectLoadFixture::new("repeat-jump");
+    let core = &fixture.core;
+    assert!(core.upsert_repeat_section(1, 4.0, 12.0));
+    let engine = core.engine_opt().expect("engine must exist");
+    let state = engine.engine_block_state() as *mut std::ffi::c_void;
+    assert!(!state.is_null(), "engine block state must exist");
+    let start = core.beats_to_samples(4.0);
+    let end = core.beats_to_samples(12.0);
+    let restart = 1u64 << 32;
+    unsafe {
+        crate::engine_block_host::hirari_engine_block_set_playing(state, 1);
+        crate::engine_block_host::hirari_engine_block_set_playhead(state, end - 100);
+        let plan = crate::engine_block_host::hirari_engine_block_chunk_plan(state, 4096);
+        assert_eq!(plan & 0xFFFF_FFFF, 100, "chunk stops at the repeat boundary");
+        assert_eq!(plan & restart, 0);
+
+        crate::engine_block_host::hirari_engine_block_set_playhead(state, end);
+        let plan = crate::engine_block_host::hirari_engine_block_chunk_plan(state, 4096);
+        assert_ne!(plan & restart, 0, "reaching the end requests the jump");
+        assert_eq!(
+            crate::engine_block_host::hirari_engine_block_playhead(state),
+            start,
+            "playhead rewound to the section start"
+        );
+
+        // Second pass: the latch lets the playhead fall through.
+        crate::engine_block_host::hirari_engine_block_set_playhead(state, end);
+        let plan = crate::engine_block_host::hirari_engine_block_chunk_plan(state, 4096);
+        assert_eq!(plan & restart, 0, "latched section does not jump again");
+        assert_eq!(plan & 0xFFFF_FFFF, 4096);
+
+        // Seeking before the start re-arms the section.
+        crate::engine_block_host::hirari_engine_block_set_playhead(state, start - 100);
+        let _ = crate::engine_block_host::hirari_engine_block_chunk_plan(state, 4096);
+        crate::engine_block_host::hirari_engine_block_set_playhead(state, end);
+        let plan = crate::engine_block_host::hirari_engine_block_chunk_plan(state, 4096);
+        assert_ne!(plan & restart, 0, "re-armed section jumps again");
+        assert_eq!(crate::engine_block_host::hirari_engine_block_playhead(state), start);
+
+        crate::engine_block_host::hirari_engine_block_set_playing(state, 0);
+    }
+}
+
+#[test]
 fn repeat_sections_round_trip_through_save_and_load() {
     // Batch 572: authored sections persist in the document and
     // restore on load; an empty table stays out of the file.

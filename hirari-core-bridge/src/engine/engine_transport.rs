@@ -81,6 +81,23 @@ pub fn set_cycle_range(
     }
 }
 
+/// Publishes authored repeat sections (batch 574) for
+/// realtime transport jumps. Returns how many were stored
+/// (capped by the block window; see
+/// `hirari_engine_block_set_repeat_sections`).
+pub fn set_repeat_sections(core: &HirariUnifiedEngine, sections: &[(u64, u64)]) -> usize {
+    let starts: Vec<u64> = sections.iter().map(|(start, _)| *start).collect();
+    let ends: Vec<u64> = sections.iter().map(|(_, end)| *end).collect();
+    unsafe {
+        engine_block_host::hirari_engine_block_set_repeat_sections(
+            block(core),
+            starts.as_ptr(),
+            ends.as_ptr(),
+            sections.len() as u32,
+        ) as usize
+    }
+}
+
 pub fn set_test_tone(core: &HirariUnifiedEngine, enabled: bool) {
     unsafe {
         engine_block_host::hirari_engine_block_set_test_tone(block(core), u8::from(enabled));

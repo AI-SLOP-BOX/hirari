@@ -89,12 +89,23 @@ unsafe fn begin_block(
     if !offline_thread {
         let cycle_start = state.cycle_start.load(Ordering::Acquire);
         let cycle_end = state.cycle_end.load(Ordering::Acquire);
+        let mut cycle_jumped = false;
         if state.loop_enabled.load(Ordering::Acquire)
             && cycle_end > cycle_start
             && playhead >= cycle_end
         {
             playhead = cycle_start;
             state.playhead.store(cycle_start, Ordering::Relaxed);
+            cycle_jumped = true;
+        }
+        // Batch 574: authored repeat jump for hosts that do not
+        // consult the chunk plan first (same evaluation, same
+        // precedence: the cycle jump above wins this block).
+        if !cycle_jumped && state.playing.load(Ordering::Acquire) {
+            if let Some(start) = repeat_evaluate(state, playhead).0 {
+                playhead = start;
+                state.playhead.store(start, Ordering::Relaxed);
+            }
         }
         if state.live_midi_panic.swap(false, Ordering::AcqRel) {
             hirari_midi_playback_request_panic(state.midi_clock);
@@ -165,9 +176,11 @@ pub unsafe extern "C" fn hirari_engine_block_chunk_plan(state: *mut c_void, rema
     let Some(state) = block(state) else {
         return u64::from(remaining);
     };
+    let playing =
+        hirari_bounce_offline_active(state.bounce) == 0 && state.playing.load(Ordering::Acquire);
     let plan = hirari_engine_chunk_plan(
         remaining,
-        hirari_bounce_offline_active(state.bounce) == 0 && state.playing.load(Ordering::Acquire),
+        playing,
         state.loop_enabled.load(Ordering::Acquire),
         state.cycle_start.load(Ordering::Acquire),
         state.cycle_end.load(Ordering::Acquire),
@@ -177,6 +190,24 @@ pub unsafe extern "C" fn hirari_engine_block_chunk_plan(state: *mut c_void, rema
         state
             .playhead
             .store(state.cycle_start.load(Ordering::Acquire), Ordering::Relaxed);
+        return plan;
+    }
+    // Batch 574: authored repeat jumps (realtime only; the
+    // cycle restart above takes precedence for this chunk).
+    // Offline bounce never jumps — it renders the timeline once.
+    if playing {
+        let playhead = state.playhead.load(Ordering::Relaxed);
+        let (target, boundary) = repeat_evaluate(state, playhead);
+        if let Some(start) = target {
+            state.playhead.store(start, Ordering::Relaxed);
+            return CHUNK_RESTART_PLAYHEAD;
+        }
+        if let Some(end) = boundary {
+            let frames = (plan & 0xFFFF_FFFF) as u64;
+            if end > playhead && end - playhead < frames {
+                return (end - playhead) & 0xFFFF_FFFF;
+            }
+        }
     }
     plan
 }
@@ -503,6 +534,88 @@ pub unsafe extern "C" fn hirari_engine_block_set_cycle(
     state.cycle_end.store(end_sample, Ordering::Release);
     state.loop_enabled.store(enabled != 0, Ordering::Release);
     1
+}
+
+/// Publishes authored repeat sections for realtime jumps
+/// (batch 574): replaces the whole window, resets every latch,
+/// and stores the count last so the callback never observes a
+/// half-written set. At most [`MAX_REPEAT_SECTIONS`] sections
+/// are kept; invalid (empty/inverted) rows are dropped, never
+/// stored. Returns the number stored.
+///
+/// # Safety
+/// `state` must be null or a pointer from [`hirari_engine_block_create`]
+/// and both slices must hold `count` readable samples when non-null.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_engine_block_set_repeat_sections(
+    state: *mut c_void,
+    starts: *const u64,
+    ends: *const u64,
+    count: u32,
+) -> u32 {
+    let Some(state) = block(state) else {
+        return 0;
+    };
+    if count > 0 && (starts.is_null() || ends.is_null()) {
+        return 0;
+    }
+    let mut stored = 0u32;
+    for index in 0..(count as usize).min(MAX_REPEAT_SECTIONS) {
+        let (start, end) = unsafe { (*starts.add(index), *ends.add(index)) };
+        if end <= start {
+            continue;
+        }
+        state.repeat_starts[stored as usize].store(start, Ordering::Release);
+        state.repeat_ends[stored as usize].store(end, Ordering::Release);
+        state.repeat_latched[stored as usize].store(false, Ordering::Release);
+        stored += 1;
+    }
+    state.repeat_count.store(stored, Ordering::Release);
+    stored
+}
+
+/// Snapshot of the published repeat window plus latch states
+/// for one callback-side evaluation (batch 574).
+fn repeat_snapshot(state: &EngineBlockState) -> (Vec<(u64, u64)>, Vec<bool>) {
+    let count = (state.repeat_count.load(Ordering::Acquire) as usize).min(MAX_REPEAT_SECTIONS);
+    let mut sections = Vec::with_capacity(count);
+    let mut latched = Vec::with_capacity(count);
+    for index in 0..count {
+        sections.push((
+            state.repeat_starts[index].load(Ordering::Acquire),
+            state.repeat_ends[index].load(Ordering::Acquire),
+        ));
+        latched.push(state.repeat_latched[index].load(Ordering::Acquire));
+    }
+    (sections, latched)
+}
+
+fn repeat_store_latches(state: &EngineBlockState, latched: &[bool]) {
+    for (index, value) in latched.iter().enumerate().take(MAX_REPEAT_SECTIONS) {
+        state.repeat_latched[index].store(*value, Ordering::Release);
+    }
+}
+
+/// Applies one authored-repeat evaluation at `playhead`:
+/// re-arms latches before section starts, jumps (latching) at
+/// an unlatched end, and otherwise reports the next boundary
+/// a chunk must stop at. Returns `(jump_target, boundary)`.
+fn repeat_evaluate(
+    state: &EngineBlockState,
+    playhead: u64,
+) -> (Option<u64>, Option<u64>) {
+    let (sections, mut latched) = repeat_snapshot(state);
+    if sections.is_empty() {
+        return (None, None);
+    }
+    let target = crate::engine_clock::repeat_jump_target(playhead, &sections, &mut latched);
+    let boundary = if target.is_some() {
+        None
+    } else {
+        crate::engine_clock::repeat_next_boundary(playhead, &sections, &latched)
+    };
+    repeat_store_latches(state, &latched);
+    (target, boundary)
 }
 
 /// # Safety

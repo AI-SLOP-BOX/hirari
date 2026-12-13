@@ -446,6 +446,8 @@ impl HirariCore {
             }
             return false;
         }
+        // Batch 574: keep the engine jump window in sync.
+        self.publish_repeat_sections_to_engine();
         match self.repeat_section_redo_history.lock() {
             Ok(mut redo) => {
                 redo.extend(group);
@@ -491,6 +493,8 @@ impl HirariCore {
             }
             return false;
         }
+        // Batch 574: keep the engine jump window in sync.
+        self.publish_repeat_sections_to_engine();
         match self.repeat_section_history.lock() {
             Ok(mut history) => {
                 history.extend(group);
@@ -615,6 +619,8 @@ impl HirariCore {
                         }
                     }
                 }
+                // Batch 574: keep the engine jump window in sync.
+                self.publish_repeat_sections_to_engine();
                 return;
             }
             let depth_before = e.get_undo_count();
@@ -636,6 +642,8 @@ impl HirariCore {
             let _ = self.undo_marker_history_at_native_depth(depth_before);
             let _ = self.undo_key_event_history_at_native_depth(depth_before);
             let _ = self.undo_repeat_section_history_at_native_depth(depth_before);
+            // Batch 574: keep the engine jump window in sync.
+            self.publish_repeat_sections_to_engine();
         }
     }
 
@@ -997,6 +1005,7 @@ impl HirariCore {
                         })
                         .to_string();
                     }
+                    self.publish_repeat_sections_to_engine();
                     return serde_json::json!({"ok": true, "operation": "undo", "domain": "repeat_sections"}).to_string();
                 }
             }
@@ -1250,6 +1259,8 @@ impl HirariCore {
                         }
                     }
                 }
+                // Batch 574: keep the engine jump window in sync.
+                self.publish_repeat_sections_to_engine();
                 return;
             }
             let (applied, _) = self.apply_native_history_with_midi_authoring(true);
@@ -1271,6 +1282,8 @@ impl HirariCore {
             let _ = self.redo_marker_history_at_native_depth(depth_after);
             let _ = self.redo_key_event_history_at_native_depth(depth_after);
             let _ = self.redo_repeat_section_history_at_native_depth(depth_after);
+            // Batch 574: keep the engine jump window in sync.
+            self.publish_repeat_sections_to_engine();
         }
     }
 
@@ -1411,6 +1424,7 @@ impl HirariCore {
                     })
                     .to_string();
                 }
+                self.publish_repeat_sections_to_engine();
                 return serde_json::json!({"ok": true, "operation": "redo", "domain": "repeat_sections"}).to_string();
             }
             if let Ok(mut redo) = self.comping_redo_history.lock() {

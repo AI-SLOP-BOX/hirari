@@ -126,6 +126,10 @@ const MAX_BUS_FRAMES: usize = 8_192;
 const MAX_GRAPH_NODES: usize = MAX_TRACKS + 128;
 /// `MidiBuffer::kMaxEventsPerBlock`, the cap one track's MIDI input can hold.
 const MAX_MIDI_EVENTS: usize = 1_024;
+/// Authored repeat sections published for realtime jumps
+/// (batch 574): sections past this cap stay score-only until a
+/// later publication replaces the window (declared).
+const MAX_REPEAT_SECTIONS: usize = 64;
 /// `Track`'s generated-event scratch, the cap on one note's expansion.
 const MAX_GENERATED_EVENTS: usize = 128;
 /// The preview fallback table's MIDI channels and pitches.
@@ -347,6 +351,14 @@ pub struct EngineBlockState {
     loop_enabled: AtomicBool,
     cycle_start: AtomicU64,
     cycle_end: AtomicU64,
+    /// Authored repeat sections for realtime transport jumps
+    /// (batch 574): up to [`MAX_REPEAT_SECTIONS`] sample ranges
+    /// published by the control thread, with per-section
+    /// already-jumped latches the callback sets on jump.
+    repeat_count: AtomicU32,
+    repeat_starts: [AtomicU64; MAX_REPEAT_SECTIONS],
+    repeat_ends: [AtomicU64; MAX_REPEAT_SECTIONS],
+    repeat_latched: [AtomicBool; MAX_REPEAT_SECTIONS],
     test_tone: AtomicBool,
     generation: AtomicU64,
     /// The device format the graph was last prepared for, recorded by

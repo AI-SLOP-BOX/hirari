@@ -610,6 +610,31 @@ impl HirariCore {
             .unwrap_or_else(|| "[]".to_owned())
     }
 
+    /// Pushes the authored repeat window (beats converted to
+    /// samples at publish time) into the engine block for
+    /// realtime jumps (batch 574). Best-effort: no engine, no
+    /// publish. Sections collapsing under conversion drop out.
+    pub(crate) fn publish_repeat_sections_to_engine(&self) {
+        let Some(engine) = self.engine_opt() else {
+            return;
+        };
+        let Ok(sections) = self.repeat_sections.lock() else {
+            return;
+        };
+        let pairs: Vec<(u64, u64)> = sections
+            .iter()
+            .map(|section| {
+                (
+                    self.beats_to_samples(section.start_beat),
+                    self.beats_to_samples(section.end_beat),
+                )
+            })
+            .filter(|(start, end)| end > start)
+            .collect();
+        drop(sections);
+        crate::engine_transport::set_repeat_sections(engine.get_core(), &pairs);
+    }
+
     pub fn restore_repeat_sections_json(&self, snapshot: &str) -> bool {
         let Ok(mut candidate) =
             serde_json::from_str::<Vec<crate::project_contracts::RepeatSectionContract>>(snapshot)
@@ -639,6 +664,8 @@ impl HirariCore {
             return false;
         };
         *current = candidate;
+        drop(current);
+        self.publish_repeat_sections_to_engine();
         true
     }
 
@@ -674,6 +701,7 @@ impl HirariCore {
         let after = current.clone();
         drop(current);
         self.record_repeat_section_snapshot(before, after);
+        self.publish_repeat_sections_to_engine();
         true
     }
 
@@ -688,6 +716,7 @@ impl HirariCore {
         drop(current);
         if changed {
             self.record_repeat_section_snapshot(before, after);
+            self.publish_repeat_sections_to_engine();
         }
         changed
     }
@@ -705,6 +734,7 @@ impl HirariCore {
         current.clear();
         drop(current);
         self.record_repeat_section_snapshot(before, Vec::new());
+        self.publish_repeat_sections_to_engine();
         true
     }
 
@@ -712,6 +742,7 @@ impl HirariCore {
         if let Ok(mut current) = self.repeat_sections.lock() {
             current.clear();
         }
+        self.publish_repeat_sections_to_engine();
     }
 
     pub fn next_repeat_section_id(&self) -> u32 {
