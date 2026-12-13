@@ -574,6 +574,38 @@ pub unsafe extern "C" fn hirari_engine_block_set_repeat_sections(
     stored
 }
 
+/// Copies the published repeat window into caller buffers
+/// (batch 575, for offline-bounce planning/following) and
+/// returns how many sections were copied (at most `capacity`).
+///
+/// # Safety
+/// `state` must be null or a pointer from [`hirari_engine_block_create`]
+/// and both out-buffers must hold `capacity` writable samples when non-null.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_engine_block_repeat_sections(
+    state: *const c_void,
+    starts_out: *mut u64,
+    ends_out: *mut u64,
+    capacity: u32,
+) -> u32 {
+    let Some(state) = block(state) else {
+        return 0;
+    };
+    if capacity > 0 && (starts_out.is_null() || ends_out.is_null()) {
+        return 0;
+    }
+    let count = (state.repeat_count.load(Ordering::Acquire) as usize)
+        .min(MAX_REPEAT_SECTIONS)
+        .min(capacity as usize);
+    for index in 0..count {
+        unsafe {
+            *starts_out.add(index) = state.repeat_starts[index].load(Ordering::Acquire);
+            *ends_out.add(index) = state.repeat_ends[index].load(Ordering::Acquire);
+        }
+    }
+    count as u32
+}
+
 /// Snapshot of the published repeat window plus latch states
 /// for one callback-side evaluation (batch 574).
 fn repeat_snapshot(state: &EngineBlockState) -> (Vec<(u64, u64)>, Vec<bool>) {

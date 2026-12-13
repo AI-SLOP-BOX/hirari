@@ -56,6 +56,37 @@ pub(crate) fn scheduled_note_ends(store: *mut c_void) -> Vec<u64> {
     ends
 }
 
+/// Reads the authored repeat window published in the engine
+/// block (batch 575) for bounce planning and jump-following.
+/// An absent block reads as no sections.
+pub(crate) fn bounce_repeat_sections(
+    host: *mut c_void,
+    store: BounceStoreFn,
+) -> Vec<(u64, u64)> {
+    // SAFETY: the host supplies the store handles its own graph owns.
+    let block = unsafe { store(host, STORE_ENGINE_BLOCK) };
+    if block.is_null() {
+        return Vec::new();
+    }
+    let mut starts = [0u64; 64];
+    let mut ends = [0u64; 64];
+    // SAFETY: both buffers hold 64 writable samples.
+    let count = unsafe {
+        crate::engine_block_host::hirari_engine_block_repeat_sections(
+            block,
+            starts.as_mut_ptr(),
+            ends.as_mut_ptr(),
+            64,
+        )
+    } as usize;
+    starts[..count]
+        .iter()
+        .copied()
+        .zip(ends[..count].iter().copied())
+        .filter(|(start, end)| end > start)
+        .collect()
+}
+
 /// Plans the render extent from the engine's own Rust stores. The caller logs a
 /// rejection, because a rejected plan must publish a terminal state rather than
 /// look like an immortal render.
@@ -109,6 +140,9 @@ pub(crate) fn gather_plan(
                 // SAFETY: the handle is the engine's master limiter.
                 unsafe { hirari_master_limiter_tail(limiter as *const c_void) }
             }),
+        // Batch 575: sections fully inside the extent extend
+        // the plan by one pass (see plan_extent).
+        repeat_sections: &bounce_repeat_sections(host, store),
     })
 }
 

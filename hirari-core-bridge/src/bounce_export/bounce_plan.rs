@@ -30,6 +30,10 @@ pub(crate) struct BouncePlanInput<'a> {
     pub range_end: u64,
     pub tail_millis: u32,
     pub limiter_tail: u64,
+    /// Authored repeat sections in samples (batch 575): sections
+    /// fully inside the rendered extent extend the output by
+    /// one extra pass each, matching the driver's jump-following.
+    pub repeat_sections: &'a [(u64, u64)],
 }
 
 /// The extent one offline render covers.
@@ -40,6 +44,9 @@ pub struct HirariBouncePlan {
     /// Where the offline transport starts: the range start when a range is
     /// active, otherwise the beginning of the arrangement.
     pub playhead_start: u64,
+    /// Sections the driver follows with jumps (batch 575): the
+    /// fully-inside sections the extent was extended for.
+    pub repeat_follow: Vec<(u64, u64)>,
 }
 
 pub const BOUNCE_PLAN_OK: i32 = 0;
@@ -82,6 +89,25 @@ pub(crate) fn plan_extent(input: &BouncePlanInput) -> Result<HirariBouncePlan, i
     if input.range_active {
         bounded_length = input.range_end - input.range_start;
     }
+    // Batch 575: each authored repeat section fully inside the
+    // rendered extent is played twice by the driver (jump at
+    // its end), extending the output by one pass. Sections
+    // straddling either edge do not extend (declared).
+    let mut repeat_follow: Vec<(u64, u64)> = Vec::new();
+    {
+        let extent_start = if input.range_active { input.range_start } else { 0 };
+        let extent_end = if input.range_active {
+            input.range_end
+        } else {
+            project_end.max(bounded_length)
+        };
+        for &(start, end) in input.repeat_sections {
+            if end > start && start >= extent_start && end <= extent_end {
+                bounded_length = bounded_length.saturating_add(end - start);
+                repeat_follow.push((start, end));
+            }
+        }
+    }
     // Stateful processors keep sounding after the last region. The effect
     // tail and the master limiter's look-ahead are both part of the file.
     if input.tail_millis > 0 {
@@ -98,6 +124,7 @@ pub(crate) fn plan_extent(input: &BouncePlanInput) -> Result<HirariBouncePlan, i
         } else {
             0
         },
+        repeat_follow,
     })
 }
 
@@ -195,6 +222,7 @@ mod tests {
             range_end: 0,
             tail_millis: 0,
             limiter_tail: 0,
+            repeat_sections: &[],
         }
     }
 
@@ -232,6 +260,34 @@ mod tests {
         let plan = plan_extent(&values).expect("valid plan");
         assert_eq!(plan.total_samples, 2_000 + 24_000 + 64);
         assert_eq!(plan.playhead_start, 1_000);
+    }
+
+    #[test]
+    fn repeat_sections_inside_the_extent_extend_by_one_pass() {
+        // Batch 575: a section fully inside the extent adds one
+        // pass; sections straddling an edge add nothing.
+        let regions = [span(0, 10_000, 1)];
+        let mut values = input(&regions, &[]);
+        values.repeat_sections = &[(1_000, 3_000)];
+        let plan = plan_extent(&values).expect("valid plan");
+        assert_eq!(plan.total_samples, 10_000 + 2_000);
+
+        let mut values = input(&regions, &[]);
+        values.repeat_sections = &[(9_000, 12_000)];
+        let plan = plan_extent(&values).expect("valid plan");
+        assert_eq!(plan.total_samples, 10_000, "end past the extent: no extension");
+
+        let mut values = input(&regions, &[]);
+        values.range_active = true;
+        values.range_start = 2_000;
+        values.range_end = 8_000;
+        values.repeat_sections = &[(1_000, 3_000), (3_000, 5_000), (7_000, 9_000)];
+        let plan = plan_extent(&values).expect("valid plan");
+        assert_eq!(
+            plan.total_samples,
+            6_000 + 2_000,
+            "only the fully-inside section extends a ranged bounce"
+        );
     }
 
     #[test]

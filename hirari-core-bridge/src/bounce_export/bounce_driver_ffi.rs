@@ -140,6 +140,13 @@ pub(crate) unsafe fn render_bounce_request(
     let total = plan_result.total_samples.min(u64::from(u32::MAX));
     let mut progress = 0.0_f32;
     let mut offset = 0_u64;
+    // Batch 575: follow authored repeat sections during the
+    // offline render — clamp chunks at section ends and jump
+    // the offline transport back once per section (the plan
+    // already extended the total by those extra passes).
+    let repeat_sections = plan_result.repeat_follow.clone();
+    let mut repeat_latched = vec![false; repeat_sections.len()];
+    let mut timeline_pos = plan_result.playhead_start;
     while offset < total {
         let bits = session.control_bits();
         if bits & CONTROL_CANCEL != 0 {
@@ -155,7 +162,18 @@ pub(crate) unsafe fn render_bounce_request(
             continue;
         }
         session.publish(progress, BOUNCE_STATE_RENDERING);
-        let frames = (total - offset).min(chunk as u64) as u32;
+        let mut frames = (total - offset).min(chunk as u64) as u32;
+        if !repeat_sections.is_empty() {
+            if let Some(end) = crate::engine_clock::repeat_next_boundary(
+                timeline_pos,
+                &repeat_sections,
+                &repeat_latched,
+            ) {
+                if end > timeline_pos {
+                    frames = frames.min((end - timeline_pos) as u32);
+                }
+            }
+        }
         left[..frames as usize].fill(0.0);
         right[..frames as usize].fill(0.0);
         // SAFETY: the host renders into the `frames` entries of each buffer.
@@ -177,6 +195,19 @@ pub(crate) unsafe fn render_bounce_request(
             return false;
         }
         offset += u64::from(frames);
+        timeline_pos += u64::from(frames);
+        if !repeat_sections.is_empty() {
+            if let Some(target) = crate::engine_clock::repeat_jump_target(
+                timeline_pos,
+                &repeat_sections,
+                &mut repeat_latched,
+            ) {
+                // SAFETY: the host owns the offline transport this
+                // bounce set at the start (and restores at the end).
+                unsafe { set_transport(host, target, 1) };
+                timeline_pos = target;
+            }
+        }
         progress = offset as f32 / total as f32;
     }
 

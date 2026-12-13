@@ -278,6 +278,7 @@ mod tests {
             range_end: 36_000,
             tail_millis: 0,
             limiter_tail: 0,
+            repeat_sections: &[],
         })
         .expect("valid range plan");
         assert_eq!(plan.total_samples, 24_000);

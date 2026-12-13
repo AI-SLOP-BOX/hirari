@@ -524,3 +524,115 @@ fn a_completed_render_publishes_the_whole_file() {
     }));
     let _ = std::fs::remove_dir_all(&directory);
 }
+
+#[test]
+fn bounce_follows_authored_repeat_sections() {
+    // Batch 575: with a section published in the engine block,
+    // the plan extends by one pass and the driver clamps chunks
+    // at the section end, jumps the offline transport back to
+    // the section start exactly once, then falls through.
+    unsafe extern "C" fn run(_: *mut c_void, _: *const u8, _: usize, _: u32) -> u8 {
+        1
+    }
+    unsafe extern "C" fn reset(_: *mut c_void) {}
+    unsafe extern "C" fn render(_: *mut c_void, left: *mut f32, right: *mut f32, frames: u32) {
+        FRAMES.with(|recorded| recorded.borrow_mut().push(frames));
+        for index in 0..frames as usize {
+            unsafe {
+                *left.add(index) = 0.25;
+                *right.add(index) = -0.25;
+            }
+        }
+    }
+    unsafe extern "C" fn chunk(_: *mut c_void) -> u32 {
+        1_024
+    }
+    unsafe extern "C" fn read(_: *mut c_void, playhead: *mut u64, playing: *mut u8) {
+        unsafe {
+            *playhead = 3;
+            *playing = 0;
+        }
+    }
+    unsafe extern "C" fn set(_: *mut c_void, playhead: u64, _: u8) {
+        TRANSPORT_CALLS.with(|calls| calls.borrow_mut().push(playhead));
+    }
+    thread_local! {
+        static FRAMES: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+        static TRANSPORT_CALLS: std::cell::RefCell<Vec<u64>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let ops = HirariBounceHostOps {
+        run: Some(run),
+        reset: Some(reset),
+        store: Some(fake_store),
+        render: Some(render),
+        render_chunk: Some(chunk),
+        read_transport: Some(read),
+        set_transport: Some(set),
+    };
+    let engine = FakeEngine::new();
+    let guard = new_session();
+    let baseline = engine
+        .plan(borrow(&guard))
+        .expect("baseline plan must succeed");
+    assert!(baseline.repeat_follow.is_empty());
+
+    let starts = [10_000u64];
+    let ends = [20_000u64];
+    let stored = unsafe {
+        crate::engine_block_host::hirari_engine_block_set_repeat_sections(
+            engine.block,
+            starts.as_ptr(),
+            ends.as_ptr(),
+            1,
+        )
+    };
+    assert_eq!(stored, 1);
+    let plan = engine.plan(borrow(&guard)).expect("extended plan must succeed");
+    assert_eq!(
+        plan.total_samples,
+        baseline.total_samples + 10_000,
+        "one extra pass over the section"
+    );
+    assert_eq!(plan.repeat_follow, vec![(10_000, 20_000)]);
+
+    FRAMES.with(|recorded| recorded.borrow_mut().clear());
+    TRANSPORT_CALLS.with(|calls| calls.borrow_mut().clear());
+    let directory = std::env::temp_dir().join(format!("hirari-bounce-repeat-{:p}", guard.0));
+    std::fs::create_dir_all(&directory).expect("temp directory");
+    let path = directory.join("repeat.wav");
+    let raw = path.to_string_lossy().into_owned();
+    let ok = unsafe {
+        hirari_bounce_render_driver(
+            engine.host(),
+            guard.0,
+            &ops,
+            raw.as_ptr().cast(),
+            raw.len(),
+            0,
+        )
+    };
+    assert!(ok, "bounce with a followed repeat must complete");
+    assert_eq!(hirari_bounce_state(guard.0), BOUNCE_STATE_COMPLETED);
+
+    let calls = TRANSPORT_CALLS.with(|calls| calls.borrow().clone());
+    assert_eq!(
+        calls.iter().filter(|&&at| at == 10_000).count(),
+        1,
+        "exactly one jump back to the section start: {calls:?}"
+    );
+    assert_eq!(calls.first(), Some(&0), "initial seek to the plan start");
+    assert_eq!(calls.last(), Some(&3), "transport restored at the end");
+
+    let frames = FRAMES.with(|recorded| recorded.borrow().clone());
+    assert_eq!(
+        frames.iter().map(|frames| u64::from(*frames)).sum::<u64>(),
+        plan.total_samples,
+        "rendered frames cover the extended plan"
+    );
+    assert!(
+        frames.contains(&544),
+        "a chunk clamped at the 20000 boundary (20000 - 19*1024): {frames:?}"
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+}
