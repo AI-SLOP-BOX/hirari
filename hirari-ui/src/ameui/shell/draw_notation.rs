@@ -1690,9 +1690,9 @@ fn notation_layout_notes(
         .iter()
         .map(|note| {
             // Batch 479: an explicit per-note override wins over
-            // the voice/middle-line rules. Beam groups and chord
-            // stems overwrite this below (declared: overrides
-            // apply to unbeamed single notes only).
+            // the voice/middle-line rules. Beam groups overwrite
+            // this below (declared); unbeamed chord owners keep
+            // theirs since batch 489.
             let stem_up = note.stem_up.unwrap_or_else(|| {
                 notation_voice_forces_stem_up(note.voice)
                     .unwrap_or_else(|| notation_stem_up_for_steps(note.steps))
@@ -1789,9 +1789,13 @@ fn notation_layout_notes(
         } else {
             // Unbeamed chord: one stem for the whole chord. Direction
             // follows the chord rule (farthest tone decides, same as
-            // beams); tip is one nominal stem past the farthest head.
+            // beams) unless the owner carries an explicit override
+            // (batch 489; the owner speaks for the chord); tip is
+            // one nominal stem past the farthest head.
             let steps: Vec<i32> = members.iter().map(|&idx| notes[idx].steps).collect();
-            let stem_up = notation_beam_group_stem_up(&steps);
+            let stem_up = notes[owner]
+                .stem_up
+                .unwrap_or_else(|| notation_beam_group_stem_up(&steps));
             let tip_y = if stem_up {
                 members
                     .iter()
@@ -5899,7 +5903,7 @@ mod tests {
     }
 
     #[test]
-    fn stem_override_wins_unbeamed_but_not_beamed_or_chord() {
+    fn stem_override_wins_unbeamed_and_chord_owner_but_not_beamed() {
         // High treble note: middle-line rule stems DOWN; an
         // explicit override flips it UP. Voice 2 forces down by
         // rule; the override still wins for a single note.
@@ -5927,6 +5931,21 @@ mod tests {
             layout[0].stem_up, layout[1].stem_up,
             "beamed stems stay unified under the group rule"
         );
+
+        // Batch 489: an unbeamed chord's OWNER override flips the
+        // whole chord stem (the owner speaks for the chord).
+        let mut low = render_test_note(72, 0.0, 1.0);
+        let mut top = render_test_note(79, 0.0, 1.0);
+        let (layout, _) = notation_layout_notes(&[low.clone(), top.clone()], &[0.0, 4.0]);
+        assert!(
+            !layout[1].stem_up,
+            "baseline: farthest tone above the middle stems the chord down"
+        );
+        top.stem_up = Some(true);
+        let (layout, _) = notation_layout_notes(&[low, top], &[0.0, 4.0]);
+        assert!(layout[1].stem_up && layout[0].stem_up, "owner override flips the chord up");
+        assert_eq!(layout[0].chord_stem_shared, Some(1));
+        assert_eq!(layout[1].chord_stem_shared, None);
     }
 
     #[test]
