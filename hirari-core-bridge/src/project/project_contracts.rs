@@ -967,6 +967,12 @@ pub struct MidiNoteContract {
     /// only when true, so legacy documents stay byte-identical.
     #[serde(default, skip_serializing_if = "is_false")]
     pub slash_head: bool,
+    /// String number (batch 532): 0 = none, 1..=6 = circled
+    /// string digit. Notation authorship only (playback
+    /// ignores it, like `voice`). Serialized only when
+    /// nonzero, so legacy documents stay byte-identical.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub string_number: u8,
 }
 
 /// MIDI messages emitted for an articulation at note-on or note-off.
@@ -1308,6 +1314,9 @@ impl MidiNoteContract {
         }
         if self.fingering > 5 {
             bail!("MIDI note fingering is outside the supported range (0..=5)");
+        }
+        if self.string_number > 6 {
+            bail!("MIDI note string number is outside the supported range (0..=6)");
         }
         Ok(())
     }

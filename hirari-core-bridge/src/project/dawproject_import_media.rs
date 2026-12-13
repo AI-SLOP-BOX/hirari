@@ -641,6 +641,11 @@ let mut media_path_by_source = HashMap::<String, String>::new();
                             .unwrap_or(0);
                         let let_ring = truthy("let-ring");
                         let slash_head = truthy("slash-head");
+                        let string_number = note
+                            .attribute("string-number")
+                            .and_then(|value| value.parse::<u8>().ok())
+                            .map(|value| value.min(6))
+                            .unwrap_or(0);
                         let id_velocity = (velocity * 127.0).round().clamp(1.0, 127.0) as u8;
                         midi_notes.push(MidiNoteContract {
                             region_id: 0,
@@ -679,6 +684,7 @@ let mut media_path_by_source = HashMap::<String, String>::new();
                             fingering,
                             let_ring,
                             slash_head,
+                            string_number,
                         });
                     }
                 }

@@ -68,6 +68,9 @@ pub struct MusicXmlNote {
     pub let_ring: bool,
     /// Slash notehead from `<notehead>slash` (batch 531).
     pub slash_head: bool,
+    /// String number from technical `<string>` (batch 532):
+    /// 0 none, 1..=6 circled digit.
+    pub string_number: u8,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -504,16 +507,27 @@ fn tie_types(note: Node<'_, '_>) -> (bool, bool) {
 /// (default 1), `double` reads 2, start/stop read none.
 fn notation_flags(
     note: Node<'_, '_>,
-) -> (bool, bool, bool, bool, u8, bool, u8, bool, bool, u8, bool) {
-    let (mut fermata, mut breath, mut slur_start, mut slur_end, mut ornament, mut arpeggio, mut tremolo, mut gliss_start, mut gliss_end, mut fingering, mut let_ring) =
-        (false, false, false, false, 0u8, false, 0u8, false, false, 0u8, false);
+) -> (bool, bool, bool, bool, u8, bool, u8, bool, bool, u8, bool, u8) {
+    let (mut fermata, mut breath, mut slur_start, mut slur_end, mut ornament, mut arpeggio, mut tremolo, mut gliss_start, mut gliss_end, mut fingering, mut let_ring, mut string_number) =
+        (false, false, false, false, 0u8, false, 0u8, false, false, 0u8, false, 0u8);
     let Some(notations) = child(note, "notations") else {
-        return (fermata, breath, slur_start, slur_end, ornament, arpeggio, tremolo, gliss_start, gliss_end, fingering, let_ring);
+        return (fermata, breath, slur_start, slur_end, ornament, arpeggio, tremolo, gliss_start, gliss_end, fingering, let_ring, string_number);
     };
     for element in notations.children().filter(|node| node.is_element()) {
         match element.tag_name().name() {
             "fermata" => fermata = true,
             "laissez-vibrer" => let_ring = true,
+            "technical" => {
+                for child in element.children().filter(|node| node.is_element()) {
+                    if child.tag_name().name() == "string" && string_number == 0 {
+                        string_number = child
+                            .text()
+                            .and_then(|value| value.trim().parse::<u8>().ok())
+                            .map(|digit| digit.clamp(1, 6))
+                            .unwrap_or(0);
+                    }
+                }
+            }
             "slur" => match element.attribute("type") {
                 Some("start") => slur_start = true,
                 Some("stop") => slur_end = true,
@@ -570,7 +584,7 @@ fn notation_flags(
             _ => {}
         }
     }
-    (fermata, breath, slur_start, slur_end, ornament, arpeggio, tremolo, gliss_start, gliss_end, fingering, let_ring)
+    (fermata, breath, slur_start, slur_end, ornament, arpeggio, tremolo, gliss_start, gliss_end, fingering, let_ring, string_number)
 }
 
 pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
@@ -914,7 +928,7 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
                             let voice = (voice_number - 1) as u8;
                             let start_beat = measure_start + note_start;
                             let (tie_start, tie_stop) = tie_types(element);
-                            let (fermata, breath, slur_start, slur_end, ornament, arpeggio, tremolo, gliss_start, gliss_end, fingering, let_ring) =
+                            let (fermata, breath, slur_start, slur_end, ornament, arpeggio, tremolo, gliss_start, gliss_end, fingering, let_ring, string_number) =
                                 notation_flags(element);
                             let key = (pitch, voice);
                             let mut merged = false;
@@ -978,6 +992,7 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
                                     fingering,
                                     let_ring,
                                     slash_head,
+                                    string_number,
                                 });
                                 if grace {
                                     let index = notes.len() - 1;
@@ -1226,6 +1241,8 @@ pub struct MusicXmlExportNote {
     pub let_ring: bool,
     /// Emit `<notehead>slash</notehead>` (batch 531).
     pub slash_head: bool,
+    /// Emit technical `<string>` (batch 532): 0..=6.
+    pub string_number: u8,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1629,6 +1646,12 @@ pub fn export_musicxml(
                     if !articulations.is_empty() {
                         inner.push_str(&format!("<articulations>{articulations}</articulations>"));
                     }
+                    if (1..=6).contains(&note.string_number) {
+                        inner.push_str(&format!(
+                            "<technical><string>{}</string></technical>",
+                            note.string_number
+                        ));
+                    }
                     if note.arpeggio {
                         inner.push_str("<arpeggiate/>");
                     }
@@ -1830,6 +1853,7 @@ mod tests {
                     fingering: 0,
                     let_ring: false,
                     slash_head: false,
+                    string_number: 0,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1855,6 +1879,7 @@ mod tests {
                     fingering: 0,
                     let_ring: false,
                     slash_head: false,
+                    string_number: 0,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1880,6 +1905,7 @@ mod tests {
                     fingering: 0,
                     let_ring: false,
                     slash_head: false,
+                    string_number: 0,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1967,6 +1993,7 @@ mod tests {
                     fingering: 0,
                     let_ring: false,
                     slash_head: false,
+                    string_number: 0,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1992,6 +2019,7 @@ mod tests {
                     fingering: 0,
                     let_ring: false,
                     slash_head: false,
+                    string_number: 0,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2069,6 +2097,7 @@ mod tests {
                     fingering: 0,
                     let_ring: false,
                     slash_head: false,
+                    string_number: 0,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2094,6 +2123,7 @@ mod tests {
                     fingering: 0,
                     let_ring: false,
                     slash_head: false,
+                    string_number: 0,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2119,6 +2149,7 @@ mod tests {
                     fingering: 0,
                     let_ring: false,
                     slash_head: false,
+                    string_number: 0,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2144,6 +2175,7 @@ mod tests {
                     fingering: 0,
                     let_ring: false,
                     slash_head: false,
+                    string_number: 0,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2283,6 +2315,7 @@ mod tests {
                     fingering: 0,
                     let_ring: false,
                     slash_head: false,
+                    string_number: 0,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2308,6 +2341,7 @@ mod tests {
                     fingering: 0,
                     let_ring: false,
                     slash_head: false,
+                    string_number: 0,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2464,6 +2498,7 @@ mod tests {
                     fingering: 0,
                     let_ring: false,
                     slash_head: false,
+                    string_number: 0,
                 },
                 MusicXmlExportNote {
                     start_beat: 1.0,
@@ -2489,6 +2524,7 @@ mod tests {
                     fingering: 0,
                     let_ring: false,
                     slash_head: false,
+                    string_number: 0,
                 },
             ],
         });
@@ -2681,6 +2717,7 @@ mod tests {
                     fingering: 0,
                     let_ring: false,
                     slash_head: false,
+                    string_number: 0,
                 },
                 MusicXmlExportNote {
                     start_beat: 1.0,
@@ -2706,6 +2743,7 @@ mod tests {
                     fingering: 0,
                     let_ring: false,
                     slash_head: false,
+                    string_number: 0,
                 },
             ],
         });
@@ -3093,6 +3131,47 @@ mod tests {
             .collect();
         assert_eq!(slash, vec![true, false]);
         assert_eq!(harmonic, vec![false, true]);
+    }
+
+    #[test]
+    fn string_number_round_trip_and_plain_export_emits_none() {
+        // Batch 532: string numbers export as technical
+        // <string> notations and parse back onto the notes.
+        let mut parts = export_part();
+        parts[0].notes[0].string_number = 4;
+        parts[0].notes[2].string_number = 6;
+        let xml = export_musicxml(&parts, &[], &[], "Strings", &[], &KeySignatureContract::default(), &[]).unwrap();
+        assert!(xml.contains("<technical><string>4</string></technical>"), "{xml}");
+        assert!(xml.contains("<technical><string>6</string></technical>"), "{xml}");
+        let score = parse_musicxml(&xml).unwrap();
+        let digits: Vec<u8> = score.parts[0]
+            .notes
+            .iter()
+            .map(|note| note.string_number)
+            .collect();
+        assert_eq!(digits, vec![4, 0, 6]);
+
+        let plain = export_musicxml(&export_part(), &[], &[], "Plain", &[], &KeySignatureContract::default(), &[]).unwrap();
+        assert!(!plain.contains("<technical>"), "string-free export:\n{plain}");
+    }
+
+    #[test]
+    fn string_number_import_maps_first_and_clamps() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1"><part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+<part id="P1">
+<measure number="1"><attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><notations><technical><string>3</string><string>5</string></technical></notations></note>
+<note><pitch><step>D</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><notations><technical><string>9</string></technical></notations></note>
+</measure>
+</part></score-partwise>"#;
+        let score = parse_musicxml(xml).unwrap();
+        let digits: Vec<u8> = score.parts[0]
+            .notes
+            .iter()
+            .map(|note| note.string_number)
+            .collect();
+        assert_eq!(digits, vec![3, 6]);
     }
 
     #[test]

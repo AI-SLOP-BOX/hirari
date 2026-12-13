@@ -56,6 +56,7 @@ impl HirariCore {
                 fingering: note.fingering,
                 let_ring: note.let_ring,
                 slash_head: note.slash_head,
+                string_number: note.string_number,
             });
         }
         let export_parts = grouped

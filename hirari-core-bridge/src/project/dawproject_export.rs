@@ -342,8 +342,13 @@ pub(in crate::dawproject) fn build_project_xml(
                 } else {
                     ""
                 };
+                let string_number_attr = if note.string_number > 0 {
+                    format!(" string-number=\"{}\"", note.string_number)
+                } else {
+                    String::new()
+                };
                 lanes.push_str(&format!(
-                    "<Note time=\"{:.9}\" duration=\"{:.9}\" channel=\"{}\" key=\"{}\" vel=\"{:.6}\" rel=\"0.5\"{voice_attr}{grace_attr}{fermata_attr}{breath_attr}{slur_start_attr}{slur_end_attr}{hairpin_attr}{ottava_attr}{ornament_attr}{arpeggio_attr}{tremolo_attr}{gliss_start_attr}{gliss_end_attr}{cue_attr}{harmonic_attr}{fingering_attr}{let_ring_attr}{slash_head_attr}/>",
+                    "<Note time=\"{:.9}\" duration=\"{:.9}\" channel=\"{}\" key=\"{}\" vel=\"{:.6}\" rel=\"0.5\"{voice_attr}{grace_attr}{fermata_attr}{breath_attr}{slur_start_attr}{slur_end_attr}{hairpin_attr}{ottava_attr}{ornament_attr}{arpeggio_attr}{tremolo_attr}{gliss_start_attr}{gliss_end_attr}{cue_attr}{harmonic_attr}{fingering_attr}{let_ring_attr}{slash_head_attr}{string_number_attr}/>",
                     start - clip_start,
                     (end - start).max(0.000_001),
                     note.midi_channel,
@@ -744,6 +749,7 @@ mod tests {
             fingering: 0,
             let_ring: false,
             slash_head: false,
+            string_number: 0,
         }
     }
 
@@ -812,7 +818,8 @@ mod tests {
                 && !project_xml.contains("harmonic=")
                 && !project_xml.contains("fingering=")
                 && !project_xml.contains("let-ring=")
-                && !project_xml.contains("slash-head="),
+                && !project_xml.contains("slash-head=")
+                && !project_xml.contains("string-number="),
             "plain notes must not serialize notation attributes: {project_xml}"
         );
         let _ = fs::remove_dir_all(root);

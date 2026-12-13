@@ -153,6 +153,7 @@ pub fn notes_as_midi(
             fingering: 0,
             let_ring: false,
             slash_head: false,
+            string_number: 0,
         };
         contract.validate().map_err(|error| error.to_string())?;
         result.push(contract);

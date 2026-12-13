@@ -1497,6 +1497,35 @@ impl HirariAmeApp {
                 });
             piano_tool_buttons.push(slash_button.into());
         }
+        // String-number cycler (batch 532): none -> 1..=6.
+        {
+            let string_core = self.core.clone();
+            let string_notes = self.piano_notes.clone();
+            let string_selected = self.selected_note.clone();
+            let string_multi = self.selected_notes.clone();
+            let string_track = self.piano_track.clone();
+            let string_locked = self.arrange_locked.clone();
+            let string_feedback = self.transport_feedback.clone();
+            let string_status = self.status.clone();
+            let string_button = ButtonView::new("STRING")
+                .action_id("piano.cycle_string_number")
+                .secondary()
+                .tooltip("Cycle the string number on the selected note(s) on this track: none, 1, 2, 3, 4, 5, 6 (one undo entry)")
+                .on_press(move |_| {
+                    let Some(core) = &string_core else { return };
+                    crate::ameui::shell::draw_piano::cycle_string_number_on_selected_notes(
+                        core,
+                        &string_notes,
+                        &string_selected,
+                        &string_multi,
+                        &string_track,
+                        &string_locked,
+                        &string_feedback,
+                        &string_status,
+                    );
+                });
+            piano_tool_buttons.push(string_button.into());
+        }
         // Ottava toggles (batch 502): display spans from the
         // selection's first to its last note (press again to clear).
         for (label, action, above) in [
@@ -1677,6 +1706,7 @@ impl HirariAmeApp {
                         fingering: 0,
                         let_ring: false,
                         slash_head: false,
+                        string_number: 0,
                     });
                 }
                 // Also record a chord-track event so progression-aware
@@ -1961,6 +1991,7 @@ impl HirariAmeApp {
                             fingering: 0,
                             let_ring: false,
                             slash_head: false,
+                            string_number: 0,
                         });
                     }
                     if (0..=127).contains(&chord_root) {
@@ -4232,6 +4263,85 @@ mod tests {
                 core.undo();
                 harness.app().refresh_arrange_state(&core);
                 assert_eq!(slash_of(harness.app()), Some(true));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn string_number_button_cycles_digits_with_undo() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let track = core.add_midi_track();
+                assert_ne!(track, 0);
+                for pitch in [60u8, 64, 67] {
+                    let start = core.beats_to_samples(f64::from(pitch - 60) / 4.0);
+                    core.set_midi_note(
+                        track,
+                        pitch,
+                        90,
+                        start,
+                        core.beats_to_samples(f64::from(pitch - 60) / 4.0 + 0.2) - start,
+                    );
+                }
+                app.show_genesis.set(false);
+                app.workspace_screen.set("MIDI".to_owned());
+                app.piano_track.set(track);
+                app.refresh_arrange_state(&core);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1200,
+                    },
+                )
+                .unwrap();
+                let strings_of = |app: &HirariAmeApp| {
+                    let mut strings: Vec<(u8, u8)> = app
+                        .piano_notes
+                        .get()
+                        .iter()
+                        .filter(|note| note.track_id == track)
+                        .map(|note| (note.pitch, note.string_number))
+                        .collect();
+                    strings.sort();
+                    strings
+                };
+                let string_button =
+                    |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| {
+                        harness
+                            .find_button_by_action("piano.cycle_string_number")
+                            .expect("string button must paint")
+                    };
+                assert_eq!(strings_of(harness.app()), vec![(60, 0), (64, 0), (67, 0)]);
+                let indexes: Vec<usize> = harness
+                    .app()
+                    .piano_notes
+                    .get()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, note)| note.track_id == track)
+                    .map(|(index, _)| index)
+                    .collect();
+                harness.app().selected_notes.set(indexes.clone());
+                harness.app().selected_note.set(indexes.first().copied());
+
+                assert!(harness.click_button(string_button(&harness)).unwrap());
+                assert_eq!(harness.app().status.get(), "STRING 1 ON 3 NOTES");
+                assert_eq!(strings_of(harness.app()), vec![(60, 1), (64, 1), (67, 1)]);
+                harness.refresh().unwrap();
+                assert!(harness.click_button(string_button(&harness)).unwrap());
+                assert_eq!(harness.app().status.get(), "STRING 2 ON 3 NOTES");
+                assert_eq!(strings_of(harness.app()), vec![(60, 2), (64, 2), (67, 2)]);
+
+                core.undo();
+                harness.app().refresh_arrange_state(&core);
+                assert_eq!(strings_of(harness.app()), vec![(60, 1), (64, 1), (67, 1)]);
             })
             .unwrap()
             .join()

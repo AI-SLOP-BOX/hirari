@@ -2472,6 +2472,40 @@ impl HirariAmeApp {
                                 .into(),
                         );
                     }
+                    // String-number cycler (batch 532): same
+                    // button and semantics as the piano-roll
+                    // toolbar's.
+                    {
+                        let string_core = self.core.clone();
+                        let string_notes = self.piano_notes.clone();
+                        let string_selected = self.selected_note.clone();
+                        let string_multi = self.selected_notes.clone();
+                        let string_track = self.piano_track.clone();
+                        let string_locked = self.arrange_locked.clone();
+                        let string_feedback = self.transport_feedback.clone();
+                        let string_status = self.status.clone();
+                        notation_voice_views.push(
+                            ButtonView::new("STRING")
+                                .small()
+                                .secondary()
+                                .tooltip("Cycle the string number on the selected note(s) on this track: none, 1, 2, 3, 4, 5, 6 (one undo entry)")
+                                .action_id("notation.cycle_string_number")
+                                .on_press(move |_| {
+                                    let Some(core) = &string_core else { return };
+                                    crate::ameui::shell::draw_piano::cycle_string_number_on_selected_notes(
+                                        core,
+                                        &string_notes,
+                                        &string_selected,
+                                        &string_multi,
+                                        &string_track,
+                                        &string_locked,
+                                        &string_feedback,
+                                        &string_status,
+                                    );
+                                })
+                                .into(),
+                        );
+                    }
                     let score_export_status = self.status.clone();
                     let score_export_slot = self.pending_score_export.clone();
                     let score_export_open = self.score_export_dialog_open.clone();

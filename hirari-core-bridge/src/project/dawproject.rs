@@ -572,6 +572,7 @@ mod tests {
             fingering: 0,
             let_ring: false,
             slash_head: false,
+            string_number: 0,
         }
     }
 
@@ -680,6 +681,8 @@ mod tests {
         document.midi_notes[0].let_ring = true;
         // Batch 531: slash head on the authored note only.
         document.midi_notes[0].slash_head = true;
+        // Batch 532: string number on the authored note only.
+        document.midi_notes[0].string_number = 4;
         document.markers = vec![MarkerContract {
             id: 1,
             label: "Intro".to_string(),
@@ -742,6 +745,7 @@ mod tests {
         assert_eq!(authored.fingering, 3, "fingering must round-trip: {authored:?}");
         assert!(authored.let_ring, "let-ring must round-trip: {authored:?}");
         assert!(authored.slash_head, "slash head must round-trip: {authored:?}");
+        assert_eq!(authored.string_number, 4, "string number must round-trip: {authored:?}");
         let plain = loaded
             .midi_notes
             .iter()
@@ -762,6 +766,7 @@ mod tests {
         assert_eq!(plain.fingering, 0, "plain note stays fingering-free: {plain:?}");
         assert!(!plain.let_ring, "plain note stays let-ring-free: {plain:?}");
         assert!(!plain.slash_head, "plain note stays slash-free: {plain:?}");
+        assert_eq!(plain.string_number, 0, "plain note stays string-free: {plain:?}");
         assert_eq!(loaded.markers.len(), 1);
         assert_eq!(loaded.markers[0].label, "Intro");
         assert_eq!(loaded.markers[0].beat, 0.0);

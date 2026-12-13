@@ -1102,6 +1102,8 @@ struct NotationRenderNote {
     let_ring: bool,
     /// Slash notehead (batch 531).
     slash_head: bool,
+    /// String number (batch 532): 0 none, 1..=6 circled digit.
+    string_number: u8,
 }
 
 /// Articulation name for one note (batch 482): the trimmed
@@ -1231,6 +1233,8 @@ struct NotationLayoutNote {
     let_ring: bool,
     /// Slash notehead (batch 531).
     slash_head: bool,
+    /// String number (batch 532): 0 none, 1..=6 circled digit.
+    string_number: u8,
 }
 
 impl NotationLayoutNote {
@@ -2111,6 +2115,7 @@ fn notation_layout_notes(
                 fingering: note.fingering,
                 let_ring: note.let_ring,
                 slash_head: note.slash_head,
+                string_number: note.string_number,
             }
         })
         .collect();
@@ -4546,6 +4551,45 @@ fn paint_notation_let_ring(
     );
 }
 
+/// String-number position (batch 532): centered on the head
+/// column, farther opposite the stem than the fingering row
+/// (±35px vs ±26px) so all three annotation rows can coexist.
+/// Pure so painter and tests share one definition.
+fn notation_string_position(x: f64, y: f64, stem_up: bool) -> (f64, f64) {
+    if stem_up {
+        (x, y + 35.0)
+    } else {
+        (x, y - 35.0)
+    }
+}
+
+/// Paints one string number (batch 532): circled digit
+/// opposite the stem beyond the fingering row.
+fn paint_notation_string_number(
+    scene: &mut vello::Scene,
+    context: &CanvasContext,
+    bounds: &CanvasBounds,
+    note: &NotationLayoutNote,
+) {
+    if note.string_number == 0 || note.string_number > 6 {
+        return;
+    }
+    let (cx, cy) = notation_string_position(note.x, note.y, note.stem_up);
+    let color = themed(context.theme().text, 235);
+    let circle = vello::kurbo::Ellipse::new((cx, cy), vello::kurbo::Vec2::new(6.5, 6.5), 0.0);
+    scene.stroke(&Stroke::new(1.0), Affine::IDENTITY, color, None, &circle);
+    context.draw_text(
+        scene,
+        bounds,
+        &note.string_number.to_string(),
+        cx - 3.0,
+        cy - 5.0,
+        10.0,
+        themed(context.theme().text, 235),
+        None,
+    );
+}
+
 /// Paints one articulation name (batch 482) beyond the stem
 /// tip, centered on the stem — clear of the tuplet digit row,
 /// which sits closer to the tip.
@@ -4900,6 +4944,7 @@ fn paint_notation_note(
         fingering: 0,
         let_ring: false,
         slash_head: false,
+        string_number: 0,
     };
     let (layout, _) = notation_layout_notes(std::slice::from_ref(&render), &[]);
     let note = &layout[0];
@@ -5301,6 +5346,7 @@ impl HirariAmeApp {
                 fingering: note.fingering,
                 let_ring: note.let_ring,
                 slash_head: note.slash_head,
+                string_number: note.string_number,
             });
             render_selected.push(selected);
         }
@@ -5622,6 +5668,12 @@ impl HirariAmeApp {
         for (note, &visible) in layout_notes.iter().zip(&in_window) {
             if visible && note.fingering != 0 {
                 paint_notation_fingering(scene, context, &bounds, note);
+            }
+        }
+        // Batch 532: string numbers beyond the fingering row.
+        for (note, &visible) in layout_notes.iter().zip(&in_window) {
+            if visible && note.string_number != 0 {
+                paint_notation_string_number(scene, context, &bounds, note);
             }
         }
         // Batch 448: live Shift-marquee rectangle over the staves
@@ -6262,6 +6314,7 @@ mod tests {
             fingering: 0,
             let_ring: false,
             slash_head: false,
+            string_number: 0,
         }
     }
 
@@ -6562,6 +6615,7 @@ mod tests {
             fingering: 0,
             let_ring: false,
             slash_head: false,
+            string_number: 0,
         };
         let (hx, hy) = head_at(&geometry, 64, 4.0);
         let end_x = geometry.x_for_beat(5.0) - geometry.x0;
@@ -7686,6 +7740,7 @@ mod tests {
             fingering: 0,
             let_ring: false,
             slash_head: false,
+            string_number: 0,
         }
     }
 
@@ -8740,6 +8795,22 @@ mod tests {
     }
 
     #[test]
+    fn string_position_sits_beyond_fingering_row_and_layout_carries_digit() {
+        // Batch 532: strings sit at ±35px, beyond fingering
+        // (±26) and ornament (±17) rows on the same stem side.
+        assert_eq!(notation_string_position(100.0, 50.0, true), (100.0, 85.0));
+        assert_eq!(notation_string_position(100.0, 50.0, false), (100.0, 15.0));
+        assert_eq!(notation_fingering_position(100.0, 50.0, true), (100.0, 76.0));
+        // Layout carries the digit through untouched.
+        let mut marked = render_test_note(64, 0.0, 1.0);
+        marked.string_number = 4;
+        let plain = render_test_note(64, 1.0, 1.0);
+        let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0]);
+        assert_eq!(layout[0].string_number, 4);
+        assert_eq!(layout[1].string_number, 0);
+    }
+
+    #[test]
     fn stem_direction_table_follows_the_middle_line_rule() {
         // Treble staff (steps >= 2): up below the middle line (step 6),
         // down on/above it — including ledger pitches far above.
@@ -9623,6 +9694,7 @@ mod tests {
                 fingering: 0,
                 let_ring: false,
                 slash_head: false,
+                string_number: 0,
             }
         };
         let notes = vec![

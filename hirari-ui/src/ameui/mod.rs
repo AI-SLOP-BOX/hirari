@@ -655,6 +655,7 @@ mod undo_checked_tests {
             fingering: 0,
             let_ring: false,
             slash_head: false,
+            string_number: 0,
         };
         assert!(replace_notes(
             &core,
@@ -901,6 +902,7 @@ fn notes_to_contracts(core: &HirariCore, notes: &[PianoNote]) -> Vec<MidiNoteCon
                 fingering: note.fingering,
                 let_ring: note.let_ring,
                 slash_head: note.slash_head,
+                string_number: note.string_number,
             }
         })
         .collect()

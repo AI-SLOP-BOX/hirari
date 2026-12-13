@@ -36,6 +36,7 @@ fn authored_transform_note(start_sample: u64) -> crate::project_contracts::MidiN
         fingering: 0,
         let_ring: false,
         slash_head: false,
+        string_number: 0,
     }
 }
 

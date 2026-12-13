@@ -3543,6 +3543,173 @@ pub(in crate::ameui) fn toggle_slash_head_on_selected_notes(
     }
 }
 
+/// Outcome of [`cycle_string_number_on_selection`]: the new
+/// list, the changed indexes, and the string now applied.
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::ameui) struct PianoStringNumberOutcome {
+    pub notes: Vec<PianoNote>,
+    pub changed_indexes: Vec<usize>,
+    pub target: u8,
+}
+
+/// Cycles the string number (batch 532) over the on-track
+/// selection: the target is one past the first on-track
+/// selected note's current number in onset order (0 none ->
+/// 1..=6 -> back to none), applied to every selected note on
+/// the track. Other-track selections pass through untouched.
+/// Returns `None` when no selected note sits on `track_id`.
+pub(in crate::ameui) fn cycle_string_number_on_selection(
+    notes: &[PianoNote],
+    track_id: u32,
+    selected: &[usize],
+) -> Option<PianoStringNumberOutcome> {
+    if track_id == 0 || selected.is_empty() {
+        return None;
+    }
+    let mut on_track: Vec<usize> = selected
+        .iter()
+        .copied()
+        .filter(|index| notes.get(*index).is_some_and(|note| note.track_id == track_id))
+        .collect();
+    on_track.sort_by(|&a, &b| {
+        notes[a]
+            .start_beat
+            .total_cmp(&notes[b].start_beat)
+            .then_with(|| notes[b].pitch.cmp(&notes[a].pitch))
+    });
+    on_track.dedup();
+    let first = *on_track.first()?;
+    let target = (notes[first].string_number % 7 + 1) % 7;
+    let mut out: Vec<PianoNote> = notes.to_vec();
+    let mut changed_indexes: Vec<usize> = Vec::new();
+    for index in on_track {
+        if out[index].string_number != target {
+            out[index].string_number = target;
+            changed_indexes.push(index);
+        }
+    }
+    if changed_indexes.is_empty() {
+        None
+    } else {
+        Some(PianoStringNumberOutcome {
+            notes: out,
+            changed_indexes,
+            target,
+        })
+    }
+}
+
+/// Cycles the string number on the effective selection
+/// through the shared whole-list `replace_notes` commit — one
+/// undo transaction (batch 532; the fingering sibling).
+#[allow(clippy::too_many_arguments)]
+pub(in crate::ameui) fn cycle_string_number_on_selected_notes(
+    core: &HirariCore,
+    notes_state: &State<Vec<PianoNote>>,
+    selected_note: &State<Option<usize>>,
+    selected_notes: &State<Vec<usize>>,
+    piano_track: &State<u32>,
+    arrange_locked: &State<bool>,
+    feedback: &State<Option<String>>,
+    status: &State<String>,
+) {
+    if arrange_locked.get() {
+        feedback.set(Some("Arrange locked: string-number cycle refused".to_owned()));
+        return;
+    }
+    let track_id = piano_track.get();
+    if track_id == 0 {
+        return;
+    }
+    let mut indexes = selected_notes.get();
+    if let Some(primary) = selected_note.get() {
+        if !indexes.contains(&primary) {
+            indexes.push(primary);
+        }
+    }
+    indexes.sort_unstable();
+    indexes.dedup();
+    if indexes.is_empty() {
+        feedback.set(Some("No note selected".to_owned()));
+        return;
+    }
+    let notes = notes_state.get();
+    let skipped_note = selected_other_track_indexes(&notes, track_id, &indexes).len();
+    let Some(outcome) = cycle_string_number_on_selection(&notes, track_id, &indexes) else {
+        feedback.set(Some(format!(
+            "No selected note on this track; \
+             {skipped_note} selected on other tracks skipped"
+        )));
+        return;
+    };
+    let target = outcome.target;
+    let changed_count = outcome.changed_indexes.len();
+    let primary_before = selected_note.get();
+    let retained_indexes: Vec<usize> = indexes
+        .iter()
+        .copied()
+        .filter(|index| *index < notes.len())
+        .collect();
+    let retained_expected: Vec<PianoNote> = retained_indexes
+        .iter()
+        .map(|index| outcome.notes[*index].clone())
+        .collect();
+    let feedback_before = feedback.get();
+    let applied = replace_notes(core, notes_state, outcome.notes, Some(feedback));
+    let undo_commit_failed = !applied
+        && feedback.get() != feedback_before
+        && feedback
+            .get()
+            .is_some_and(|msg| msg.contains("applied but undo commit FAILED"));
+    if !applied && !undo_commit_failed {
+        if feedback.get() == feedback_before {
+            feedback.set(Some(if skipped_note == 0 {
+                "String-number cycle FAILED".to_owned()
+            } else {
+                format!(
+                    "String-number cycle FAILED; \
+                     {skipped_note} selected on other tracks skipped"
+                )
+            }));
+        }
+        return;
+    }
+    let republished = notes_state.get();
+    let located = locate_notes_by_value(&republished, &retained_expected);
+    let new_primary = primary_before.and_then(|primary| {
+        retained_indexes
+            .iter()
+            .position(|index| *index == primary)
+            .and_then(|position| located[position])
+    });
+    let retained_new: Vec<usize> = located
+        .into_iter()
+        .flatten()
+        .filter(|index| Some(*index) != new_primary)
+        .collect();
+    selected_note.set(new_primary);
+    selected_notes.set(retained_new);
+    if applied {
+        status.set(if target == 0 {
+            if skipped_note == 0 {
+                format!("STRING NUMBER CLEARED FROM {changed_count} NOTES")
+            } else {
+                format!(
+                    "STRING NUMBER CLEARED FROM {changed_count} NOTES; \
+                     {skipped_note} SELECTED ON OTHER TRACKS SKIPPED"
+                )
+            }
+        } else if skipped_note == 0 {
+            format!("STRING {target} ON {changed_count} NOTES")
+        } else {
+            format!(
+                "STRING {target} ON {changed_count} NOTES; \
+                 {skipped_note} SELECTED ON OTHER TRACKS SKIPPED"
+            )
+        });
+    }
+}
+
 /// The locator identity shared by [`locate_notes_by_value`] and the
 /// split-produced reservation below: track, pitch, velocity and
 /// articulation exactly, start and length within the 0.01-beat
@@ -4789,6 +4956,7 @@ mod tests {
             fingering: 0,
             let_ring: false,
             slash_head: false,
+            string_number: 0,
         }
     }
 
@@ -5927,6 +6095,39 @@ mod tests {
         assert_eq!(set_slash_head_on_selection(&notes, 1, &[], true), None);
         assert_eq!(set_slash_head_on_selection(&notes, 0, &[0], true), None);
         assert_eq!(set_slash_head_on_selection(&notes, 1, &[9], true), None);
+    }
+
+    #[test]
+    fn cycle_string_number_walks_digits_from_first_note() {
+        let first = piano_note(1, 60);
+        let mut middle = piano_note(1, 64);
+        middle.start_beat = 1.0;
+        let mut last = piano_note(1, 67);
+        last.start_beat = 2.0;
+        let foreign = piano_note(2, 69);
+        let notes = vec![first, middle, last, foreign];
+
+        let one = cycle_string_number_on_selection(&notes, 1, &[0, 1, 2, 3])
+            .expect("cycle sets string one");
+        assert_eq!(one.target, 1);
+        assert_eq!(one.changed_indexes, vec![0, 1, 2]);
+        assert_eq!(one.notes[2].string_number, 1);
+        assert_eq!(one.notes[3], notes[3]);
+
+        // First note at 6 wraps the selection to none; a note
+        // already at target stays out of changed_indexes.
+        let mut mixed = notes.clone();
+        mixed[0].string_number = 6;
+        mixed[1].string_number = 0;
+        mixed[2].string_number = 3;
+        let cleared = cycle_string_number_on_selection(&mixed, 1, &[0, 1, 2])
+            .expect("cycle wraps to none");
+        assert_eq!(cleared.target, 0);
+        assert_eq!(cleared.changed_indexes, vec![0, 2]);
+
+        assert_eq!(cycle_string_number_on_selection(&notes, 1, &[3]), None);
+        assert_eq!(cycle_string_number_on_selection(&notes, 1, &[]), None);
+        assert_eq!(cycle_string_number_on_selection(&notes, 0, &[0]), None);
     }
 
     #[test]

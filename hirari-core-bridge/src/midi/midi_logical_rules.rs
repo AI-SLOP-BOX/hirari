@@ -280,6 +280,7 @@ mod tests {
             fingering: 0,
             let_ring: false,
             slash_head: false,
+            string_number: 0,
         }
     }
 

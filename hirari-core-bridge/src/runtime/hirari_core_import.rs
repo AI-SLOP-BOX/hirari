@@ -159,6 +159,9 @@ struct ImportBeatNote {
     /// Slash notehead (batch 531; MusicXML notehead only —
     /// MIDI import leaves false).
     slash_head: bool,
+    /// String number (batch 532; MusicXML technical string
+    /// element only — MIDI import leaves 0).
+    string_number: u8,
 }
 
 struct ImportBeatTrack {
@@ -424,6 +427,7 @@ impl HirariCore {
                             fingering: 0,
                             let_ring: false,
                             slash_head: false,
+                            string_number: 0,
                             slur_start: false,
                             slur_end: false,
                         }
@@ -492,6 +496,7 @@ impl HirariCore {
                         fingering: note.fingering,
                         let_ring: note.let_ring,
                         slash_head: note.slash_head,
+                        string_number: note.string_number,
                         slur_start: note.slur_start,
                         slur_end: note.slur_end,
                     })
@@ -749,6 +754,7 @@ impl HirariCore {
                     fingering: note.fingering,
                     let_ring: note.let_ring,
                     slash_head: note.slash_head,
+                    string_number: note.string_number,
                 };
                 if contract.validate().is_err() {
                     return Err(fail(NoteImportFailure::new(
@@ -1661,6 +1667,7 @@ mod import_tests {
                 fingering: 0,
                 let_ring: false,
                 slash_head: false,
+                string_number: 0,
             }],
         }];
         let bytes = crate::musicxml::export_musicxml_mxl(
