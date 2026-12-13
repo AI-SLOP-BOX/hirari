@@ -1001,6 +1001,11 @@ impl HirariAmeApp {
                 .secondary()
                 .on_press(move |_| {
                     if let Some(core) = &close_core {
+                        // Batch 480: persist the live document
+                        // archive before the close transaction
+                        // (best-effort; a failed store never blocks
+                        // the close).
+                        let _ = core.ara2_store_bound_session_archive_json();
                         let result = core.ara2_close_editor_json(editor_track, editor_plugin);
                         // Round-32 P2-1 residual: a partial rollback
                         // (stash restored, parent offer left at 0)

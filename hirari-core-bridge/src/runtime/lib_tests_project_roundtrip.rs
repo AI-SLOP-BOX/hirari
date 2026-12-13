@@ -8713,6 +8713,15 @@ fn ara2_real_fixture_harvest_and_archive_round_trip() {
         bound_poll["unchanged"], true,
         "bound poll must dedup too: {bound_poll}"
     );
+    // Batch 480: the bound-session archive store the poll/close
+    // paths auto-drive resolves the same slot and stores.
+    let bound_store: serde_json::Value =
+        serde_json::from_str(&fixture.core.ara2_store_bound_session_archive_json()).unwrap();
+    assert_eq!(bound_store["ok"], true, "bound archive store: {bound_store}");
+    assert!(
+        bound_store["archive_bytes"].as_u64().is_some_and(|n| n > 0),
+        "bound store must carry bytes: {bound_store}"
+    );
 
     // 2) Archive: store from the live session, verify the endpoint
     //    snapshot carries a non-empty archive, then prove it

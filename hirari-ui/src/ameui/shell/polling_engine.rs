@@ -19,6 +19,10 @@ impl HirariAmeApp {
                 self.status
                     .set(format!("ARA HARVEST APPLIED: {count} SEGMENTS"));
             }
+            // Batch 480: keep the persisted archive in step with
+            // newly applied analysis (best-effort; the harvest
+            // status above already reported the apply).
+            let _ = core.ara2_store_bound_session_archive_json();
         }
     }
 

@@ -998,44 +998,46 @@ impl HirariCore {
     /// `ara2_session_inactive` without arming anything. New
     /// plug-in analysis applies once (see the unchanged dedup in
     /// `ara2_harvest_and_apply_json`); repeats are no-ops.
-    pub fn ara2_harvest_bound_session_json(&self) -> String {
+    /// Resolves the bound endpoint to `(track_id, plugin_index,
+    /// region_id)`: parses the region key and finds the first
+    /// session-active sandbox slot on that track. The error
+    /// string is a ready-to-return JSON envelope (batch 480:
+    /// shared by the harvest and archive-store poll paths).
+    fn ara2_bound_session_target(&self) -> Result<(u32, u32, u32), String> {
+        let err = |code: &str| serde_json::json!({"ok": false, "code": code}).to_string();
         let Some(snapshot) = self
             .ara2_protocol
             .lock()
             .map(|endpoint| endpoint.snapshot())
             .unwrap_or_default()
         else {
-            return serde_json::json!({"ok": false, "code": "ara2_document_unbound"})
-                .to_string();
+            return Err(err("ara2_document_unbound"));
         };
         let parse_id = |prefix: &str, rest: &str| -> Option<u32> {
             rest.strip_prefix(prefix)
                 .and_then(|value| value.parse::<u32>().ok())
         };
         let Some((track_part, region_part)) = snapshot.region_id.split_once(":region:") else {
-            return serde_json::json!({"ok": false, "code": "ara2_document_mismatch"})
-                .to_string();
+            return Err(err("ara2_document_mismatch"));
         };
         let (Some(track_id), Some(region_id)) = (
             parse_id("track:", track_part),
             region_part.parse::<u32>().ok(),
         ) else {
-            return serde_json::json!({"ok": false, "code": "ara2_document_mismatch"})
-                .to_string();
+            return Err(err("ara2_document_mismatch"));
         };
         let Some(engine) = self.engine_opt() else {
-            return serde_json::json!({"ok": false, "code": "engine_unavailable"}).to_string();
+            return Err(err("engine_unavailable"));
         };
         // Resolve the owning slot under the tracks lock, then drop
-        // the session before harvesting (the harvest takes the
-        // same lock itself — batch 454 lesson).
+        // the session before callers act (they take the same lock
+        // themselves — batch 454 lesson).
         let plugin_index = {
             let Some(session) = crate::track_session::TrackSession::open(
                 crate::audio_engine_delegate_ext::host(engine),
                 track_id,
             ) else {
-                return serde_json::json!({"ok": false, "code": "ara2_track_unavailable"})
-                    .to_string();
+                return Err(err("ara2_track_unavailable"));
             };
             let chain = session.chain();
             use crate::effect_chain_host::{
@@ -1054,10 +1056,31 @@ impl HirariCore {
             found
         };
         let Some(plugin_index) = plugin_index else {
-            return serde_json::json!({"ok": false, "code": "ara2_session_inactive"})
-                .to_string();
+            return Err(err("ara2_session_inactive"));
         };
-        self.ara2_harvest_and_apply_json(track_id, plugin_index, region_id)
+        Ok((track_id, plugin_index, region_id))
+    }
+
+    pub fn ara2_harvest_bound_session_json(&self) -> String {
+        match self.ara2_bound_session_target() {
+            Ok((track_id, plugin_index, region_id)) => {
+                self.ara2_harvest_and_apply_json(track_id, plugin_index, region_id)
+            }
+            Err(envelope) => envelope,
+        }
+    }
+
+    /// Stores the bound session's document archive (batch 480):
+    /// the poll path calls this after a harvest applied new
+    /// analysis, and the editor-close button calls it before
+    /// closing, so plug-in edits persist without a manual store.
+    pub fn ara2_store_bound_session_archive_json(&self) -> String {
+        match self.ara2_bound_session_target() {
+            Ok((track_id, plugin_index, region_id)) => {
+                self.ara2_store_session_archive_json(track_id, plugin_index, region_id)
+            }
+            Err(envelope) => envelope,
+        }
     }
 
     /// Stores the live plug-in document archive from the worker,
