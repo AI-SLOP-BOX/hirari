@@ -350,6 +350,46 @@ fn notation_chord_symbols(
     symbols
 }
 
+/// Sustain-pedal down spans (batch 524) from `(beat, is_down)`
+/// CC64 events: down (value >= 64) opens a span, release
+/// closes it; repeats while down merge, releases while up are
+/// ignored. Spans are clamped to the window; a pedal already
+/// down at the window start continues from the window edge,
+/// and one still down at the end runs to the window end.
+/// Events must be beat-sorted. Pure so the painter and tests
+/// share one definition.
+fn notation_pedal_spans(
+    events: &[(f64, bool)],
+    window_start: f64,
+    window_end: f64,
+) -> Vec<(f64, f64)> {
+    let mut spans: Vec<(f64, f64)> = Vec::new();
+    let mut down_from: Option<f64> = None;
+    for &(beat, is_down) in events {
+        if !beat.is_finite() || beat >= window_end {
+            continue;
+        }
+        match (down_from, is_down) {
+            (None, true) => down_from = Some(beat),
+            (Some(start), false) => {
+                let clipped_start = start.max(window_start);
+                if beat > clipped_start {
+                    spans.push((clipped_start, beat));
+                }
+                down_from = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(start) = down_from {
+        let clipped_start = start.max(window_start);
+        if window_end > clipped_start {
+            spans.push((clipped_start, window_end));
+        }
+    }
+    spans
+}
+
 /// Diatonic step of a chromatic pitch, with C4 == 0 and 7 steps per
 /// octave. Black keys share the step of the white key below them
 /// (`DIATONIC` repeats each natural's step for its sharp), so the
@@ -633,6 +673,10 @@ const NOTATION_LYRIC_GAP_BELOW_STAFF: f64 = 8.0;
 /// Minimum lyric paint width in px (batch 449): even a vanishingly
 /// short note still gets a readable one-word cell.
 const NOTATION_LYRIC_MIN_WIDTH: f64 = 24.0;
+/// Pedal-row offset below the treble staff (batch 524), in px:
+/// clear of the hairpin row (+42) in the inter-staff gap.
+const NOTATION_PEDAL_OFFSET_BELOW_TREBLE: f64 = 64.0;
+
 /// Dynamic-row offset below a staff's bottom line (batch 467), in
 /// px: clear of the lyric row (which starts at
 /// [`NOTATION_LYRIC_GAP_BELOW_STAFF`]).
@@ -5390,6 +5434,61 @@ impl HirariAmeApp {
                 None,
             );
         }
+        // Batch 524: sustain-pedal line from the track's CC64
+        // clip-controller lanes (all regions of this track),
+        // on its row below the treble staff.
+        if let Some(core) = self.core.as_ref() {
+            let mut region_ids: Vec<u32> = notes
+                .iter()
+                .filter(|note| note.track_id == track_id)
+                .map(|note| note.region_id)
+                .collect();
+            region_ids.sort_unstable();
+            region_ids.dedup();
+            let mut pedal_events: Vec<(f64, bool)> = Vec::new();
+            for region_id in region_ids {
+                for row in core.clip_controller_events_lane(
+                    track_id,
+                    region_id,
+                    hirari_core_bridge::project_contracts::ClipControllerKind::Cc { number: 64 },
+                ) {
+                    pedal_events.push((core.samples_to_beats(row.sample), row.value >= 64));
+                }
+            }
+            pedal_events.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let pedal_y = treble_top + 4.0 * geometry.line_w + NOTATION_PEDAL_OFFSET_BELOW_TREBLE;
+            for (start, end) in notation_pedal_spans(&pedal_events, window_start, window_end) {
+                let x0 = geometry.x_for_beat(start);
+                let x1 = geometry.x_for_beat(end);
+                scene.stroke(
+                    &bar_s,
+                    Affine::IDENTITY,
+                    rehearsal_color,
+                    None,
+                    &Line::new((x0, pedal_y), (x1, pedal_y)),
+                );
+                context.draw_text(
+                    scene,
+                    &bounds,
+                    "Ped.",
+                    x0,
+                    pedal_y - 12.0,
+                    10.0,
+                    themed(context.theme().text, 235),
+                    None,
+                );
+                context.draw_text(
+                    scene,
+                    &bounds,
+                    "*",
+                    x1 - 4.0,
+                    pedal_y - 12.0,
+                    10.0,
+                    themed(context.theme().text, 235),
+                    None,
+                );
+            }
+        }
     }
 
     /// Notation gestures, mirroring `on_piano_pointer` arm for arm but
@@ -8159,6 +8258,34 @@ mod tests {
         assert_eq!(points[1], (16.0, 52.0));
         assert_eq!(points.last().unwrap(), &(40.0, 50.0));
         assert!(notation_trill_line_points(40.0, 40.0, 50.0).len() >= 1);
+    }
+
+    #[test]
+    fn pedal_spans_pair_down_releases_and_clamp_to_window() {
+        // Batch 524 state machine: down opens, release closes,
+        // repeats merge, stray releases ignored, window clamps.
+        let events = [
+            (0.0, true),
+            (2.0, true),
+            (4.0, false),
+            (6.0, false),
+            (8.0, true),
+            (10.0, false),
+            (12.0, true),
+        ];
+        assert_eq!(
+            notation_pedal_spans(&events, 0.0, 16.0),
+            vec![(0.0, 4.0), (8.0, 10.0), (12.0, 16.0)]
+        );
+        // Down before the window continues from its edge; a
+        // release after the window end runs to the edge.
+        assert_eq!(
+            notation_pedal_spans(&events, 2.0, 9.0),
+            vec![(2.0, 4.0), (8.0, 9.0)]
+        );
+        assert!(notation_pedal_spans(&[], 0.0, 16.0).is_empty());
+        assert!(notation_pedal_spans(&[(1.0, false)], 0.0, 16.0).is_empty());
+        assert!(notation_pedal_spans(&[(20.0, true)], 0.0, 16.0).is_empty());
     }
 
     #[test]
