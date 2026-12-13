@@ -4061,13 +4061,56 @@ fn notation_pdf_system_canvas_width(span_beats: f64) -> u32 {
 /// spacing instead of ending short. Pure; clamped to the
 /// 128-beat system clamp.
 fn notation_pdf_system_target_beats(paper: (u32, u32)) -> f64 {
+    (notation_pdf_system_target_canvas_width(paper) / NOTATION_PDF_PX_PER_BEAT)
+        .clamp(16.0, 128.0)
+}
+
+/// Canvas width whose aspect exactly fills one page slot of
+/// `paper` (batch 570): slot aspect at the fixed export
+/// height. Pure.
+fn notation_pdf_system_target_canvas_width(paper: (u32, u32)) -> f64 {
     let (page_w, page_h) = (f64::from(paper.0), f64::from(paper.1));
     let avail_w = (page_w - 72.0).max(1.0);
     let avail_h = (page_h - 72.0).max(1.0);
     let n = notation_pdf_systems_per_page(paper) as f64;
     let slot_h = ((avail_h - (n - 1.0) * 12.0) / n).max(1.0);
-    let target_canvas_w = (avail_w / slot_h) * f64::from(NOTATION_EXPORT_HEIGHT);
-    (target_canvas_w / NOTATION_PDF_PX_PER_BEAT).clamp(16.0, 128.0)
+    (avail_w / slot_h) * f64::from(NOTATION_EXPORT_HEIGHT)
+}
+
+/// System canvas width with engraved justification (batch
+/// 570): a justified (non-final) system is rendered at the
+/// slot-filling target width so its right edge meets the
+/// margin, with the stretch bounded to 0.8x..=1.5x of the
+/// natural width (declared safeguard against absurd spacing
+/// on very short/long systems). The final system keeps its
+/// natural width, left-aligned like an engraved last system.
+/// Pure so both writers and tests share the rule.
+fn notation_pdf_system_canvas_width_justified(
+    span_beats: f64,
+    paper: (u32, u32),
+    justified: bool,
+) -> u32 {
+    let natural = notation_pdf_system_canvas_width(span_beats);
+    if !justified || !span_beats.is_finite() || span_beats <= 0.0 {
+        return natural;
+    }
+    let natural_f = f64::from(natural);
+    let target = notation_pdf_system_target_canvas_width(paper);
+    let mut width = target.clamp(natural_f * 0.8, natural_f * 1.5);
+    // Snap integral spans so the 3x raster scale lands on an
+    // integer px-per-beat (width*3 divisible by the span):
+    // fractional spacing phases defeat Flate compression in
+    // the raster writer (measured 3.2x file growth). Widths
+    // stay within half a step of the slot target.
+    if (span_beats - span_beats.round()).abs() < 1.0e-9 && span_beats >= 1.0 {
+        let span_i = span_beats.round() as u32;
+        let step = f64::from(if span_i % 3 == 0 { span_i / 3 } else { span_i });
+        if step >= 1.0 {
+            width = (width / step).round() * step;
+            width = width.clamp(natural_f * 0.8, natural_f * 1.5);
+        }
+    }
+    width.round().clamp(200.0, 4096.0) as u32
 }
 
 /// The window start currently in effect: the manual override while
@@ -5558,11 +5601,21 @@ fn notation_pdf_page_starts(
 /// extends past the measure list until `end_beat` is reached.
 /// Capped so pages stay within [`NOTATION_PDF_MAX_PAGES`] at 2
 /// systems per page. Pure so pagination is pinned in tests.
+///
+/// Batch 570 phrase breaks: a rehearsal-mark beat (from
+/// `marker_beats`, canonicalized here) that lands exactly on
+/// a bar start also breaks the system before that bar, but
+/// only once the current system spans at least half the
+/// paper target — earlier marks are passed through so phrases
+/// group into near-full systems. Marks inside a bar never
+/// break a system (declared v1), and neither do chunk
+/// continuations of over-clamp bars.
 fn notation_pdf_system_windows(
     end_beat: f64,
     measure_starts: &[MeasureStart],
     fallback_span: f64,
     paper: (u32, u32),
+    marker_beats: &[f64],
 ) -> Vec<(f64, f64)> {
     let fallback = sanitize_notation_window_beats(fallback_span);
     let mut bars: Vec<f64> = measure_starts
@@ -5602,6 +5655,16 @@ fn notation_pdf_system_windows(
         }
     };
     let max_systems = NOTATION_PDF_MAX_PAGES * 2;
+    // Batch 570: canonical rehearsal-mark beats for phrase
+    // breaks (sorted, deduped; non-finite/negative dropped).
+    let mut marks: Vec<f64> = marker_beats
+        .iter()
+        .copied()
+        .filter(|beat| beat.is_finite() && *beat >= 0.0)
+        .collect();
+    marks.sort_by(f64::total_cmp);
+    marks.dedup_by(|a, b| (*a - *b).abs() < 1.0e-6);
+    let is_marker = |beat: f64| marks.iter().any(|mark| (mark - beat).abs() < 1.0e-6);
     let mut systems: Vec<(f64, f64)> = Vec::new();
     let mut i = 0usize;
     while systems.len() < max_systems {
@@ -5614,9 +5677,13 @@ fn notation_pdf_system_windows(
         // least one bar always; a single over-clamp bar is
         // chunked below).
         let target = notation_pdf_system_target_beats(paper);
+        // Batch 570: a bar-aligned rehearsal mark breaks the
+        // system early once half the target span is covered.
+        let phrase_min = target * 0.5;
         let mut k = 1usize;
         while k < NOTATION_PDF_MAX_BARS_PER_SYSTEM
             && bar_at(i + k) - start < target
+            && !(bar_at(i + k) - start >= phrase_min && is_marker(bar_at(i + k)))
             && bar_at(i + k + 1) - start <= 128.0
         {
             k += 1;
@@ -7998,18 +8065,30 @@ impl HirariAmeApp {
             .fold(0.0f64, |a, b| a.max(b));
         let measure_starts = self.measure_starts.get();
         let paper = notation_pdf_paper(view.pdf_paper);
-        let systems = notation_pdf_system_windows(end_beat, &measure_starts, span, paper);
+        // Batch 570: labelled arrange markers break systems early.
+        let marker_beats: Vec<f64> = self
+            .markers
+            .get()
+            .iter()
+            .filter(|marker| !marker.label.trim().is_empty())
+            .map(|marker| marker.beat)
+            .collect();
+        let systems =
+            notation_pdf_system_windows(end_beat, &measure_starts, span, paper, &marker_beats);
         let saved = notation_view_snapshot();
         let mut images: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(systems.len());
-        for (start, sys_span) in &systems {
+        for (system_index, (start, sys_span)) in systems.iter().enumerate() {
             NOTATION_VIEW.with(|cell| {
                 let mut view = cell.borrow_mut();
                 view.follow = false;
                 view.manual_start = Some(*start);
                 view.window_beats = *sys_span;
             });
+            // Batch 570: non-final systems justify to the slot
+            // width; the final system keeps its natural width.
+            let justified = system_index + 1 < systems.len();
             let image = self.render_score_image_at(
-                notation_pdf_system_canvas_width(*sys_span),
+                notation_pdf_system_canvas_width_justified(*sys_span, paper, justified),
                 NOTATION_PDF_EXPORT_SCALE,
             )?;
             images.push((image.width(), image.height(), image.as_raw().to_vec()));
@@ -8104,18 +8183,35 @@ impl HirariAmeApp {
             .fold(0.0f64, |a, b| a.max(b));
         let measure_starts = self.measure_starts.get();
         let paper = notation_pdf_paper(view.pdf_paper);
-        let systems = notation_pdf_system_windows(end_beat, &measure_starts, span, paper);
+        // Batch 570: labelled arrange markers break systems early.
+        let marker_beats: Vec<f64> = self
+            .markers
+            .get()
+            .iter()
+            .filter(|marker| !marker.label.trim().is_empty())
+            .map(|marker| marker.beat)
+            .collect();
+        let systems =
+            notation_pdf_system_windows(end_beat, &measure_starts, span, paper, &marker_beats);
         let saved = notation_view_snapshot();
         let collected: Result<Vec<vello::Scene>, String> = systems
             .iter()
-            .map(|(start, sys_span)| {
+            .enumerate()
+            .map(|(system_index, (start, sys_span))| {
                 NOTATION_VIEW.with(|cell| {
                     let mut view = cell.borrow_mut();
                     view.follow = false;
                     view.manual_start = Some(*start);
                     view.window_beats = *sys_span;
                 });
-                self.capture_score_scene_at(notation_pdf_system_canvas_width(*sys_span))
+                // Batch 570: non-final systems justify to the
+                // slot width; the final keeps its natural width.
+                let justified = system_index + 1 < systems.len();
+                self.capture_score_scene_at(notation_pdf_system_canvas_width_justified(
+                    *sys_span,
+                    paper,
+                    justified,
+                ))
             })
             .collect();
         NOTATION_VIEW.with(|cell| *cell.borrow_mut() = saved);
@@ -8130,10 +8226,15 @@ impl HirariAmeApp {
             if slot_in_page == 0 {
                 pages.push(Vec::new());
             }
-            // Batch 552: per-system natural width (constant
-            // logical px-per-beat across systems).
-            let canvas_w =
-                f64::from(notation_pdf_system_canvas_width(systems[i].1));
+            // Batch 552 natural widths; batch 570 justifies
+            // non-final systems to the slot width (same width
+            // the capture above used).
+            let justified = i + 1 < systems.len();
+            let canvas_w = f64::from(notation_pdf_system_canvas_width_justified(
+                systems[i].1,
+                paper,
+                justified,
+            ));
             let aspect = canvas_w / f64::from(NOTATION_EXPORT_HEIGHT);
             let rect = notation_pdf_system_slot(paper, aspect, slot_in_page);
             pages
@@ -9680,15 +9781,15 @@ mod tests {
         assert!((76.0..=80.0).contains(&target_l), "A4L target {target_l}");
         let target_p = notation_pdf_system_target_beats(a4p);
         assert!((53.0..=57.0).contains(&target_p), "A4P target {target_p}");
-        let windows_3_4 = notation_pdf_system_windows(100.0, &measures_3_4, 64.0, a4l);
+        let windows_3_4 = notation_pdf_system_windows(100.0, &measures_3_4, 64.0, a4l, &[]);
         assert_eq!(
             windows_3_4,
             vec![(0.0, 81.0), (81.0, 81.0)],
             "3/4 fills 27 bars per A4L system: {windows_3_4:?}"
         );
-        let windows_4_4 = notation_pdf_system_windows(130.0, &measures_4_4, 64.0, a4l);
+        let windows_4_4 = notation_pdf_system_windows(130.0, &measures_4_4, 64.0, a4l, &[]);
         assert_eq!(windows_4_4, vec![(0.0, 80.0), (80.0, 80.0)]);
-        let windows_4_4p = notation_pdf_system_windows(130.0, &measures_4_4, 64.0, a4p);
+        let windows_4_4p = notation_pdf_system_windows(130.0, &measures_4_4, 64.0, a4p, &[]);
         assert_eq!(
             windows_4_4p,
             vec![(0.0, 56.0), (56.0, 56.0), (112.0, 56.0)],
@@ -9696,7 +9797,7 @@ mod tests {
         );
         // A bar longer than the 128 clamp takes a 1-bar system.
         assert_eq!(
-            notation_pdf_system_windows(200.0, &long_bar, 64.0, a4l)[0],
+            notation_pdf_system_windows(200.0, &long_bar, 64.0, a4l, &[])[0],
             (0.0, 100.0)
         );
 
@@ -9708,9 +9809,46 @@ mod tests {
             MeasureStart { beat: 200.0, number: 2 },
         ];
         assert_eq!(
-            notation_pdf_system_windows(250.0, &huge_bar, 64.0, a4l),
+            notation_pdf_system_windows(250.0, &huge_bar, 64.0, a4l, &[]),
             vec![(0.0, 128.0), (128.0, 72.0), (200.0, 128.0)]
         );
+
+        // Batch 570 phrase breaks: bar-aligned rehearsal marks
+        // break systems early once half the target is covered
+        // (marks every 32 beats -> 64-beat systems on A4L);
+        // without marks the same span tiles at the 80 target.
+        let phrase_marks = [32.0, 64.0, 96.0, 128.0, 160.0, 192.0];
+        let phrased = notation_pdf_system_windows(200.0, &measures_4_4, 64.0, a4l, &phrase_marks);
+        assert_eq!(
+            phrased[..3],
+            [(0.0, 64.0), (64.0, 64.0), (128.0, 64.0)],
+            "phrase breaks precede each later mark: {phrased:?}"
+        );
+        assert_eq!(phrased.len(), 4, "final system runs to target: {phrased:?}");
+        let unphrased = notation_pdf_system_windows(200.0, &measures_4_4, 64.0, a4l, &[]);
+        assert_eq!(unphrased, vec![(0.0, 80.0), (80.0, 80.0), (160.0, 80.0)]);
+        // A mark inside a bar never breaks (declared v1); a
+        // mark at beat 0 is the first system start anyway.
+        let mid_bar = notation_pdf_system_windows(130.0, &measures_4_4, 64.0, a4l, &[0.0, 66.0]);
+        assert_eq!(mid_bar, vec![(0.0, 80.0), (80.0, 80.0)], "mid-bar mark: {mid_bar:?}");
+
+        // Batch 570 justification: non-final systems render at
+        // the slot-filling width, bounded to 0.8x..=1.5x of
+        // natural; the final system keeps its natural width.
+        assert_eq!(notation_pdf_system_canvas_width_justified(80.0, a4l, true), 1600, "snaps to the 80px grid (natural)");
+        assert_eq!(notation_pdf_system_canvas_width_justified(80.0, a4l, false), 1600);
+        assert_eq!(notation_pdf_system_canvas_width_justified(64.0, a4l, true), 1536, "snaps to the 64px grid near the 1567 target");
+        assert_eq!(
+            notation_pdf_system_canvas_width_justified(4.0, a4l, true),
+            300,
+            "short systems cap the stretch at 1.5x natural (200)"
+        );
+        assert_eq!(
+            notation_pdf_system_canvas_width_justified(128.0, a4l, true),
+            2048,
+            "long systems floor the compression at 0.8x natural (2560)"
+        );
+        assert_eq!(notation_pdf_system_canvas_width_justified(56.0, a4p, true), 1120, "snaps to the 56px grid (natural)");
 
         let red = vec![255u8, 0, 0, 255];
         let blue = vec![0u8, 0, 255, 255];
@@ -9787,7 +9925,7 @@ mod tests {
                 assert!(contains(b"/Count 3"), "note at beat 330 needs page 3");
                 assert!(
                     contains(b"/Width 4800"),
-                    "3x of the 1600px natural system width (80 beats)"
+                    "3x of the 1600px justified system width snapped to the span grid (batch 570)"
                 );
             }
             Err(error) if error.contains("no wgpu adapter") => {
