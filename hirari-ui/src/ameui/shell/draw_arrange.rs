@@ -4894,6 +4894,7 @@ mod navigation_tests {
                 breath: false,
                 ottava: 0,
                 ornament: 0,
+                arpeggio: false,
             }
         };
         assert!(core.replace_midi_note_contracts(

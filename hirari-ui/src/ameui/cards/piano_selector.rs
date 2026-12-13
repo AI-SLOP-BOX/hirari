@@ -1259,6 +1259,36 @@ impl HirariAmeApp {
                 });
             piano_tool_buttons.push(ornament_button.into());
         }
+        // Arpeggio toggle (batch 514): marks the effective
+        // selection (press again to clear).
+        {
+            let arpeggio_core = self.core.clone();
+            let arpeggio_notes = self.piano_notes.clone();
+            let arpeggio_selected = self.selected_note.clone();
+            let arpeggio_multi = self.selected_notes.clone();
+            let arpeggio_track = self.piano_track.clone();
+            let arpeggio_locked = self.arrange_locked.clone();
+            let arpeggio_feedback = self.transport_feedback.clone();
+            let arpeggio_status = self.status.clone();
+            let arpeggio_button = ButtonView::new("ARPEGGIO")
+                .action_id("piano.toggle_arpeggio")
+                .secondary()
+                .tooltip("Mark the selected note(s) on this track with an arpeggio line (press again to clear; one undo entry)")
+                .on_press(move |_| {
+                    let Some(core) = &arpeggio_core else { return };
+                    crate::ameui::shell::draw_piano::toggle_arpeggio_on_selected_notes(
+                        core,
+                        &arpeggio_notes,
+                        &arpeggio_selected,
+                        &arpeggio_multi,
+                        &arpeggio_track,
+                        &arpeggio_locked,
+                        &arpeggio_feedback,
+                        &arpeggio_status,
+                    );
+                });
+            piano_tool_buttons.push(arpeggio_button.into());
+        }
         // Ottava toggles (batch 502): display spans from the
         // selection's first to its last note (press again to clear).
         for (label, action, above) in [
@@ -1430,6 +1460,7 @@ impl HirariAmeApp {
                         breath: false,
                         ottava: 0,
                         ornament: 0,
+                        arpeggio: false,
                     });
                 }
                 // Also record a chord-track event so progression-aware
@@ -1705,6 +1736,7 @@ impl HirariAmeApp {
                             breath: false,
                             ottava: 0,
                             ornament: 0,
+                            arpeggio: false,
                         });
                     }
                     if (0..=127).contains(&chord_root) {
@@ -3378,6 +3410,76 @@ mod tests {
                 core.undo();
                 harness.app().refresh_arrange_state(&core);
                 assert_eq!(ornaments_of(harness.app()), vec![(60, 1), (64, 1), (67, 1)]);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn arpeggio_button_marks_and_clears_selected_notes_with_undo() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let track = core.add_midi_track();
+                assert_ne!(track, 0);
+                let start = core.beats_to_samples(0.0);
+                core.set_midi_note(
+                    track,
+                    60,
+                    90,
+                    start,
+                    core.beats_to_samples(1.0) - start,
+                );
+                app.show_genesis.set(false);
+                app.workspace_screen.set("MIDI".to_owned());
+                app.piano_track.set(track);
+                app.refresh_arrange_state(&core);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1200,
+                    },
+                )
+                .unwrap();
+                let arpeggio_of = |app: &HirariAmeApp| {
+                    app.piano_notes
+                        .get()
+                        .iter()
+                        .find(|note| note.track_id == track)
+                        .map(|note| note.arpeggio)
+                };
+                let arpeggio_button =
+                    |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| {
+                        harness
+                            .find_button_by_action("piano.toggle_arpeggio")
+                            .expect("arpeggio button must paint")
+                    };
+                assert_eq!(arpeggio_of(harness.app()), Some(false));
+                let first = harness
+                    .app()
+                    .piano_notes
+                    .get()
+                    .iter()
+                    .position(|note| note.track_id == track)
+                    .expect("note must mirror into the roll");
+                harness.app().selected_note.set(Some(first));
+
+                assert!(harness.click_button(arpeggio_button(&harness)).unwrap());
+                assert_eq!(harness.app().status.get(), "ARPEGGIO MARKED ON 1 NOTES");
+                assert_eq!(arpeggio_of(harness.app()), Some(true));
+                harness.refresh().unwrap();
+                assert!(harness.click_button(arpeggio_button(&harness)).unwrap());
+                assert_eq!(harness.app().status.get(), "ARPEGGIO CLEARED FROM 1 NOTES");
+                assert_eq!(arpeggio_of(harness.app()), Some(false));
+
+                core.undo();
+                harness.app().refresh_arrange_state(&core);
+                assert_eq!(arpeggio_of(harness.app()), Some(true));
             })
             .unwrap()
             .join()

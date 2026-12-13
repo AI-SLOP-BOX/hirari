@@ -945,6 +945,8 @@ struct NotationRenderNote {
     /// Ornament mark (batch 511): 0 none, 1 trill, 2 turn,
     /// 3 inverted turn, 4 mordent, 5 inverted mordent.
     ornament: u8,
+    /// Arpeggio mark (batch 514).
+    arpeggio: bool,
 }
 
 /// Articulation name for one note (batch 482): the trimmed
@@ -1052,6 +1054,8 @@ struct NotationLayoutNote {
     /// Ornament mark (batch 511): 0 none, 1 trill, 2 turn,
     /// 3 inverted turn, 4 mordent, 5 inverted mordent.
     ornament: u8,
+    /// Arpeggio mark (batch 514).
+    arpeggio: bool,
 }
 
 impl NotationLayoutNote {
@@ -1911,6 +1915,7 @@ fn notation_layout_notes(
                 breath: note.breath,
                 ottava: note.ottava,
                 ornament: note.ornament,
+                arpeggio: note.arpeggio,
             }
         })
         .collect();
@@ -3879,6 +3884,116 @@ fn paint_notation_ornament(
     }
 }
 
+/// One arpeggio span (batch 514): the wavy line's x and head
+/// extent for one flagged chord group.
+#[derive(Debug, Clone, PartialEq)]
+struct NotationArpeggioSpan {
+    x: f64,
+    top: f64,
+    bottom: f64,
+}
+
+/// Groups flagged layout notes into arpeggio spans (batch 514):
+/// same (staff, voice) onset groups (grace excluded, like chord
+/// onsets) where ANY member carries the mark; the span covers
+/// every member head. A lone flagged note paints a minimal
+/// span padded to ±6px around its head (declared).
+fn notation_arpeggio_spans(layout: &[NotationLayoutNote]) -> Vec<NotationArpeggioSpan> {
+    let mut out: Vec<NotationArpeggioSpan> = Vec::new();
+    for on_treble in [true, false] {
+        for voice in 0..=3u8 {
+            let mut order: Vec<usize> = (0..layout.len())
+                .filter(|&index| {
+                    (layout[index].steps >= 2) == on_treble
+                        && layout[index].voice == voice
+                        && !layout[index].grace
+                })
+                .collect();
+            order.sort_by(|&a, &b| {
+                layout[a]
+                    .start_beat
+                    .total_cmp(&layout[b].start_beat)
+                    .then_with(|| layout[b].steps.cmp(&layout[a].steps))
+            });
+            let mut i = 0;
+            while i < order.len() {
+                let first = order[i];
+                if !layout[first].start_beat.is_finite() {
+                    i += 1;
+                    continue;
+                }
+                let mut members = vec![first];
+                let mut j = i + 1;
+                while j < order.len() {
+                    let cur = order[j];
+                    if !layout[cur].start_beat.is_finite()
+                        || (layout[cur].start_beat - layout[first].start_beat).abs() > 1.0e-6
+                    {
+                        break;
+                    }
+                    members.push(cur);
+                    j += 1;
+                }
+                if members.iter().any(|&m| layout[m].arpeggio) {
+                    let x = members.iter().map(|&m| layout[m].x).fold(f64::INFINITY, f64::min)
+                        - 11.0;
+                    let mut top =
+                        members.iter().map(|&m| layout[m].y).fold(f64::INFINITY, f64::min);
+                    let mut bottom =
+                        members.iter().map(|&m| layout[m].y).fold(f64::NEG_INFINITY, f64::max);
+                    if bottom - top < 12.0 {
+                        let mid = (top + bottom) / 2.0;
+                        top = mid - 6.0;
+                        bottom = mid + 6.0;
+                    }
+                    out.push(NotationArpeggioSpan { x, top, bottom });
+                }
+                i = j;
+            }
+        }
+    }
+    out
+}
+
+/// Wavy-line points for one arpeggio span (batch 514): x
+/// alternates ±3px every 4px of descent (pure so painter and
+/// tests share one definition).
+fn notation_arpeggio_points(span: &NotationArpeggioSpan) -> Vec<(f64, f64)> {
+    let mut points = Vec::new();
+    let mut y = span.top;
+    let mut flip = false;
+    while y < span.bottom {
+        points.push((span.x + if flip { 3.0 } else { -3.0 }, y));
+        flip = !flip;
+        y += 4.0;
+    }
+    points.push((span.x, span.bottom));
+    points
+}
+
+/// Strokes arpeggio spans (batch 514) after the heads so the
+/// wiggle caps them.
+fn paint_notation_arpeggios(
+    scene: &mut vello::Scene,
+    context: &CanvasContext,
+    spans: &[NotationArpeggioSpan],
+) {
+    let note_color = themed(context.theme().text, 235);
+    let stroke = Stroke::new(1.25);
+    for span in spans {
+        let points = notation_arpeggio_points(span);
+        if points.len() < 2 {
+            continue;
+        }
+        let mut path = vello::kurbo::BezPath::new();
+        path.move_to(points[0]);
+        for point in &points[1..] {
+            path.line_to(*point);
+        }
+        scene.stroke(&stroke, Affine::IDENTITY, note_color, None, &path);
+    }
+}
+
 /// Paints one articulation name (batch 482) beyond the stem
 /// tip, centered on the stem — clear of the tuplet digit row,
 /// which sits closer to the tip.
@@ -4181,6 +4296,7 @@ fn paint_notation_note(
         breath: false,
         ottava: 0,
         ornament: 0,
+        arpeggio: false,
     };
     let (layout, _) = notation_layout_notes(std::slice::from_ref(&render), &[]);
     let note = &layout[0];
@@ -4558,6 +4674,7 @@ impl HirariAmeApp {
                 breath: note.breath,
                 ottava: note.ottava,
                 ornament: note.ornament,
+                arpeggio: note.arpeggio,
             });
             render_selected.push(selected);
         }
@@ -4791,6 +4908,9 @@ impl HirariAmeApp {
                 paint_notation_ornament(scene, context, &bounds, note);
             }
         }
+        // Batch 514: arpeggio wiggle lines (grouped over the
+        // full list like ties; the canvas clips offscreen spans).
+        paint_notation_arpeggios(scene, context, &notation_arpeggio_spans(&layout_notes));
         // Batch 448: live Shift-marquee rectangle over the staves
         // (same accent fill/stroke idiom as the piano roll).
         if let Some((x1, y1, x2, y2)) = self.notation_marquee {
@@ -5365,6 +5485,7 @@ mod tests {
             breath: false,
             ottava: 0,
             ornament: 0,
+            arpeggio: false,
         }
     }
 
@@ -5656,6 +5777,7 @@ mod tests {
             breath: false,
             ottava: 0,
             ornament: 0,
+            arpeggio: false,
         };
         let (hx, hy) = head_at(&geometry, 64, 4.0);
         let end_x = geometry.x_for_beat(5.0) - geometry.x0;
@@ -6771,6 +6893,7 @@ mod tests {
             breath: false,
             ottava: 0,
             ornament: 0,
+            arpeggio: false,
         }
     }
 
@@ -7477,6 +7600,36 @@ mod tests {
         let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0]);
         assert_eq!(layout[0].ornament, 4);
         assert_eq!(layout[1].ornament, 0);
+    }
+
+    #[test]
+    fn arpeggio_spans_group_flagged_chords_and_wiggle_alternates() {
+        // Batch 514: any flagged member marks the whole onset
+        // group; a lone flagged note pads to a minimal span.
+        let mut low = render_test_note(64, 0.0, 1.0);
+        let mut mid = render_test_note(67, 0.0, 1.0);
+        mid.arpeggio = true;
+        let high = render_test_note(71, 0.0, 1.0);
+        let mut lone = render_test_note(64, 2.0, 1.0);
+        lone.arpeggio = true;
+        let plain = render_test_note(64, 4.0, 1.0);
+        let (layout, _) = notation_layout_notes(&[low, mid, high, lone, plain], &[0.0, 8.0]);
+        let spans = notation_arpeggio_spans(&layout);
+        assert_eq!(spans.len(), 2, "flagged chord + lone note: {spans:?}");
+        let chord = &spans[0];
+        assert_eq!(chord.x, layout[0].x - 11.0);
+        assert_eq!(chord.top, layout[2].y, "top head is the highest tone");
+        assert_eq!(chord.bottom, layout[0].y);
+        let lone_span = &spans[1];
+        assert_eq!(lone_span.bottom - lone_span.top, 12.0, "lone note pads to a minimal span");
+        assert_eq!((lone_span.top + lone_span.bottom) / 2.0, layout[3].y);
+        // Wiggle points alternate sides every 4px, end centred.
+        let points = notation_arpeggio_points(chord);
+        assert!(points.len() >= 3);
+        assert_eq!(points[0].0, chord.x - 3.0);
+        assert_eq!(points[1].0, chord.x + 3.0);
+        assert_eq!(points[0].1, chord.top);
+        assert_eq!(points.last().unwrap(), &(chord.x, chord.bottom));
     }
 
     #[test]
@@ -8354,6 +8507,7 @@ mod tests {
                 breath: false,
                 ottava: 0,
                 ornament: 0,
+                arpeggio: false,
             }
         };
         let notes = vec![

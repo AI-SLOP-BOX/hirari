@@ -182,6 +182,7 @@ fn midi_contracts_from_packed(
             breath: false,
             ottava: 0,
             ornament: 0,
+            arpeggio: false,
         };
         if note.validate().is_err() {
             return None;

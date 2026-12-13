@@ -46,6 +46,8 @@ pub struct MusicXmlNote {
     /// 0 none, 1 trill-mark, 2 turn, 3 inverted-turn,
     /// 4 mordent, 5 inverted-mordent (the contract's codes).
     pub ornament: u8,
+    /// Arpeggio mark from `<arpeggiate/>` notations (batch 514).
+    pub arpeggio: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -470,18 +472,19 @@ fn tie_types(note: Node<'_, '_>) -> (bool, bool) {
     (starts, stops)
 }
 
-/// Notation flags of a note element (batches 501/512):
-/// `(fermata, breath, slur_start, slur_end, ornament)` from
-/// its `<notations>` children. Breath marks live under
-/// `<articulations>`, ornaments under `<ornaments>`; slur
-/// start/stop read the `type` attribute. Placement attributes
-/// are ignored (declared); unknown ornament elements (shake,
-/// schleifer, ...) read as none (declared).
-fn notation_flags(note: Node<'_, '_>) -> (bool, bool, bool, bool, u8) {
-    let (mut fermata, mut breath, mut slur_start, mut slur_end, mut ornament) =
-        (false, false, false, false, 0u8);
+/// Notation flags of a note element (batches 501/512/514):
+/// `(fermata, breath, slur_start, slur_end, ornament,
+/// arpeggio)` from its `<notations>` children. Breath marks
+/// live under `<articulations>`, ornaments under
+/// `<ornaments>`; slur start/stop read the `type` attribute.
+/// Placement attributes are ignored (declared); unknown
+/// ornament elements (shake, schleifer, ...) read as none
+/// (declared).
+fn notation_flags(note: Node<'_, '_>) -> (bool, bool, bool, bool, u8, bool) {
+    let (mut fermata, mut breath, mut slur_start, mut slur_end, mut ornament, mut arpeggio) =
+        (false, false, false, false, 0u8, false);
     let Some(notations) = child(note, "notations") else {
-        return (fermata, breath, slur_start, slur_end, ornament);
+        return (fermata, breath, slur_start, slur_end, ornament, arpeggio);
     };
     for element in notations.children().filter(|node| node.is_element()) {
         match element.tag_name().name() {
@@ -500,6 +503,7 @@ fn notation_flags(note: Node<'_, '_>) -> (bool, bool, bool, bool, u8) {
                     breath = true;
                 }
             }
+            "arpeggiate" => arpeggio = true,
             "ornaments" => {
                 for child in element.children().filter(|node| node.is_element()) {
                     let code = match child.tag_name().name() {
@@ -518,7 +522,7 @@ fn notation_flags(note: Node<'_, '_>) -> (bool, bool, bool, bool, u8) {
             _ => {}
         }
     }
-    (fermata, breath, slur_start, slur_end, ornament)
+    (fermata, breath, slur_start, slur_end, ornament, arpeggio)
 }
 
 pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
@@ -857,7 +861,7 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
                             let voice = (voice_number - 1) as u8;
                             let start_beat = measure_start + note_start;
                             let (tie_start, tie_stop) = tie_types(element);
-                            let (fermata, breath, slur_start, slur_end, ornament) =
+                            let (fermata, breath, slur_start, slur_end, ornament, arpeggio) =
                                 notation_flags(element);
                             let key = (pitch, voice);
                             let mut merged = false;
@@ -912,6 +916,7 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
                                     slur_end,
                                     ottava,
                                     ornament,
+                                    arpeggio,
                                 });
                                 if grace {
                                     let index = notes.len() - 1;
@@ -1143,6 +1148,8 @@ pub struct MusicXmlExportNote {
     /// 1 trill-mark, 2 turn, 3 inverted-turn, 4 mordent,
     /// 5 inverted-mordent.
     pub ornament: u8,
+    /// Emit `<arpeggiate/>` (batch 514).
+    pub arpeggio: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1527,6 +1534,9 @@ pub fn export_musicxml(
                     if note.breath {
                         inner.push_str("<articulations><breath-mark/></articulations>");
                     }
+                    if note.arpeggio {
+                        inner.push_str("<arpeggiate/>");
+                    }
                     // Batch 512: ornament marks (unknown codes
                     // above 5 emit nothing — declared).
                     let ornament_xml = match note.ornament {
@@ -1700,6 +1710,7 @@ mod tests {
                     hairpin: 0,
                     ottava: 0,
                     ornament: 0,
+                    arpeggio: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1716,6 +1727,7 @@ mod tests {
                     hairpin: 0,
                     ottava: 0,
                     ornament: 0,
+                    arpeggio: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1732,6 +1744,7 @@ mod tests {
                     hairpin: 0,
                     ottava: 0,
                     ornament: 0,
+                    arpeggio: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1810,6 +1823,7 @@ mod tests {
                     hairpin: 0,
                     ottava: 0,
                     ornament: 0,
+                    arpeggio: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1826,6 +1840,7 @@ mod tests {
                     hairpin: 0,
                     ottava: 0,
                     ornament: 0,
+                    arpeggio: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1894,6 +1909,7 @@ mod tests {
                     hairpin: 0,
                     ottava: 0,
                     ornament: 0,
+                    arpeggio: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1910,6 +1926,7 @@ mod tests {
                     hairpin: 0,
                     ottava: 0,
                     ornament: 0,
+                    arpeggio: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1926,6 +1943,7 @@ mod tests {
                     hairpin: 0,
                     ottava: 0,
                     ornament: 0,
+                    arpeggio: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1942,6 +1960,7 @@ mod tests {
                     hairpin: 0,
                     ottava: 0,
                     ornament: 0,
+                    arpeggio: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2072,6 +2091,7 @@ mod tests {
                     hairpin: 3,
                     ottava: 0,
                     ornament: 0,
+                    arpeggio: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2088,6 +2108,7 @@ mod tests {
                     hairpin: 4,
                     ottava: 0,
                     ornament: 0,
+                    arpeggio: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2235,6 +2256,7 @@ mod tests {
                     slur_end: false,
                     ottava: 3,
                     ornament: 0,
+                    arpeggio: false,
                 },
                 MusicXmlExportNote {
                     start_beat: 1.0,
@@ -2251,6 +2273,7 @@ mod tests {
                     slur_end: false,
                     ottava: 4,
                     ornament: 0,
+                    arpeggio: false,
                 },
             ],
         });
@@ -2434,6 +2457,7 @@ mod tests {
                     slur_end: false,
                     ottava: 0,
                     ornament: 4,
+                    arpeggio: false,
                 },
                 MusicXmlExportNote {
                     start_beat: 1.0,
@@ -2450,6 +2474,7 @@ mod tests {
                     slur_end: false,
                     ottava: 0,
                     ornament: 5,
+                    arpeggio: false,
                 },
             ],
         });
@@ -2497,6 +2522,45 @@ mod tests {
             .map(|note| note.ornament)
             .collect();
         assert_eq!(ornaments, vec![1, 2, 0, 0]);
+    }
+
+    #[test]
+    fn arpeggio_round_trip_and_plain_export_emits_none() {
+        // Batch 514: the arpeggio flag exports as <arpeggiate/>
+        // inside notations and parses back onto the note.
+        let mut parts = export_part();
+        parts[0].notes[1].arpeggio = true;
+        let xml = export_musicxml(&parts, &[], &[], "Arp", &[], &KeySignatureContract::default(), &[]).unwrap();
+        assert!(xml.contains("<arpeggiate/>"), "{xml}");
+        let score = parse_musicxml(&xml).unwrap();
+        let flags: Vec<bool> = score.parts[0]
+            .notes
+            .iter()
+            .map(|note| note.arpeggio)
+            .collect();
+        assert_eq!(flags, vec![false, true, false]);
+
+        let plain = export_musicxml(&export_part(), &[], &[], "Plain", &[], &KeySignatureContract::default(), &[]).unwrap();
+        assert!(!plain.contains("arpeggiate"), "arpeggio-free export:\n{plain}");
+    }
+
+    #[test]
+    fn arpeggiate_import_maps_onto_note() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1"><part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+<part id="P1">
+<measure number="1"><attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><notations><arpeggiate type="up"/></notations></note>
+<note><pitch><step>E</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice></note>
+</measure>
+</part></score-partwise>"#;
+        let score = parse_musicxml(xml).unwrap();
+        let flags: Vec<bool> = score.parts[0]
+            .notes
+            .iter()
+            .map(|note| note.arpeggio)
+            .collect();
+        assert_eq!(flags, vec![true, false]);
     }
 
     #[test]

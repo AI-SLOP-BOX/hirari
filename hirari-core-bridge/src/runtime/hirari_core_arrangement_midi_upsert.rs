@@ -43,6 +43,7 @@ fn default_legacy_note(
         breath: false,
         ottava: 0,
         ornament: 0,
+        arpeggio: false,
     }
 }
 

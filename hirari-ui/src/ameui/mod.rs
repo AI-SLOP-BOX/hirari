@@ -646,6 +646,7 @@ mod undo_checked_tests {
             breath: false,
             ottava: 0,
             ornament: 0,
+            arpeggio: false,
         };
         assert!(replace_notes(
             &core,
@@ -883,6 +884,7 @@ fn notes_to_contracts(core: &HirariCore, notes: &[PianoNote]) -> Vec<MidiNoteCon
                 breath: note.breath,
                 ottava: note.ottava,
                 ornament: note.ornament,
+                arpeggio: note.arpeggio,
             }
         })
         .collect()

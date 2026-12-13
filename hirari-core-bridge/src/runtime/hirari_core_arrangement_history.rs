@@ -1620,6 +1620,7 @@ mod abort_poison_tests {
                 breath: false,
                 ottava: 0,
                 ornament: 0,
+                arpeggio: false,
             }],
             false
         ));

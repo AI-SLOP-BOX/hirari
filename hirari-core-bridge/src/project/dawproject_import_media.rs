@@ -653,6 +653,7 @@ let mut media_path_by_source = HashMap::<String, String>::new();
                             breath,
                             ottava,
                             ornament,
+                            arpeggio: false,
                         });
                     }
                 }

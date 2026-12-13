@@ -914,6 +914,12 @@ pub struct MidiNoteContract {
     /// when nonzero, so legacy documents stay byte-identical.
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub ornament: u8,
+    /// Arpeggio mark (batch 514): the note's chord paints a
+    /// wavy arpeggiation line. Notation authorship only
+    /// (playback ignores it, like `voice`). Serialized only
+    /// when true, so legacy documents stay byte-identical.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub arpeggio: bool,
 }
 
 /// MIDI messages emitted for an articulation at note-on or note-off.

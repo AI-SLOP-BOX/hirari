@@ -694,6 +694,7 @@ mod tests {
             breath: false,
             ottava: 0,
             ornament: 0,
+            arpeggio: false,
         }
     }
 

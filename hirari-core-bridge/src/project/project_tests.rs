@@ -1060,6 +1060,7 @@ mod tests {
             breath: false,
             ottava: 0,
             ornament: 0,
+            arpeggio: false,
         });
         document.midi_events = vec![
             crate::midi::MIDIEvent {

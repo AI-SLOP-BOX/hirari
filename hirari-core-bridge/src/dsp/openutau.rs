@@ -144,6 +144,7 @@ pub fn notes_as_midi(
             breath: false,
             ottava: 0,
             ornament: 0,
+            arpeggio: false,
         };
         contract.validate().map_err(|error| error.to_string())?;
         result.push(contract);

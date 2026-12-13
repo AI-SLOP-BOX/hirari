@@ -425,6 +425,9 @@ pub struct PianoNote {
     /// 5 inverted mordent. Carried through notes_to_contracts
     /// like take_id.
     pub ornament: u8,
+    /// Arpeggio mark mirrored from the contract (batch 514).
+    /// Carried through notes_to_contracts like take_id.
+    pub arpeggio: bool,
 }
 
 /// Formats a MIDI pitch without underflowing at note 0 (`C-1`). Values above
@@ -523,6 +526,8 @@ pub(crate) fn try_parse_midi_notes_with_onsets(
         ottava: u8,
         #[serde(default)]
         ornament: u8,
+        #[serde(default)]
+        arpeggio: bool,
     }
     let layouts = serde_json::from_str::<Vec<NoteLayout>>(notes_json).ok()?;
     let mut notes = layouts
@@ -563,6 +568,7 @@ pub(crate) fn try_parse_midi_notes_with_onsets(
                     breath: layout.breath,
                     ottava: layout.ottava,
                     ornament: layout.ornament,
+                    arpeggio: layout.arpeggio,
                 },
                 layout.start_sample,
             ))
