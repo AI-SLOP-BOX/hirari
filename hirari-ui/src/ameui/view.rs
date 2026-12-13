@@ -2544,8 +2544,9 @@ impl HirariAmeApp {
                     let score_export_slot = self.pending_score_export.clone();
                     let score_export_open = self.score_export_dialog_open.clone();
                     let score_export_project_open = self.save_dialog_open.clone();
+                    let score_export_png_pdf = self.score_export_pdf.clone();
                     let score_export_button =
-                        ButtonView::new("EXPORT PNG")
+                        ButtonView::new("PNG")
                             .small()
                             .secondary()
                             .tooltip("Export the current notation window as a PNG image")
@@ -2553,12 +2554,13 @@ impl HirariAmeApp {
                             .on_press(move |_| {
                                 if score_export_open.get() || score_export_project_open.get() {
                                     score_export_status.set(
-                                        "SCORE PNG EXPORT: ANOTHER FILE DIALOG IS OPEN"
+                                        "SCORE EXPORT: ANOTHER FILE DIALOG IS OPEN"
                                             .to_owned(),
                                     );
                                     return;
                                 }
                                 score_export_open.set(true);
+                                score_export_png_pdf.set(false);
                                 let dialog =
                                     ame_ui::platform::NativeFileDialog::new()
                                         .set_file_name("score.png")
@@ -2569,6 +2571,42 @@ impl HirariAmeApp {
                                 );
                                 score_export_status
                                     .set("CHOOSE SCORE PNG DESTINATION".to_owned());
+                            });
+                    let score_pdf_export_status = self.status.clone();
+                    let score_pdf_export_slot = self.pending_score_export.clone();
+                    let score_pdf_export_open = self.score_export_dialog_open.clone();
+                    let score_pdf_export_project_open = self.save_dialog_open.clone();
+                    let score_pdf_export_pdf = self.score_export_pdf.clone();
+                    let score_pdf_export_button =
+                        ButtonView::new("PDF")
+                            .small()
+                            .secondary()
+                            .tooltip(
+                                "Export the current notation window as a printable PDF (raster image, 3x)",
+                            )
+                            .action_id("notation.export_pdf")
+                            .on_press(move |_| {
+                                if score_pdf_export_open.get()
+                                    || score_pdf_export_project_open.get()
+                                {
+                                    score_pdf_export_status.set(
+                                        "SCORE EXPORT: ANOTHER FILE DIALOG IS OPEN"
+                                            .to_owned(),
+                                    );
+                                    return;
+                                }
+                                score_pdf_export_open.set(true);
+                                score_pdf_export_pdf.set(true);
+                                let dialog =
+                                    ame_ui::platform::NativeFileDialog::new()
+                                        .set_file_name("score.pdf")
+                                        .add_filter("PDF document", &["pdf"]);
+                                crate::ameui::store_dialog_handle(
+                                    &score_pdf_export_slot,
+                                    dialog.save_file_handle(),
+                                );
+                                score_pdf_export_status
+                                    .set("CHOOSE SCORE PDF DESTINATION".to_owned());
                             });
                     page_views.push(View::Card(vec![View::VStack(vec![
                         View::HStack(vec![
@@ -2583,7 +2621,14 @@ impl HirariAmeApp {
                             key_caption,
                             View::HStack(key_buttons),
                             View::HStack(notation_voice_views),
-                            score_export_button.into(),
+                        ]),
+                        // Batch 540: exports ride their own row —
+                        // the crowded notation header ellipsizes
+                        // trailing buttons to unreadable stubs.
+                        View::HStack(vec![
+                            View::Spacer,
+                            View::from(score_export_button).frame(Some(84), Some(30)),
+                            View::from(score_pdf_export_button).frame(Some(84), Some(30)),
                         ]),
                         View::canvas("notation").frame(None, Some(260)),
                     ])]));

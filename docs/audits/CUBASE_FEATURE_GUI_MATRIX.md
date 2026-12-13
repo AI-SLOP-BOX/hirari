@@ -1,0 +1,47 @@
+# Cubase機能/GUIマトリクス監査（第540弾）
+
+基準コミット: `d325038a`（第539弾）+ 本監査で実装する第540弾。
+判定は Hirari のコード・UI表面・Linux検証証跡だけに基づく。Cubase実機との
+同一工程比較はこの環境では実施していないため、本表は同等性・優位性を
+主張しない。
+
+## 判定語
+
+- **画面完結（Linux検証）**: UI操作経路があり、Linuxスライスの自動テストで
+  対象機能が通過した。実オーディオデバイスや第三者製品での検証を意味しない。
+- **実装あり・部分**: 機能はあるが、宣言済みの制限や未対応分岐が残る。
+- **エンジン契約のみ**: API/内部契約はあるが、画面からの制作工程が未確認。
+- **未実装**: 利用者向け機能がない。
+- **外部検証待ち**: このLinux環境に実体がないため検証できない。
+
+## マトリクス
+
+| 領域 | Hirari の現行証跡 | 判定 | 残件・注意 |
+| --- | --- | --- | --- |
+| プロジェクト保存/読込/アーカイブ/復旧 | 非同期save/archive/import worker、世代バックアップ、`.hirari-package`、versions/history画面 | 画面完結（Linux検証） | 故障注入・電源断・実ファイルでの移行確認は未実施 |
+| Arrange/トラック/クリップ/マーカー/コードレーン | AmeUI arrange、clip inspector、markers card、chord lane、comp lane attach | 画面完結（Linux検証） | 大規模セッションの体感・長時間安定性は別ゲート |
+| トランスポート/テンポ/拍子/調号 | transport、tempo card（TAP TEMPO含む）、tempo/meter/key timeline、undo記録 | 画面完結（Linux検証） | 実機同期機器との位相検証は未実施 |
+| 録音/テイク/コンピング/入力監視 | 録音、punch/cycle、take lane、comp quick-swipe、入力監視3状態、recovery card | 実装あり・部分 | 物理デバイス録音は外部検証待ち。環境内はPipeWire JACK duplexのignoredテスト通過まで |
+| MIDI編集（ピアノロール） | note/velocity/continuous編集、quantize、humanize、groove、hitpoints、logical editor、drum mode | 画面完結（Linux検証） | drum modeは表示モードであり、GM等の名前付きドラムマップ網羅とは数えない |
+| Step Sequencer | 最大128ステップ、独立lane長、REVERSE、プリセット、スケール生成、拍子連動セパレータ、repeat再生 | 画面完結（Linux検証） | Cubase Pattern Editorとの画面・操作感の直接比較は未実施 |
+| 譜面/Score編集 | 五線譜編集、声部、休符、タイ、beam分割、tuplets、調号/拍子の再掲、各種記譜マーク、drum/grace/cue等 | 実装あり・部分 | cross-staff beam等の組版規則が残る。印刷ページ設定・ページ分割はない |
+| 楽譜出力 | PNG exportに加え、第540弾でPDF export（現ウィンドウ、960x390pt、3倍ラスター画像）を追加。Linuxでpopplerを開いて描画確認済み | 実装あり・部分 | ベクター組版PDFではない。現行ウィンドウのみで、ページ分割・用紙設定は未実装 |
+| 音声ピッチ/時間編集 | VariAudio segment編集、warp/flex、group quantize、ARA2 endpoint契約 | 画面完結（Linux検証） | 実ARA fixtureでharvest/archive往復を確認済み。商用ARAパートナー製品との連携は外部検証待ち |
+| ミキサー/ルーティング/Control Room | mixer desk/dock、sends、VCA、direct routing、PDC、cue/control room、mix snapshots、track presets | 画面完結（Linux検証） | 実機モニター環境での信号比較は未実施 |
+| プラグイン（VST3/CLAP） | AmeKitへ分離したprotocol/catalog、sandbox worker、multi-out、preset/blocklist、native editor attachのfixture検証 | 実装あり・部分 | 第三者VST3/AU/CLAPの網羅互換は外部検証待ち。`engine_capabilities_json()` の状態語は網羅検証済みを意味しない |
+| オートメーション/MIDI Learn/マクロ | automation lanes、MIDI learn、macro mapping、plugin parameter automation | 画面完結（Linux検証） | 実コントローラでの長時間操作は未検証 |
+| 外部同期/ビデオ | MIDI clock、SPP、MMC、MTC、video clip/sync | 実装あり・部分 | 同期先実機・タイムコード機器は外部検証待ち |
+| 書き出し/納品 | bounce、stems、export queue、loudness preset/settle、score PNG/PDF | 画面完結（Linux検証） | コーデック網羅・納品先での再生確認は外部検証待ちの部分が残る |
+| 交換形式 | MIDI、MusicXML（grace/調号/wedge/notations/harmony等）、DAWproject、archive、Moufu snapshot公開 | 実装あり・部分 | Cubase等外部DAWでの実ファイル往復は未検証。Moufuは一方向スナップショット公開が中心 |
+| 空間音響 | speaker arrangement契約、HRTF kernel結線点 | エンジン契約のみ | Dolby Atmos等の外部レンダラー連携は未実装/外部検証待ち |
+| OS/実機バックエンド | Linux JACK/ALSA環境内プローブ、soakテスト | 外部検証待ち | Windows ASIO実機、物理デバイス録音再生、第三者プラグイン網羅は未実施 |
+| 配布/アクセシビリティ/長期運用 | diagnostics、recovery、history、署名・配布に向けた基盤作業 | 実装あり・部分 | アクセシビリティ監査と長時間・大規模セッションの実測は未完 |
+
+## 第540弾で選んだ理由
+
+譜面の画面表示、PNG出力、MusicXML/DAWproject交換までは揃っていたが、
+印刷用PDFがなかった。PDFはこのLinux環境内で生成ファイルそのものを
+検証できる（バイト列のxref/画像ストリーム検証、`pdfinfo`、`pdftoppm`
+描画確認）ため、監査で特定した検証可能な空白の中で最も価値が高く、
+リスクの小さい項目として選んだ。ベクター組版とページ分割は残件として
+明示し、Cubase級と断言しない。

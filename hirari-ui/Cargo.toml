@@ -26,6 +26,7 @@ hirari-moufu-adapter.workspace = true
 
 # 🟢 UTILS & INFRASTRUCTURE
 anyhow.workspace = true
+flate2 = "1"
 log.workspace = true
 rfd.workspace = true
 sys-locale = "0.3"

@@ -1622,6 +1622,7 @@ dependencies = [
  "ame-kit",
  "ame-ui",
  "anyhow",
+ "flate2",
  "hirari-core-bridge",
  "hirari-moufu-adapter",
  "log",

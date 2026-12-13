@@ -459,10 +459,14 @@ impl HirariAmeApp {
                 }
             }
         }
-        // Score-PNG export outcomes drain the same way on their own
-        // slot (batch 429): one pick renders + writes the PNG through
-        // the offscreen path; cancel/error close the session loudly.
+        // Score export outcomes drain the same way on their own
+        // slot (batch 429 PNG; batch 540 PDF): one pick renders +
+        // writes through the offscreen path in the format chosen
+        // when the dialog opened; cancel/error close the session
+        // loudly.
         if self.score_export_dialog_open.get() {
+            let pdf = self.score_export_pdf.get();
+            let format = if pdf { "PDF" } else { "PNG" };
             let mut exported = false;
             for (handle, outcomes) in drain_dialog_outcome_groups(&self.pending_score_export) {
                 if exported {
@@ -473,40 +477,50 @@ impl HirariAmeApp {
                         break;
                     }
                     self.score_export_dialog_open.set(false);
+                    self.score_export_pdf.set(false);
                     match dialog_picked_path(outcome) {
                         Ok(Some(mut path)) => {
                             discard_dialog_queue(&handle);
                             clear_dialog_slot(&self.pending_score_export);
                             exported = true;
                             if path.extension().is_none() {
-                                path.set_extension("png");
+                                path.set_extension(if pdf { "pdf" } else { "png" });
                             }
-                            match self.export_score_png(&path) {
+                            let result = if pdf {
+                                self.export_score_pdf(&path)
+                            } else {
+                                self.export_score_png(&path)
+                            };
+                            match result {
                                 Ok(()) => {
                                     self.status.set(format!(
-                                        "SCORE PNG EXPORTED: {}",
+                                        "SCORE {format} EXPORTED: {}",
                                         path.display()
                                     ));
                                     self.set_transport_feedback(format!(
-                                        "Score PNG exported: {}",
+                                        "Score {format} exported: {}",
                                         path.display()
                                     ));
                                 }
                                 Err(error) => {
-                                    self.status.set(format!("SCORE PNG EXPORT FAILED: {error}"));
+                                    self.status.set(format!(
+                                        "SCORE {format} EXPORT FAILED: {error}"
+                                    ));
                                     self.set_transport_feedback(format!(
-                                        "Score PNG export failed: {error}"
+                                        "Score {format} export failed: {error}"
                                     ));
                                 }
                             }
                         }
                         Ok(None) => {
-                            self.status.set("SCORE PNG EXPORT CANCELLED".to_owned());
+                            self.status
+                                .set(format!("SCORE {format} EXPORT CANCELLED"));
                         }
                         Err(error) => {
-                            self.status.set(format!("SCORE PNG EXPORT FAILED: {error}"));
+                            self.status
+                                .set(format!("SCORE {format} EXPORT FAILED: {error}"));
                             self.set_transport_feedback(format!(
-                                "Score PNG export failed: {error}"
+                                "Score {format} export failed: {error}"
                             ));
                         }
                     }

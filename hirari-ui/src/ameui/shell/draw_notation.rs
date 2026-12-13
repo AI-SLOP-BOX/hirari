@@ -19,6 +19,12 @@ const NOTATION_WINDOW_BEATS: f64 = 64.0;
 const NOTATION_EXPORT_WIDTH: u32 = 1280;
 const NOTATION_EXPORT_HEIGHT: u32 = 520;
 const NOTATION_EXPORT_SCALE: f32 = 2.0;
+/// PDF print export (batch 540): the same painter at 3x on a
+/// 960x390pt page (the logical export aspect, 32:13), so the
+/// embedded raster is 3840x1560.
+const NOTATION_PDF_EXPORT_SCALE: f32 = 3.0;
+const NOTATION_PDF_PAGE_WIDTH_PT: u32 = 960;
+const NOTATION_PDF_PAGE_HEIGHT_PT: u32 = 390;
 
 /// Selectable notation window spans, in beats. The header zoom cycler
 /// steps through these (32 -> 64 -> 128 -> 32); `px_per_beat` is always
@@ -5159,6 +5165,112 @@ fn paint_notation_note(
     }
 }
 
+/// Builds a one-page PDF embedding an RGBA8 raster (batch 540).
+/// Alpha is discarded (the score painter fills an opaque paper
+/// background); rows use PNG predictor 15 with filter 0. Pure so
+/// the writer contract is testable without a GPU adapter.
+fn score_pdf_bytes(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    use std::io::Write as _;
+
+    if width == 0 || height == 0 {
+        return Err("PDF dimensions must be non-zero".to_owned());
+    }
+    let pixels = usize::try_from(width)
+        .ok()
+        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+        .ok_or_else(|| "PDF byte size overflow".to_owned())?;
+    let expected = pixels
+        .checked_mul(4)
+        .ok_or_else(|| "PDF byte size overflow".to_owned())?;
+    if rgba.len() != expected {
+        return Err(format!(
+            "RGBA buffer length {} does not match {width}x{height}x4 ({expected})",
+            rgba.len()
+        ));
+    }
+    let row_bytes = usize::try_from(width)
+        .ok()
+        .and_then(|w| w.checked_mul(3))
+        .ok_or_else(|| "PDF byte size overflow".to_owned())?;
+    let mut rgb = Vec::with_capacity(
+        row_bytes
+            .checked_add(1)
+            .and_then(|row| row.checked_mul(height as usize))
+            .ok_or_else(|| "PDF byte size overflow".to_owned())?,
+    );
+    for y in 0..height as usize {
+        rgb.push(0);
+        let row_start = y * width as usize * 4;
+        for pixel in rgba[row_start..row_start + width as usize * 4].chunks_exact(4) {
+            rgb.extend_from_slice(&pixel[..3]);
+        }
+    }
+    let mut encoder =
+        flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    encoder
+        .write_all(&rgb)
+        .map_err(|error| format!("PDF image compression failed: {error}"))?;
+    let image_stream = encoder
+        .finish()
+        .map_err(|error| format!("PDF image compression failed: {error}"))?;
+    let content = format!(
+        "q\n{NOTATION_PDF_PAGE_WIDTH_PT} 0 0 {NOTATION_PDF_PAGE_HEIGHT_PT} 0 0 cm\n/Im1 Do\nQ\n"
+    );
+    let mut image_object = format!(
+        "<< /Type /XObject /Subtype /Image /Width {width} /Height {height} \
+/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode \
+/DecodeParms << /Predictor 15 /Colors 3 /BitsPerComponent 8 /Columns {width} >> \
+/Length {} >>\nstream\n",
+        image_stream.len()
+    )
+    .into_bytes();
+    image_object.extend_from_slice(&image_stream);
+    image_object.extend_from_slice(b"\nendstream\n");
+    let objects: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>\n".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>\n".to_vec(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {NOTATION_PDF_PAGE_WIDTH_PT} {NOTATION_PDF_PAGE_HEIGHT_PT}] \
+/Resources << /XObject << /Im1 4 0 R >> >> /Contents 5 0 R >>\n"
+        )
+        .into_bytes(),
+        image_object,
+        format!(
+            "<< /Length {} >>\nstream\n{content}endstream\n",
+            content.len()
+        )
+        .into_bytes(),
+        b"<< /Producer (Hirari) /Title (Hirari score) >>\n".to_vec(),
+    ];
+
+    let mut pdf = b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n".to_vec();
+    let mut offsets = Vec::with_capacity(objects.len());
+    for (index, object) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n", index + 1).as_bytes());
+        pdf.extend_from_slice(object);
+        if !object.ends_with(b"\n") {
+            pdf.push(b'\n');
+        }
+        pdf.extend_from_slice(b"endobj\n");
+    }
+    let xref_pos = pdf.len();
+    pdf.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+    );
+    for offset in offsets {
+        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R /Info 6 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    Ok(pdf)
+}
+
 impl HirariAmeApp {
     /// Grand-staff renderer for the selected MIDI/Instrument track. Two
     /// staves with 4/4 barlines (from the engine's measure-starts list),
@@ -5228,7 +5340,9 @@ impl HirariAmeApp {
     /// at 2x, the current follow-playhead window) behind the
     /// EXPORT PNG header button. The pinning test
     /// `score_png_export_renders_pinned_geometry_offscreen` below
-    /// now renders for real.
+    /// now renders for real. Batch 540 adds the matching PDF print
+    /// export at 3x (raster image on a 960x390pt page — declared,
+    /// not vector engraving).
     pub(in crate::ameui) fn draw_notation(
         &self,
         scene: &mut vello::Scene,
@@ -6114,27 +6228,43 @@ impl HirariAmeApp {
     /// a no-delta press, which keeps the click's selection so Delete can
     /// act on it. The arrange lock allows selection only and refuses
     /// moves/adds with status feedback, as on the roll.
-    /// Exports the current notation window as a PNG (batch 429,
-    /// AmeUI #124): the same follow-playhead window `draw_notation`
-    /// paints, rendered offscreen at the pinned geometry (1280x520
-    /// logical at 2x — see the export test) through
-    /// `ame_ui::render_canvas_offscreen`, then written with
-    /// `save_png_rgba`. Theme comes from the last live paint's
-    /// stash (falling back to the default theme before first paint).
-    pub(in crate::ameui) fn export_score_png(&self, path: &std::path::Path) -> Result<(), String> {
+    /// Renders the current notation window offscreen at the pinned
+    /// logical geometry and the requested scale. Theme comes from
+    /// the last live paint's stash (default before first paint).
+    fn render_score_image(&self, scale: f32) -> Result<ame_ui::RgbaImage, String> {
         let theme = notation_last_theme();
-        let image = ame_ui::render_canvas_offscreen(
+        ame_ui::render_canvas_offscreen(
             NOTATION_EXPORT_WIDTH,
             NOTATION_EXPORT_HEIGHT,
-            NOTATION_EXPORT_SCALE,
+            scale,
             theme.background,
             &theme,
             &[],
             |scene, bounds, context| {
                 self.draw_notation(scene, bounds, context);
             },
-        )?;
+        )
+    }
+
+    /// Exports the current notation window as a PNG (batch 429,
+    /// AmeUI #124): the same follow-playhead window `draw_notation`
+    /// paints, rendered offscreen at 1280x520 logical at 2x (see the
+    /// export test) through `ame_ui::render_canvas_offscreen`, then
+    /// written with `save_png_rgba`.
+    pub(in crate::ameui) fn export_score_png(&self, path: &std::path::Path) -> Result<(), String> {
+        let image = self.render_score_image(NOTATION_EXPORT_SCALE)?;
         ame_ui::save_png_rgba(image.width(), image.height(), image.as_raw(), path)
+    }
+
+    /// Exports the current notation window as a print-ready PDF
+    /// (batch 540): the same offscreen painter at 3x, embedded as a
+    /// FlateDecode RGB image on a 960x390pt page. This is a raster
+    /// print export of the current window, not vector engraving
+    /// (declared).
+    pub(in crate::ameui) fn export_score_pdf(&self, path: &std::path::Path) -> Result<(), String> {
+        let image = self.render_score_image(NOTATION_PDF_EXPORT_SCALE)?;
+        let bytes = score_pdf_bytes(image.width(), image.height(), image.as_raw())?;
+        std::fs::write(path, bytes).map_err(|error| format!("PDF write failed: {error}"))
     }
 
     /// Key signature for marquee resolution (batch 448): same
@@ -7393,6 +7523,109 @@ mod tests {
     }
 
     #[test]
+    fn score_pdf_writer_embeds_predictor_rgb_image_with_valid_xref() {
+        use std::io::Read as _;
+
+        // Batch 540: the writer embeds RGB rows (alpha dropped)
+        // behind predictor 15, with a byte-exact xref table.
+        let rgba: Vec<u8> = vec![
+            255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 0, // red, green, blue
+            0, 0, 0, 255, 255, 255, 255, 255, 10, 20, 30, 40, // black, white, custom
+        ];
+        let pdf = score_pdf_bytes(3, 2, &rgba).expect("PDF bytes");
+        assert!(pdf.starts_with(b"%PDF-1.4\n"));
+        assert!(pdf.windows(5).any(|window| window == b"%%EOF"));
+        let contains = |needle: &[u8]| {
+            pdf.windows(needle.len())
+                .any(|window| window == needle)
+        };
+        assert!(
+            contains(b"/MediaBox [0 0 960 390]"),
+            "pinned 960x390pt page"
+        );
+        assert!(contains(b"/Subtype /Image"), "image XObject present");
+
+        // Xref offsets point at each object header.
+        let xref_label = pdf
+            .windows(9)
+            .rposition(|window| window == b"startxref")
+            .expect("startxref") as usize
+            + 9;
+        let after_label = &pdf[xref_label..];
+        let digit_start = after_label
+            .iter()
+            .position(|byte| byte.is_ascii_digit())
+            .expect("xref offset digits");
+        let number_end = after_label[digit_start..]
+            .iter()
+            .position(|byte| !byte.is_ascii_digit())
+            .expect("xref offset end")
+            + digit_start;
+        let xref_pos: usize =
+            std::str::from_utf8(&after_label[digit_start..number_end])
+                .unwrap()
+                .parse()
+                .unwrap();
+        let mut lines = pdf[xref_pos..].split(|byte| *byte == b'\n');
+        assert_eq!(lines.next(), Some(b"xref".as_slice()));
+        assert_eq!(lines.next(), Some(b"0 7".as_slice()));
+        assert!(lines.next().expect("free entry").ends_with(b"f "));
+        for object in 1..=6usize {
+            let line = lines.next().expect("xref entry");
+            let offset: usize = std::str::from_utf8(&line[..10])
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let header = format!("{object} 0 obj\n");
+            assert!(
+                pdf[offset..].starts_with(header.as_bytes()),
+                "xref entry {object} must point at its object header"
+            );
+        }
+
+        // The first stream is the image (object 4 precedes the
+        // contents object); inflate and pin predictor rows.
+        let length_pos = pdf
+            .windows(8)
+            .position(|window| window == b"/Length ")
+            .expect("image length") as usize
+            + 8;
+        let length_end = pdf[length_pos..]
+            .iter()
+            .position(|byte| !byte.is_ascii_digit())
+            .expect("image length digits");
+        let stream_len: usize =
+            std::str::from_utf8(&pdf[length_pos..length_pos + length_end])
+                .unwrap()
+                .parse()
+                .unwrap();
+        let stream_pos = pdf
+            .windows(7)
+            .position(|window| window == b"stream\n")
+            .expect("image stream") as usize
+            + 7;
+        let mut decoded = Vec::new();
+        flate2::read::ZlibDecoder::new(
+            &pdf[stream_pos..stream_pos + stream_len],
+        )
+        .read_to_end(&mut decoded)
+        .expect("image stream inflates");
+        assert_eq!(
+            decoded,
+            vec![
+                0, 255, 0, 0, 0, 255, 0, 0, 0, 255, // filter 0 + row 0 RGB
+                0, 0, 0, 0, 255, 255, 255, 10, 20, 30, // filter 0 + row 1 RGB
+            ]
+        );
+        assert!(score_pdf_bytes(0, 1, &[]).is_err(), "zero width rejected");
+        assert!(
+            score_pdf_bytes(2, 1, &[0; 4]).is_err(),
+            "short RGBA buffer rejected"
+        );
+    }
+
+    #[test]
     fn score_png_export_renders_pinned_geometry_offscreen() {
         // Batch 429: the AmeUI #124 gap closed upstream, so the export
         // renders for real at the pinned geometry (1280x520 logical
@@ -7443,6 +7676,50 @@ mod tests {
                 eprintln!("score PNG export skipped: {error}");
             }
             Err(error) => panic!("score PNG export failed: {error}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn score_pdf_export_renders_pinned_page_offscreen() {
+        // Batch 540: the PDF path renders the same painter at 3x
+        // (3840x1560) onto the pinned 960x390pt page. Skips only
+        // when the box has no wgpu adapter at all.
+        let context = ame_ui::app::StateContext::default();
+        let app = create_app(&context, None, None);
+        let dir = std::env::temp_dir().join(format!(
+            "hirari-score-pdf-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("score.pdf");
+        match app.export_score_pdf(&path) {
+            Ok(()) => {
+                let bytes = std::fs::read(&path).expect("exported PDF exists");
+                assert!(bytes.starts_with(b"%PDF-1.4\n"), "PDF signature");
+                assert!(bytes.windows(5).any(|window| window == b"%%EOF"));
+                let contains = |needle: &[u8]| {
+                    bytes
+                        .windows(needle.len())
+                        .any(|window| window == needle)
+                };
+                assert!(contains(b"/MediaBox [0 0 960 390]"), "pinned page");
+                assert!(contains(b"/Width 3840"), "3x image width");
+                assert!(contains(b"/Height 1560"), "3x image height");
+                assert!(
+                    bytes.len() > 10_000,
+                    "staff paper must compress to a real raster, got {} bytes",
+                    bytes.len()
+                );
+            }
+            Err(error) if error.contains("no wgpu adapter") => {
+                eprintln!("score PDF export skipped: {error}");
+            }
+            Err(error) => panic!("score PDF export failed: {error}"),
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

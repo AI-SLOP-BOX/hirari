@@ -1613,6 +1613,10 @@ pub struct HirariAmeApp {
     /// save/open sessions.
     pending_score_export: DialogSlot,
     score_export_dialog_open: State<bool>,
+    /// Format chosen for the pending score-export dialog (batch 540):
+    /// false = PNG, true = PDF. Written by the header buttons before
+    /// the dialog opens and consumed by the poll drain.
+    score_export_pdf: State<bool>,
     recovery_results: std::sync::mpsc::Receiver<RecordingRecoveryResult>,
     recovery_sender: std::sync::mpsc::Sender<RecordingRecoveryResult>,
     recovery_import: RefCell<Option<PendingRecordingRecovery>>,
@@ -2210,6 +2214,7 @@ pub fn create_app(
         save_dialog_open: context.state(false),
         pending_score_export: new_dialog_slot(),
         score_export_dialog_open: context.state(false),
+        score_export_pdf: context.state(false),
         recovery_results,
         recovery_sender,
         recovery_import: RefCell::new(None),
