@@ -921,6 +921,7 @@ impl HirariCore {
                 take_id: 0,
                 voice: 0,
                 grace: false,
+                stem_up: None,
             });
         }
         let count = extracted.len();

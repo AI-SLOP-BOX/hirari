@@ -398,6 +398,10 @@ pub struct PianoNote {
     /// 456): paints as a small slashed head in notation.
     /// Carried through notes_to_contracts like take_id.
     pub grace: bool,
+    /// Per-note stem-direction override mirrored from the
+    /// contract (batch 479): `None` = follow the rules.
+    /// Carried through notes_to_contracts like take_id.
+    pub stem_up: Option<bool>,
 }
 
 /// Formats a MIDI pitch without underflowing at note 0 (`C-1`). Values above
@@ -480,6 +484,8 @@ pub(crate) fn try_parse_midi_notes_with_onsets(
         voice: u8,
         #[serde(default)]
         grace: bool,
+        #[serde(default)]
+        stem_up: Option<bool>,
     }
     let layouts = serde_json::from_str::<Vec<NoteLayout>>(notes_json).ok()?;
     let mut notes = layouts
@@ -512,6 +518,7 @@ pub(crate) fn try_parse_midi_notes_with_onsets(
                     take_id: layout.take_id,
                     voice: layout.voice.min(3),
                     grace: layout.grace,
+                    stem_up: layout.stem_up,
                 },
                 layout.start_sample,
             ))

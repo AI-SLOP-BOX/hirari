@@ -638,6 +638,7 @@ mod undo_checked_tests {
             take_id: 0,
             voice: 0,
             grace: false,
+            stem_up: None,
         };
         assert!(replace_notes(
             &core,
@@ -867,6 +868,7 @@ fn notes_to_contracts(core: &HirariCore, notes: &[PianoNote]) -> Vec<MidiNoteCon
                 take_id: note.take_id,
                 voice: note.voice.min(3),
                 grace: note.grace,
+                stem_up: note.stem_up,
             }
         })
         .collect()

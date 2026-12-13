@@ -620,6 +620,7 @@ let mut media_path_by_source = HashMap::<String, String>::new();
                             take_id: 0,
                             voice,
                             grace,
+                            stem_up: None,
                         });
                     }
                 }

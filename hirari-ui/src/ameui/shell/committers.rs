@@ -334,6 +334,7 @@ impl HirariAmeApp {
                     take_id: 0,
                     voice: edit.voice.min(3),
                     grace: false,
+                    stem_up: None,
                 });
             }
             PianoEditKind::Move => {

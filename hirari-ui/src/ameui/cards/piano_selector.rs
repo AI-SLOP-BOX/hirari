@@ -1071,6 +1071,37 @@ impl HirariAmeApp {
                 });
             piano_tool_buttons.push(repeat_button.into());
         }
+        // Stem override cycle (batch 479): auto -> up -> down ->
+        // auto on the effective selection (notation authorship;
+        // beamed/chord stems keep their group rules). One undo.
+        {
+            let stem_core = self.core.clone();
+            let stem_notes = self.piano_notes.clone();
+            let stem_selected = self.selected_note.clone();
+            let stem_multi = self.selected_notes.clone();
+            let stem_track = self.piano_track.clone();
+            let stem_locked = self.arrange_locked.clone();
+            let stem_feedback = self.transport_feedback.clone();
+            let stem_status = self.status.clone();
+            let stem_button = ButtonView::new("STEM")
+                .action_id("piano.stem_cycle")
+                .secondary()
+                .tooltip("Cycle stem direction override for the selected note(s): auto/up/down (one undo entry)")
+                .on_press(move |_| {
+                    let Some(core) = &stem_core else { return };
+                    crate::ameui::shell::draw_piano::cycle_stem_override_on_selected_notes(
+                        core,
+                        &stem_notes,
+                        &stem_selected,
+                        &stem_multi,
+                        &stem_track,
+                        &stem_locked,
+                        &stem_feedback,
+                        &stem_status,
+                    );
+                });
+            piano_tool_buttons.push(stem_button.into());
+        }
         // Chord controls (piano roll): root/quality/length/inversion
         // steppers plus the insert action at the playhead.
         let chord_root_state = self.chord_root.clone();
@@ -1197,6 +1228,7 @@ impl HirariAmeApp {
                         take_id: 0,
                         voice: 0,
                         grace: false,
+                        stem_up: None,
                     });
                 }
                 // Also record a chord-track event so progression-aware
@@ -1464,6 +1496,7 @@ impl HirariAmeApp {
                             take_id: 0,
                             voice: 0,
                             grace: false,
+                            stem_up: None,
                         });
                     }
                     if (0..=127).contains(&chord_root) {
@@ -2584,6 +2617,79 @@ mod tests {
                 core.redo();
                 harness.app().refresh_arrange_state(&core);
                 assert_eq!(grace_of(harness.app()), vec![(60, false), (64, false)]);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn stem_button_cycles_override_and_undoes() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let track = core.add_midi_track();
+                assert_ne!(track, 0);
+                let start = core.beats_to_samples(0.0);
+                core.set_midi_note(
+                    track,
+                    60,
+                    90,
+                    start,
+                    core.beats_to_samples(1.0) - start,
+                );
+                app.show_genesis.set(false);
+                app.workspace_screen.set("MIDI".to_owned());
+                app.piano_track.set(track);
+                app.refresh_arrange_state(&core);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1200,
+                    },
+                )
+                .unwrap();
+                let stem_of = |app: &HirariAmeApp| {
+                    app.piano_notes
+                        .get()
+                        .iter()
+                        .find(|note| note.track_id == track)
+                        .map(|note| note.stem_up)
+                };
+                let stem_button = |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| {
+                    harness
+                        .find_button_by_action("piano.stem_cycle")
+                        .expect("stem button must paint")
+                };
+                assert_eq!(stem_of(harness.app()), Some(None));
+                let first = harness
+                    .app()
+                    .piano_notes
+                    .get()
+                    .iter()
+                    .position(|note| note.track_id == track)
+                    .expect("note must mirror into the roll");
+                harness.app().selected_note.set(Some(first));
+
+                assert!(harness.click_button(stem_button(&harness)).unwrap());
+                assert_eq!(harness.app().status.get(), "STEM UP ON 1 NOTES");
+                assert_eq!(stem_of(harness.app()), Some(Some(true)));
+                harness.refresh().unwrap();
+                assert!(harness.click_button(stem_button(&harness)).unwrap());
+                assert_eq!(harness.app().status.get(), "STEM DOWN ON 1 NOTES");
+                assert_eq!(stem_of(harness.app()), Some(Some(false)));
+                harness.refresh().unwrap();
+                assert!(harness.click_button(stem_button(&harness)).unwrap());
+                assert_eq!(harness.app().status.get(), "STEM AUTO ON 1 NOTES");
+                assert_eq!(stem_of(harness.app()), Some(None));
+
+                core.undo();
+                harness.app().refresh_arrange_state(&core);
+                assert_eq!(stem_of(harness.app()), Some(Some(false)));
             })
             .unwrap()
             .join()

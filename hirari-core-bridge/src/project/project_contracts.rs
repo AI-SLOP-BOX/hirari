@@ -864,6 +864,14 @@ pub struct MidiNoteContract {
     /// legacy documents stay byte-identical.
     #[serde(default, skip_serializing_if = "is_false")]
     pub grace: bool,
+    /// Per-note stem-direction override (batch 479): `Some(true)`
+    /// forces stem up, `Some(false)` forces stem down, `None`
+    /// follows the voice/middle-line rules. Notation authorship
+    /// only (playback ignores it); beamed groups keep the group
+    /// rule regardless (declared). Serialized only when set, so
+    /// legacy documents stay byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stem_up: Option<bool>,
 }
 
 /// MIDI messages emitted for an articulation at note-on or note-off.

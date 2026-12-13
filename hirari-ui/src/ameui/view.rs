@@ -1963,6 +1963,39 @@ impl HirariAmeApp {
                                 .into(),
                         );
                     }
+                    // Stem override cycle (batch 479): same button
+                    // and semantics as the piano-roll toolbar's.
+                    {
+                        let stem_core = self.core.clone();
+                        let stem_notes = self.piano_notes.clone();
+                        let stem_selected = self.selected_note.clone();
+                        let stem_multi = self.selected_notes.clone();
+                        let stem_track = self.piano_track.clone();
+                        let stem_locked = self.arrange_locked.clone();
+                        let stem_feedback = self.transport_feedback.clone();
+                        let stem_status = self.status.clone();
+                        notation_voice_views.push(
+                            ButtonView::new("STEM")
+                                .small()
+                                .secondary()
+                                .tooltip("Cycle stem direction override for the selected note(s): auto/up/down (one undo entry)")
+                                .action_id("notation.stem_cycle")
+                                .on_press(move |_| {
+                                    let Some(core) = &stem_core else { return };
+                                    crate::ameui::shell::draw_piano::cycle_stem_override_on_selected_notes(
+                                        core,
+                                        &stem_notes,
+                                        &stem_selected,
+                                        &stem_multi,
+                                        &stem_track,
+                                        &stem_locked,
+                                        &stem_feedback,
+                                        &stem_status,
+                                    );
+                                })
+                                .into(),
+                        );
+                    }
                     let score_export_status = self.status.clone();
                     let score_export_slot = self.pending_score_export.clone();
                     let score_export_open = self.score_export_dialog_open.clone();

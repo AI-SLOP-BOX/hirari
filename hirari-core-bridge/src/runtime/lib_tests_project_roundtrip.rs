@@ -1445,6 +1445,7 @@ fn an_expression_map_articulation_above_127_survives_a_project_reload() {
         take_id: 0,
         voice: 0,
         grace: false,
+        stem_up: None,
     });
     document.save_atomic(&fixture.path).unwrap();
 
@@ -8111,6 +8112,7 @@ fn note_voice_persists_and_validates() {
         take_id: 0,
         voice: 0,
         grace: false,
+        stem_up: None,
     };
     assert!(note.validate().is_ok());
     // Voice 1 (0) is skipped on serialize — legacy bytes unchanged.
@@ -8160,6 +8162,7 @@ fn note_grace_persists_and_legacy_loads_plain() {
         take_id: 0,
         voice: 0,
         grace: false,
+        stem_up: None,
     };
     let plain = serde_json::to_string(&note).unwrap();
     assert!(!plain.contains("\"grace\""), "plain note must not serialize grace: {plain}");
@@ -8174,6 +8177,50 @@ fn note_grace_persists_and_legacy_loads_plain() {
     let legacy_note: crate::project_contracts::MidiNoteContract =
         serde_json::from_str(&legacy).unwrap();
     assert!(!legacy_note.grace);
+}
+
+// Batch 479: the stem-up override persists on the note contract
+// (additive field): Some(true/false) serialize, None (and legacy
+// documents without the field) stay byte-identical / load as None.
+#[test]
+fn note_stem_up_persists_and_legacy_loads_none() {
+    let mut note = crate::project_contracts::MidiNoteContract {
+        track_id: 1,
+        region_id: 0,
+        pitch: 64,
+        midi_channel: 0,
+        articulation: 0,
+        velocity: 100,
+        start_sample: 0,
+        length_samples: 600,
+        lyric: String::new(),
+        phoneme: String::new(),
+        pitch_curve_cents: Vec::new(),
+        vibrato_depth_cents: 0,
+        vibrato_rate_millihz: 5_000,
+        portamento_samples: 0,
+        probability: 100,
+        repeat_count: 1,
+        take_id: 0,
+        voice: 0,
+        grace: false,
+        stem_up: None,
+    };
+    let plain = serde_json::to_string(&note).unwrap();
+    assert!(!plain.contains("\"stem_up\""), "auto must not serialize: {plain}");
+    note.stem_up = Some(true);
+    let up = serde_json::to_string(&note).unwrap();
+    assert!(up.contains("\"stem_up\":true"), "{up}");
+    let back: crate::project_contracts::MidiNoteContract =
+        serde_json::from_str(&up).unwrap();
+    assert_eq!(back.stem_up, Some(true));
+    note.stem_up = Some(false);
+    let down = serde_json::to_string(&note).unwrap();
+    assert!(down.contains("\"stem_up\":false"), "{down}");
+    let legacy = down.replace(",\"stem_up\":false", "");
+    let legacy_note: crate::project_contracts::MidiNoteContract =
+        serde_json::from_str(&legacy).unwrap();
+    assert_eq!(legacy_note.stem_up, None);
 }
 
 // ARA2 region binding: the endpoint binds to a live engine region's

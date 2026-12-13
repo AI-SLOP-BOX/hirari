@@ -646,6 +646,7 @@ impl HirariCore {
                     take_id: 0,
                     voice: 0,
                     grace: note.grace,
+                    stem_up: None,
                 };
                 if contract.validate().is_err() {
                     return Err(fail(NoteImportFailure::new(

@@ -35,6 +35,7 @@ fn default_legacy_note(
         take_id: 0,
         voice: 0,
         grace: false,
+        stem_up: None,
     }
 }
 

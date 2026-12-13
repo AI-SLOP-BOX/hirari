@@ -729,6 +729,9 @@ struct NotationRenderNote {
     /// MIDI velocity (batch 467): drives the dynamic marking
     /// run detection in layout.
     velocity: u8,
+    /// Per-note stem override (batch 479): `None` follows the
+    /// voice/middle-line rules.
+    stem_up: Option<bool>,
 }
 
 /// Printable lyric for paint (batch 449): trims authoring
@@ -1541,8 +1544,14 @@ fn notation_layout_notes(
     let mut layout: Vec<NotationLayoutNote> = notes
         .iter()
         .map(|note| {
-            let stem_up = notation_voice_forces_stem_up(note.voice)
-                .unwrap_or_else(|| notation_stem_up_for_steps(note.steps));
+            // Batch 479: an explicit per-note override wins over
+            // the voice/middle-line rules. Beam groups and chord
+            // stems overwrite this below (declared: overrides
+            // apply to unbeamed single notes only).
+            let stem_up = note.stem_up.unwrap_or_else(|| {
+                notation_voice_forces_stem_up(note.voice)
+                    .unwrap_or_else(|| notation_stem_up_for_steps(note.steps))
+            });
             NotationLayoutNote {
                 pitch: note.pitch,
                 steps: note.steps,
@@ -3031,6 +3040,7 @@ fn paint_notation_note(
         voice: 0,
         grace: false,
         velocity: 100,
+        stem_up: None,
     };
     let (layout, _) = notation_layout_notes(std::slice::from_ref(&render), &[]);
     let note = &layout[0];
@@ -3389,6 +3399,7 @@ impl HirariAmeApp {
                 voice: note.voice.min(3),
                 grace: note.grace,
                 velocity: note.velocity,
+                stem_up: note.stem_up,
             });
             render_selected.push(selected);
         }
@@ -4012,6 +4023,7 @@ mod tests {
             take_id: 0,
             voice: 0,
             grace: false,
+            stem_up: None,
         }
     }
 
@@ -4295,6 +4307,7 @@ mod tests {
             take_id: 0,
             voice: 0,
             grace: false,
+            stem_up: None,
         };
         let (hx, hy) = head_at(&geometry, 64, 4.0);
         let end_x = geometry.x_for_beat(5.0) - geometry.x0;
@@ -5273,6 +5286,7 @@ mod tests {
             voice: 0,
             grace: false,
             velocity: 90,
+            stem_up: None,
         }
     }
 
@@ -5507,6 +5521,37 @@ mod tests {
             ties.iter().map(|tie| (tie.from, tie.to)).collect::<Vec<_>>(),
             vec![(2, 3)],
             "only the plain abutting pair ties: {ties:?}"
+        );
+    }
+
+    #[test]
+    fn stem_override_wins_unbeamed_but_not_beamed_or_chord() {
+        // High treble note: middle-line rule stems DOWN; an
+        // explicit override flips it UP. Voice 2 forces down by
+        // rule; the override still wins for a single note.
+        let mut high = render_test_note(79, 0.0, 1.0);
+        let (layout, _) = notation_layout_notes(std::slice::from_ref(&high), &[0.0, 4.0]);
+        assert!(!layout[0].stem_up, "baseline: high note stems down");
+        high.stem_up = Some(true);
+        let (layout, _) = notation_layout_notes(std::slice::from_ref(&high), &[0.0, 4.0]);
+        assert!(layout[0].stem_up, "override flips the unbeamed stem up");
+
+        let mut voice2 = render_test_note(79, 0.0, 1.0);
+        voice2.voice = 1;
+        voice2.stem_up = Some(true);
+        let (layout, _) = notation_layout_notes(std::slice::from_ref(&voice2), &[0.0, 4.0]);
+        assert!(layout[0].stem_up, "override beats the voice-2 force-down");
+
+        // Beamed pair: the group rule owns both stems; an
+        // override on the first note does not break the beam.
+        let mut first = render_test_note(79, 0.0, 0.5);
+        first.stem_up = Some(true);
+        let second = render_test_note(77, 0.5, 0.5);
+        let (layout, groups) = notation_layout_notes(&[first, second], &[0.0, 4.0]);
+        assert_eq!(groups, vec![vec![0, 1]]);
+        assert_eq!(
+            layout[0].stem_up, layout[1].stem_up,
+            "beamed stems stay unified under the group rule"
         );
     }
 
@@ -6374,6 +6419,7 @@ mod tests {
                 voice: 0,
                 grace: false,
                 velocity: 90,
+                stem_up: None,
             }
         };
         let notes = vec![

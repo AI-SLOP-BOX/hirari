@@ -19,6 +19,7 @@ fn authored_transform_note(start_sample: u64) -> crate::project_contracts::MidiN
         take_id: 0,
         voice: 0,
         grace: false,
+        stem_up: None,
     }
 }
 
@@ -94,12 +95,14 @@ fn track_scoped_quantize_leaves_other_tracks_unmoved() {
         crate::project_contracts::MidiNoteContract {
             length_samples: rate / 4,
             grace: false,
+            stem_up: None,
             ..midi_contract(track_a, 60, rate / 3, "")
         },
         crate::project_contracts::MidiNoteContract {
             velocity: 90,
             length_samples: rate / 4,
             grace: false,
+            stem_up: None,
             ..midi_contract(track_b, 72, rate / 3, "")
         },
     ];
@@ -158,6 +161,7 @@ fn track_scoped_humanize_is_deterministic_per_seed() {
     let note = crate::project_contracts::MidiNoteContract {
         length_samples: rate / 2,
         grace: false,
+        stem_up: None,
         ..midi_contract(track, 64, rate, "")
     };
     assert!(core.replace_midi_note_contracts(vec![note], true));
@@ -195,6 +199,7 @@ fn seeded_legato_core() -> (crate::HirariCore, u32, u32) {
         crate::project_contracts::MidiNoteContract {
             length_samples,
             grace: false,
+            stem_up: None,
             ..midi_contract(track_id, pitch, start_sample, "")
         }
     };

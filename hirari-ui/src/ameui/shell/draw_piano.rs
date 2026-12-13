@@ -874,6 +874,176 @@ pub(in crate::ameui) fn set_repeat_on_selection(
     }
 }
 
+/// Outcome of [`set_stem_override_on_selection`]: the new list
+/// plus the indexes whose override actually changed.
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::ameui) struct PianoStemOutcome {
+    pub notes: Vec<PianoNote>,
+    pub changed_indexes: Vec<usize>,
+}
+
+/// Next stem override in the toolbar cycle (batch 479):
+/// auto -> up -> down -> auto.
+pub(in crate::ameui) fn next_stem_override(current: Option<bool>) -> Option<bool> {
+    match current {
+        None => Some(true),
+        Some(true) => Some(false),
+        Some(false) => None,
+    }
+}
+
+/// Sets the stem override on every selected note on `track_id`.
+/// Other-track selections pass through untouched. Returns
+/// `None` when nothing would change (the grace precedent).
+pub(in crate::ameui) fn set_stem_override_on_selection(
+    notes: &[PianoNote],
+    track_id: u32,
+    selected: &[usize],
+    stem_up: Option<bool>,
+) -> Option<PianoStemOutcome> {
+    if track_id == 0 || selected.is_empty() {
+        return None;
+    }
+    let mut out: Vec<PianoNote> = notes.to_vec();
+    let mut changed_indexes: Vec<usize> = Vec::new();
+    for &index in selected {
+        if let Some(note) = out.get_mut(index) {
+            if note.track_id == track_id && note.stem_up != stem_up {
+                note.stem_up = stem_up;
+                changed_indexes.push(index);
+            }
+        }
+    }
+    if changed_indexes.is_empty() {
+        None
+    } else {
+        Some(PianoStemOutcome {
+            notes: out,
+            changed_indexes,
+        })
+    }
+}
+
+/// Cycles the stem override on the effective selection through
+/// the shared whole-list `replace_notes` commit — one undo
+/// transaction (batch 479; the grace-toggle sibling below). The
+/// cycle advances from the first on-track selected note's
+/// current override. Same refusal, other-track reporting and
+/// selection-relocation semantics as the grace toggle.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::ameui) fn cycle_stem_override_on_selected_notes(
+    core: &HirariCore,
+    notes_state: &State<Vec<PianoNote>>,
+    selected_note: &State<Option<usize>>,
+    selected_notes: &State<Vec<usize>>,
+    piano_track: &State<u32>,
+    arrange_locked: &State<bool>,
+    feedback: &State<Option<String>>,
+    status: &State<String>,
+) {
+    if arrange_locked.get() {
+        feedback.set(Some("Arrange locked: stem cycle refused".to_owned()));
+        return;
+    }
+    let track_id = piano_track.get();
+    if track_id == 0 {
+        return;
+    }
+    let mut indexes = selected_notes.get();
+    if let Some(primary) = selected_note.get() {
+        if !indexes.contains(&primary) {
+            indexes.push(primary);
+        }
+    }
+    indexes.sort_unstable();
+    indexes.dedup();
+    if indexes.is_empty() {
+        feedback.set(Some("No note selected".to_owned()));
+        return;
+    }
+    let notes = notes_state.get();
+    let skipped_note = selected_other_track_indexes(&notes, track_id, &indexes).len();
+    let primary_override = indexes
+        .iter()
+        .filter_map(|index| notes.get(*index))
+        .find(|note| note.track_id == track_id)
+        .map(|note| note.stem_up);
+    let Some(primary_override) = primary_override else {
+        feedback.set(Some(format!(
+            "No selected note on this track; \
+             {skipped_note} selected on other tracks skipped"
+        )));
+        return;
+    };
+    let target = next_stem_override(primary_override);
+    let Some(outcome) = set_stem_override_on_selection(&notes, track_id, &indexes, target)
+    else {
+        feedback.set(Some("Stem override already set".to_owned()));
+        return;
+    };
+    let changed_count = outcome.changed_indexes.len();
+    let primary_before = selected_note.get();
+    let retained_indexes: Vec<usize> = indexes
+        .iter()
+        .copied()
+        .filter(|index| *index < notes.len())
+        .collect();
+    let retained_expected: Vec<PianoNote> = retained_indexes
+        .iter()
+        .map(|index| outcome.notes[*index].clone())
+        .collect();
+    let feedback_before = feedback.get();
+    let applied = replace_notes(core, notes_state, outcome.notes, Some(feedback));
+    let undo_commit_failed = !applied
+        && feedback.get() != feedback_before
+        && feedback
+            .get()
+            .is_some_and(|msg| msg.contains("applied but undo commit FAILED"));
+    if !applied && !undo_commit_failed {
+        if feedback.get() == feedback_before {
+            feedback.set(Some(if skipped_note == 0 {
+                "Stem cycle FAILED".to_owned()
+            } else {
+                format!(
+                    "Stem cycle FAILED; \
+                     {skipped_note} selected on other tracks skipped"
+                )
+            }));
+        }
+        return;
+    }
+    let republished = notes_state.get();
+    let located = locate_notes_by_value(&republished, &retained_expected);
+    let new_primary = primary_before.and_then(|primary| {
+        retained_indexes
+            .iter()
+            .position(|index| *index == primary)
+            .and_then(|position| located[position])
+    });
+    let retained_new: Vec<usize> = located
+        .into_iter()
+        .flatten()
+        .filter(|index| Some(*index) != new_primary)
+        .collect();
+    selected_note.set(new_primary);
+    selected_notes.set(retained_new);
+    if applied {
+        let verb = match target {
+            Some(true) => "STEM UP ON",
+            Some(false) => "STEM DOWN ON",
+            None => "STEM AUTO ON",
+        };
+        status.set(if skipped_note == 0 {
+            format!("{verb} {changed_count} NOTES")
+        } else {
+            format!(
+                "{verb} {changed_count} NOTES; \
+                 {skipped_note} SELECTED ON OTHER TRACKS SKIPPED"
+            )
+        });
+    }
+}
+
 /// Toggles the grace flag on the effective selection through the
 /// shared whole-list `replace_notes` commit — one undo
 /// transaction (batch 456; the voice-assign sibling above). The
@@ -2225,6 +2395,7 @@ mod tests {
             take_id: 0,
             voice: 0,
             grace: false,
+            stem_up: None,
         }
     }
 
@@ -2846,6 +3017,39 @@ mod tests {
         assert_eq!(set_repeat_on_selection(&notes, 1, &[], 2), None);
         assert_eq!(set_repeat_on_selection(&notes, 0, &[0], 2), None);
         assert_eq!(set_repeat_on_selection(&notes, 1, &[9], 2), None);
+    }
+
+    #[test]
+    fn set_stem_override_and_cycle_table() {
+        assert_eq!(next_stem_override(None), Some(true));
+        assert_eq!(next_stem_override(Some(true)), Some(false));
+        assert_eq!(next_stem_override(Some(false)), None);
+
+        let first = piano_note(1, 60);
+        let foreign = piano_note(2, 64);
+        let unselected = piano_note(1, 67);
+        let mut already = piano_note(1, 69);
+        already.stem_up = Some(true);
+        let notes = vec![first, foreign, unselected, already];
+
+        let outcome = set_stem_override_on_selection(&notes, 1, &[0, 1, 3], Some(true))
+            .expect("one selected note gains the override");
+        assert_eq!(outcome.changed_indexes, vec![0]);
+        assert_eq!(outcome.notes[0].stem_up, Some(true));
+        assert_eq!(outcome.notes[1], notes[1]);
+        assert_eq!(outcome.notes[2], notes[2]);
+        assert_eq!(outcome.notes[3], notes[3]);
+
+        let cleared = set_stem_override_on_selection(&notes, 1, &[3], None)
+            .expect("the override clears to auto");
+        assert_eq!(cleared.changed_indexes, vec![3]);
+        assert_eq!(cleared.notes[3].stem_up, None);
+
+        assert_eq!(set_stem_override_on_selection(&notes, 1, &[3], Some(true)), None);
+        assert_eq!(set_stem_override_on_selection(&notes, 1, &[1], Some(true)), None);
+        assert_eq!(set_stem_override_on_selection(&notes, 1, &[], Some(true)), None);
+        assert_eq!(set_stem_override_on_selection(&notes, 0, &[0], Some(true)), None);
+        assert_eq!(set_stem_override_on_selection(&notes, 1, &[9], Some(true)), None);
     }
 
     #[test]
