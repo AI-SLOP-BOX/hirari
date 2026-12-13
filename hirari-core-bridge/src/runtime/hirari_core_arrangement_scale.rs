@@ -230,6 +230,7 @@ impl HirariCore {
                         ottava: 0,
                         ornament: 0,
                         arpeggio: false,
+                        tremolo: 0,
                     },
                 );
             }
@@ -293,6 +294,7 @@ impl HirariCore {
                         ottava: 0,
                         ornament: 0,
                         arpeggio: false,
+                        tremolo: 0,
                     },
                 );
             }

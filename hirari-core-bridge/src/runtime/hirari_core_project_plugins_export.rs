@@ -48,6 +48,7 @@ impl HirariCore {
                 ottava: note.ottava,
                 ornament: note.ornament,
                 arpeggio: note.arpeggio,
+                tremolo: note.tremolo,
             });
         }
         let export_parts = grouped

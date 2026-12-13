@@ -628,6 +628,8 @@ let mut media_path_by_source = HashMap::<String, String>::new();
                         let arpeggio = note
                             .attribute("arpeggio")
                             .is_some_and(|value| value == "true" || value == "1");
+                        // Batch 516: tremolo slashes 0..=3.
+                        let tremolo = role("tremolo").min(3);
                         let id_velocity = (velocity * 127.0).round().clamp(1.0, 127.0) as u8;
                         midi_notes.push(MidiNoteContract {
                             region_id: 0,
@@ -658,6 +660,7 @@ let mut media_path_by_source = HashMap::<String, String>::new();
                             ottava,
                             ornament,
                             arpeggio,
+                            tremolo,
                         });
                     }
                 }

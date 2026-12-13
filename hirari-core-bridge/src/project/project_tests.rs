@@ -1061,6 +1061,7 @@ mod tests {
             ottava: 0,
             ornament: 0,
             arpeggio: false,
+            tremolo: 0,
         });
         document.midi_events = vec![
             crate::midi::MIDIEvent {

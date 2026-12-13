@@ -895,6 +895,7 @@ impl MidiRecordingSession {
                 ottava: 0,
                 ornament: 0,
                 arpeggio: false,
+                tremolo: 0,
             });
         }
     }

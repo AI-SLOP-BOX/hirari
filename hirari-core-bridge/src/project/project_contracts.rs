@@ -920,6 +920,13 @@ pub struct MidiNoteContract {
     /// when true, so legacy documents stay byte-identical.
     #[serde(default, skip_serializing_if = "is_false")]
     pub arpeggio: bool,
+    /// Tremolo slash count (batch 516): 0 = none, 1..=3 =
+    /// one/two/three diagonal slashes across the stem.
+    /// Notation authorship only (playback ignores it, like
+    /// `voice`). Serialized only when nonzero, so legacy
+    /// documents stay byte-identical.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub tremolo: u8,
 }
 
 /// MIDI messages emitted for an articulation at note-on or note-off.
@@ -1255,6 +1262,9 @@ impl MidiNoteContract {
         }
         if self.ornament > 5 {
             bail!("MIDI note ornament is outside the supported range (0..=5)");
+        }
+        if self.tremolo > 3 {
+            bail!("MIDI note tremolo count is outside the supported range (0..=3)");
         }
         Ok(())
     }

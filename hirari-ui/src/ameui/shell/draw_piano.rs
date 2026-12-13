@@ -2399,6 +2399,174 @@ pub(in crate::ameui) fn toggle_arpeggio_on_selected_notes(
     }
 }
 
+/// Outcome of [`cycle_tremolo_on_selection`]: the new list,
+/// the changed indexes, and the slash count now applied.
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::ameui) struct PianoTremoloOutcome {
+    pub notes: Vec<PianoNote>,
+    pub changed_indexes: Vec<usize>,
+    pub target: u8,
+}
+
+/// Cycles the tremolo slash count (batch 516) over the
+/// on-track selection: the target is one past the first
+/// on-track selected note's current count in onset order
+/// (0 none -> 1 -> 2 -> 3 -> back to none), applied to every
+/// selected note on the track. Other-track selections pass
+/// through untouched. Returns `None` when no selected note
+/// sits on `track_id`.
+pub(in crate::ameui) fn cycle_tremolo_on_selection(
+    notes: &[PianoNote],
+    track_id: u32,
+    selected: &[usize],
+) -> Option<PianoTremoloOutcome> {
+    if track_id == 0 || selected.is_empty() {
+        return None;
+    }
+    let mut on_track: Vec<usize> = selected
+        .iter()
+        .copied()
+        .filter(|index| notes.get(*index).is_some_and(|note| note.track_id == track_id))
+        .collect();
+    on_track.sort_by(|&a, &b| {
+        notes[a]
+            .start_beat
+            .total_cmp(&notes[b].start_beat)
+            .then_with(|| notes[b].pitch.cmp(&notes[a].pitch))
+    });
+    on_track.dedup();
+    let first = *on_track.first()?;
+    let target = (notes[first].tremolo % 4 + 1) % 4;
+    let mut out: Vec<PianoNote> = notes.to_vec();
+    let mut changed_indexes: Vec<usize> = Vec::new();
+    for index in on_track {
+        if out[index].tremolo != target {
+            out[index].tremolo = target;
+            changed_indexes.push(index);
+        }
+    }
+    if changed_indexes.is_empty() {
+        None
+    } else {
+        Some(PianoTremoloOutcome {
+            notes: out,
+            changed_indexes,
+            target,
+        })
+    }
+}
+
+/// Cycles the tremolo slash count on the effective selection
+/// through the shared whole-list `replace_notes` commit — one
+/// undo transaction (batch 516; the ornament sibling).
+#[allow(clippy::too_many_arguments)]
+pub(in crate::ameui) fn cycle_tremolo_on_selected_notes(
+    core: &HirariCore,
+    notes_state: &State<Vec<PianoNote>>,
+    selected_note: &State<Option<usize>>,
+    selected_notes: &State<Vec<usize>>,
+    piano_track: &State<u32>,
+    arrange_locked: &State<bool>,
+    feedback: &State<Option<String>>,
+    status: &State<String>,
+) {
+    if arrange_locked.get() {
+        feedback.set(Some("Arrange locked: tremolo cycle refused".to_owned()));
+        return;
+    }
+    let track_id = piano_track.get();
+    if track_id == 0 {
+        return;
+    }
+    let mut indexes = selected_notes.get();
+    if let Some(primary) = selected_note.get() {
+        if !indexes.contains(&primary) {
+            indexes.push(primary);
+        }
+    }
+    indexes.sort_unstable();
+    indexes.dedup();
+    if indexes.is_empty() {
+        feedback.set(Some("No note selected".to_owned()));
+        return;
+    }
+    let notes = notes_state.get();
+    let skipped_note = selected_other_track_indexes(&notes, track_id, &indexes).len();
+    let Some(outcome) = cycle_tremolo_on_selection(&notes, track_id, &indexes) else {
+        feedback.set(Some(format!(
+            "No selected note on this track; \
+             {skipped_note} selected on other tracks skipped"
+        )));
+        return;
+    };
+    let target = outcome.target;
+    let changed_count = outcome.changed_indexes.len();
+    let primary_before = selected_note.get();
+    let retained_indexes: Vec<usize> = indexes
+        .iter()
+        .copied()
+        .filter(|index| *index < notes.len())
+        .collect();
+    let retained_expected: Vec<PianoNote> = retained_indexes
+        .iter()
+        .map(|index| outcome.notes[*index].clone())
+        .collect();
+    let feedback_before = feedback.get();
+    let applied = replace_notes(core, notes_state, outcome.notes, Some(feedback));
+    let undo_commit_failed = !applied
+        && feedback.get() != feedback_before
+        && feedback
+            .get()
+            .is_some_and(|msg| msg.contains("applied but undo commit FAILED"));
+    if !applied && !undo_commit_failed {
+        if feedback.get() == feedback_before {
+            feedback.set(Some(if skipped_note == 0 {
+                "Tremolo cycle FAILED".to_owned()
+            } else {
+                format!(
+                    "Tremolo cycle FAILED; \
+                     {skipped_note} selected on other tracks skipped"
+                )
+            }));
+        }
+        return;
+    }
+    let republished = notes_state.get();
+    let located = locate_notes_by_value(&republished, &retained_expected);
+    let new_primary = primary_before.and_then(|primary| {
+        retained_indexes
+            .iter()
+            .position(|index| *index == primary)
+            .and_then(|position| located[position])
+    });
+    let retained_new: Vec<usize> = located
+        .into_iter()
+        .flatten()
+        .filter(|index| Some(*index) != new_primary)
+        .collect();
+    selected_note.set(new_primary);
+    selected_notes.set(retained_new);
+    if applied {
+        status.set(if target == 0 {
+            if skipped_note == 0 {
+                format!("TREMOLO CLEARED FROM {changed_count} NOTES")
+            } else {
+                format!(
+                    "TREMOLO CLEARED FROM {changed_count} NOTES; \
+                     {skipped_note} SELECTED ON OTHER TRACKS SKIPPED"
+                )
+            }
+        } else if skipped_note == 0 {
+            format!("TREMOLO {target} SLASH ON {changed_count} NOTES")
+        } else {
+            format!(
+                "TREMOLO {target} SLASH ON {changed_count} NOTES; \
+                 {skipped_note} SELECTED ON OTHER TRACKS SKIPPED"
+            )
+        });
+    }
+}
+
 /// The locator identity shared by [`locate_notes_by_value`] and the
 /// split-produced reservation below: track, pitch, velocity and
 /// articulation exactly, start and length within the 0.01-beat
@@ -3637,6 +3805,7 @@ mod tests {
             ottava: 0,
             ornament: 0,
             arpeggio: false,
+            tremolo: 0,
         }
     }
 
@@ -4556,6 +4725,43 @@ mod tests {
         assert_eq!(set_arpeggio_on_selection(&notes, 1, &[], true), None);
         assert_eq!(set_arpeggio_on_selection(&notes, 0, &[0], true), None);
         assert_eq!(set_arpeggio_on_selection(&notes, 1, &[9], true), None);
+    }
+
+    #[test]
+    fn cycle_tremolo_walks_slash_counts_from_first_note() {
+        let first = piano_note(1, 60);
+        let mut middle = piano_note(1, 64);
+        middle.start_beat = 1.0;
+        let mut last = piano_note(1, 67);
+        last.start_beat = 2.0;
+        let foreign = piano_note(2, 69);
+        let notes = vec![first, middle, last, foreign];
+
+        let one = cycle_tremolo_on_selection(&notes, 1, &[0, 1, 2, 3])
+            .expect("cycle sets one slash");
+        assert_eq!(one.target, 1);
+        assert_eq!(one.changed_indexes, vec![0, 1, 2]);
+        assert_eq!(one.notes[3], notes[3]);
+
+        let two = cycle_tremolo_on_selection(&one.notes, 1, &[0, 1, 2])
+            .expect("cycle sets two slashes");
+        assert_eq!(two.target, 2);
+        assert_eq!(two.changed_indexes, vec![0, 1, 2]);
+
+        // Mixed: first note at 3 wraps the whole selection to 0;
+        // a note already at target stays out of changed_indexes.
+        let mut mixed = notes.clone();
+        mixed[0].tremolo = 3;
+        mixed[1].tremolo = 0;
+        mixed[2].tremolo = 2;
+        let cleared = cycle_tremolo_on_selection(&mixed, 1, &[0, 1, 2])
+            .expect("cycle wraps to none");
+        assert_eq!(cleared.target, 0);
+        assert_eq!(cleared.changed_indexes, vec![0, 2]);
+
+        assert_eq!(cycle_tremolo_on_selection(&notes, 1, &[3]), None);
+        assert_eq!(cycle_tremolo_on_selection(&notes, 1, &[]), None);
+        assert_eq!(cycle_tremolo_on_selection(&notes, 0, &[0]), None);
     }
 
     #[test]

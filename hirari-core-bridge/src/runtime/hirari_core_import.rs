@@ -137,6 +137,9 @@ struct ImportBeatNote {
     /// Arpeggio mark (batch 514; MusicXML arpeggiate only —
     /// MIDI import leaves false).
     arpeggio: bool,
+    /// Tremolo slash count (batch 516; MusicXML tremolo only —
+    /// MIDI import leaves 0).
+    tremolo: u8,
 }
 
 struct ImportBeatTrack {
@@ -394,6 +397,7 @@ impl HirariCore {
                             ottava: 0,
                             ornament: 0,
                             arpeggio: false,
+                            tremolo: 0,
                             slur_start: false,
                             slur_end: false,
                         }
@@ -454,6 +458,7 @@ impl HirariCore {
                         ottava: note.ottava,
                         ornament: note.ornament,
                         arpeggio: note.arpeggio,
+                        tremolo: note.tremolo,
                         slur_start: note.slur_start,
                         slur_end: note.slur_end,
                     })
@@ -703,6 +708,7 @@ impl HirariCore {
                     ottava: note.ottava.min(4),
                     ornament: note.ornament.min(5),
                     arpeggio: note.arpeggio,
+                    tremolo: note.tremolo,
                 };
                 if contract.validate().is_err() {
                     return Err(fail(NoteImportFailure::new(
@@ -1607,6 +1613,7 @@ mod import_tests {
                 ottava: 0,
                 ornament: 0,
                 arpeggio: false,
+                tremolo: 0,
             }],
         }];
         let bytes = crate::musicxml::export_musicxml_mxl(

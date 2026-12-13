@@ -500,6 +500,7 @@ fn midi_contract(
         ottava: 0,
         ornament: 0,
         arpeggio: false,
+        tremolo: 0,
     }
 }
 

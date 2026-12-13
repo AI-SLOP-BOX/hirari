@@ -44,6 +44,7 @@ fn default_legacy_note(
         ottava: 0,
         ornament: 0,
         arpeggio: false,
+        tremolo: 0,
     }
 }
 

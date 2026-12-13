@@ -428,6 +428,10 @@ pub struct PianoNote {
     /// Arpeggio mark mirrored from the contract (batch 514).
     /// Carried through notes_to_contracts like take_id.
     pub arpeggio: bool,
+    /// Tremolo slash count mirrored from the contract
+    /// (batch 516): 0 none, 1..=3 slashes. Carried through
+    /// notes_to_contracts like take_id.
+    pub tremolo: u8,
 }
 
 /// Formats a MIDI pitch without underflowing at note 0 (`C-1`). Values above
@@ -528,6 +532,8 @@ pub(crate) fn try_parse_midi_notes_with_onsets(
         ornament: u8,
         #[serde(default)]
         arpeggio: bool,
+        #[serde(default)]
+        tremolo: u8,
     }
     let layouts = serde_json::from_str::<Vec<NoteLayout>>(notes_json).ok()?;
     let mut notes = layouts
@@ -569,6 +575,7 @@ pub(crate) fn try_parse_midi_notes_with_onsets(
                     ottava: layout.ottava,
                     ornament: layout.ornament,
                     arpeggio: layout.arpeggio,
+                    tremolo: layout.tremolo,
                 },
                 layout.start_sample,
             ))

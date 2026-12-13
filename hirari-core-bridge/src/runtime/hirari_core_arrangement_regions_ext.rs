@@ -930,6 +930,7 @@ impl HirariCore {
                 ottava: 0,
                 ornament: 0,
                 arpeggio: false,
+                tremolo: 0,
             });
         }
         let count = extracted.len();

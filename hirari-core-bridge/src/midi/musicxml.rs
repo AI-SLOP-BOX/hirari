@@ -48,6 +48,9 @@ pub struct MusicXmlNote {
     pub ornament: u8,
     /// Arpeggio mark from `<arpeggiate/>` notations (batch 514).
     pub arpeggio: bool,
+    /// Tremolo slash count from `<tremolo>` notations
+    /// (batch 516): 0 none, 1..=3 slashes.
+    pub tremolo: u8,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -472,19 +475,20 @@ fn tie_types(note: Node<'_, '_>) -> (bool, bool) {
     (starts, stops)
 }
 
-/// Notation flags of a note element (batches 501/512/514):
+/// Notation flags of a note element (batches 501/512/514/516):
 /// `(fermata, breath, slur_start, slur_end, ornament,
-/// arpeggio)` from its `<notations>` children. Breath marks
-/// live under `<articulations>`, ornaments under
+/// arpeggio, tremolo)` from its `<notations>` children.
+/// Breath marks live under `<articulations>`, ornaments under
 /// `<ornaments>`; slur start/stop read the `type` attribute.
 /// Placement attributes are ignored (declared); unknown
 /// ornament elements (shake, schleifer, ...) read as none
-/// (declared).
-fn notation_flags(note: Node<'_, '_>) -> (bool, bool, bool, bool, u8, bool) {
-    let (mut fermata, mut breath, mut slur_start, mut slur_end, mut ornament, mut arpeggio) =
-        (false, false, false, false, 0u8, false);
+/// (declared). Tremolo: `type="single"` reads its slash-count
+/// text (default 1), `double` reads 2, start/stop read none.
+fn notation_flags(note: Node<'_, '_>) -> (bool, bool, bool, bool, u8, bool, u8) {
+    let (mut fermata, mut breath, mut slur_start, mut slur_end, mut ornament, mut arpeggio, mut tremolo) =
+        (false, false, false, false, 0u8, false, 0u8);
     let Some(notations) = child(note, "notations") else {
-        return (fermata, breath, slur_start, slur_end, ornament, arpeggio);
+        return (fermata, breath, slur_start, slur_end, ornament, arpeggio, tremolo);
     };
     for element in notations.children().filter(|node| node.is_element()) {
         match element.tag_name().name() {
@@ -504,6 +508,17 @@ fn notation_flags(note: Node<'_, '_>) -> (bool, bool, bool, bool, u8, bool) {
                 }
             }
             "arpeggiate" => arpeggio = true,
+            "tremolo" => {
+                tremolo = match element.attribute("type") {
+                    Some("single") => element
+                        .text()
+                        .and_then(|value| value.trim().parse::<u8>().ok())
+                        .map(|count| count.clamp(1, 3))
+                        .unwrap_or(1),
+                    Some("double") => 2,
+                    _ => 0,
+                };
+            }
             "ornaments" => {
                 for child in element.children().filter(|node| node.is_element()) {
                     let code = match child.tag_name().name() {
@@ -522,7 +537,7 @@ fn notation_flags(note: Node<'_, '_>) -> (bool, bool, bool, bool, u8, bool) {
             _ => {}
         }
     }
-    (fermata, breath, slur_start, slur_end, ornament, arpeggio)
+    (fermata, breath, slur_start, slur_end, ornament, arpeggio, tremolo)
 }
 
 pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
@@ -861,7 +876,7 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
                             let voice = (voice_number - 1) as u8;
                             let start_beat = measure_start + note_start;
                             let (tie_start, tie_stop) = tie_types(element);
-                            let (fermata, breath, slur_start, slur_end, ornament, arpeggio) =
+                            let (fermata, breath, slur_start, slur_end, ornament, arpeggio, tremolo) =
                                 notation_flags(element);
                             let key = (pitch, voice);
                             let mut merged = false;
@@ -917,6 +932,7 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
                                     ottava,
                                     ornament,
                                     arpeggio,
+                                    tremolo,
                                 });
                                 if grace {
                                     let index = notes.len() - 1;
@@ -1150,6 +1166,8 @@ pub struct MusicXmlExportNote {
     pub ornament: u8,
     /// Emit `<arpeggiate/>` (batch 514).
     pub arpeggio: bool,
+    /// Emit `<tremolo>` (batch 516): slash count 0..=3.
+    pub tremolo: u8,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1537,6 +1555,14 @@ pub fn export_musicxml(
                     if note.arpeggio {
                         inner.push_str("<arpeggiate/>");
                     }
+                    // Batch 516: tremolo slash count (codes
+                    // above 3 emit nothing — declared).
+                    if (1..=3).contains(&note.tremolo) {
+                        inner.push_str(&format!(
+                            "<tremolo type=\"single\">{}</tremolo>",
+                            note.tremolo
+                        ));
+                    }
                     // Batch 512: ornament marks (unknown codes
                     // above 5 emit nothing — declared).
                     let ornament_xml = match note.ornament {
@@ -1711,6 +1737,7 @@ mod tests {
                     ottava: 0,
                     ornament: 0,
                     arpeggio: false,
+                    tremolo: 0,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1728,6 +1755,7 @@ mod tests {
                     ottava: 0,
                     ornament: 0,
                     arpeggio: false,
+                    tremolo: 0,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1745,6 +1773,7 @@ mod tests {
                     ottava: 0,
                     ornament: 0,
                     arpeggio: false,
+                    tremolo: 0,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1824,6 +1853,7 @@ mod tests {
                     ottava: 0,
                     ornament: 0,
                     arpeggio: false,
+                    tremolo: 0,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1841,6 +1871,7 @@ mod tests {
                     ottava: 0,
                     ornament: 0,
                     arpeggio: false,
+                    tremolo: 0,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1910,6 +1941,7 @@ mod tests {
                     ottava: 0,
                     ornament: 0,
                     arpeggio: false,
+                    tremolo: 0,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1927,6 +1959,7 @@ mod tests {
                     ottava: 0,
                     ornament: 0,
                     arpeggio: false,
+                    tremolo: 0,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1944,6 +1977,7 @@ mod tests {
                     ottava: 0,
                     ornament: 0,
                     arpeggio: false,
+                    tremolo: 0,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1961,6 +1995,7 @@ mod tests {
                     ottava: 0,
                     ornament: 0,
                     arpeggio: false,
+                    tremolo: 0,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2092,6 +2127,7 @@ mod tests {
                     ottava: 0,
                     ornament: 0,
                     arpeggio: false,
+                    tremolo: 0,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2109,6 +2145,7 @@ mod tests {
                     ottava: 0,
                     ornament: 0,
                     arpeggio: false,
+                    tremolo: 0,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2257,6 +2294,7 @@ mod tests {
                     ottava: 3,
                     ornament: 0,
                     arpeggio: false,
+                    tremolo: 0,
                 },
                 MusicXmlExportNote {
                     start_beat: 1.0,
@@ -2274,6 +2312,7 @@ mod tests {
                     ottava: 4,
                     ornament: 0,
                     arpeggio: false,
+                    tremolo: 0,
                 },
             ],
         });
@@ -2458,6 +2497,7 @@ mod tests {
                     ottava: 0,
                     ornament: 4,
                     arpeggio: false,
+                    tremolo: 0,
                 },
                 MusicXmlExportNote {
                     start_beat: 1.0,
@@ -2475,6 +2515,7 @@ mod tests {
                     ottava: 0,
                     ornament: 5,
                     arpeggio: false,
+                    tremolo: 0,
                 },
             ],
         });
@@ -2561,6 +2602,49 @@ mod tests {
             .map(|note| note.arpeggio)
             .collect();
         assert_eq!(flags, vec![true, false]);
+    }
+
+    #[test]
+    fn tremolo_round_trip_and_plain_export_emits_none() {
+        // Batch 516: slash counts export as <tremolo> notations
+        // and parse back onto the same notes.
+        let mut parts = export_part();
+        parts[0].notes[0].tremolo = 1;
+        parts[0].notes[1].tremolo = 3;
+        let xml = export_musicxml(&parts, &[], &[], "Trem", &[], &KeySignatureContract::default(), &[]).unwrap();
+        assert!(xml.contains("<tremolo type=\"single\">1</tremolo>"), "{xml}");
+        assert!(xml.contains("<tremolo type=\"single\">3</tremolo>"), "{xml}");
+        let score = parse_musicxml(&xml).unwrap();
+        let counts: Vec<u8> = score.parts[0]
+            .notes
+            .iter()
+            .map(|note| note.tremolo)
+            .collect();
+        assert_eq!(counts, vec![1, 3, 0]);
+
+        let plain = export_musicxml(&export_part(), &[], &[], "Plain", &[], &KeySignatureContract::default(), &[]).unwrap();
+        assert!(!plain.contains("tremolo"), "tremolo-free export:\n{plain}");
+    }
+
+    #[test]
+    fn tremolo_import_maps_types_and_ignores_start_stop() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1"><part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+<part id="P1">
+<measure number="1"><attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><notations><tremolo type="single">2</tremolo></notations></note>
+<note><pitch><step>D</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><notations><tremolo type="double"/></notations></note>
+<note><pitch><step>E</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><notations><tremolo type="start">3</tremolo></notations></note>
+<note><pitch><step>F</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice></note>
+</measure>
+</part></score-partwise>"#;
+        let score = parse_musicxml(xml).unwrap();
+        let counts: Vec<u8> = score.parts[0]
+            .notes
+            .iter()
+            .map(|note| note.tremolo)
+            .collect();
+        assert_eq!(counts, vec![2, 2, 0, 0]);
     }
 
     #[test]

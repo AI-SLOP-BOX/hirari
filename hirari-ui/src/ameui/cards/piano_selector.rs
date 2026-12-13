@@ -1289,6 +1289,35 @@ impl HirariAmeApp {
                 });
             piano_tool_buttons.push(arpeggio_button.into());
         }
+        // Tremolo cycler (batch 516): none -> 1 -> 2 -> 3 slashes.
+        {
+            let tremolo_core = self.core.clone();
+            let tremolo_notes = self.piano_notes.clone();
+            let tremolo_selected = self.selected_note.clone();
+            let tremolo_multi = self.selected_notes.clone();
+            let tremolo_track = self.piano_track.clone();
+            let tremolo_locked = self.arrange_locked.clone();
+            let tremolo_feedback = self.transport_feedback.clone();
+            let tremolo_status = self.status.clone();
+            let tremolo_button = ButtonView::new("TREMOLO")
+                .action_id("piano.cycle_tremolo")
+                .secondary()
+                .tooltip("Cycle the tremolo slashes on the selected note(s) on this track: none, 1, 2, 3 (one undo entry)")
+                .on_press(move |_| {
+                    let Some(core) = &tremolo_core else { return };
+                    crate::ameui::shell::draw_piano::cycle_tremolo_on_selected_notes(
+                        core,
+                        &tremolo_notes,
+                        &tremolo_selected,
+                        &tremolo_multi,
+                        &tremolo_track,
+                        &tremolo_locked,
+                        &tremolo_feedback,
+                        &tremolo_status,
+                    );
+                });
+            piano_tool_buttons.push(tremolo_button.into());
+        }
         // Ottava toggles (batch 502): display spans from the
         // selection's first to its last note (press again to clear).
         for (label, action, above) in [
@@ -1461,6 +1490,7 @@ impl HirariAmeApp {
                         ottava: 0,
                         ornament: 0,
                         arpeggio: false,
+                        tremolo: 0,
                     });
                 }
                 // Also record a chord-track event so progression-aware
@@ -1737,6 +1767,7 @@ impl HirariAmeApp {
                             ottava: 0,
                             ornament: 0,
                             arpeggio: false,
+                            tremolo: 0,
                         });
                     }
                     if (0..=127).contains(&chord_root) {
@@ -3480,6 +3511,85 @@ mod tests {
                 core.undo();
                 harness.app().refresh_arrange_state(&core);
                 assert_eq!(arpeggio_of(harness.app()), Some(true));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn tremolo_button_cycles_slashes_with_undo() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let track = core.add_midi_track();
+                assert_ne!(track, 0);
+                for pitch in [60u8, 64, 67] {
+                    let start = core.beats_to_samples(f64::from(pitch - 60) / 4.0);
+                    core.set_midi_note(
+                        track,
+                        pitch,
+                        90,
+                        start,
+                        core.beats_to_samples(f64::from(pitch - 60) / 4.0 + 0.2) - start,
+                    );
+                }
+                app.show_genesis.set(false);
+                app.workspace_screen.set("MIDI".to_owned());
+                app.piano_track.set(track);
+                app.refresh_arrange_state(&core);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1200,
+                    },
+                )
+                .unwrap();
+                let counts_of = |app: &HirariAmeApp| {
+                    let mut counts: Vec<(u8, u8)> = app
+                        .piano_notes
+                        .get()
+                        .iter()
+                        .filter(|note| note.track_id == track)
+                        .map(|note| (note.pitch, note.tremolo))
+                        .collect();
+                    counts.sort();
+                    counts
+                };
+                let tremolo_button =
+                    |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| {
+                        harness
+                            .find_button_by_action("piano.cycle_tremolo")
+                            .expect("tremolo button must paint")
+                    };
+                assert_eq!(counts_of(harness.app()), vec![(60, 0), (64, 0), (67, 0)]);
+                let indexes: Vec<usize> = harness
+                    .app()
+                    .piano_notes
+                    .get()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, note)| note.track_id == track)
+                    .map(|(index, _)| index)
+                    .collect();
+                harness.app().selected_notes.set(indexes.clone());
+                harness.app().selected_note.set(indexes.first().copied());
+
+                assert!(harness.click_button(tremolo_button(&harness)).unwrap());
+                assert_eq!(harness.app().status.get(), "TREMOLO 1 SLASH ON 3 NOTES");
+                assert_eq!(counts_of(harness.app()), vec![(60, 1), (64, 1), (67, 1)]);
+                harness.refresh().unwrap();
+                assert!(harness.click_button(tremolo_button(&harness)).unwrap());
+                assert_eq!(harness.app().status.get(), "TREMOLO 2 SLASH ON 3 NOTES");
+                assert_eq!(counts_of(harness.app()), vec![(60, 2), (64, 2), (67, 2)]);
+
+                core.undo();
+                harness.app().refresh_arrange_state(&core);
+                assert_eq!(counts_of(harness.app()), vec![(60, 1), (64, 1), (67, 1)]);
             })
             .unwrap()
             .join()

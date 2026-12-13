@@ -33,6 +33,7 @@ fn note(track_id: u32, start_sample: u64) -> MidiNoteContract {
         ottava: 0,
         ornament: 0,
         arpeggio: false,
+        tremolo: 0,
     }
 }
 

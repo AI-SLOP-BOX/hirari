@@ -4895,6 +4895,7 @@ mod navigation_tests {
                 ottava: 0,
                 ornament: 0,
                 arpeggio: false,
+                tremolo: 0,
             }
         };
         assert!(core.replace_midi_note_contracts(

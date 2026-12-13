@@ -28,6 +28,7 @@ fn authored_transform_note(start_sample: u64) -> crate::project_contracts::MidiN
         ottava: 0,
         ornament: 0,
         arpeggio: false,
+        tremolo: 0,
     }
 }
 

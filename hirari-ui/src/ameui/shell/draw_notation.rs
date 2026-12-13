@@ -947,6 +947,8 @@ struct NotationRenderNote {
     ornament: u8,
     /// Arpeggio mark (batch 514).
     arpeggio: bool,
+    /// Tremolo slash count (batch 516): 0 none, 1..=3 slashes.
+    tremolo: u8,
 }
 
 /// Articulation name for one note (batch 482): the trimmed
@@ -1056,6 +1058,8 @@ struct NotationLayoutNote {
     ornament: u8,
     /// Arpeggio mark (batch 514).
     arpeggio: bool,
+    /// Tremolo slash count (batch 516): 0 none, 1..=3 slashes.
+    tremolo: u8,
 }
 
 impl NotationLayoutNote {
@@ -1916,6 +1920,7 @@ fn notation_layout_notes(
                 ottava: note.ottava,
                 ornament: note.ornament,
                 arpeggio: note.arpeggio,
+                tremolo: note.tremolo,
             }
         })
         .collect();
@@ -3994,6 +3999,48 @@ fn paint_notation_arpeggios(
     }
 }
 
+/// Tremolo slash segments across a stem (batch 516): `count`
+/// diagonal strokes centered on the stem midpoint between
+/// head and tip, spaced 5px apart along the stem. Pure so
+/// painter and tests share one definition.
+fn notation_tremolo_slashes(
+    stem_x: f64,
+    head_y: f64,
+    stem_tip_y: f64,
+    count: u8,
+) -> Vec<((f64, f64), (f64, f64))> {
+    let mid = (head_y + stem_tip_y) / 2.0;
+    let n = i32::from(count.min(3));
+    (0..n)
+        .map(|i| {
+            let offset = (i32::from(i) - (n - 1) / 2) as f64 * 5.0 - if n % 2 == 0 { 2.5 } else { 0.0 };
+            let y = mid + offset;
+            ((stem_x - 4.0, y + 3.0), (stem_x + 4.0, y - 3.0))
+        })
+        .collect()
+}
+
+/// Strokes tremolo slashes (batch 516) on stem-owning notes
+/// only (shared chord tones paint no second stem — declared).
+fn paint_notation_tremolos(scene: &mut vello::Scene, context: &CanvasContext, layout: &[NotationLayoutNote]) {
+    let note_color = themed(context.theme().text, 235);
+    let stroke = Stroke::new(1.25);
+    for note in layout {
+        if note.tremolo == 0 || note.tremolo > 3 || note.chord_stem_shared.is_some() {
+            continue;
+        }
+        for (from, to) in notation_tremolo_slashes(note.stem_x, note.y, note.stem_tip_y, note.tremolo) {
+            scene.stroke(
+                &stroke,
+                Affine::IDENTITY,
+                note_color,
+                None,
+                &Line::new(from, to),
+            );
+        }
+    }
+}
+
 /// Paints one articulation name (batch 482) beyond the stem
 /// tip, centered on the stem — clear of the tuplet digit row,
 /// which sits closer to the tip.
@@ -4297,6 +4344,7 @@ fn paint_notation_note(
         ottava: 0,
         ornament: 0,
         arpeggio: false,
+        tremolo: 0,
     };
     let (layout, _) = notation_layout_notes(std::slice::from_ref(&render), &[]);
     let note = &layout[0];
@@ -4675,6 +4723,7 @@ impl HirariAmeApp {
                 ottava: note.ottava,
                 ornament: note.ornament,
                 arpeggio: note.arpeggio,
+                tremolo: note.tremolo,
             });
             render_selected.push(selected);
         }
@@ -4911,6 +4960,8 @@ impl HirariAmeApp {
         // Batch 514: arpeggio wiggle lines (grouped over the
         // full list like ties; the canvas clips offscreen spans).
         paint_notation_arpeggios(scene, context, &notation_arpeggio_spans(&layout_notes));
+        // Batch 516: tremolo slashes across stem midpoints.
+        paint_notation_tremolos(scene, context, &layout_notes);
         // Batch 448: live Shift-marquee rectangle over the staves
         // (same accent fill/stroke idiom as the piano roll).
         if let Some((x1, y1, x2, y2)) = self.notation_marquee {
@@ -5486,6 +5537,7 @@ mod tests {
             ottava: 0,
             ornament: 0,
             arpeggio: false,
+            tremolo: 0,
         }
     }
 
@@ -5778,6 +5830,7 @@ mod tests {
             ottava: 0,
             ornament: 0,
             arpeggio: false,
+            tremolo: 0,
         };
         let (hx, hy) = head_at(&geometry, 64, 4.0);
         let end_x = geometry.x_for_beat(5.0) - geometry.x0;
@@ -6894,6 +6947,7 @@ mod tests {
             ottava: 0,
             ornament: 0,
             arpeggio: false,
+            tremolo: 0,
         }
     }
 
@@ -7630,6 +7684,31 @@ mod tests {
         assert_eq!(points[1].0, chord.x + 3.0);
         assert_eq!(points[0].1, chord.top);
         assert_eq!(points.last().unwrap(), &(chord.x, chord.bottom));
+    }
+
+    #[test]
+    fn tremolo_slashes_center_on_stem_midpoint() {
+        // Batch 516: counts center symmetrically on the stem
+        // midpoint; over-range counts clamp to three.
+        let one = notation_tremolo_slashes(100.0, 50.0, 20.0, 1);
+        assert_eq!(one, vec![((96.0, 38.0), (104.0, 32.0))]);
+        let two = notation_tremolo_slashes(100.0, 50.0, 20.0, 2);
+        assert_eq!(two.len(), 2);
+        assert_eq!(two[0].0 .1, 35.5);
+        assert_eq!(two[1].0 .1, 40.5);
+        let three = notation_tremolo_slashes(100.0, 50.0, 20.0, 3);
+        assert_eq!(three.len(), 3);
+        assert_eq!(three[0].0 .1, 33.0);
+        assert_eq!(three[2].0 .1, 43.0);
+        assert_eq!(notation_tremolo_slashes(100.0, 50.0, 20.0, 9).len(), 3);
+        assert!(notation_tremolo_slashes(100.0, 50.0, 20.0, 0).is_empty());
+        // Layout carries the count through untouched.
+        let mut marked = render_test_note(64, 0.0, 1.0);
+        marked.tremolo = 2;
+        let plain = render_test_note(64, 1.0, 1.0);
+        let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0]);
+        assert_eq!(layout[0].tremolo, 2);
+        assert_eq!(layout[1].tremolo, 0);
     }
 
     #[test]
@@ -8508,6 +8587,7 @@ mod tests {
                 ottava: 0,
                 ornament: 0,
                 arpeggio: false,
+                tremolo: 0,
             }
         };
         let notes = vec![

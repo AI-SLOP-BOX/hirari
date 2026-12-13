@@ -1621,6 +1621,7 @@ mod abort_poison_tests {
                 ottava: 0,
                 ornament: 0,
                 arpeggio: false,
+                tremolo: 0,
             }],
             false
         ));

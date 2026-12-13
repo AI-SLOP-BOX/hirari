@@ -183,6 +183,7 @@ fn midi_contracts_from_packed(
             ottava: 0,
             ornament: 0,
             arpeggio: false,
+            tremolo: 0,
         };
         if note.validate().is_err() {
             return None;

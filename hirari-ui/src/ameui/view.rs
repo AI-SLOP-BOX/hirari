@@ -2241,6 +2241,39 @@ impl HirariAmeApp {
                                 .into(),
                         );
                     }
+                    // Tremolo cycler (batch 516): same button and
+                    // semantics as the piano-roll toolbar's.
+                    {
+                        let tremolo_core = self.core.clone();
+                        let tremolo_notes = self.piano_notes.clone();
+                        let tremolo_selected = self.selected_note.clone();
+                        let tremolo_multi = self.selected_notes.clone();
+                        let tremolo_track = self.piano_track.clone();
+                        let tremolo_locked = self.arrange_locked.clone();
+                        let tremolo_feedback = self.transport_feedback.clone();
+                        let tremolo_status = self.status.clone();
+                        notation_voice_views.push(
+                            ButtonView::new("TREMOLO")
+                                .small()
+                                .secondary()
+                                .tooltip("Cycle the tremolo slashes on the selected note(s) on this track: none, 1, 2, 3 (one undo entry)")
+                                .action_id("notation.cycle_tremolo")
+                                .on_press(move |_| {
+                                    let Some(core) = &tremolo_core else { return };
+                                    crate::ameui::shell::draw_piano::cycle_tremolo_on_selected_notes(
+                                        core,
+                                        &tremolo_notes,
+                                        &tremolo_selected,
+                                        &tremolo_multi,
+                                        &tremolo_track,
+                                        &tremolo_locked,
+                                        &tremolo_feedback,
+                                        &tremolo_status,
+                                    );
+                                })
+                                .into(),
+                        );
+                    }
                     let score_export_status = self.status.clone();
                     let score_export_slot = self.pending_score_export.clone();
                     let score_export_open = self.score_export_dialog_open.clone();
