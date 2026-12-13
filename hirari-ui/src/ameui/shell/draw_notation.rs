@@ -4485,6 +4485,11 @@ fn notation_articulation_glyph(name: &str) -> Option<&'static str> {
         "accent" => Some(">"),
         "marcato" => Some("^"),
         "tenuto" => Some("-"),
+        // Batch 527: string bowing and hand position marks.
+        "down-bow" | "downbow" => Some("\u{2293}"),
+        "up-bow" | "upbow" => Some("\u{2294}"),
+        "open" => Some("\u{25cb}"),
+        "closed" | "stopped" => Some("+"),
         _ => None,
     }
 }
@@ -7881,6 +7886,13 @@ mod tests {
         assert_eq!(notation_articulation_glyph("portato"), None);
         assert_eq!(notation_articulation_glyph(""), None);
         assert_eq!(notation_articulation_glyph("staccato-ish"), None);
+        // Batch 527: bowing/hand glyphs.
+        assert_eq!(notation_articulation_glyph("Down-Bow"), Some("\u{2293}"));
+        assert_eq!(notation_articulation_glyph("downbow"), Some("\u{2293}"));
+        assert_eq!(notation_articulation_glyph("up-bow"), Some("\u{2294}"));
+        assert_eq!(notation_articulation_glyph("OPEN"), Some("\u{25cb}"));
+        assert_eq!(notation_articulation_glyph("closed"), Some("+"));
+        assert_eq!(notation_articulation_glyph("stopped"), Some("+"));
     }
 
     #[test]
