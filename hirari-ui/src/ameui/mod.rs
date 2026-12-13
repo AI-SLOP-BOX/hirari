@@ -645,6 +645,7 @@ mod undo_checked_tests {
             hairpin: 0,
             breath: false,
             ottava: 0,
+            ornament: 0,
         };
         assert!(replace_notes(
             &core,
@@ -881,6 +882,7 @@ fn notes_to_contracts(core: &HirariCore, notes: &[PianoNote]) -> Vec<MidiNoteCon
                 hairpin: note.hairpin,
                 breath: note.breath,
                 ottava: note.ottava,
+                ornament: note.ornament,
             }
         })
         .collect()

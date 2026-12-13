@@ -131,6 +131,9 @@ struct ImportBeatNote {
     /// Ottava role (batch 503; MusicXML octave-change only —
     /// MIDI import leaves 0).
     ottava: u8,
+    /// Ornament mark (batch 511): always 0 here until MusicXML
+    /// ornament import lands (declared).
+    ornament: u8,
 }
 
 struct ImportBeatTrack {
@@ -386,6 +389,7 @@ impl HirariCore {
                             fermata: false,
                             breath: false,
                             ottava: 0,
+                            ornament: 0,
                             slur_start: false,
                             slur_end: false,
                         }
@@ -444,6 +448,7 @@ impl HirariCore {
                         fermata: note.fermata,
                         breath: note.breath,
                         ottava: note.ottava,
+                        ornament: 0,
                         slur_start: note.slur_start,
                         slur_end: note.slur_end,
                     })
@@ -691,6 +696,7 @@ impl HirariCore {
                     hairpin: note.hairpin.min(4),
                     breath: note.breath,
                     ottava: note.ottava.min(4),
+                    ornament: note.ornament.min(5),
                 };
                 if contract.validate().is_err() {
                     return Err(fail(NoteImportFailure::new(

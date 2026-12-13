@@ -1059,6 +1059,7 @@ mod tests {
             hairpin: 0,
             breath: false,
             ottava: 0,
+            ornament: 0,
         });
         document.midi_events = vec![
             crate::midi::MIDIEvent {

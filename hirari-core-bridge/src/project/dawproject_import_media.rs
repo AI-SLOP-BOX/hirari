@@ -645,6 +645,7 @@ let mut media_path_by_source = HashMap::<String, String>::new();
                             hairpin,
                             breath,
                             ottava,
+                            ornament: 0,
                         });
                     }
                 }

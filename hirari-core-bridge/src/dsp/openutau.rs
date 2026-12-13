@@ -143,6 +143,7 @@ pub fn notes_as_midi(
             hairpin: 0,
             breath: false,
             ottava: 0,
+            ornament: 0,
         };
         contract.validate().map_err(|error| error.to_string())?;
         result.push(contract);

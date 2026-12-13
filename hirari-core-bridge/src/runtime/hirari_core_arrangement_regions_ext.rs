@@ -928,6 +928,7 @@ impl HirariCore {
                 hairpin: 0,
                 breath: false,
                 ottava: 0,
+                ornament: 0,
             });
         }
         let count = extracted.len();

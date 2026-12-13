@@ -1229,6 +1229,36 @@ impl HirariAmeApp {
                 });
             piano_tool_buttons.push(breath_button.into());
         }
+        // Ornament cycler (batch 511): none -> trill -> turn ->
+        // inverted turn -> mordent -> inverted mordent -> none.
+        {
+            let ornament_core = self.core.clone();
+            let ornament_notes = self.piano_notes.clone();
+            let ornament_selected = self.selected_note.clone();
+            let ornament_multi = self.selected_notes.clone();
+            let ornament_track = self.piano_track.clone();
+            let ornament_locked = self.arrange_locked.clone();
+            let ornament_feedback = self.transport_feedback.clone();
+            let ornament_status = self.status.clone();
+            let ornament_button = ButtonView::new("ORNAMENT")
+                .action_id("piano.cycle_ornament")
+                .secondary()
+                .tooltip("Cycle the ornament on the selected note(s) on this track: none, trill, turn, inverted turn, mordent, inverted mordent (one undo entry)")
+                .on_press(move |_| {
+                    let Some(core) = &ornament_core else { return };
+                    crate::ameui::shell::draw_piano::cycle_ornament_on_selected_notes(
+                        core,
+                        &ornament_notes,
+                        &ornament_selected,
+                        &ornament_multi,
+                        &ornament_track,
+                        &ornament_locked,
+                        &ornament_feedback,
+                        &ornament_status,
+                    );
+                });
+            piano_tool_buttons.push(ornament_button.into());
+        }
         // Ottava toggles (batch 502): display spans from the
         // selection's first to its last note (press again to clear).
         for (label, action, above) in [
@@ -1399,6 +1429,7 @@ impl HirariAmeApp {
                         hairpin: 0,
                         breath: false,
                         ottava: 0,
+                        ornament: 0,
                     });
                 }
                 // Also record a chord-track event so progression-aware
@@ -1673,6 +1704,7 @@ impl HirariAmeApp {
                             hairpin: 0,
                             breath: false,
                             ottava: 0,
+                            ornament: 0,
                         });
                     }
                     if (0..=127).contains(&chord_root) {
@@ -3267,6 +3299,85 @@ mod tests {
                 core.undo();
                 harness.app().refresh_arrange_state(&core);
                 assert_eq!(roles_of(harness.app()), vec![(72, 1), (76, 0), (79, 2)]);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn ornament_button_cycles_marks_with_undo() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let track = core.add_midi_track();
+                assert_ne!(track, 0);
+                for pitch in [60u8, 64, 67] {
+                    let start = core.beats_to_samples(f64::from(pitch - 60) / 4.0);
+                    core.set_midi_note(
+                        track,
+                        pitch,
+                        90,
+                        start,
+                        core.beats_to_samples(f64::from(pitch - 60) / 4.0 + 0.2) - start,
+                    );
+                }
+                app.show_genesis.set(false);
+                app.workspace_screen.set("MIDI".to_owned());
+                app.piano_track.set(track);
+                app.refresh_arrange_state(&core);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1200,
+                    },
+                )
+                .unwrap();
+                let ornaments_of = |app: &HirariAmeApp| {
+                    let mut marks: Vec<(u8, u8)> = app
+                        .piano_notes
+                        .get()
+                        .iter()
+                        .filter(|note| note.track_id == track)
+                        .map(|note| (note.pitch, note.ornament))
+                        .collect();
+                    marks.sort();
+                    marks
+                };
+                let ornament_button =
+                    |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| {
+                        harness
+                            .find_button_by_action("piano.cycle_ornament")
+                            .expect("ornament button must paint")
+                    };
+                assert_eq!(ornaments_of(harness.app()), vec![(60, 0), (64, 0), (67, 0)]);
+                let indexes: Vec<usize> = harness
+                    .app()
+                    .piano_notes
+                    .get()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, note)| note.track_id == track)
+                    .map(|(index, _)| index)
+                    .collect();
+                harness.app().selected_notes.set(indexes.clone());
+                harness.app().selected_note.set(indexes.first().copied());
+
+                assert!(harness.click_button(ornament_button(&harness)).unwrap());
+                assert_eq!(harness.app().status.get(), "ORNAMENT TRILL ON 3 NOTES");
+                assert_eq!(ornaments_of(harness.app()), vec![(60, 1), (64, 1), (67, 1)]);
+                harness.refresh().unwrap();
+                assert!(harness.click_button(ornament_button(&harness)).unwrap());
+                assert_eq!(harness.app().status.get(), "ORNAMENT TURN ON 3 NOTES");
+                assert_eq!(ornaments_of(harness.app()), vec![(60, 2), (64, 2), (67, 2)]);
+
+                core.undo();
+                harness.app().refresh_arrange_state(&core);
+                assert_eq!(ornaments_of(harness.app()), vec![(60, 1), (64, 1), (67, 1)]);
             })
             .unwrap()
             .join()

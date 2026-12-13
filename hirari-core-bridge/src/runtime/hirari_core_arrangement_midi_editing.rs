@@ -181,6 +181,7 @@ fn midi_contracts_from_packed(
             hairpin: 0,
             breath: false,
             ottava: 0,
+            ornament: 0,
         };
         if note.validate().is_err() {
             return None;

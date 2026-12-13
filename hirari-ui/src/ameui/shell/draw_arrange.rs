@@ -4893,6 +4893,7 @@ mod navigation_tests {
                 hairpin: 0,
                 breath: false,
                 ottava: 0,
+                ornament: 0,
             }
         };
         assert!(core.replace_midi_note_contracts(

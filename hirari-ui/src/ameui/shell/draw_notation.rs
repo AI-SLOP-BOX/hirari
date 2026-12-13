@@ -942,6 +942,9 @@ struct NotationRenderNote {
     /// Ottava span role (batch 502): 0 none, 1/2 = 8va
     /// start/end, 3/4 = 8vb start/end.
     ottava: u8,
+    /// Ornament mark (batch 511): 0 none, 1 trill, 2 turn,
+    /// 3 inverted turn, 4 mordent, 5 inverted mordent.
+    ornament: u8,
 }
 
 /// Articulation name for one note (batch 482): the trimmed
@@ -1046,6 +1049,9 @@ struct NotationLayoutNote {
     /// Ottava span role (batch 502): 0 none, 1/2 = 8va
     /// start/end, 3/4 = 8vb start/end.
     ottava: u8,
+    /// Ornament mark (batch 511): 0 none, 1 trill, 2 turn,
+    /// 3 inverted turn, 4 mordent, 5 inverted mordent.
+    ornament: u8,
 }
 
 impl NotationLayoutNote {
@@ -1904,6 +1910,7 @@ fn notation_layout_notes(
                 hairpin: note.hairpin,
                 breath: note.breath,
                 ottava: note.ottava,
+                ornament: note.ornament,
             }
         })
         .collect();
@@ -3754,6 +3761,124 @@ fn paint_notation_breath(
     );
 }
 
+/// Ornament center (batch 511): opposite the stem like the
+/// fermata, clear of the head ellipse. Pure so painter and
+/// tests share one definition.
+fn notation_ornament_center(x: f64, y: f64, stem_up: bool) -> (f64, f64) {
+    if stem_up {
+        (x, y + 17.0)
+    } else {
+        (x, y - 17.0)
+    }
+}
+
+/// Turn/mordent stroke points relative to the ornament center
+/// (batch 511): `(points, stroke_x)` — turn (2) is a sine S,
+/// inverted turn (3) its mirror; mordent (4) is a zigzag with
+/// a vertical stroke, inverted mordent (5) the bare zigzag.
+/// Trill (1) paints text instead (see painter).
+fn notation_ornament_points(
+    ornament: u8,
+    cx: f64,
+    cy: f64,
+) -> (Vec<(f64, f64)>, Option<((f64, f64), (f64, f64))>) {
+    match ornament {
+        2 => (
+            vec![
+                (cx - 6.0, cy),
+                (cx - 3.0, cy - 4.0),
+                (cx, cy),
+                (cx + 3.0, cy + 4.0),
+                (cx + 6.0, cy),
+            ],
+            None,
+        ),
+        3 => (
+            vec![
+                (cx - 6.0, cy),
+                (cx - 3.0, cy + 4.0),
+                (cx, cy),
+                (cx + 3.0, cy - 4.0),
+                (cx + 6.0, cy),
+            ],
+            None,
+        ),
+        4 => (
+            vec![
+                (cx - 6.0, cy + 1.0),
+                (cx - 3.0, cy - 3.0),
+                (cx, cy + 2.0),
+                (cx + 3.0, cy - 3.0),
+                (cx + 6.0, cy + 1.0),
+            ],
+            Some(((cx, cy - 4.0), (cx, cy + 3.0))),
+        ),
+        5 => (
+            vec![
+                (cx - 6.0, cy + 1.0),
+                (cx - 3.0, cy - 3.0),
+                (cx, cy + 2.0),
+                (cx + 3.0, cy - 3.0),
+                (cx + 6.0, cy + 1.0),
+            ],
+            None,
+        ),
+        _ => (Vec::new(), None),
+    }
+}
+
+/// Paints one ornament mark (batch 511): trill as text, the
+/// turn/mordent family as strokes, opposite the stem.
+fn paint_notation_ornament(
+    scene: &mut vello::Scene,
+    context: &CanvasContext,
+    bounds: &CanvasBounds,
+    note: &NotationLayoutNote,
+) {
+    if note.ornament == 0 || note.ornament > 5 {
+        return;
+    }
+    let note_color = themed(context.theme().text, 235);
+    let (cx, cy) = notation_ornament_center(note.x, note.y, note.stem_up);
+    if note.ornament == 1 {
+        context.draw_text(
+            scene,
+            bounds,
+            "tr",
+            cx - 6.0,
+            cy - 5.0,
+            11.0,
+            themed(context.theme().text, 235),
+            None,
+        );
+        return;
+    }
+    let (points, stroke) = notation_ornament_points(note.ornament, cx, cy);
+    if points.len() >= 2 {
+        let mut path = vello::kurbo::BezPath::new();
+        path.move_to(points[0]);
+        for point in &points[1..] {
+            path.line_to(*point);
+        }
+        scene.stroke(
+            &Stroke::new(1.25),
+            Affine::IDENTITY,
+            note_color,
+            None,
+            &path,
+        );
+    }
+    if let Some((from, to)) = stroke {
+        scene.stroke(
+            &Stroke::new(1.25),
+            Affine::IDENTITY,
+            note_color,
+            None,
+            &Line::new(from, to),
+        );
+    }
+}
+
 /// Paints one articulation name (batch 482) beyond the stem
 /// tip, centered on the stem — clear of the tuplet digit row,
 /// which sits closer to the tip.
@@ -4055,6 +4180,7 @@ fn paint_notation_note(
         hairpin: 0,
         breath: false,
         ottava: 0,
+        ornament: 0,
     };
     let (layout, _) = notation_layout_notes(std::slice::from_ref(&render), &[]);
     let note = &layout[0];
@@ -4431,6 +4557,7 @@ impl HirariAmeApp {
                 hairpin: note.hairpin,
                 breath: note.breath,
                 ottava: note.ottava,
+                ornament: note.ornament,
             });
             render_selected.push(selected);
         }
@@ -4656,6 +4783,12 @@ impl HirariAmeApp {
         for (note, &visible) in layout_notes.iter().zip(&in_window) {
             if visible && note.breath {
                 paint_notation_breath(scene, context, &geometry, note);
+            }
+        }
+        // Batch 511: ornament marks opposite the stem.
+        for (note, &visible) in layout_notes.iter().zip(&in_window) {
+            if visible && note.ornament != 0 {
+                paint_notation_ornament(scene, context, &bounds, note);
             }
         }
         // Batch 448: live Shift-marquee rectangle over the staves
@@ -5231,6 +5364,7 @@ mod tests {
             hairpin: 0,
             breath: false,
             ottava: 0,
+            ornament: 0,
         }
     }
 
@@ -5521,6 +5655,7 @@ mod tests {
             hairpin: 0,
             breath: false,
             ottava: 0,
+            ornament: 0,
         };
         let (hx, hy) = head_at(&geometry, 64, 4.0);
         let end_x = geometry.x_for_beat(5.0) - geometry.x0;
@@ -6635,6 +6770,7 @@ mod tests {
             hairpin: 0,
             breath: false,
             ottava: 0,
+            ornament: 0,
         }
     }
 
@@ -7313,6 +7449,34 @@ mod tests {
         // Malformed JSON reads as an empty lane.
         assert!(notation_chord_symbols("not json", 0.0, 64.0).is_empty());
         assert!(notation_chord_symbols("[]", 0.0, 64.0).is_empty());
+    }
+
+    #[test]
+    fn ornament_geometry_sits_opposite_stem_and_shapes_differ() {
+        // Batch 511: center opposite the stem; turn mirrors,
+        // mordent adds its stroke, inverted mordent omits it.
+        assert_eq!(notation_ornament_center(100.0, 50.0, true), (100.0, 67.0));
+        assert_eq!(notation_ornament_center(100.0, 50.0, false), (100.0, 33.0));
+        let (turn, turn_stroke) = notation_ornament_points(2, 100.0, 50.0);
+        assert_eq!(turn_stroke, None);
+        assert_eq!(turn[1], (97.0, 46.0));
+        assert_eq!(turn[3], (103.0, 54.0));
+        let (inv_turn, _) = notation_ornament_points(3, 100.0, 50.0);
+        assert_eq!(inv_turn[1], (97.0, 54.0), "inverted turn mirrors");
+        let (mordent, stroke) = notation_ornament_points(4, 100.0, 50.0);
+        assert_eq!(stroke, Some(((100.0, 46.0), (100.0, 53.0))));
+        let (inv_mordent, inv_stroke) = notation_ornament_points(5, 100.0, 50.0);
+        assert_eq!(inv_mordent, mordent);
+        assert_eq!(inv_stroke, None);
+        assert_eq!(notation_ornament_points(1, 100.0, 50.0), (Vec::new(), None));
+        assert_eq!(notation_ornament_points(9, 100.0, 50.0), (Vec::new(), None));
+        // Layout carries the mark through untouched.
+        let mut marked = render_test_note(64, 0.0, 1.0);
+        marked.ornament = 4;
+        let plain = render_test_note(64, 1.0, 1.0);
+        let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0]);
+        assert_eq!(layout[0].ornament, 4);
+        assert_eq!(layout[1].ornament, 0);
     }
 
     #[test]
@@ -8189,6 +8353,7 @@ mod tests {
                 hairpin: 0,
                 breath: false,
                 ottava: 0,
+                ornament: 0,
             }
         };
         let notes = vec![

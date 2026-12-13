@@ -26,6 +26,7 @@ fn authored_transform_note(start_sample: u64) -> crate::project_contracts::MidiN
         hairpin: 0,
         breath: false,
         ottava: 0,
+        ornament: 0,
     }
 }
 

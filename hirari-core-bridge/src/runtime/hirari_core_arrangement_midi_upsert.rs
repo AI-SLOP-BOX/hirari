@@ -42,6 +42,7 @@ fn default_legacy_note(
         hairpin: 0,
         breath: false,
         ottava: 0,
+        ornament: 0,
     }
 }
 

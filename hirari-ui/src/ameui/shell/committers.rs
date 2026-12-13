@@ -341,6 +341,7 @@ impl HirariAmeApp {
                     hairpin: 0,
                     breath: false,
                     ottava: 0,
+                    ornament: 0,
                 });
             }
             PianoEditKind::Move => {

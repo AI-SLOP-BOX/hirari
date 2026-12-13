@@ -1619,6 +1619,7 @@ mod abort_poison_tests {
                 hairpin: 0,
                 breath: false,
                 ottava: 0,
+                ornament: 0,
             }],
             false
         ));
