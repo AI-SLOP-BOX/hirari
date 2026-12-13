@@ -5643,12 +5643,13 @@ fn notation_pdf_page_starts(
 /// Capped so pages stay within [`NOTATION_PDF_MAX_PAGES`] at 2
 /// systems per page. Pure so pagination is pinned in tests.
 ///
-/// Batch 570 phrase breaks: a rehearsal-mark beat (from
-/// `marker_beats`, canonicalized here) that lands exactly on
-/// a bar start also breaks the system before that bar, but
-/// only once the current system spans at least half the
-/// paper target — earlier marks are passed through so phrases
-/// group into near-full systems. Marks inside a bar never
+/// Batch 570 phrase breaks: a break beat (from `break_beats`,
+/// canonicalized here — rehearsal marks, and since batch 579
+/// also meter/key change beats) that lands exactly on a bar
+/// start also breaks the system before that bar, but only
+/// once the current system spans at least half the paper
+/// target — earlier breaks are passed through so phrases
+/// group into near-full systems. Breaks inside a bar never
 /// break a system (declared v1), and neither do chunk
 /// continuations of over-clamp bars.
 fn notation_pdf_system_windows(
@@ -5656,7 +5657,7 @@ fn notation_pdf_system_windows(
     measure_starts: &[MeasureStart],
     fallback_span: f64,
     paper: (u32, u32),
-    marker_beats: &[f64],
+    break_beats: &[f64],
 ) -> Vec<(f64, f64)> {
     let fallback = sanitize_notation_window_beats(fallback_span);
     let mut bars: Vec<f64> = measure_starts
@@ -5696,9 +5697,9 @@ fn notation_pdf_system_windows(
         }
     };
     let max_systems = NOTATION_PDF_MAX_PAGES * 2;
-    // Batch 570: canonical rehearsal-mark beats for phrase
-    // breaks (sorted, deduped; non-finite/negative dropped).
-    let mut marks: Vec<f64> = marker_beats
+    // Batch 570/579: canonical break beats (sorted, deduped;
+    // non-finite/negative dropped).
+    let mut marks: Vec<f64> = break_beats
         .iter()
         .copied()
         .filter(|beat| beat.is_finite() && *beat >= 0.0)
@@ -8091,6 +8092,30 @@ impl HirariAmeApp {
         std::fs::write(path, bytes).map_err(|error| format!("PDF write failed: {error}"))
     }
 
+    /// System break beats for all-pages exports (batch 570/579):
+    /// labelled rehearsal marks plus meter/key change beats
+    /// (the same beats the painter doubles bars at), merged for
+    /// [`notation_pdf_system_windows`]' half-target rule.
+    fn notation_pdf_break_beats(&self) -> Vec<f64> {
+        let mut beats: Vec<f64> = self
+            .markers
+            .get()
+            .iter()
+            .filter(|marker| !marker.label.trim().is_empty())
+            .map(|marker| marker.beat)
+            .collect();
+        let meter_events = self.core.as_ref().map_or_else(Vec::new, |core| {
+            crate::ui_shared::arrange_model::valid_time_signatures(
+                &core.get_time_signature_events(),
+            )
+        });
+        beats.extend(notation_change_barline_beats(
+            &meter_events,
+            &self.key_signature_events.get(),
+        ));
+        beats
+    }
+
     /// Exports the whole score as a multi-page PDF (batch 542):
     /// successive windows at the selected span (32/64/128 beats,
     /// capped at [`NOTATION_PDF_MAX_PAGES`] pages) starting at
@@ -8114,16 +8139,11 @@ impl HirariAmeApp {
             .fold(0.0f64, |a, b| a.max(b));
         let measure_starts = self.measure_starts.get();
         let paper = notation_pdf_paper(view.pdf_paper);
-        // Batch 570: labelled arrange markers break systems early.
-        let marker_beats: Vec<f64> = self
-            .markers
-            .get()
-            .iter()
-            .filter(|marker| !marker.label.trim().is_empty())
-            .map(|marker| marker.beat)
-            .collect();
+        // Batch 570/579: rehearsal marks and meter/key changes
+        // break systems early.
+        let break_beats = self.notation_pdf_break_beats();
         let systems =
-            notation_pdf_system_windows(end_beat, &measure_starts, span, paper, &marker_beats);
+            notation_pdf_system_windows(end_beat, &measure_starts, span, paper, &break_beats);
         let saved = notation_view_snapshot();
         let mut images: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(systems.len());
         for (system_index, (start, sys_span)) in systems.iter().enumerate() {
@@ -8232,16 +8252,11 @@ impl HirariAmeApp {
             .fold(0.0f64, |a, b| a.max(b));
         let measure_starts = self.measure_starts.get();
         let paper = notation_pdf_paper(view.pdf_paper);
-        // Batch 570: labelled arrange markers break systems early.
-        let marker_beats: Vec<f64> = self
-            .markers
-            .get()
-            .iter()
-            .filter(|marker| !marker.label.trim().is_empty())
-            .map(|marker| marker.beat)
-            .collect();
+        // Batch 570/579: rehearsal marks and meter/key changes
+        // break systems early.
+        let break_beats = self.notation_pdf_break_beats();
         let systems =
-            notation_pdf_system_windows(end_beat, &measure_starts, span, paper, &marker_beats);
+            notation_pdf_system_windows(end_beat, &measure_starts, span, paper, &break_beats);
         let saved = notation_view_snapshot();
         let collected: Result<Vec<vello::Scene>, String> = systems
             .iter()
@@ -9880,6 +9895,25 @@ mod tests {
         // mark at beat 0 is the first system start anyway.
         let mid_bar = notation_pdf_system_windows(130.0, &measures_4_4, 64.0, a4l, &[0.0, 66.0]);
         assert_eq!(mid_bar, vec![(0.0, 80.0), (80.0, 80.0)], "mid-bar mark: {mid_bar:?}");
+        // Batch 579: meter/key change beats join the same break
+        // set (composed through the painter's change helper):
+        // a 3/4 change at beat 64 breaks the system there once
+        // half the target is covered; a key change at beat 32
+        // is passed through.
+        let meters = [(0.0, 4u8, 4u8), (64.0, 3, 4)];
+        let key_events = [hirari_core_bridge::project_contracts::KeySignatureEventContract {
+            beat: 32.0,
+            fifths: 1,
+            minor: false,
+        }];
+        let change_beats = notation_change_barline_beats(&meters, &key_events);
+        assert_eq!(change_beats, vec![32.0, 64.0]);
+        let changed = notation_pdf_system_windows(200.0, &measures_4_4, 64.0, a4l, &change_beats);
+        assert_eq!(
+            changed,
+            vec![(0.0, 64.0), (64.0, 80.0), (144.0, 80.0)],
+            "meter change at 64 starts a new system: {changed:?}"
+        );
 
         // Batch 570 justification: non-final systems render at
         // the slot-filling width, bounded to 0.8x..=1.5x of
