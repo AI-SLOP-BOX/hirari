@@ -893,6 +893,11 @@ pub struct MidiNoteContract {
     /// documents stay byte-identical.
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub hairpin: u8,
+    /// Breath mark (batch 499): notation authorship only
+    /// (playback ignores it, like `voice`). Serialized only when
+    /// true, so legacy documents stay byte-identical.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub breath: bool,
 }
 
 /// MIDI messages emitted for an articulation at note-on or note-off.

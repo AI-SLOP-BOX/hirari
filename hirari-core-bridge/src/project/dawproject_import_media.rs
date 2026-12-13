@@ -625,6 +625,7 @@ let mut media_path_by_source = HashMap::<String, String>::new();
                             slur_start: false,
                             slur_end: false,
                             hairpin: 0,
+                            breath: false,
                         });
                     }
                 }

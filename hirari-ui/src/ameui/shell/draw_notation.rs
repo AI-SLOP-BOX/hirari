@@ -861,6 +861,8 @@ struct NotationRenderNote {
     /// Hairpin span role (batch 498): 0 none, 1/2 crescendo
     /// start/end, 3/4 decrescendo start/end.
     hairpin: u8,
+    /// Breath mark (batch 499).
+    breath: bool,
 }
 
 /// Articulation name for one note (batch 482): the trimmed
@@ -960,6 +962,8 @@ struct NotationLayoutNote {
     /// Hairpin span role (batch 498): 0 none, 1/2 crescendo
     /// start/end, 3/4 decrescendo start/end.
     hairpin: u8,
+    /// Breath mark (batch 499).
+    breath: bool,
 }
 
 impl NotationLayoutNote {
@@ -1790,6 +1794,7 @@ fn notation_layout_notes(
                 slur_start: note.slur_start,
                 slur_end: note.slur_end,
                 hairpin: note.hairpin,
+                breath: note.breath,
             }
         })
         .collect();
@@ -3375,6 +3380,50 @@ fn paint_notation_fermata(scene: &mut vello::Scene, context: &CanvasContext, not
     scene.fill(Fill::NonZero, Affine::IDENTITY, note_color, None, &dot_shape);
 }
 
+/// Breath-mark geometry (batch 499): `(dot, tail_from,
+/// tail_to)` for the comma glyph just right of the head column,
+/// above the note's staff top — the conventional score position
+/// (a phrase breath after this note), independent of head height
+/// and stem direction. Pure so painter and tests share one
+/// definition.
+fn notation_breath_geometry(
+    x: f64,
+    staff_top: f64,
+) -> ((f64, f64), (f64, f64), (f64, f64)) {
+    let dot = (x + 10.0, staff_top - 13.0);
+    (dot, (dot.0 - 0.5, dot.1 + 2.0), (dot.0 - 3.5, dot.1 + 6.0))
+}
+
+/// Paints one breath mark (batch 499): a filled comma dot with a
+/// short tail stroke, above the staff at the note's column.
+fn paint_notation_breath(
+    scene: &mut vello::Scene,
+    context: &CanvasContext,
+    geometry: &NotationGeometry,
+    note: &NotationLayoutNote,
+) {
+    if !note.breath {
+        return;
+    }
+    let note_color = themed(context.theme().text, 235);
+    let staff_top = if note.steps >= 2 {
+        geometry.treble_top
+    } else {
+        geometry.bass_top
+    };
+    let (dot, tail_from, tail_to) = notation_breath_geometry(note.x, staff_top);
+    let dot_shape =
+        vello::kurbo::Ellipse::new(dot, vello::kurbo::Vec2::new(1.9, 2.7), 0.0);
+    scene.fill(Fill::NonZero, Affine::IDENTITY, note_color, None, &dot_shape);
+    scene.stroke(
+        &Stroke::new(1.25),
+        Affine::IDENTITY,
+        note_color,
+        None,
+        &Line::new(tail_from, tail_to),
+    );
+}
+
 /// Paints one articulation name (batch 482) beyond the stem
 /// tip, centered on the stem — clear of the tuplet digit row,
 /// which sits closer to the tip.
@@ -3651,6 +3700,7 @@ fn paint_notation_note(
         slur_start: false,
         slur_end: false,
         hairpin: 0,
+        breath: false,
     };
     let (layout, _) = notation_layout_notes(std::slice::from_ref(&render), &[]);
     let note = &layout[0];
@@ -4025,6 +4075,7 @@ impl HirariAmeApp {
                 slur_start: note.slur_start,
                 slur_end: note.slur_end,
                 hairpin: note.hairpin,
+                breath: note.breath,
             });
             render_selected.push(selected);
         }
@@ -4215,6 +4266,12 @@ impl HirariAmeApp {
         for (note, &visible) in layout_notes.iter().zip(&in_window) {
             if visible && note.fermata {
                 paint_notation_fermata(scene, context, note);
+            }
+        }
+        // Batch 499: breath marks above the staff top.
+        for (note, &visible) in layout_notes.iter().zip(&in_window) {
+            if visible && note.breath {
+                paint_notation_breath(scene, context, &geometry, note);
             }
         }
         // Batch 448: live Shift-marquee rectangle over the staves
@@ -4751,6 +4808,7 @@ mod tests {
             slur_start: false,
             slur_end: false,
             hairpin: 0,
+            breath: false,
         }
     }
 
@@ -5039,6 +5097,7 @@ mod tests {
             slur_start: false,
             slur_end: false,
             hairpin: 0,
+            breath: false,
         };
         let (hx, hy) = head_at(&geometry, 64, 4.0);
         let end_x = geometry.x_for_beat(5.0) - geometry.x0;
@@ -6110,6 +6169,7 @@ mod tests {
             slur_start: false,
             slur_end: false,
             hairpin: 0,
+            breath: false,
         }
     }
 
@@ -6599,6 +6659,22 @@ mod tests {
             geometry.treble_bottom() + NOTATION_HAIRPIN_OFFSET_BELOW_STAFF
         );
         assert!(hairpins[0].x1 > hairpins[0].x0);
+    }
+
+    #[test]
+    fn breath_geometry_sits_above_staff_top_and_layout_carries_flag() {
+        // Batch 499: the comma dot sits right of the head column,
+        // above the staff top, tail sweeping down-left.
+        let (dot, tail_from, tail_to) = notation_breath_geometry(100.0, 50.0);
+        assert_eq!(dot, (110.0, 37.0));
+        assert_eq!(tail_from, (109.5, 39.0));
+        assert_eq!(tail_to, (106.5, 43.0));
+        // Layout carries the flag through untouched.
+        let mut marked = render_test_note(64, 0.0, 1.0);
+        marked.breath = true;
+        let plain = render_test_note(64, 1.0, 1.0);
+        let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0]);
+        assert!(layout[0].breath && !layout[1].breath);
     }
 
     #[test]
@@ -7473,6 +7549,7 @@ mod tests {
                 slur_start: false,
                 slur_end: false,
                 hairpin: 0,
+                breath: false,
             }
         };
         let notes = vec![

@@ -141,6 +141,7 @@ pub fn notes_as_midi(
             slur_start: false,
             slur_end: false,
             hairpin: 0,
+            breath: false,
         };
         contract.validate().map_err(|error| error.to_string())?;
         result.push(contract);

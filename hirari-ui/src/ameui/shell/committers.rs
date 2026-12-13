@@ -339,6 +339,7 @@ impl HirariAmeApp {
                     slur_start: false,
                     slur_end: false,
                     hairpin: 0,
+                    breath: false,
                 });
             }
             PianoEditKind::Move => {

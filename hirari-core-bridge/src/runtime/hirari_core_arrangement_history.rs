@@ -1617,6 +1617,7 @@ mod abort_poison_tests {
                 slur_start: false,
                 slur_end: false,
                 hairpin: 0,
+                breath: false,
             }],
             false
         ));

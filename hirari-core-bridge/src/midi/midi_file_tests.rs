@@ -29,6 +29,7 @@ fn note(track_id: u32, start_sample: u64) -> MidiNoteContract {
         slur_start: false,
         slur_end: false,
         hairpin: 0,
+        breath: false,
     }
 }
 

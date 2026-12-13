@@ -179,6 +179,7 @@ fn midi_contracts_from_packed(
             slur_start: false,
             slur_end: false,
             hairpin: 0,
+            breath: false,
         };
         if note.validate().is_err() {
             return None;
