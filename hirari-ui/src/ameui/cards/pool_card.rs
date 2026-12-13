@@ -442,7 +442,8 @@ impl HirariAmeApp {
                 None => {
                     views.push(
                         View::HStack(vec![
-                            ButtonView::new("").ghost().disabled(true).into(),
+                            View::from(ButtonView::new("").ghost().disabled(true))
+                                .with_accessibility_name("Empty pool slot"),
                             View::Caption(String::new()),
                         ])
                         .frame(None, Some(POOL_ROW_HEIGHT)),
@@ -474,7 +475,8 @@ impl HirariAmeApp {
                 None => {
                     views.push(
                         View::HStack(vec![
-                            ButtonView::new("").ghost().disabled(true).into(),
+                            View::from(ButtonView::new("").ghost().disabled(true))
+                                .with_accessibility_name("Empty orphan slot"),
                             View::Caption(String::new()),
                         ])
                         .frame(None, Some(POOL_ROW_HEIGHT)),

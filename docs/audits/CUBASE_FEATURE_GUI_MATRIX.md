@@ -35,7 +35,7 @@
 | 交換形式 | MIDI、MusicXML（grace/調号/wedge/notations/harmony等）、DAWproject、archive、Moufu snapshot公開 | 実装あり・部分 | Cubase等外部DAWでの実ファイル往復は未検証。Moufuは一方向スナップショット公開が中心 |
 | 空間音響 | speaker arrangement契約、HRTF kernel結線点 | エンジン契約のみ | Dolby Atmos等の外部レンダラー連携は未実装/外部検証待ち |
 | OS/実機バックエンド | Linux JACK/ALSA環境内プローブ、soakテスト | 外部検証待ち | Windows ASIO実機、物理デバイス録音再生、第三者プラグイン網羅は未実施 |
-| 配布/アクセシビリティ/長期運用 | diagnostics、recovery、history、署名・配布に向けた基盤作業 | 実装あり・部分 | アクセシビリティ監査と長時間・大規模セッションの実測は未完 |
+| 配布/アクセシビリティ/長期運用 | diagnostics、recovery、history、署名・配布に向けた基盤作業。第559弾でPROJECT画面のアクセシビリティ監査（未ラベル44件→0件）を常設化 | 実装あり・部分 | 他画面のアクセシビリティ監査と長時間・大規模セッションの実測は未完 |
 
 ## 第540弾で選んだ理由
 

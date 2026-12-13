@@ -265,7 +265,8 @@ impl HirariAmeApp {
                     // never the retained layout's shape or measure.
                     rows.push(
                         View::HStack(vec![
-                            ButtonView::new("").ghost().disabled(true).into(),
+                            View::from(ButtonView::new("").ghost().disabled(true))
+                                .with_accessibility_name("Empty history slot"),
                             View::Caption(String::new()),
                         ])
                         .frame(None, Some(HISTORY_ROW_HEIGHT)),

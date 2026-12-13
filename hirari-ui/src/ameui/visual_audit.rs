@@ -9,6 +9,39 @@
 #[cfg(test)]
 mod tests {
     use ame_ui::app::App as _;
+    /// Batch 559: accessibility smoke over the PROJECT surface
+    /// (export card included): every interactive node in the
+    /// AccessKit tree must expose a non-empty accessible
+    /// label. Covers the tempo/stack sliders and the empty
+    /// pad slots in history/versions/pool cards.
+    #[test]
+    fn project_surface_accessibility_smoke() {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = crate::ameui::create_app(&context, None, None);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("PROJECT".to_owned());
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1240,
+                height: 1400,
+            },
+        )
+        .expect("harness must build");
+        let report = harness.audit_accessibility();
+        eprintln!(
+            "a11y-smoke: total={} interactive={} unlabeled={}",
+            report.total_nodes,
+            report.interactive_nodes,
+            report.unlabeled_interactive_count
+        );
+        assert_eq!(
+            report.unlabeled_interactive_count, 0,
+            "PROJECT surface must have no unlabeled interactive controls (roles: {:?})",
+            report.unlabeled_roles
+        );
+    }
+
     #[test]
     fn render_shell_png_when_requested() {
         if std::env::var("HIRARI_SHOT").is_err() {

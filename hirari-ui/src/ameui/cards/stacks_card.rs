@@ -131,7 +131,7 @@ impl HirariAmeApp {
                 create_button.into(),
                 add_button.into(),
                 View::Caption(caption),
-                gain_slider.into(),
+                View::from(gain_slider).with_accessibility_name("Stack gain"),
                 collapse_button.into(),
                 icon("delete"),
                 delete_button.into(),
