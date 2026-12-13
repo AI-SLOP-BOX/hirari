@@ -454,6 +454,26 @@ fn notation_change_barline_beats(
     beats
 }
 
+/// Repeat-barline beats (batch 566): the active cycle range's
+/// endpoints inside `[window_start, window_end)` paint repeat
+/// glyphs (forward repeat at the start, backward repeat at
+/// the end). Inactive or inverted ranges paint nothing. Pure
+/// so placement policy is testable.
+fn notation_repeat_barlines(
+    cycle_start: f64,
+    cycle_end: f64,
+    window_start: f64,
+    window_end: f64,
+) -> Vec<f64> {
+    if !(cycle_end > cycle_start) || !cycle_start.is_finite() || !cycle_end.is_finite() {
+        return Vec::new();
+    }
+    [cycle_start, cycle_end]
+        .into_iter()
+        .filter(|beat| *beat >= window_start && *beat < window_end)
+        .collect()
+}
+
 /// Measure numbers to paint (batch 529): every measure start
 /// inside `[window_start, window_end)` with its project
 /// number. Pure so placement policy is testable.
@@ -6947,6 +6967,71 @@ impl HirariAmeApp {
                 }
             }
         }
+        // Batch 566: repeat barlines at the active cycle
+        // endpoints (forward at the start, backward at the
+        // end) on both staves, like the final barline.
+        {
+            let cycle_start = f64::from(self.cycle_start_beats.get());
+            let cycle_end = f64::from(self.cycle_end_beats.get());
+            for beat in notation_repeat_barlines(
+                cycle_start,
+                cycle_end,
+                window_start,
+                window_start + window_beats,
+            ) {
+                let x = geometry.x_for_beat(beat);
+                let is_start = (beat - cycle_start).abs() <= 1.0e-6;
+                for staff_top in [treble_top, bass_top] {
+                    let staff_bottom = staff_top + 4.0 * geometry.line_w;
+                    if is_start {
+                        scene.fill(
+                            Fill::NonZero,
+                            Affine::IDENTITY,
+                            bar_color,
+                            None,
+                            &Rect::new(x, staff_top, x + 2.5, staff_bottom),
+                        );
+                        scene.stroke(
+                            &bar_s,
+                            Affine::IDENTITY,
+                            bar_color,
+                            None,
+                            &Line::new((x + 4.5, staff_top), (x + 4.5, staff_bottom)),
+                        );
+                    } else {
+                        scene.fill(
+                            Fill::NonZero,
+                            Affine::IDENTITY,
+                            bar_color,
+                            None,
+                            &Rect::new(x - 2.5, staff_top, x, staff_bottom),
+                        );
+                        scene.stroke(
+                            &bar_s,
+                            Affine::IDENTITY,
+                            bar_color,
+                            None,
+                            &Line::new((x - 4.5, staff_top), (x - 4.5, staff_bottom)),
+                        );
+                    }
+                    let dot_x = if is_start { x + 7.5 } else { x - 7.5 };
+                    for dot_dy in [1.5, 2.5] {
+                        let dot_y = staff_top + dot_dy * geometry.line_w;
+                        scene.fill(
+                            Fill::NonZero,
+                            Affine::IDENTITY,
+                            bar_color,
+                            None,
+                            &vello::kurbo::Ellipse::new(
+                                (dot_x, dot_y),
+                                vello::kurbo::Vec2::new(1.6, 1.6),
+                                0.0,
+                            ),
+                        );
+                    }
+                }
+            }
+        }
         // Batch 529: measure numbers above the staff at each
         // barline in the window (canvas clips on short canvases,
         // declared — the row sits above the chord-symbol row).
@@ -11670,6 +11755,19 @@ mod tests {
         let plain = render_test_note(64, 1.0, 1.0);
         let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0], &[]);
         assert!(layout[0].parenthesized && !layout[1].parenthesized);
+    }
+
+    #[test]
+    fn repeat_barlines_follow_the_active_cycle_window() {
+        // Batch 566: both endpoints inside the window paint;
+        // inactive/inverted ranges and out-of-window ends do not.
+        assert_eq!(notation_repeat_barlines(4.0, 12.0, 0.0, 64.0), vec![4.0, 12.0]);
+        assert_eq!(notation_repeat_barlines(4.0, 12.0, 8.0, 64.0), vec![12.0], "start scrolled out");
+        assert_eq!(notation_repeat_barlines(4.0, 12.0, 0.0, 12.0), vec![4.0], "end at window edge excluded");
+        assert!(notation_repeat_barlines(0.0, 0.0, 0.0, 64.0).is_empty(), "inactive");
+        assert!(notation_repeat_barlines(12.0, 4.0, 0.0, 64.0).is_empty(), "inverted");
+        assert!(notation_repeat_barlines(f64::NAN, 12.0, 0.0, 64.0).is_empty(), "NaN");
+        assert_eq!(notation_repeat_barlines(0.0, 8.0, 0.0, 64.0), vec![0.0, 8.0], "start at beat 0 paints");
     }
 
     #[test]

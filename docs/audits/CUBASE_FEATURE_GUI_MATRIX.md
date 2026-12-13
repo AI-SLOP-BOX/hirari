@@ -24,7 +24,7 @@
 | 録音/テイク/コンピング/入力監視 | 録音、punch/cycle、take lane、comp quick-swipe、入力監視3状態、recovery card | 実装あり・部分 | 物理デバイス録音は外部検証待ち。環境内はPipeWire JACK duplexのignoredテスト通過まで |
 | MIDI編集（ピアノロール） | note/velocity/continuous編集、quantize、humanize、groove、hitpoints、logical editor、drum mode（GMレーン名表示つき） | 画面完結（Linux検証） | ドラムマップは表示名であり、キットごとのマッピング編集ではない |
 | Step Sequencer | 最大128ステップ、独立lane長、REVERSE、プリセット、スケール生成、拍子連動セパレータ、repeat再生 | 画面完結（Linux検証） | Cubase Pattern Editorとの画面・操作感の直接比較は未実施 |
-| 譜面/Score編集 | 五線譜編集、声部、休符、タイ、beam分割、tuplets、調号/拍子の再掲、各種記譜マーク、drum/grace/cue等。第541弾でcross-staff beam（v1: 同一声部の単独ラインがスタッフ境界を跨ぐ場合のみ、両スタッフから間隙へ収束するステム） | 実装あり・部分 | 同時発音のある2ライン（両手）境界では結合しない宣言付き。ページ分割は8小節単位システムの積層方式で、段組み組版システムではない |
+| 譜面/Score編集 | 五線譜編集、声部、休符、タイ、beam分割、tuplets、調号/拍子の再掲、各種記譜マーク、drum/grace/cue等。第541弾でcross-staff beam（v1: 同一声部の単独ラインがスタッフ境界を跨ぐ場合のみ、両スタッフから間隙へ収束するステム）、第566弾でサイクル範囲端のリピート小節線 | 実装あり・部分 | 同時発音のある2ライン（両手）境界では結合しない宣言付き。ページ分割は8小節単位システムの積層方式で、段組み組版システムではない |
 | 楽譜出力 | PNG export、PDF export（現ウィンドウ）、PDF ALL（選択スパン32/64/128拍ごとの窓を連続ページ化し最大32ページ）、第544弾でPDF VEC（velloエンコーディングから復号した幾何パス）と第545弾でVEC ALL（ベクター全ページモード）、第550弾でテキスト帯をトレース輪郭パス化。用紙は第547弾で選択可能（A4横/A4縦/Letter横、36ptマージンでフィット、ヘッダーのサイクラーで切替）。Linuxでpopplerを開いて描画確認済み | 実装あり・部分 | ベクター化は幾何パス＋トレースしたテキスト輪郭で、フォント組版PDFではない。第548弾で複数システムを1ページに積層し、第551弾でシステム定義を小節数ベース（1システム8小節、128拍クランプ時は小節数を減らし単一小節超過時は継続ウィンドウへ分割する第565弾込み、横2段・縦3段）に移行し、第552弾でシステムごとの自然幅（20px/拍一定）＋左寄せ。用紙は3サイズ選択式（回転はしない）。グラデーション/ブラー/グリフ実行を含むシーンはベクター書き出しを失敗させる |
 | 音声ピッチ/時間編集 | VariAudio segment編集、warp/flex、group quantize、ARA2 endpoint契約 | 画面完結（Linux検証） | 実ARA fixtureでharvest/archive往復を確認済み。商用ARAパートナー製品との連携は外部検証待ち |
 | ミキサー/ルーティング/Control Room | mixer desk/dock、sends、VCA、direct routing、PDC、cue/control room、mix snapshots、track presets | 画面完結（Linux検証） | 実機モニター環境での信号比較は未実施 |
