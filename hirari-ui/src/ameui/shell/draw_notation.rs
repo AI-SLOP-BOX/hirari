@@ -286,6 +286,65 @@ struct NotationSignatureGlyph {
 /// octave to stay inside the staff, which lands on these fixed steps
 /// per staff (treble steps run 2..=10, bass -10..=-2 — see
 /// `NotationGeometry::y_for_steps`).
+/// Mid-window key-signature reprints (batch 488): timeline
+/// events strictly inside `(window_start, window_end)` that
+/// fall on a bar start AND whose glyph run fits before the next
+/// note onset (collision-safe: crowded bars skip the reprint
+/// rather than overprinting the first head — declared). Returns
+/// `(beat, signature)` pairs in beat order; painting draws the
+/// glyphs just right of the barline, clear of the head ellipse.
+/// Pure so placement policy is testable without a scene.
+fn notation_signature_reprints(
+    events: &[hirari_core_bridge::project_contracts::KeySignatureEventContract],
+    measure_beats: &[f32],
+    note_starts: &[f64],
+    window_start: f64,
+    window_end: f64,
+    x0: f64,
+    px_per_beat: f64,
+) -> Vec<(f64, KeySignatureContract)> {
+    if !window_start.is_finite() || !window_end.is_finite() || !px_per_beat.is_finite() || px_per_beat <= 0.0 {
+        return Vec::new();
+    }
+    let x_for_beat = |beat: f64| x0 + (beat - window_start) * px_per_beat;
+    let mut sorted_starts: Vec<f64> = note_starts
+        .iter()
+        .copied()
+        .filter(|beat| beat.is_finite())
+        .collect();
+    sorted_starts.sort_by(f64::total_cmp);
+    let mut out: Vec<(f64, KeySignatureContract)> = Vec::new();
+    for event in events {
+        let beat = event.beat;
+        if !beat.is_finite()
+            || beat <= window_start + 1.0e-6
+            || beat >= window_end
+            || !measure_beats
+                .iter()
+                .any(|measure| (f64::from(*measure) - beat).abs() <= 1.0e-6)
+        {
+            continue;
+        }
+        let signature = event.signature();
+        let glyph_count = notation_signature_glyphs(signature, true).len();
+        if glyph_count == 0 {
+            continue;
+        }
+        let bar_x = x_for_beat(beat);
+        let next_onset_x = sorted_starts
+            .iter()
+            .copied()
+            .find(|start| *start > beat + 1.0e-6)
+            .map(|start| x_for_beat(start))
+            .unwrap_or(f64::INFINITY);
+        if bar_x + 6.0 + 8.0 * glyph_count as f64 > next_onset_x {
+            continue;
+        }
+        out.push((beat, signature));
+    }
+    out
+}
+
 fn notation_signature_glyphs(
     signature: KeySignatureContract,
     treble: bool,
@@ -3629,6 +3688,42 @@ impl HirariAmeApp {
                 )
             })
             .collect();
+        // Batch 488: mid-window key-signature reprints at bars
+        // where the timeline changes (collision-safe placement
+        // via notation_signature_reprints; under the noteheads).
+        {
+            let note_starts: Vec<f64> = render_notes
+                .iter()
+                .map(|note| note.start_beat)
+                .collect();
+            let measure_beats: Vec<f32> = measure_starts.iter().map(|m| m.beat).collect();
+            for (beat, signature) in notation_signature_reprints(
+                &key_events,
+                &measure_beats,
+                &note_starts,
+                window_start,
+                window_end,
+                geometry.x0,
+                geometry.px_per_beat,
+            ) {
+                for treble in [true, false] {
+                    for (index, glyph) in
+                        notation_signature_glyphs(signature, treble).iter().enumerate()
+                    {
+                        context.draw_text(
+                            scene,
+                            &bounds,
+                            glyph.symbol,
+                            geometry.x_for_beat(beat) + 6.0 + index as f64 * 8.0,
+                            geometry.y_for_steps(glyph.steps) - 4.0,
+                            11.0,
+                            context.theme().text,
+                            None,
+                        );
+                    }
+                }
+            }
+        }
         // Interior rests (batch 460) under the noteheads: gaps in
         // each (staff, voice) line's own timeline. Batch 485:
         // meter segments feed the compound-aware beat alignment.
@@ -5182,6 +5277,48 @@ mod tests {
             None,
             "the beat-4 note no longer lives on the D row"
         );
+    }
+
+    #[test]
+    fn signature_reprints_skip_crowded_and_offbar_events() {
+        // Batch 488 placement policy: bar-aligned events inside
+        // the window reprint only when their glyph run fits
+        // before the next note onset; crowded bars and off-bar
+        // or window-start events never reprint.
+        let ev = |beat: f64, fifths: i8| {
+            hirari_core_bridge::project_contracts::KeySignatureEventContract {
+                beat,
+                fifths,
+                minor: false,
+            }
+        };
+        let events = vec![ev(0.0, 1), ev(4.0, -3), ev(5.0, 2), ev(8.0, -3)];
+        let measures = [0.0f32, 4.0, 8.0, 12.0];
+        let note_starts = [4.5f64, 12.0];
+        let reprints = notation_signature_reprints(
+            &events,
+            &measures,
+            &note_starts,
+            0.0,
+            64.0,
+            100.0,
+            20.0,
+        );
+        assert_eq!(
+            reprints,
+            vec![(
+                8.0,
+                KeySignatureContract::from_fifths(
+                    -3,
+                    hirari_core_bridge::project_contracts::KeySignatureMode::Major,
+                )
+                .unwrap()
+            )],
+            "only the uncrowded bar-aligned change reprints: {reprints:?}"
+        );
+        // Degenerate guards.
+        assert!(notation_signature_reprints(&events, &measures, &note_starts, 0.0, 64.0, 100.0, 0.0).is_empty());
+        assert!(notation_signature_reprints(&[], &measures, &note_starts, 0.0, 64.0, 100.0, 20.0).is_empty());
     }
 
     #[test]
