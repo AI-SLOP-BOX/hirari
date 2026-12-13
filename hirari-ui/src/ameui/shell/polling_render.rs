@@ -771,11 +771,13 @@ impl HirariAmeApp {
     }
 
     /// Batch 557: when auto-split is on, separate a finished
-    /// single WAV bounce into classical stem files beside it
-    /// and append the outcome to the render caption. No-ops
-    /// when disabled, for queue jobs, and for non-WAV
-    /// destinations (declared v1: encoder/loudness-async
-    /// settles are not auto-split).
+    /// WAV bounce into classical stem files beside it and
+    /// append the outcome to the render caption. Batch 558
+    /// extends coverage to queue jobs and async loudness
+    /// settles: callers hook every WAV completion point; the
+    /// guards here skip while a loudness settle is pending
+    /// (caption still "Normalizing loudness…"), for missing
+    /// files, and for non-WAV destinations.
     pub(in crate::ameui) fn maybe_auto_separate_bounce(
         &self,
         core: &HirariCore,
@@ -784,7 +786,24 @@ impl HirariAmeApp {
         if !self.export_auto_separate.get() {
             return;
         }
-        if self.export_queue_progress_prefix(core).is_some() {
+        if self.render_caption.get() == "Normalizing loudness…" {
+            return;
+        }
+        self.auto_separate_finished_bounce(core, destination);
+    }
+
+    /// Unconditional core of the auto-split (batch 558):
+    /// callers at async/queue completion points invoke this
+    /// directly after their outcome caption lands.
+    pub(in crate::ameui) fn auto_separate_finished_bounce(
+        &self,
+        core: &HirariCore,
+        destination: &std::path::Path,
+    ) {
+        if !self.export_auto_separate.get() {
+            return;
+        }
+        if !destination.exists() {
             return;
         }
         let is_wav = destination
@@ -1361,6 +1380,11 @@ impl HirariAmeApp {
             queue_outcome,
             queue_normalize_failure.clone(),
         ) {
+            // Batch 558: auto-split the finished async-settled
+            // queue job's WAV beside it.
+            if settled.outcome == "completed" {
+                self.auto_separate_finished_bounce(core, &destination);
+            }
             if let Some(message) = &queue_normalize_failure {
                 let caption = format!("Export queue failed: {message}");
                 self.render_caption.set(caption.clone());
@@ -1502,6 +1526,11 @@ impl HirariAmeApp {
                         let caption =
                             single_wav_settle_caption(&result, &destination, preset.limits().0);
                         self.render_caption.set(caption);
+                        // Batch 558: auto-split the normalized
+                        // file now that the async settle landed.
+                        if destination.exists() {
+                            self.auto_separate_finished_bounce(core, &destination);
+                        }
                     }
                 }
                 true
@@ -1651,8 +1680,10 @@ impl HirariAmeApp {
                 )> = None;
                 let mut queue_normalize_skipped: Option<String> = None;
                 let mut queue_target: Option<f32> = None;
+                let mut queue_destination: Option<std::path::PathBuf> = None;
                 if !self.audio_export_cancelling.get() {
                     if let Some((name, Some(destination))) = export_queue_current_run(core_ptr) {
+                        queue_destination = Some(destination.clone());
                         if let Some(job) = export_queue_job_loudness(&core, &name) {
                             let target = job.target_lufs;
                             queue_target = Some(target);
@@ -1718,6 +1749,13 @@ impl HirariAmeApp {
                     queue_outcome,
                     queue_normalize_failure.clone(),
                 ) {
+                    // Batch 558: auto-split the finished queue
+                    // job's WAV beside it.
+                    if settled.outcome == "completed" {
+                        if let Some(destination) = &queue_destination {
+                            self.auto_separate_finished_bounce(&core, destination);
+                        }
+                    }
                     if let Some(message) = &queue_normalize_failure {
                         let caption = format!("Export queue failed: {message}");
                         self.render_caption.set(caption.clone());
@@ -2452,7 +2490,18 @@ mod tests {
         );
         assert_eq!(app.render_caption.get(), "Audio exported");
 
+        // Batch 558: while a loudness settle is still pending
+        // (caption "Normalizing loudness…") the synchronous
+        // entry point stays idle — the async harvest splits
+        // after the outcome lands instead.
         app.export_auto_separate.set(true);
+        app.render_caption.set("Normalizing loudness…".to_owned());
+        app.maybe_auto_separate_bounce(&core, &path);
+        assert!(
+            !dir.join("bounce_vocals.wav").exists(),
+            "pending loudness settle must not split yet"
+        );
+        app.render_caption.set("Audio exported".to_owned());
         app.maybe_auto_separate_bounce(&core, &path);
         for name in ["vocals", "drums", "bass", "other"] {
             assert!(
