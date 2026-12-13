@@ -350,6 +350,16 @@ impl HirariAmeApp {
                             }
                         })
                 };
+                let volume_name = if track.name.trim().is_empty() {
+                    "Volume".to_owned()
+                } else {
+                    format!("Volume — {}", track.name)
+                };
+                let pan_name = if track.name.trim().is_empty() {
+                    "Pan".to_owned()
+                } else {
+                    format!("Pan — {}", track.name)
+                };
                 let make_pan = || {
                     let pan_core = mixer_core.clone();
                     SliderView::new(track.pan, -1.0, 1.0)
@@ -510,12 +520,12 @@ impl HirariAmeApp {
                 let fader_controls = View::VStack(vec![
                     View::HStack(vec![
                         View::Caption("VOL".to_owned()),
-                        make_volume().into(),
+                        View::from(make_volume()).with_accessibility_name(volume_name),
                         View::Caption(volume_db),
                     ]),
                     View::HStack(vec![
                         View::Caption("PAN".to_owned()),
-                        make_pan().into(),
+                        View::from(make_pan()).with_accessibility_name(pan_name),
                         View::Caption(pan_label),
                     ]),
                     View::HStack(vec![

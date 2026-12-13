@@ -760,14 +760,18 @@ impl HirariAmeApp {
                 View::Text("Volume".to_owned())
                     .font_size(11)
                     .frame(Some(43), None),
-                View::from(volume).frame(Some(mutating_slider_width), Some(24)),
+                View::from(volume)
+                    .with_accessibility_name("Track volume")
+                    .frame(Some(mutating_slider_width), Some(24)),
                 value_field(volume_db),
             ]),
             row(vec![
                 View::Text("Pan".to_owned())
                     .font_size(11)
                     .frame(Some(43), None),
-                View::from(pan).frame(Some(mutating_slider_width), Some(24)),
+                View::from(pan)
+                    .with_accessibility_name("Track pan")
+                    .frame(Some(mutating_slider_width), Some(24)),
                 value_field(pan_label),
             ]),
             row(vec![

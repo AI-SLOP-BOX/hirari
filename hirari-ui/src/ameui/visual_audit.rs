@@ -20,6 +20,42 @@ mod tests {
         let context = ame_ui::app::StateContext::default();
         let mut app = crate::ameui::create_app(&context, None, None);
         app.show_genesis.set(false);
+        // Batch 561: seed an audio region + MIDI notes so
+        // data-dependent surfaces (inspector sliders, mixer
+        // strips) actually paint during the audit.
+        if let Some(core) = app.core.clone() {
+            let dir = std::env::temp_dir().join(format!(
+                "hirari-a11y-smoke-{}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).ok();
+            let wav = dir.join("seed.wav");
+            let samples: Vec<f32> = (0..48_000)
+                .flat_map(|i| {
+                    let v = (0.25
+                        * (2.0 * std::f64::consts::PI * 440.0 * i as f64 / 48_000.0).sin())
+                        as f32;
+                    [v, v]
+                })
+                .collect();
+            if hirari_core_bridge::export::write_wav_pcm16(&wav, &samples, 48_000, 2).is_ok() {
+                let audio = core.add_audio_track();
+                core.add_region(audio, wav.to_string_lossy().as_ref(), 0.0);
+            }
+            let midi = core.add_midi_track();
+            for beat in 0..16 {
+                let s = core.beats_to_samples(f64::from(beat));
+                core.set_midi_note(
+                    midi,
+                    60 + (beat % 8) as u8,
+                    90,
+                    s,
+                    core.beats_to_samples(f64::from(beat) + 0.9) - s,
+                );
+            }
+            app.piano_track.set(midi);
+            app.refresh_arrange_state(&core);
+        }
         let mut harness = ame_ui::testing::UiTestHarness::new(
             app,
             ame_ui::app::Viewport {
@@ -48,6 +84,9 @@ mod tests {
                 report.unlabeled_roles
             );
         }
+        let _ = std::fs::remove_dir_all(
+            std::env::temp_dir().join(format!("hirari-a11y-smoke-{}", std::process::id())),
+        );
     }
 
     #[test]
