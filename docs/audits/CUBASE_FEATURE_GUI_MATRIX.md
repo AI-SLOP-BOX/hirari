@@ -18,7 +18,7 @@
 
 | 領域 | Hirari の現行証跡 | 判定 | 残件・注意 |
 | --- | --- | --- | --- |
-| プロジェクト保存/読込/アーカイブ/復旧 | 非同期save/archive/import worker、世代バックアップ、`.hirari-package`、versions/history画面 | 画面完結（Linux検証） | 故障注入・電源断・実ファイルでの移行確認は未実施 |
+| プロジェクト保存/読込/アーカイブ/復旧 | 非同期save/archive/import worker、世代バックアップ、`.hirari-package`、versions/history画面。第563弾で故障注入（切り捨て/破損ロードのロールバック、原子保存の失敗時不変・孤児なし）を固定 | 画面完結（Linux検証） | 電源断耐性と実ファイルでの移行確認は未実施 |
 | Arrange/トラック/クリップ/マーカー/コードレーン | AmeUI arrange、clip inspector、markers card、chord lane、comp lane attach | 画面完結（Linux検証） | 大規模セッションの体感・長時間安定性は別ゲート |
 | トランスポート/テンポ/拍子/調号 | transport、tempo card（TAP TEMPO含む）、tempo/meter/key timeline、undo記録 | 画面完結（Linux検証） | 実機同期機器との位相検証は未実施 |
 | 録音/テイク/コンピング/入力監視 | 録音、punch/cycle、take lane、comp quick-swipe、入力監視3状態、recovery card | 実装あり・部分 | 物理デバイス録音は外部検証待ち。環境内はPipeWire JACK duplexのignoredテスト通過まで |

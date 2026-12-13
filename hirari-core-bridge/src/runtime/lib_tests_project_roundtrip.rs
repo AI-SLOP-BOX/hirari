@@ -2999,6 +2999,128 @@ fn a_missing_region_asset_is_refused_before_the_write() {
     assert!(!std::path::Path::new(&fixture.path).exists());
 }
 
+/// Batch 563 fault injection: a truncated or garbage project
+/// file fails promptly (behind the timeout bound) and a
+/// failed load on the live core leaves the current project
+/// untouched (rollback pin). A failed atomic save leaves the
+/// previously saved file byte-identical and drops no temp
+/// orphans.
+#[test]
+fn truncated_and_corrupt_project_files_fail_without_touching_current_project() {
+    let fixture = CoreProjectLoadFixture::new("fault-load");
+    let core = &fixture.core;
+    let midi = core.add_midi_track();
+    assert_ne!(midi, 0);
+    for beat in 0..4 {
+        let start = core.beats_to_samples(f64::from(beat));
+        core.set_midi_note(
+            midi,
+            60 + beat as u8,
+            90,
+            start,
+            core.beats_to_samples(f64::from(beat) + 0.9) - start,
+        );
+    }
+    assert!(core.save_project(&fixture.path), "seed save must succeed");
+    let good_bytes = std::fs::read(&fixture.path).expect("seed file reads back");
+    let tracks_before = fixture.document().tracks.len();
+    assert!(tracks_before >= 1);
+
+    // Truncated at half: prompt failure, never a hang/panic.
+    let truncated = fixture.directory.join("truncated.hirari");
+    std::fs::write(&truncated, &good_bytes[..good_bytes.len() / 2]).unwrap();
+    let truncated_err = load_project_v2_with_timeout(truncated.to_string_lossy().into_owned())
+        .expect_err("truncated project must fail to load");
+    eprintln!("fault-load truncated error ({} chars)", truncated_err.len());
+
+    // Garbage bytes: same prompt failure.
+    let garbage = fixture.directory.join("garbage.hirari");
+    std::fs::write(&garbage, b"not a project file at all {{{").unwrap();
+    load_project_v2_with_timeout(garbage.to_string_lossy().into_owned())
+        .expect_err("garbage project must fail to load");
+
+    // Same-core failed load rollback: current project intact.
+    assert!(
+        core.load_project_v2(&truncated.to_string_lossy()).is_err(),
+        "live core must refuse the truncated file"
+    );
+    assert_eq!(
+        fixture.document().tracks.len(),
+        tracks_before,
+        "failed load must not replace the current project"
+    );
+    // The good file on disk is untouched by the failed loads.
+    assert_eq!(
+        std::fs::read(&fixture.path).expect("seed file still reads"),
+        good_bytes
+    );
+}
+
+#[test]
+fn failed_atomic_save_leaves_existing_file_and_no_temp_orphans() {
+    let fixture = CoreProjectLoadFixture::new("fault-save");
+    let midi = fixture.core.add_midi_track();
+    assert_ne!(midi, 0);
+    let document = fixture.document();
+    document
+        .save_atomic(&fixture.path)
+        .expect("seed atomic save must succeed");
+    let good_bytes = std::fs::read(&fixture.path).expect("seed file reads back");
+
+    // Nonexistent parent directory: prompt error, seed untouched.
+    let bad_path = fixture
+        .directory
+        .join("missing-dir")
+        .join("x.hirari")
+        .to_string_lossy()
+        .into_owned();
+    assert!(document.save_atomic(&bad_path).is_err());
+    assert_eq!(
+        std::fs::read(&fixture.path).expect("seed file still reads"),
+        good_bytes,
+        "failed save must not touch the existing file"
+    );
+    assert!(
+        !fixture.core.save_project(&bad_path),
+        "core save to a bad path reports false"
+    );
+
+    // Read-only directory: the temp write fails before rename, so
+    // the existing file in that directory stays byte-identical
+    // and no temp orphan is left behind.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let vault = fixture.directory.join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let existing = vault.join("existing.hirari");
+        std::fs::write(&existing, &good_bytes).unwrap();
+        let mut perms = std::fs::metadata(&vault).unwrap().permissions();
+        perms.set_mode(0o555);
+        std::fs::set_permissions(&vault, perms).unwrap();
+        let target = vault.join("new.hirari").to_string_lossy().into_owned();
+        let result = document.save_atomic(&target);
+        let mut restore = std::fs::metadata(&vault).unwrap().permissions();
+        restore.set_mode(0o755);
+        std::fs::set_permissions(&vault, restore).unwrap();
+        assert!(result.is_err(), "read-only directory save must fail");
+        assert_eq!(
+            std::fs::read(&existing).expect("existing file still reads"),
+            good_bytes,
+            "existing file must be byte-identical after failed save"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&vault)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+            .collect();
+        assert_eq!(
+            leftovers,
+            vec!["existing.hirari".to_owned()],
+            "no temp orphans after failed save: {leftovers:?}"
+        );
+    }
+}
+
 /// Runs one `load_project_v2` on a side thread behind a timeout, so a
 /// regression that blocks inside asset resolution fails the bound
 /// instead of hanging the whole test binary (batch-304 pattern). The
