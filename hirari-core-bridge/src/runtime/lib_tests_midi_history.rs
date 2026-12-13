@@ -551,6 +551,18 @@ fn key_signature_timeline_upsert_restore_and_clear() {
     assert!(core.remove_key_signature_event(2.0));
     assert!(!core.remove_key_signature_event(2.0));
     assert!(core.set_key_signature_event(0.0, 2, false));
+    // Batch 483: edits are undo-recorded (marker-style). Plain
+    // undo pops the last edit, redo replays it, and the
+    // diagnostic path reports the key_signatures domain.
+    core.undo();
+    assert_eq!(core.key_signature_events_json(), "[]");
+    core.redo();
+    assert_eq!(core.key_signature_events_json(), r#"[{"beat":0.0,"fifths":2,"minor":false}]"#);
+    let undone: serde_json::Value =
+        serde_json::from_str(&core.undo_diagnostic_json()).unwrap();
+    assert_eq!(undone["ok"], true, "{undone}");
+    assert_eq!(undone["domain"], "key_signatures");
+    assert_eq!(core.key_signature_events_json(), "[]");
     core.new_project();
     assert_eq!(core.key_signature_events_json(), "[]", "new project clears the timeline");
 }

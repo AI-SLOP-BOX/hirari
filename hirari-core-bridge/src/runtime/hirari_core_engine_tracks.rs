@@ -1121,6 +1121,16 @@ impl HirariCore {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         redo.clear();
+        let mut key_history = self
+            .key_event_history
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        key_history.clear();
+        let mut key_redo = self
+            .key_event_redo_history
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        key_redo.clear();
         let mut history = self
             .comping_history
             .lock()

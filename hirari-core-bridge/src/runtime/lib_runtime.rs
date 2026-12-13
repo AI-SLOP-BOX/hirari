@@ -255,6 +255,8 @@ pub struct HirariCore {
     chord_redo_history: std::sync::Mutex<Vec<ChordHistoryEntry>>,
     marker_history: std::sync::Mutex<Vec<MarkerHistoryEntry>>,
     marker_redo_history: std::sync::Mutex<Vec<MarkerHistoryEntry>>,
+    key_event_history: std::sync::Mutex<Vec<KeyEventHistoryEntry>>,
+    key_event_redo_history: std::sync::Mutex<Vec<KeyEventHistoryEntry>>,
     comping_history: std::sync::Mutex<Vec<CompingHistoryEntry>>,
     comping_redo_history: std::sync::Mutex<Vec<CompingHistoryEntry>>,
     plugin_parameter_events: std::sync::Mutex<Vec<PluginParameterEvent>>,
@@ -321,8 +323,8 @@ pub struct HirariCore {
     markers: RevisionedMutex<Vec<MarkerContract>>,
     /// Key-signature timeline mirror (batch 477): strictly
     /// increasing beats, persisted in the document like markers.
-    /// Edits are not undo-recorded in v1 (declared cut; the
-    /// marker-history machinery is not extended to this table).
+    /// Undo-recorded since batch 483 (marker-style snapshot
+    /// history anchored to the native undo depth).
     key_signature_events:
         RevisionedMutex<Vec<crate::project_contracts::KeySignatureEventContract>>,
     /// Track-local legacy expression-map entries (batch 482):
@@ -412,6 +414,13 @@ pub(crate) struct MarkerHistoryEntry {
     pub depth_after: u32,
     pub before: Vec<MarkerContract>,
     pub after: Vec<MarkerContract>,
+}
+
+#[derive(Clone)]
+pub(crate) struct KeyEventHistoryEntry {
+    pub depth_after: u32,
+    pub before: Vec<crate::project_contracts::KeySignatureEventContract>,
+    pub after: Vec<crate::project_contracts::KeySignatureEventContract>,
 }
 
 #[derive(Clone)]

@@ -149,6 +149,9 @@ pub fn execute(
     let arranger_snapshot_before = core.arranger_sections_json();
     let marker_history_before = capture_history(&core.marker_history);
     let marker_redo_before = capture_history(&core.marker_redo_history);
+    let key_event_snapshot_before = core.key_signature_events_json();
+    let key_event_history_before = capture_history(&core.key_event_history);
+    let key_event_redo_before = capture_history(&core.key_event_redo_history);
     let chord_history_before = capture_history(&core.chord_history);
     let chord_redo_before = capture_history(&core.chord_redo_history);
     let comping_snapshot_before = core.comping_snapshot_json();
@@ -178,6 +181,8 @@ pub fn execute(
                 }
                 let stack_rolled_back = core.restore_track_stacks_json(&stack_snapshot_before);
                 let markers_rolled_back = core.restore_markers_json(&marker_snapshot_before);
+                let key_events_rolled_back =
+                    core.restore_key_signature_events_json(&key_event_snapshot_before);
                 let chords_rolled_back = restore_chord_track(core, &chord_snapshot_before);
                 let comping_rolled_back =
                     core.restore_comping_snapshot_json(&comping_snapshot_before);
@@ -194,6 +199,10 @@ pub fn execute(
                     restore_history(&core.marker_history, &marker_history_before);
                 let marker_redo_restored =
                     restore_history(&core.marker_redo_history, &marker_redo_before);
+                let key_event_history_restored =
+                    restore_history(&core.key_event_history, &key_event_history_before);
+                let key_event_redo_restored =
+                    restore_history(&core.key_event_redo_history, &key_event_redo_before);
                 let chord_history_restored =
                     restore_history(&core.chord_history, &chord_history_before);
                 let chord_redo_restored =
@@ -204,6 +213,9 @@ pub fn execute(
                     restore_history(&core.comping_redo_history, &comping_redo_before);
                 let histories_rolled_back = marker_history_restored
                     && marker_redo_restored
+                    && key_events_rolled_back
+                    && key_event_history_restored
+                    && key_event_redo_restored
                     && chord_history_restored
                     && chord_redo_restored
                     && comping_history_restored

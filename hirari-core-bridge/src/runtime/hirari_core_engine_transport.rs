@@ -268,9 +268,47 @@ impl HirariCore {
         true
     }
 
+    /// Records one timeline snapshot pair in the key-event
+    /// history (batch 483): the marker-history pattern verbatim
+    /// (depth_after = native undo depth at record time, same-
+    /// depth entries bundle into one undo group, stack capped by
+    /// the live undo-depth preference, recording clears redo;
+    /// poisoned history lock drops the snapshot without clearing
+    /// redo, so a lost record never strands the redo path).
+    fn record_key_event_snapshot(
+        &self,
+        before: Vec<crate::project_contracts::KeySignatureEventContract>,
+        after: Vec<crate::project_contracts::KeySignatureEventContract>,
+    ) {
+        if before == after {
+            return;
+        }
+        let depth_after = self.engine_opt().map_or(0, |e| e.get_undo_count());
+        let cap = self.undo_max_depth();
+        let recorded = if let Ok(mut history) = self.key_event_history.lock() {
+            history.push(crate::KeyEventHistoryEntry {
+                depth_after,
+                before,
+                after,
+            });
+            if history.len() > cap {
+                let excess = history.len() - cap;
+                history.drain(..excess);
+            }
+            true
+        } else {
+            false
+        };
+        if !recorded {
+            return;
+        }
+        if let Ok(mut redo) = self.key_event_redo_history.lock() {
+            redo.clear();
+        }
+    }
+
     /// Upserts one timeline event at `beat` (same-beat replaces),
-    /// keeping canonical order. Not undo-recorded in v1 (declared
-    /// cut alongside the timeline itself).
+    /// keeping canonical order. One undo step (batch 483).
     pub fn set_key_signature_event(&self, beat: f64, fifths: i8, minor: bool) -> bool {
         let event = crate::project_contracts::KeySignatureEventContract {
             beat,
@@ -280,9 +318,11 @@ impl HirariCore {
         if event.validate().is_err() {
             return false;
         }
-        let Ok(mut current) = self.key_signature_events.lock() else {
-            return false;
+        let mut current = match self.key_signature_events.lock() {
+            Ok(current) => current,
+            Err(_) => return false,
         };
+        let before = current.clone();
         if let Some(existing) = current
             .iter_mut()
             .find(|item| item.beat.total_cmp(&event.beat) == std::cmp::Ordering::Equal)
@@ -294,20 +334,31 @@ impl HirariCore {
             current.push(event);
             current.sort_by(|a, b| a.beat.total_cmp(&b.beat));
         }
+        let after = current.clone();
+        drop(current);
+        self.record_key_event_snapshot(before, after);
         true
     }
 
     /// Removes the event at exactly `beat`; true when one existed.
+    /// One undo step (batch 483).
     pub fn remove_key_signature_event(&self, beat: f64) -> bool {
         if !beat.is_finite() {
             return false;
         }
-        let Ok(mut current) = self.key_signature_events.lock() else {
-            return false;
+        let mut current = match self.key_signature_events.lock() {
+            Ok(current) => current,
+            Err(_) => return false,
         };
-        let before = current.len();
+        let before = current.clone();
         current.retain(|item| item.beat.total_cmp(&beat) != std::cmp::Ordering::Equal);
-        current.len() != before
+        let removed = current.len() != before.len();
+        if removed {
+            let after = current.clone();
+            drop(current);
+            self.record_key_event_snapshot(before, after);
+        }
+        removed
     }
 
     /// Signature active at `beat` on the timeline, falling back
