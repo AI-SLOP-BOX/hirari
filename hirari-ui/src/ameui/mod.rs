@@ -1621,6 +1621,8 @@ pub struct HirariAmeApp {
     save_request: State<Option<crate::ameui::shell::close_guard::SaveRequest>>,
     /// Async project archive in flight (batch 491).
     archive_request: State<Option<crate::ameui::shell::close_guard::ArchiveRequest>>,
+    /// Async MusicXML/MIDI file export in flight (batch 492).
+    pending_export: State<Option<crate::ameui::shell::close_guard::PendingExport>>,
     project_load_progress: State<(u32, u32)>,
     project_load_cancelling: State<bool>,
     /// Backup generations of the open project, mirrored from the
@@ -2193,6 +2195,7 @@ pub fn create_app(
         project_load_request: context.state(None),
         save_request: context.state(None),
         archive_request: context.state(None),
+        pending_export: context.state(None),
         project_load_progress: context.state((0, 0)),
         project_load_cancelling: context.state(false),
         backup_generations: context.state(Vec::new()),

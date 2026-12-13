@@ -57,6 +57,28 @@ impl HirariAmeApp {
         }
     }
 
+    /// Batch 492: harvests the finished core export worker and
+    /// reports exactly what the synchronous export reported.
+    fn poll_project_export_harvest(&self, core: &hirari_core_bridge::HirariCore) {
+        let Some(result) = core.poll_project_export() else {
+            return;
+        };
+        let Some(request) = self.pending_export.get() else {
+            return;
+        };
+        self.pending_export.set(None);
+        match result {
+            Ok(count) => self.set_transport_feedback(format!(
+                "Exported {count} notes to {}",
+                request.path_display
+            )),
+            Err(error) => self.set_transport_feedback(format!(
+                "{} export failed for {}: {error}",
+                request.kind_label, request.path_display
+            )),
+        }
+    }
+
     pub(in crate::ameui) fn poll_engine(&mut self) {
         let Some(core) = self.core.clone() else {
             return;
@@ -69,6 +91,7 @@ impl HirariAmeApp {
         // load poll (a save and a load never run concurrently).
         self.poll_project_save_harvest(&core);
         self.poll_project_archive_harvest(&core);
+        self.poll_project_export_harvest(&core);
         if self.poll_project_load(&core) {
             return;
         }
@@ -671,18 +694,28 @@ impl HirariAmeApp {
             }
         }
         // MusicXML export: engine takes care of layout + instrument names.
+        // Batch 492: both file exports run on the core export
+        // worker; completion feedback lands at harvest time.
         for outcome in drain_dialog_outcomes(&self.pending_musicxml) {
             match dialog_picked_path(outcome) {
-                Ok(Some(path)) => match core.export_musicxml(&path.to_string_lossy()) {
-                    Ok(count) => self.set_transport_feedback(format!(
-                        "Exported {count} notes to {}",
-                        path.display()
-                    )),
-                    Err(error) => self.set_transport_feedback(format!(
-                        "MusicXML export failed for {}: {error}",
-                        path.display()
-                    )),
-                },
+                Ok(Some(path)) => {
+                    match core.start_project_export(
+                        hirari_core_bridge::ProjectExportKind::MusicXml,
+                        &path.to_string_lossy(),
+                    ) {
+                        Ok(()) => {
+                            self.pending_export
+                                .set(Some(crate::ameui::shell::close_guard::PendingExport {
+                                    kind_label: "MusicXML",
+                                    path_display: path.display().to_string(),
+                                }));
+                        }
+                        Err(error) => self.set_transport_feedback(format!(
+                            "MusicXML export failed for {}: {error}",
+                            path.display()
+                        )),
+                    }
+                }
                 Ok(None) => {}
                 Err(error) => {
                     self.set_transport_feedback(format!("MusicXML export failed: {error}"))
@@ -692,16 +725,24 @@ impl HirariAmeApp {
         // MIDI export dialog result: write the .mid through the engine.
         for outcome in drain_dialog_outcomes(&self.pending_midi) {
             match dialog_picked_path(outcome) {
-                Ok(Some(path)) => match core.export_midi_file(&path.to_string_lossy()) {
-                    Ok(count) => self.set_transport_feedback(format!(
-                        "Exported {count} notes to {}",
-                        path.display()
-                    )),
-                    Err(error) => self.set_transport_feedback(format!(
-                        "MIDI export failed for {}: {error}",
-                        path.display()
-                    )),
-                },
+                Ok(Some(path)) => {
+                    match core.start_project_export(
+                        hirari_core_bridge::ProjectExportKind::Midi,
+                        &path.to_string_lossy(),
+                    ) {
+                        Ok(()) => {
+                            self.pending_export
+                                .set(Some(crate::ameui::shell::close_guard::PendingExport {
+                                    kind_label: "MIDI",
+                                    path_display: path.display().to_string(),
+                                }));
+                        }
+                        Err(error) => self.set_transport_feedback(format!(
+                            "MIDI export failed for {}: {error}",
+                            path.display()
+                        )),
+                    }
+                }
                 Ok(None) => {}
                 Err(error) => self.set_transport_feedback(format!("MIDI export failed: {error}")),
             }

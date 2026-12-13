@@ -182,6 +182,13 @@ pub(in crate::ameui) struct ArchiveRequest {
     pub dir_display: String,
 }
 
+/// An in-flight async MusicXML/MIDI file export (batch 492).
+#[derive(Clone, PartialEq)]
+pub(in crate::ameui) struct PendingExport {
+    pub kind_label: &'static str,
+    pub path_display: String,
+}
+
 impl HirariAmeApp {
     pub(in crate::ameui) fn mark_project_clean(&self) {
         if let Some(core) = self.core.as_ref() {

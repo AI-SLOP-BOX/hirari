@@ -45,6 +45,16 @@ impl HirariCore {
                 "A project archive is already in progress"
             );
         }
+        {
+            let export = self
+                .project_export_worker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            anyhow::ensure!(
+                export.is_none(),
+                "A project export is already in progress"
+            );
+        }
         let core_ptr = self as *const HirariCore as usize;
         let path = path.to_owned();
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -181,6 +191,16 @@ impl HirariCore {
             anyhow::ensure!(
                 archive.is_none(),
                 "A project archive is already in progress"
+            );
+        }
+        {
+            let export = self
+                .project_export_worker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            anyhow::ensure!(
+                export.is_none(),
+                "A project export is already in progress"
             );
         }
         {
@@ -346,6 +366,16 @@ impl HirariCore {
             anyhow::ensure!(
                 archive.is_none(),
                 "A project archive is already in progress"
+            );
+        }
+        {
+            let export = self
+                .project_export_worker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            anyhow::ensure!(
+                export.is_none(),
+                "A project export is already in progress"
             );
         }
         let core_ptr = self as *const HirariCore as usize;
@@ -574,6 +604,153 @@ impl HirariCore {
     }
 }
 
+/// Which file export a `ProjectExportWorker` runs (batch 492).
+#[derive(Clone, Copy)]
+pub enum ProjectExportKind {
+    MusicXml,
+    Midi,
+}
+
+struct ProjectExportWorker {
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: std::thread::JoinHandle<anyhow::Result<usize>>,
+}
+
+impl HirariCore {
+    /// Queues a MusicXML/MIDI file export on a worker thread
+    /// (batch 492), mirroring the save worker's retention
+    /// contract. The export snapshots are read under the usual
+    /// core locks; cancellation is boundary-checked only
+    /// (before and after the export call — a cancelled export
+    /// may still have written its file if the check after the
+    /// call loses the race, declared). Refused while a load,
+    /// restore, save, or archive is active.
+    pub fn start_project_export(
+        &self,
+        kind: ProjectExportKind,
+        path: &str,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(!path.trim().is_empty(), "export path is required");
+        {
+            let load = self
+                .project_load_worker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            anyhow::ensure!(load.is_none(), "A project load is already in progress");
+        }
+        {
+            let restore = self
+                .backup_restore_worker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            anyhow::ensure!(
+                restore.is_none(),
+                "A backup restore is already in progress"
+            );
+        }
+        {
+            let save = self
+                .project_save_worker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            anyhow::ensure!(save.is_none(), "A project save is already in progress");
+        }
+        {
+            let archive = self
+                .project_archive_worker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            anyhow::ensure!(
+                archive.is_none(),
+                "A project archive is already in progress"
+            );
+        }
+        {
+            let export = self
+                .project_export_worker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            anyhow::ensure!(
+                export.is_none(),
+                "A project export is already in progress"
+            );
+        }
+        let mut slot = self
+            .project_export_worker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        anyhow::ensure!(slot.is_none(), "A project export is already in progress");
+        let core_ptr = self as *const HirariCore as usize;
+        let path = path.to_owned();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let thread = std::thread::Builder::new()
+            .name("hirari-project-export".to_owned())
+            .spawn(move || {
+                // SAFETY: same contract as the project load/save
+                // workers — retained by the owning Core and joined
+                // (after cancelling) in Drop before engine shutdown.
+                let core = unsafe { &*(core_ptr as *const HirariCore) };
+                if worker_cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    anyhow::bail!("project export cancelled");
+                }
+                let count = match kind {
+                    ProjectExportKind::MusicXml => core
+                        .export_musicxml(&path)
+                        .map_err(|error| anyhow::anyhow!("{error}"))?,
+                    ProjectExportKind::Midi => core
+                        .export_midi_file(&path)
+                        .map_err(|error| anyhow::anyhow!("{error}"))?,
+                };
+                if worker_cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    anyhow::bail!("project export cancelled");
+                }
+                Ok(count)
+            })?;
+        *slot = Some(ProjectExportWorker { cancel, thread });
+        Ok(())
+    }
+
+    pub fn project_export_active(&self) -> bool {
+        self.project_export_worker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|worker| !worker.thread.is_finished())
+    }
+
+    pub fn cancel_project_export(&self) -> bool {
+        self.project_export_worker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|worker| {
+                !worker.thread.is_finished()
+                    && !worker
+                        .cancel
+                        .swap(true, std::sync::atomic::Ordering::SeqCst)
+            })
+    }
+
+    pub fn poll_project_export(&self) -> Option<anyhow::Result<usize>> {
+        let job = {
+            let mut slot = self
+                .project_export_worker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !slot.as_ref()?.thread.is_finished() {
+                return None;
+            }
+            slot.take()?
+        };
+        Some(
+            job.thread
+                .join()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("Project export worker stopped"))),
+        )
+    }
+}
+
 #[cfg(test)]
 mod project_load_worker_poison_recovery_tests {
     #[test]
@@ -732,6 +909,71 @@ mod project_load_worker_poison_recovery_tests {
         assert!(archive_dir.join("session.hirari").is_file());
         assert!(archive_dir.join("archive-manifest.tsv").is_file());
         assert!(!core.project_archive_active());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_export_worker_writes_musicxml_and_midi() {
+        // Batch 492: both export kinds run on the worker and
+        // harvest to the note count; overlapping starts refuse
+        // while active (race-tolerant assert like the save test).
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = crate::HirariCore::new_offline().expect("offline core must initialize");
+        let track = core.add_midi_track();
+        assert_ne!(track, 0);
+        core.set_midi_note(track, 64, 90, 0, 4800);
+        let dir = std::env::temp_dir().join(format!(
+            "hirari-export-worker-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let poll_until_done = |core: &crate::HirariCore| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                if let Some(result) = core.poll_project_export() {
+                    return result;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "export worker never finished"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+        let xml_path = dir.join("score.musicxml");
+        core.start_project_export(
+            crate::ProjectExportKind::MusicXml,
+            xml_path.to_str().unwrap(),
+        )
+        .expect("musicxml export must start");
+        if core.project_export_active() {
+            assert!(
+                core.start_project_export(
+                    crate::ProjectExportKind::Midi,
+                    dir.join("x.mid").to_str().unwrap(),
+                )
+                .is_err(),
+                "overlapping export start must refuse"
+            );
+        }
+        assert_eq!(poll_until_done(&core).expect("musicxml export"), 1);
+        let xml = std::fs::read_to_string(&xml_path).expect("musicxml written");
+        assert!(xml.contains("<score-partwise"), "{xml}");
+        assert!(!core.project_export_active());
+
+        let mid_path = dir.join("score.mid");
+        core.start_project_export(
+            crate::ProjectExportKind::Midi,
+            mid_path.to_str().unwrap(),
+        )
+        .expect("midi export must start");
+        assert_eq!(poll_until_done(&core).expect("midi export"), 1);
+        let bytes = std::fs::read(&mid_path).expect("midi written");
+        assert_eq!(&bytes[0..4], b"MThd");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
