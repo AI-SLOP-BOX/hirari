@@ -28,6 +28,7 @@ hirari-moufu-adapter.workspace = true
 anyhow.workspace = true
 flate2 = "1"
 log.workspace = true
+pollster = "0.4"
 rfd.workspace = true
 sys-locale = "0.3"
 rand = { version = "0.8.6", default-features = false, features = ["std", "std_rng"] }

@@ -5479,6 +5479,622 @@ fn score_pdf_bytes_multi(images: &[(u32, u32, &[u8])]) -> Result<Vec<u8>, String
     Ok(pdf)
 }
 
+// ---- Vector PDF (batch 544): decode the vello Encoding ----
+//
+// The notation painter emits solid-color fills/strokes plus
+// rasterized-text image strips (CanvasContext::draw_text goes
+// through draw_image). The Encoding streams pair up as: paths
+// in path-tag order (TRANSFORM/STYLE markers consume the next
+// transform/style entry; move points carry no tag; stroke
+// subpaths end with a cap-marker segment on the END bit), and
+// draw objects in draw-tag order consuming one path each
+// (BEGIN_CLIP consumes the clip shape, END_CLIP its dummy).
+// Gradients, blur rects and glyph runs are unsupported and
+// fail the export loudly (declared v1).
+
+#[derive(Debug, Clone, PartialEq)]
+enum VectorSeg {
+    Move(f64, f64),
+    Line(f64, f64),
+    Quad(f64, f64, f64, f64),
+    Cubic(f64, f64, f64, f64, f64, f64),
+    Close,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct VectorPath {
+    segs: Vec<VectorSeg>,
+    transform: [f64; 6],
+    style_flags: u32,
+    line_width: f64,
+}
+
+fn vector_next_point(
+    data: &[u32],
+    ix: &mut usize,
+    f32flag: bool,
+) -> Result<(f64, f64), String> {
+    if f32flag {
+        if *ix + 1 >= data.len() {
+            return Err("vector export: truncated path data".to_owned());
+        }
+        let p = (
+            f64::from(f32::from_bits(data[*ix])),
+            f64::from(f32::from_bits(data[*ix + 1])),
+        );
+        *ix += 2;
+        Ok(p)
+    } else {
+        let word = *data
+            .get(*ix)
+            .ok_or_else(|| "vector export: truncated path data".to_owned())?;
+        *ix += 1;
+        Ok((
+            f64::from(word as u16 as i16),
+            f64::from((word >> 16) as u16 as i16),
+        ))
+    }
+}
+
+fn decode_vector_paths(scene: &vello::Scene) -> Result<Vec<VectorPath>, String> {
+    let enc = scene.encoding();
+    if !enc.resources.glyph_runs.is_empty() {
+        return Err("vector export: glyph runs are unsupported".to_owned());
+    }
+    let mut paths: Vec<VectorPath> = Vec::new();
+    let mut segs: Vec<VectorSeg> = Vec::new();
+    let mut cur_t = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let mut cur_flags = 0u32;
+    let mut cur_width = 0.0f64;
+    let mut trans_ix = 0usize;
+    let mut style_ix = 0usize;
+    let mut data_ix = 0usize;
+    let mut pending_move = true;
+    for tag in &enc.path_tags {
+        match tag.0 {
+            0x20 => {
+                let t = enc
+                    .transforms
+                    .get(trans_ix)
+                    .ok_or_else(|| "vector export: transform stream underflow".to_owned())?;
+                cur_t = [
+                    f64::from(t.matrix[0]),
+                    f64::from(t.matrix[1]),
+                    f64::from(t.matrix[2]),
+                    f64::from(t.matrix[3]),
+                    f64::from(t.translation[0]),
+                    f64::from(t.translation[1]),
+                ];
+                trans_ix += 1;
+            }
+            0x40 => {
+                let s = enc
+                    .styles
+                    .get(style_ix)
+                    .ok_or_else(|| "vector export: style stream underflow".to_owned())?;
+                cur_flags = s.flags_and_miter_limit;
+                cur_width = f64::from(s.line_width);
+                style_ix += 1;
+            }
+            0x10 => {
+                paths.push(VectorPath {
+                    segs: std::mem::take(&mut segs),
+                    transform: cur_t,
+                    style_flags: cur_flags,
+                    line_width: cur_width,
+                });
+                pending_move = true;
+            }
+            v => {
+                let seg_type = v & 0x3;
+                let is_end = v & 0x4 != 0;
+                let is_f32 = v & 0x8 != 0;
+                let npts = match seg_type {
+                    1 => 1,
+                    2 => 2,
+                    3 => 3,
+                    _ => return Err(format!("vector export: bad path tag {v:#x}")),
+                };
+                let stroke = cur_flags & 0x8000_0000 != 0;
+                let is_marker = stroke && is_end;
+                let move_pt = if pending_move {
+                    Some(vector_next_point(&enc.path_data, &mut data_ix, true)?)
+                } else {
+                    None
+                };
+                let mut pts: Vec<(f64, f64)> = Vec::with_capacity(npts);
+                for _ in 0..npts {
+                    pts.push(vector_next_point(&enc.path_data, &mut data_ix, is_f32)?);
+                }
+                if !is_marker {
+                    if let Some((x, y)) = move_pt {
+                        segs.push(VectorSeg::Move(x, y));
+                    }
+                    match seg_type {
+                        1 => segs.push(VectorSeg::Line(pts[0].0, pts[0].1)),
+                        2 => segs.push(VectorSeg::Quad(pts[0].0, pts[0].1, pts[1].0, pts[1].1)),
+                        _ => segs.push(VectorSeg::Cubic(
+                            pts[0].0, pts[0].1, pts[1].0, pts[1].1, pts[2].0, pts[2].1,
+                        )),
+                    }
+                    if is_end && !stroke {
+                        segs.push(VectorSeg::Close);
+                    }
+                }
+                pending_move = is_end;
+            }
+        }
+    }
+    Ok(paths)
+}
+
+fn emit_vector_path(
+    out: &mut String,
+    segs: &[VectorSeg],
+    transform: [f64; 6],
+    to_page: &dyn Fn([f64; 6], (f64, f64)) -> (f64, f64),
+) {
+    let mut cur = (0.0, 0.0);
+    for seg in segs {
+        match *seg {
+            VectorSeg::Move(x, y) => {
+                let p = to_page(transform, (x, y));
+                out.push_str(&format!("{:.2} {:.2} m\n", p.0, p.1));
+                cur = p;
+            }
+            VectorSeg::Line(x, y) => {
+                let p = to_page(transform, (x, y));
+                out.push_str(&format!("{:.2} {:.2} l\n", p.0, p.1));
+                cur = p;
+            }
+            VectorSeg::Quad(cx, cy, x, y) => {
+                let c = to_page(transform, (cx, cy));
+                let p = to_page(transform, (x, y));
+                let c1 = (cur.0 + 2.0 / 3.0 * (c.0 - cur.0), cur.1 + 2.0 / 3.0 * (c.1 - cur.1));
+                let c2 = (p.0 + 2.0 / 3.0 * (c.0 - p.0), p.1 + 2.0 / 3.0 * (c.1 - p.1));
+                out.push_str(&format!(
+                    "{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c\n",
+                    c1.0, c1.1, c2.0, c2.1, p.0, p.1
+                ));
+                cur = p;
+            }
+            VectorSeg::Cubic(x1, y1, x2, y2, x, y) => {
+                let a = to_page(transform, (x1, y1));
+                let b = to_page(transform, (x2, y2));
+                let p = to_page(transform, (x, y));
+                out.push_str(&format!(
+                    "{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c\n",
+                    a.0, a.1, b.0, b.1, p.0, p.1
+                ));
+                cur = p;
+            }
+            VectorSeg::Close => out.push_str("h\n"),
+        }
+    }
+}
+
+fn flate_bytes(data: &[u8]) -> Result<Vec<u8>, String> {
+    use std::io::Write as _;
+    let mut encoder =
+        flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    encoder
+        .write_all(data)
+        .map_err(|error| format!("PDF compression failed: {error}"))?;
+    encoder
+        .finish()
+        .map_err(|error| format!("PDF compression failed: {error}"))
+}
+
+fn f16_bits_to_f64(bits: u16) -> f64 {
+    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exp = ((bits >> 10) & 0x1f) as i32;
+    let frac = f64::from(bits & 0x3ff);
+    if exp == 0 {
+        sign * (frac / 1024.0) * (2.0f64).powi(-14)
+    } else if exp == 31 {
+        10.0
+    } else {
+        sign * (1.0 + frac / 1024.0) * (2.0f64).powi(exp - 15)
+    }
+}
+
+/// Processes one vello image patch into PDF-ready streams:
+/// (RGB flate stream, optional alpha SMask flate stream).
+fn process_vector_image(
+    image: &vello::peniko::ImageData,
+    sample_alpha: u8,
+) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
+    use vello::peniko::{ImageAlphaType, ImageFormat};
+    let w = image.width as usize;
+    let h = image.height as usize;
+    if w == 0 || h == 0 {
+        return Err("vector export: zero-size image patch".to_owned());
+    }
+    let raw: &[u8] = image.data.as_ref();
+    let expected = w
+        .checked_mul(h)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "vector export: image size overflow".to_owned())?;
+    if raw.len() < expected {
+        return Err("vector export: truncated image patch".to_owned());
+    }
+    let premultiplied = image.alpha_type == ImageAlphaType::AlphaPremultiplied;
+    let bgra = image.format == ImageFormat::Bgra8;
+    let mut rgb: Vec<u8> = Vec::with_capacity((3 * w + 1) * h);
+    let mut alpha: Vec<u8> = Vec::with_capacity((w + 1) * h);
+    let mut has_alpha = false;
+    for y in 0..h {
+        rgb.push(0);
+        alpha.push(0);
+        for x in 0..w {
+            let i = (y * w + x) * 4;
+            let (mut r, mut g, mut b) = if bgra {
+                (raw[i + 2], raw[i + 1], raw[i])
+            } else {
+                (raw[i], raw[i + 1], raw[i + 2])
+            };
+            let a0 = raw[i + 3];
+            if premultiplied && a0 > 0 && a0 < 255 {
+                let un = |c: u8| ((u32::from(c) * 255) / u32::from(a0)).min(255) as u8;
+                r = un(r);
+                g = un(g);
+                b = un(b);
+            }
+            let a1 = ((u32::from(a0) * u32::from(sample_alpha) + 127) / 255) as u8;
+            rgb.extend_from_slice(&[r, g, b]);
+            alpha.push(a1);
+            if a1 < 255 {
+                has_alpha = true;
+            }
+        }
+    }
+    Ok((
+        flate_bytes(&rgb)?,
+        if has_alpha {
+            Some(flate_bytes(&alpha)?)
+        } else {
+            None
+        },
+    ))
+}
+
+fn score_pdf_vector_bytes(
+    scene: &vello::Scene,
+    canvas_w: f64,
+    canvas_h: f64,
+) -> Result<Vec<u8>, String> {
+    use std::collections::HashMap;
+    use vello::low_level::vello_encoding::Patch;
+
+    let enc = scene.encoding();
+    let paths = decode_vector_paths(scene)?;
+    if canvas_w <= 0.0 || canvas_h <= 0.0 || !canvas_w.is_finite() || !canvas_h.is_finite() {
+        return Err("vector export: bad canvas size".to_owned());
+    }
+    let page_w = NOTATION_PDF_PAGE_WIDTH_PT as f64;
+    let page_h = NOTATION_PDF_PAGE_HEIGHT_PT as f64;
+    let sx = ((page_w - 72.0) / canvas_w).min((page_h - 72.0) / canvas_h);
+    let disp_w = canvas_w * sx;
+    let disp_h = canvas_h * sx;
+    let origin_x = (page_w - disp_w) / 2.0;
+    let origin_top = (page_h - disp_h) / 2.0;
+    let to_page = |t: [f64; 6], p: (f64, f64)| {
+        let dx = t[0] * p.0 + t[2] * p.1 + t[4];
+        let dy = t[1] * p.0 + t[3] * p.1 + t[5];
+        (origin_x + dx * sx, page_h - origin_top - dy * sx)
+    };
+
+    let mut content = String::new();
+    // Per image slot: (rgb stream, smask stream, width, height).
+    let mut images: Vec<(Vec<u8>, Option<Vec<u8>>, u32, u32)> = Vec::new();
+    let mut image_slots: HashMap<usize, usize> = HashMap::new();
+    let mut gs_alphas: Vec<u8> = Vec::new();
+    let mut gs_cache: HashMap<u8, usize> = HashMap::new();
+    let mut word_ix = 0usize;
+    let mut path_ix = 0usize;
+    let draw_word = |ix: usize| -> Result<u32, String> {
+        enc.draw_data
+            .get(ix)
+            .copied()
+            .ok_or_else(|| "vector export: truncated draw data".to_owned())
+    };
+
+    for tag in &enc.draw_tags {
+        match tag.0 {
+            0x44 => {
+                // COLOR fill/stroke.
+                let word = draw_word(word_ix)?;
+                word_ix += 1;
+                let path = paths
+                    .get(path_ix)
+                    .ok_or_else(|| "vector export: path/draw mismatch".to_owned())?;
+                path_ix += 1;
+                let flags = path.style_flags;
+                let stroke = flags & 0x8000_0000 != 0;
+                let even_odd = flags & 0x4000_0000 != 0;
+                let (r, g, b, a) = (
+                    (word & 0xFF) as u32,
+                    ((word >> 8) & 0xFF) as u32,
+                    ((word >> 16) & 0xFF) as u32,
+                    ((word >> 24) & 0xFF) as u8,
+                );
+                let un = |c: u32| -> f64 {
+                    if a == 0 {
+                        0.0
+                    } else if a == 255 {
+                        c as f64 / 255.0
+                    } else {
+                        ((c * 255) / u32::from(a)).min(255) as f64 / 255.0
+                    }
+                };
+                if a < 255 {
+                    let slot = *gs_cache.entry(a).or_insert_with(|| {
+                        gs_alphas.push(a);
+                        gs_alphas.len() - 1
+                    });
+                    content.push_str(&format!("/GS{} gs\n", slot + 1));
+                }
+                if stroke {
+                    content.push_str(&format!(
+                        "{:.4} {:.4} {:.4} RG\n",
+                        un(r),
+                        un(g),
+                        un(b)
+                    ));
+                    content.push_str(&format!("{:.2} w\n", path.line_width * sx));
+                    let cap = match flags & 0x0C00_0000 {
+                        0x0800_0000 => 1,
+                        0x0400_0000 => 2,
+                        _ => 0,
+                    };
+                    content.push_str(&format!("{cap} J\n"));
+                    let join_bits = flags & 0x3000_0000;
+                    let join = match join_bits {
+                        0x1000_0000 => 0,
+                        0x2000_0000 => 1,
+                        _ => 2,
+                    };
+                    content.push_str(&format!("{join} j\n"));
+                    if join_bits == 0x1000_0000 {
+                        let miter = f16_bits_to_f64((flags & 0xFFFF) as u16);
+                        content.push_str(&format!("{miter:.2} M\n"));
+                    }
+                } else {
+                    content.push_str(&format!(
+                        "{:.4} {:.4} {:.4} rg\n",
+                        un(r),
+                        un(g),
+                        un(b)
+                    ));
+                }
+                emit_vector_path(&mut content, &path.segs, path.transform, &to_page);
+                content.push_str(if stroke {
+                    "S\n"
+                } else if even_odd {
+                    "f*\n"
+                } else {
+                    "f\n"
+                });
+            }
+            0x28C => {
+                // IMAGE fill over its rect path.
+                let offset = word_ix;
+                let width_height = draw_word(word_ix + 1)?;
+                let _ = width_height;
+                let sample_alpha = (draw_word(word_ix + 2)? & 0xFF) as u8;
+                word_ix += 3;
+                let path = paths
+                    .get(path_ix)
+                    .ok_or_else(|| "vector export: path/draw mismatch".to_owned())?;
+                path_ix += 1;
+                let (patch_index, image) = enc
+                    .resources
+                    .patches
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, patch)| match patch {
+                        Patch::Image {
+                            draw_data_offset,
+                            image,
+                        } if *draw_data_offset == offset => Some((i, image)),
+                        _ => None,
+                    })
+                    .ok_or_else(|| "vector export: image patch not found".to_owned())?;
+                let slot = match image_slots.get(&patch_index) {
+                    Some(slot) => *slot,
+                    None => {
+                        let (rgb, smask) = process_vector_image(image, sample_alpha)?;
+                        images.push((rgb, smask, image.width, image.height));
+                        image_slots.insert(patch_index, images.len() - 1);
+                        images.len() - 1
+                    }
+                };
+                let (iw, ih) = (f64::from(image.width), f64::from(image.height));
+                let t = path.transform;
+                // Page-space affine A = page ∘ T (kurbo coeffs).
+                let a = [sx * t[0], -sx * t[1], sx * t[2], -sx * t[3]];
+                let e = origin_x + sx * t[4];
+                let f = page_h - origin_top - sx * t[5];
+                let (c1x, c1y) = (a[0] * iw, a[1] * iw);
+                let (c2x, c2y) = (-a[2] * ih, -a[3] * ih);
+                let (ex, ey) = (a[2] * ih + e, a[3] * ih + f);
+                content.push_str(&format!(
+                    "q\n{c1x:.2} {c1y:.2} {c2x:.2} {c2y:.2} {ex:.2} {ey:.2} cm\n/Im{} Do\nQ\n",
+                    slot + 1
+                ));
+            }
+            0x49 => {
+                // BEGIN_CLIP: consumes the clip shape path.
+                let blend = draw_word(word_ix)?;
+                let alpha_bits = draw_word(word_ix + 1)?;
+                word_ix += 2;
+                if blend != 0x8003 {
+                    return Err(format!(
+                        "vector export: unsupported clip blend mode {blend:#x}"
+                    ));
+                }
+                if f32::from_bits(alpha_bits) != 1.0 {
+                    return Err("vector export: translucent clip is unsupported".to_owned());
+                }
+                let path = paths
+                    .get(path_ix)
+                    .ok_or_else(|| "vector export: path/draw mismatch".to_owned())?;
+                path_ix += 1;
+                content.push_str("q\n");
+                emit_vector_path(&mut content, &path.segs, path.transform, &to_page);
+                content.push_str(if path.style_flags & 0x4000_0000 != 0 {
+                    "W* n\n"
+                } else {
+                    "W n\n"
+                });
+            }
+            0x21 => {
+                // END_CLIP: consumes its dummy empty path.
+                let _ = paths
+                    .get(path_ix)
+                    .ok_or_else(|| "vector export: path/draw mismatch".to_owned())?;
+                path_ix += 1;
+                content.push_str("Q\n");
+            }
+            0x114 | 0x29C | 0x254 | 0x2D4 => {
+                return Err(format!(
+                    "vector export: unsupported brush tag {:#x}",
+                    tag.0
+                ));
+            }
+            other => {
+                return Err(format!("vector export: unknown draw tag {other:#x}"));
+            }
+        }
+    }
+    if path_ix != paths.len() {
+        return Err("vector export: path/draw count mismatch".to_owned());
+    }
+
+    // Object layout: 1 catalog, 2 pages, 3 page, 4 content,
+    // then image (+smask) objects, then ExtGState, info last.
+    let mut image_ids: Vec<(usize, Option<usize>)> = Vec::with_capacity(images.len());
+    let mut next_id = 5usize;
+    for (_, smask, _, _) in &images {
+        let id = next_id;
+        next_id += 1;
+        let smask_id = if smask.is_some() {
+            let s = next_id;
+            next_id += 1;
+            Some(s)
+        } else {
+            None
+        };
+        image_ids.push((id, smask_id));
+    }
+    let mut gs_ids: Vec<usize> = Vec::with_capacity(gs_alphas.len());
+    for _ in &gs_alphas {
+        gs_ids.push(next_id);
+        next_id += 1;
+    }
+    let info_id = next_id;
+
+    let xobject_dict = image_ids
+        .iter()
+        .enumerate()
+        .map(|(i, (id, _))| format!("/Im{} {id} 0 R", i + 1))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut resources = String::from("<< ");
+    if !xobject_dict.is_empty() {
+        resources.push_str(&format!("/XObject << {xobject_dict} >> "));
+    }
+    if !gs_ids.is_empty() {
+        let gs_dict = gs_ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| format!("/GS{} {id} 0 R", i + 1))
+            .collect::<Vec<_>>()
+            .join(" ");
+        resources.push_str(&format!("/ExtGState << {gs_dict} >> "));
+    }
+    resources.push_str(">>");
+
+    let mut objects: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>\n".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>\n".to_vec(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {NOTATION_PDF_PAGE_WIDTH_PT} {NOTATION_PDF_PAGE_HEIGHT_PT}] \
+/Resources {resources} /Contents 4 0 R >>\n"
+        )
+        .into_bytes(),
+        format!(
+            "<< /Length {} >>\nstream\n{content}endstream\n",
+            content.len()
+        )
+        .into_bytes(),
+    ];
+    for (slot, (rgb, smask, w, h)) in images.iter().enumerate() {
+        let (id, smask_id) = image_ids[slot];
+        let _ = id;
+        let mut dict = format!(
+            "<< /Type /XObject /Subtype /Image /Width {w} /Height {h} \
+/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode "
+        );
+        if let Some(sid) = smask_id {
+            dict.push_str(&format!("/SMask {sid} 0 R "));
+        }
+        dict.push_str(&format!("/Length {} >>\nstream\n", rgb.len()));
+        let mut obj = dict.into_bytes();
+        obj.extend_from_slice(rgb);
+        obj.extend_from_slice(b"\nendstream\n");
+        objects.push(obj);
+        if let (Some(smask_stream), Some(sid)) = (smask, smask_id) {
+            let _ = sid;
+            let mut sobj = format!(
+                "<< /Type /XObject /Subtype /Image /Width {w} /Height {h} \
+/ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode \
+/Length {} >>\nstream\n",
+                smask_stream.len()
+            )
+            .into_bytes();
+            sobj.extend_from_slice(smask_stream);
+            sobj.extend_from_slice(b"\nendstream\n");
+            objects.push(sobj);
+        }
+    }
+    for alpha in &gs_alphas {
+        let a = f64::from(*alpha) / 255.0;
+        objects.push(
+            format!("<< /Type /ExtGState /CA {a:.4} /ca {a:.4} >>\n").into_bytes(),
+        );
+    }
+    objects.push(b"<< /Producer (Hirari) /Title (Hirari score vector) >>\n".to_vec());
+    debug_assert_eq!(objects.len(), info_id);
+
+    let mut pdf = b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n".to_vec();
+    let mut offsets = Vec::with_capacity(objects.len());
+    for (index, object) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n", index + 1).as_bytes());
+        pdf.extend_from_slice(object);
+        if !object.ends_with(b"\n") {
+            pdf.push(b'\n');
+        }
+        pdf.extend_from_slice(b"endobj\n");
+    }
+    let xref_pos = pdf.len();
+    pdf.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+    );
+    for offset in offsets {
+        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R /Info {info_id} 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    Ok(pdf)
+}
+
 impl HirariAmeApp {
     /// Grand-staff renderer for the selected MIDI/Instrument track. Two
     /// staves with 4/4 barlines (from the engine's measure-starts list),
@@ -6515,6 +7131,56 @@ impl HirariAmeApp {
             .map(|(w, h, raw)| (*w, *h, raw.as_slice()))
             .collect();
         let bytes = score_pdf_bytes_multi(&refs)?;
+        std::fs::write(path, bytes).map_err(|error| format!("PDF write failed: {error}"))
+    }
+
+    /// Captures the notation scene itself (batch 544) instead of
+    /// rasterizing it: same offscreen setup as
+    /// `ame_ui::render_canvas_offscreen` (device/engine/context
+    /// via public APIs), painted at logical size with a 3x text
+    /// scale factor, so the vector decoder sees logical coords.
+    fn capture_score_scene(&self) -> Result<vello::Scene, String> {
+        let theme = notation_last_theme();
+        let mut context = vello::util::RenderContext::new();
+        let device_id = pollster::block_on(context.device(None))
+            .ok_or_else(|| "no wgpu adapter found for offscreen canvas render".to_owned())?;
+        let device = &context.devices[device_id].device;
+        let queue = &context.devices[device_id].queue;
+        let mut engine =
+            ame_ui::core::engine::Engine::new(device).map_err(|error| error.to_string())?;
+        let mut canvas_ctx =
+            ame_ui::app::CanvasContext::new(device, queue, &mut engine, &theme, &[]);
+        let bounds = ame_ui::app::CanvasBounds {
+            x: 0.0,
+            y: 0.0,
+            width: NOTATION_EXPORT_WIDTH as f32,
+            height: NOTATION_EXPORT_HEIGHT as f32,
+            clip_x: 0.0,
+            clip_y: 0.0,
+            clip_width: NOTATION_EXPORT_WIDTH as f32,
+            clip_height: NOTATION_EXPORT_HEIGHT as f32,
+            scale_factor: NOTATION_PDF_EXPORT_SCALE,
+        };
+        let mut scene = vello::Scene::new();
+        self.draw_notation(&mut scene, bounds, &mut canvas_ctx);
+        Ok(scene)
+    }
+
+    /// Exports the current notation window as a vector PDF
+    /// (batch 544): the captured scene's paths become PDF path
+    /// operators; text stays raster image strips (the painter's
+    /// draw_text rasterizes — declared). Unsupported brushes
+    /// (gradients/blur/glyphs) fail loudly.
+    pub(in crate::ameui) fn export_score_pdf_vector(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<(), String> {
+        let scene = self.capture_score_scene()?;
+        let bytes = score_pdf_vector_bytes(
+            &scene,
+            f64::from(NOTATION_EXPORT_WIDTH),
+            f64::from(NOTATION_EXPORT_HEIGHT),
+        )?;
         std::fs::write(path, bytes).map_err(|error| format!("PDF write failed: {error}"))
     }
 
@@ -8050,6 +8716,147 @@ mod tests {
                 eprintln!("score PDF all export skipped: {error}");
             }
             Err(error) => panic!("score PDF all export failed: {error}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn score_pdf_vector_decodes_paths_strokes_and_images() {
+        // Batch 544: a hand-built scene (red fill rect, blue
+        // stroke line, one RGBA image strip) decodes into PDF
+        // operators with a valid xref.
+        let mut scene = vello::Scene::new();
+        scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::from_rgba8(255, 0, 0, 255),
+            None,
+            &Rect::new(0.0, 0.0, 10.0, 20.0),
+        );
+        scene.stroke(
+            &Stroke::new(2.0),
+            Affine::IDENTITY,
+            Color::from_rgba8(0, 0, 255, 255),
+            None,
+            &Line::new((0.0, 0.0), (30.0, 40.0)),
+        );
+        let image = vello::peniko::ImageData {
+            data: vello::peniko::Blob::new(
+                std::sync::Arc::new(vec![255u8, 0, 0, 255, 0, 0, 255, 128].into_boxed_slice()),
+            ),
+            format: vello::peniko::ImageFormat::Rgba8,
+            alpha_type: vello::peniko::ImageAlphaType::Alpha,
+            width: 2,
+            height: 1,
+        };
+        scene.draw_image(
+            &vello::peniko::ImageBrush::new(image),
+            Affine::translate((50.0, 60.0)),
+        );
+        let pdf = score_pdf_vector_bytes(&scene, 1280.0, 520.0).expect("vector PDF");
+        assert!(pdf.starts_with(b"%PDF-1.4\n"), "PDF signature");
+        let contains = |needle: &[u8]| {
+            pdf.windows(needle.len()).any(|window| window == needle)
+        };
+        assert!(contains(b"/MediaBox [0 0 842 595]"), "A4 landscape");
+        assert!(contains(b"1.0000 0.0000 0.0000 rg"), "red fill: {pdf:?}");
+        assert!(contains(b"0.0000 0.0000 1.0000 RG"), "blue stroke");
+        assert!(contains(b"1.20 w"), "stroke width scaled by fit");
+        assert!(contains(b"/Im1 Do"), "image strip placed");
+        assert!(contains(b"/SMask"), "semi-transparent pixel needs SMask");
+        assert!(contains(b"\nf\n"), "fill operator paints");
+        assert!(contains(b"\nS\n"), "stroke operator paints");
+
+        // Xref offsets point at each object header.
+        let xref_label = pdf
+            .windows(9)
+            .rposition(|window| window == b"startxref")
+            .expect("startxref") as usize
+            + 9;
+        let after_label = &pdf[xref_label..];
+        let digit_start = after_label
+            .iter()
+            .position(|byte| byte.is_ascii_digit())
+            .expect("xref offset digits");
+        let number_end = after_label[digit_start..]
+            .iter()
+            .position(|byte| !byte.is_ascii_digit())
+            .expect("xref offset end")
+            + digit_start;
+        let xref_pos: usize =
+            std::str::from_utf8(&after_label[digit_start..number_end])
+                .unwrap()
+                .parse()
+                .unwrap();
+        let mut lines = pdf[xref_pos..].split(|byte| *byte == b'\n');
+        assert_eq!(lines.next(), Some(b"xref".as_slice()));
+        let count_line = lines.next().expect("xref count");
+        let count: usize = std::str::from_utf8(count_line)
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(lines.next().expect("free entry").ends_with(b"f "), true);
+        for object in 1..count {
+            let line = lines.next().expect("xref entry");
+            let offset: usize = std::str::from_utf8(&line[..10])
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let header = format!("{object} 0 obj\n");
+            assert!(
+                pdf[offset..].starts_with(header.as_bytes()),
+                "xref entry {object} must point at its object header"
+            );
+        }
+    }
+
+    #[test]
+    fn score_pdf_vector_export_renders_offscreen() {
+        // Batch 544: the capture path renders for real (skips
+        // only without a wgpu adapter): staff geometry is
+        // vector operators, text label strips are images.
+        let context = ame_ui::app::StateContext::default();
+        let app = create_app(&context, None, None);
+        let dir = std::env::temp_dir().join(format!(
+            "hirari-score-pdf-vec-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("score-vector.pdf");
+        match app.export_score_pdf_vector(&path) {
+            Ok(()) => {
+                let bytes = std::fs::read(&path).expect("exported PDF exists");
+                assert!(bytes.starts_with(b"%PDF-1.4\n"), "PDF signature");
+                let contains = |needle: &[u8]| {
+                    bytes
+                        .windows(needle.len())
+                        .any(|window| window == needle)
+                };
+                assert!(contains(b"/MediaBox [0 0 842 595]"), "A4 landscape");
+                assert!(contains(b" rg\n"), "vector fills present");
+                assert!(contains(b"/Im1 Do"), "text strips present");
+                assert!(
+                    !contains(b"/Width 3840"),
+                    "no full-page raster in vector export"
+                );
+                assert!(
+                    bytes.len() > 2_000,
+                    "real geometry + text strips, got {} bytes",
+                    bytes.len()
+                );
+            }
+            Err(error) if error.contains("no wgpu adapter") => {
+                eprintln!("score PDF vector export skipped: {error}");
+            }
+            Err(error) => panic!("score PDF vector export failed: {error}"),
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

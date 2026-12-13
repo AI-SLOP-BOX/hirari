@@ -1620,6 +1620,10 @@ pub struct HirariAmeApp {
     /// All-pages variant of the PDF export (batch 542): only
     /// consulted when `score_export_pdf` is set.
     score_export_all_pages: State<bool>,
+    /// Vector variant of the PDF export (batch 544): geometry
+    /// paths + image strips decoded from the vello encoding;
+    /// only consulted when `score_export_pdf` is set.
+    score_export_vector: State<bool>,
     recovery_results: std::sync::mpsc::Receiver<RecordingRecoveryResult>,
     recovery_sender: std::sync::mpsc::Sender<RecordingRecoveryResult>,
     recovery_import: RefCell<Option<PendingRecordingRecovery>>,
@@ -2219,6 +2223,7 @@ pub fn create_app(
         score_export_dialog_open: context.state(false),
         score_export_pdf: context.state(false),
         score_export_all_pages: context.state(false),
+        score_export_vector: context.state(false),
         recovery_results,
         recovery_sender,
         recovery_import: RefCell::new(None),
