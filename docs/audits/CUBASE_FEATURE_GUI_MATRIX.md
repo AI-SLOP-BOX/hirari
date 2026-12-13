@@ -31,7 +31,7 @@
 | プラグイン（VST3/CLAP） | AmeKitへ分離したprotocol/catalog、sandbox worker、multi-out、preset/blocklist、native editor attachのfixture検証 | 実装あり・部分 | 第三者VST3/AU/CLAPの網羅互換は外部検証待ち。`engine_capabilities_json()` の状態語は網羅検証済みを意味しない |
 | オートメーション/MIDI Learn/マクロ | automation lanes、MIDI learn、macro mapping、plugin parameter automation | 画面完結（Linux検証） | 実コントローラでの長時間操作は未検証 |
 | 外部同期/ビデオ | MIDI clock、SPP、MMC、MTC、video clip/sync | 実装あり・部分 | 同期先実機・タイムコード機器は外部検証待ち |
-| 書き出し/納品 | bounce、stems、export queue、loudness preset/settle、score PNG/PDF | 画面完結（Linux検証） | コーデック網羅・納品先での再生確認は外部検証待ちの部分が残る |
+| 書き出し/納品 | bounce、stems、export queue、loudness preset/settle、score PNG/PDF。第564弾で単一書き出しのAIFF/AAC往復も固定（FLAC/MP3/キュー経路は既存） | 画面完結（Linux検証） | 納品先での再生確認は外部検証待ちの部分が残る |
 | 交換形式 | MIDI、MusicXML（grace/調号/wedge/notations/harmony等）、DAWproject、archive、Moufu snapshot公開 | 実装あり・部分 | Cubase等外部DAWでの実ファイル往復は未検証。Moufuは一方向スナップショット公開が中心 |
 | 空間音響 | speaker arrangement契約、HRTF kernel結線点 | エンジン契約のみ | Dolby Atmos等の外部レンダラー連携は未実装/外部検証待ち |
 | OS/実機バックエンド | Linux JACK/ALSA環境内プローブ、soakテスト | 外部検証待ち | Windows ASIO実機、物理デバイス録音再生、第三者プラグイン網羅は未実施 |

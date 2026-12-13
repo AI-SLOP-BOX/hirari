@@ -1967,6 +1967,78 @@ mod export_queue_async_tests {
     }
 
     #[test]
+    fn encode_single_export_encodes_aiff_and_aac_and_consumes_scratch() {
+        // Batch 564: the single-export AIFF (native writer) and
+        // AAC (ffmpeg) paths round-trip like the FLAC path
+        // pinned above: header structure, decodability, and
+        // scratch consumption on both success and gate failure.
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = core_with_project();
+        let dir = queue_dir();
+        let write_scratch = |dir: &std::path::Path| {
+            let scratch = dir.join("scratch.wav");
+            let samples: Vec<f32> = (0..48_000)
+                .flat_map(|i| {
+                    let v = 0.25
+                        * ((2.0 * std::f32::consts::PI * 440.0 * i as f32) / 48_000.0).sin();
+                    [v, v]
+                })
+                .collect();
+            crate::export::write_wav_pcm16(&scratch, &samples, 48_000, 2).unwrap();
+            scratch
+        };
+
+        // AIFF: native writer, never ffmpeg-gated. Structural
+        // header checks (the shared decode helper misprobes
+        // this writer's AIFF as RIFF, as in the queue test).
+        let scratch = write_scratch(&dir);
+        let target = dir.join("single.aiff");
+        let response: serde_json::Value = serde_json::from_str(
+            &core.encode_single_export_json(
+                "AIFF",
+                0,
+                &scratch.to_string_lossy(),
+                &target.to_string_lossy(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(response["ok"], true, "AIFF encode: {response}");
+        let bytes = std::fs::read(&target).unwrap();
+        assert_eq!(&bytes[0..4], b"FORM");
+        assert_eq!(&bytes[8..12], b"AIFF");
+        assert_eq!(&bytes[12..16], b"COMM");
+        assert_eq!(u16::from_be_bytes([bytes[20], bytes[21]]), 2);
+        assert_eq!(u16::from_be_bytes([bytes[26], bytes[27]]), 16);
+        assert!(!scratch.exists(), "scratch must be consumed on success");
+
+        // AAC: ffmpeg-backed; gates explicitly when absent.
+        let scratch = write_scratch(&dir);
+        let target = dir.join("single.m4a");
+        let response: serde_json::Value = serde_json::from_str(
+            &core.encode_single_export_json(
+                "AAC",
+                256,
+                &scratch.to_string_lossy(),
+                &target.to_string_lossy(),
+            ),
+        )
+        .unwrap();
+        if HirariCore::export_queue_ffmpeg_available() {
+            assert_eq!(response["ok"], true, "AAC encode: {response}");
+            let bytes = std::fs::read(&target).unwrap();
+            assert_eq!(&bytes[4..8], b"ftyp");
+            let (decoded, rate, channels) = decode_file(&target);
+            assert!(!decoded.is_empty() && rate == 48_000.0 && channels == 2);
+            assert!(!scratch.exists(), "scratch must be consumed on success");
+        } else {
+            assert_eq!(response["code"], "ffmpeg_unavailable");
+            assert!(!target.exists());
+            assert!(!scratch.exists(), "scratch must be consumed on gate failure");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn export_queue_start_next_rejects_bad_directory_and_gates_flac_without_ffmpeg() {
         let _guard = crate::tests::native_engine_test_guard();
         let core = core_with_project();
