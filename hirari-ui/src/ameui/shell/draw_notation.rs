@@ -1389,14 +1389,26 @@ struct NotationRest {
 /// [`notation_duration_class`] paints it at that class).
 ///
 /// Batch 468 alignment rule: a piece starting off the beat grid
-/// (non-integer beat position) may not cross the next integer
-/// beat boundary — the pick is capped at the room left to that
-/// boundary (when the room is itself a usable value) so rests
-/// show the beat structure instead of straddling it from an
-/// offbeat. Pieces starting on the beat keep the plain greedy
-/// pick (dotted values on the beat are standard).
-fn notation_rest_span_pieces(start_beat: f64, length_beats: f64) -> Vec<(f64, f64)> {
+/// may not cross the next beat boundary — the pick is capped at
+/// the room left to that boundary (when the room is itself a
+/// usable value) so rests show the beat structure instead of
+/// straddling it from an offbeat. Pieces starting on the beat
+/// keep the plain greedy pick (dotted values on the beat are
+/// standard). Batch 485: the grid is the meter's beat unit
+/// relative to `bar_start` (1.5 beats in compound meters like
+/// 6/8, else 4/denominator), not absolute integer beats.
+fn notation_rest_span_pieces(
+    start_beat: f64,
+    length_beats: f64,
+    bar_start: f64,
+    beat_len: f64,
+) -> Vec<(f64, f64)> {
     const VALUES: [f64; 10] = [4.0, 3.0, 2.0, 1.5, 1.0, 0.75, 0.5, 0.375, 0.25, 0.125];
+    let beat_len = if beat_len.is_finite() && beat_len > 0.0 {
+        beat_len
+    } else {
+        1.0
+    };
     let mut pieces: Vec<(f64, f64)> = Vec::new();
     let mut cursor = start_beat;
     let mut remaining = length_beats;
@@ -1406,9 +1418,12 @@ fn notation_rest_span_pieces(start_beat: f64, length_beats: f64) -> Vec<(f64, f6
             .copied()
             .find(|value| *value <= remaining + NOTATION_JOIN_TOLERANCE_BEATS)
             .unwrap_or(0.125);
-        let on_beat = (cursor - cursor.round()).abs() <= NOTATION_JOIN_TOLERANCE_BEATS;
+        let rel = cursor - bar_start;
+        let units = rel / beat_len;
+        let on_beat =
+            (rel - units.round() * beat_len).abs() <= NOTATION_JOIN_TOLERANCE_BEATS;
         if !on_beat {
-            let room = cursor.ceil() - cursor;
+            let room = (units.floor() + 1.0) * beat_len - rel;
             if room > NOTATION_JOIN_TOLERANCE_BEATS && value > room + NOTATION_JOIN_TOLERANCE_BEATS {
                 if let Some(fit) = VALUES
                     .iter()
@@ -1447,6 +1462,7 @@ fn notation_rest_span_pieces(start_beat: f64, length_beats: f64) -> Vec<(f64, f6
 fn notation_rests(
     notes: &[NotationRenderNote],
     bar_starts: &[f64],
+    meters: &[(f64, u8, u8)],
 ) -> Vec<NotationRest> {
     let mut bars: Vec<f64> = bar_starts
         .iter()
@@ -1455,6 +1471,29 @@ fn notation_rests(
         .collect();
     bars.sort_by(f64::total_cmp);
     bars.dedup_by(|a, b| (*a - *b).abs() < 1.0e-6);
+    // Batch 485: beat length under the meter active at a
+    // position (compound meters beat in dotted units; anything
+    // before the first segment, or no segments at all, is 4/4).
+    let beat_len_at = |pos: f64| -> f64 {
+        let (_, numerator, denominator) = meters
+            .iter()
+            .rev()
+            .find(|(beat, _, _)| *beat <= pos + 1.0e-6)
+            .copied()
+            .unwrap_or((0.0, 4, 4));
+        if denominator == 8 && numerator % 3 == 0 && numerator >= 6 {
+            1.5
+        } else {
+            4.0 / f64::from(denominator.max(1))
+        }
+    };
+    let bar_start_at = |pos: f64| -> f64 {
+        bars.iter()
+            .copied()
+            .filter(|bar| *bar <= pos + 1.0e-6)
+            .next_back()
+            .unwrap_or(pos)
+    };
     let mut out: Vec<NotationRest> = Vec::new();
     for on_treble in [true, false] {
         for voice in 0..=3u8 {
@@ -1507,9 +1546,13 @@ fn notation_rests(
                         cuts.push(gap_end);
                         let mut seg_start = cursor_end;
                         for seg_end in cuts {
-                            for (piece_start, piece_len) in
-                                notation_rest_span_pieces(seg_start, seg_end - seg_start)
-                            {
+                            let seg_bar = bar_start_at(seg_start);
+                            for (piece_start, piece_len) in notation_rest_span_pieces(
+                                seg_start,
+                                seg_end - seg_start,
+                                seg_bar,
+                                beat_len_at(seg_start),
+                            ) {
                                 out.push(NotationRest {
                                     start_beat: piece_start,
                                     length_beats: piece_len,
@@ -1538,9 +1581,13 @@ fn notation_rests(
                     if let Some(bar_end) =
                         bars.iter().copied().find(|bar| *bar > cursor_end)
                     {
-                        for (piece_start, piece_len) in
-                            notation_rest_span_pieces(cursor_end, bar_end - cursor_end)
-                        {
+                        let trail_bar = bar_start_at(cursor_end);
+                        for (piece_start, piece_len) in notation_rest_span_pieces(
+                            cursor_end,
+                            bar_end - cursor_end,
+                            trail_bar,
+                            beat_len_at(cursor_end),
+                        ) {
                             out.push(NotationRest {
                                 start_beat: piece_start,
                                 length_beats: piece_len,
@@ -3552,8 +3599,14 @@ impl HirariAmeApp {
             })
             .collect();
         // Interior rests (batch 460) under the noteheads: gaps in
-        // each (staff, voice) line's own timeline.
-        for rest in notation_rests(&render_notes, &bar_starts) {
+        // each (staff, voice) line's own timeline. Batch 485:
+        // meter segments feed the compound-aware beat alignment.
+        let rest_meters = self.core.as_ref().map_or_else(Vec::new, |core| {
+            crate::ui_shared::arrange_model::valid_time_signatures(
+                &core.get_time_signature_events(),
+            )
+        });
+        for rest in notation_rests(&render_notes, &bar_starts, &rest_meters) {
             if notation_note_intersects_window(
                 rest.start_beat,
                 rest.length_beats,
@@ -5470,7 +5523,7 @@ mod tests {
             voice2,
             render_test_note(48, 1.0, 1.0),
         ];
-        let rests = notation_rests(&notes, &[0.0, 4.0]);
+        let rests = notation_rests(&notes, &[0.0, 4.0], &[(0.0, 4, 4)]);
         let spans: Vec<(f64, f64, bool)> = rests
             .iter()
             .map(|rest| (rest.start_beat, rest.length_beats, rest.on_treble))
@@ -5509,7 +5562,7 @@ mod tests {
             render_test_note(67, 2.0, 1.0),
             render_test_note(69, 3.0, 1.0),
         ];
-        let filled_rests = notation_rests(&filled, &[0.0, 4.0]);
+        let filled_rests = notation_rests(&filled, &[0.0, 4.0], &[(0.0, 4, 4)]);
         assert_eq!(
             filled_rests
                 .iter()
@@ -5529,7 +5582,7 @@ mod tests {
             render_test_note(64, 0.0, 1.0),
             render_test_note(67, 7.0, 1.0),
         ];
-        let rests = notation_rests(&notes, &[0.0, 4.0, 8.0]);
+        let rests = notation_rests(&notes, &[0.0, 4.0, 8.0], &[(0.0, 4, 4)]);
         let spans: Vec<(f64, f64)> = rests
             .iter()
             .map(|rest| (rest.start_beat, rest.length_beats))
@@ -5543,7 +5596,7 @@ mod tests {
             render_test_note(67, 3.0, 1.0),
             render_test_note(69, 9.0, 1.0),
         ];
-        let rests = notation_rests(&notes, &[0.0, 16.0]);
+        let rests = notation_rests(&notes, &[0.0, 16.0], &[(0.0, 4, 4)]);
         let spans: Vec<(f64, f64)> = rests
             .iter()
             .map(|rest| (rest.start_beat, rest.length_beats))
@@ -5557,14 +5610,35 @@ mod tests {
         // the next integer beat; on-beat dotted values keep the
         // plain greedy pick.
         assert_eq!(
-            notation_rest_span_pieces(1.5, 1.0),
+            notation_rest_span_pieces(1.5, 1.0, 0.0, 1.0),
             vec![(1.5, 0.5), (2.0, 0.5)]
         );
         assert_eq!(
-            notation_rest_span_pieces(0.5, 2.5),
+            notation_rest_span_pieces(0.5, 2.5, 0.0, 1.0),
             vec![(0.5, 0.5), (1.0, 2.0)]
         );
-        assert_eq!(notation_rest_span_pieces(0.0, 3.0), vec![(0.0, 3.0)]);
+        assert_eq!(notation_rest_span_pieces(0.0, 3.0, 0.0, 1.0), vec![(0.0, 3.0)]);
+        // Batch 485 compound meter: in 6/8 the beat is 1.5 beats,
+        // so an off-beat span caps at the DOTTED boundary (1.5),
+        // not the integer beat (1.0): [0.5,3.0) reads quarter +
+        // dotted quarter aligned to the compound grid.
+        assert_eq!(
+            notation_rest_span_pieces(0.5, 2.5, 0.0, 1.5),
+            vec![(0.5, 1.0), (1.5, 1.5)]
+        );
+        let notes68 = vec![
+            render_test_note(64, 0.0, 0.5),
+            render_test_note(67, 3.0, 1.0),
+        ];
+        let rests68 = notation_rests(&notes68, &[0.0, 3.0], &[(0.0, 6, 8)]);
+        assert_eq!(
+            rests68
+                .iter()
+                .map(|rest| (rest.start_beat, rest.length_beats))
+                .collect::<Vec<_>>(),
+            vec![(0.5, 1.0), (1.5, 1.5)],
+            "6/8 alignment splits at dotted beats: {rests68:?}"
+        );
         // The pieces sum back to the gaps and paint at the
         // expected classes (3.0 = dotted half, 4.0 = whole).
         assert_eq!(
