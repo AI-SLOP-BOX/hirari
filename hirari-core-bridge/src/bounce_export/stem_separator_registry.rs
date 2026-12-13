@@ -180,10 +180,18 @@ impl StemSeparatorRegistry {
     pub fn split(&self, input: &[Vec<f32>], sample_rate: f64) -> Option<StemPlanes> {
         match self.snapshot() {
             // Batch 555: stereo inputs use the classical STFT
-            // four-stem separator; anything else keeps the
+            // four-stem separator. Batch 576: mono inputs take
+            // the same STFT path via a duplicated-center pair
+            // (frequency masks still apply; the vocal/other
+            // split is frequency-only since mono carries no
+            // center/side information). Anything else keeps the
             // legacy time-domain heuristic kernel.
             Provider::Heuristic => {
-                if input.len() == 2 && input[0].len() == input[1].len() {
+                if input.len() == 1 {
+                    if let Some(planes) = heuristic_four_stems_mono(&input[0], sample_rate) {
+                        return Some(planes);
+                    }
+                } else if input.len() == 2 && input[0].len() == input[1].len() {
                     if let Some(planes) = heuristic_four_stems(input, sample_rate) {
                         return Some(planes);
                     }
@@ -234,6 +242,38 @@ fn heuristic_four_stems(input: &[Vec<f32>], sample_rate: f64) -> Option<StemPlan
         bass: deinterleave(&planes.bass),
         vocals: deinterleave(&planes.vocals),
         other: deinterleave(&planes.other),
+    })
+}
+
+/// Mono adapter for the classical STFT four-stem separator
+/// (batch 576): duplicates the mono signal into a perfectly
+/// centered stereo pair, separates, and keeps the left plane
+/// of each stem (the pair is identical by construction, so the
+/// four mono planes still sum back to the mix). Returns None
+/// on empty/invalid input so the caller can fall back.
+fn heuristic_four_stems_mono(mono: &[f32], sample_rate: f64) -> Option<StemPlanes> {
+    if mono.is_empty() {
+        return None;
+    }
+    let mut interleaved: Vec<f32> = Vec::with_capacity(mono.len() * 2);
+    for &sample in mono {
+        interleaved.push(sample);
+        interleaved.push(sample);
+    }
+    let planes = separate_four_stems(
+        &interleaved,
+        sample_rate,
+        &CenterSeparationOptions::default(),
+    )
+    .ok()?;
+    let take_left = |stereo: &[f32]| -> Vec<Vec<f32>> {
+        vec![stereo.chunks_exact(2).map(|c| c[0]).collect()]
+    };
+    Some(StemPlanes {
+        drums: take_left(&planes.drums),
+        bass: take_left(&planes.bass),
+        vocals: take_left(&planes.vocals),
+        other: take_left(&planes.other),
     })
 }
 
@@ -313,6 +353,76 @@ mod tests {
         assert_eq!(status.backend, StemSeparatorBackend::Heuristic);
         assert!(status.available);
         assert_eq!(status.display_name, "Heuristic");
+    }
+
+    #[test]
+    fn mono_input_takes_the_stft_path_and_separates_bands() {
+        // Batch 576: mono goes through the duplicated-center
+        // STFT path: single-channel planes, exact reconstruction,
+        // the low tone lands in bass and the mid tone in vocals.
+        let registry = StemSeparatorRegistry::new();
+        let frames = 16_384usize;
+        let mut mix = vec![0.0f32; frames];
+        let mut noise_state = 0x2545_F491u32;
+        for i in 0..frames {
+            let t = i as f64;
+            let bass = 0.5 * (2.0 * std::f64::consts::PI * 2.0 * t / 2048.0).sin();
+            let vocal = 0.4 * (2.0 * std::f64::consts::PI * 32.0 * t / 2048.0).sin();
+            let click = if (2048..2064).contains(&i) || (8192..8208).contains(&i) {
+                noise_state ^= noise_state << 13;
+                noise_state ^= noise_state >> 17;
+                noise_state ^= noise_state << 5;
+                ((noise_state >> 8) as f32 / 16_777_216.0 - 1.0) * 0.8
+            } else {
+                0.0
+            };
+            mix[i] = (bass + vocal) as f32 + click;
+        }
+        let stems = registry
+            .split(&[mix.clone()], 48_000.0)
+            .expect("mono split must succeed");
+        for plane in [&stems.drums, &stems.bass, &stems.vocals, &stems.other] {
+            assert_eq!(plane.len(), 1, "mono planes stay single-channel");
+            assert_eq!(plane[0].len(), frames);
+            assert!(plane[0].iter().all(|s| s.is_finite()));
+        }
+        let mut max_err = 0.0f32;
+        for i in 0..frames {
+            let sum = stems.bass[0][i] + stems.vocals[0][i] + stems.drums[0][i] + stems.other[0][i];
+            max_err = max_err.max((sum - mix[i]).abs());
+        }
+        assert!(max_err < 1.0e-4, "mono planes reconstruct the mix: {max_err}");
+
+        let band = |samples: &[f32], bin: usize| -> f64 {
+            let mut re = 0.0f64;
+            let mut im = 0.0f64;
+            for (i, sample) in samples.iter().enumerate() {
+                let phase = 2.0 * std::f64::consts::PI * bin as f64 * i as f64 / 2048.0;
+                re += f64::from(*sample) * phase.cos();
+                im -= f64::from(*sample) * phase.sin();
+            }
+            re * re + im * im
+        };
+        let bass_db = 10.0
+            * (band(&stems.bass[0], 2) / band(&stems.vocals[0], 2).max(1.0e-30)).log10();
+        let vocal_db = 10.0
+            * (band(&stems.vocals[0], 32) / band(&stems.bass[0], 32).max(1.0e-30)).log10();
+        let click_energy = |samples: &[f32]| -> f64 {
+            [2048..2064, 8192..8208]
+                .iter()
+                .flat_map(|range| range.clone())
+                .map(|i| f64::from(samples[i]) * f64::from(samples[i]))
+                .sum()
+        };
+        let click_db = 10.0
+            * (click_energy(&stems.drums[0]) / click_energy(&stems.vocals[0]).max(1.0e-30))
+                .log10();
+        eprintln!(
+            "mono-stem: bass {bass_db:.1} dB, vocal {vocal_db:.1} dB, clicks drums/vocal {click_db:.1} dB, max_err {max_err:e}"
+        );
+        assert!(bass_db > 13.0, "low tone favors bass: {bass_db} dB");
+        assert!(vocal_db > 13.0, "mid tone favors vocals: {vocal_db} dB");
+        assert!(click_db > 6.0, "clicks favor drums: {click_db} dB");
     }
 
     #[test]
