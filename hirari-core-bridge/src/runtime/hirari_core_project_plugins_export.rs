@@ -41,6 +41,10 @@ impl HirariCore {
                 lyric: note.lyric.clone(),
                 grace: note.grace,
                 hairpin: note.hairpin,
+                fermata: note.fermata,
+                breath: note.breath,
+                slur_start: note.slur_start,
+                slur_end: note.slur_end,
             });
         }
         let export_parts = grouped

@@ -122,6 +122,12 @@ struct ImportBeatNote {
     /// Hairpin span role (batch 500; MusicXML wedges only —
     /// MIDI import leaves 0).
     hairpin: u8,
+    /// Notation flags (batch 501; MusicXML `<notations>` only —
+    /// MIDI import leaves them false).
+    fermata: bool,
+    breath: bool,
+    slur_start: bool,
+    slur_end: bool,
 }
 
 struct ImportBeatTrack {
@@ -371,6 +377,10 @@ impl HirariCore {
                             lyric: note.lyric,
                             grace: false,
                             hairpin: 0,
+                            fermata: false,
+                            breath: false,
+                            slur_start: false,
+                            slur_end: false,
                         }
                     })
                     .collect(),
@@ -423,6 +433,10 @@ impl HirariCore {
                         lyric: note.lyric,
                         grace: note.grace,
                         hairpin: note.hairpin,
+                        fermata: note.fermata,
+                        breath: note.breath,
+                        slur_start: note.slur_start,
+                        slur_end: note.slur_end,
                     })
                     .collect(),
             })
@@ -652,11 +666,11 @@ impl HirariCore {
                     voice: 0,
                     grace: note.grace,
                     stem_up: None,
-                    fermata: false,
-                    slur_start: false,
-                    slur_end: false,
+                    fermata: note.fermata,
+                    slur_start: note.slur_start,
+                    slur_end: note.slur_end,
                     hairpin: note.hairpin.min(4),
-                    breath: false,
+                    breath: note.breath,
                 };
                 if contract.validate().is_err() {
                     return Err(fail(NoteImportFailure::new(
@@ -1502,6 +1516,10 @@ mod import_tests {
                 lyric: String::new(),
                 grace: false,
                 hairpin: 0,
+                fermata: false,
+                breath: false,
+                slur_start: false,
+                slur_end: false,
             }],
         }];
         let bytes = crate::musicxml::export_musicxml_mxl(

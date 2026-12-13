@@ -30,6 +30,14 @@ pub struct MusicXmlNote {
     /// 0 = none, 1/2 = crescendo start/end, 3/4 = decrescendo
     /// start/end (the contract's codes).
     pub hairpin: u8,
+    /// Notation flags from `<notations>` (batch 501): fermata
+    /// present, breath-mark present, slur start/stop present.
+    /// Placement/type attributes are not read (the score painter
+    /// derives sides from stem direction, like its own marks).
+    pub fermata: bool,
+    pub breath: bool,
+    pub slur_start: bool,
+    pub slur_end: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -267,6 +275,39 @@ fn tie_types(note: Node<'_, '_>) -> (bool, bool) {
         }
     }
     (starts, stops)
+}
+
+/// Notation flags of a note element (batch 501):
+/// `(fermata, breath, slur_start, slur_end)` from its
+/// `<notations>` children. Breath marks live under
+/// `<articulations>`; slur start/stop read the `type`
+/// attribute. Placement attributes are ignored (declared).
+fn notation_flags(note: Node<'_, '_>) -> (bool, bool, bool, bool) {
+    let (mut fermata, mut breath, mut slur_start, mut slur_end) = (false, false, false, false);
+    let Some(notations) = child(note, "notations") else {
+        return (fermata, breath, slur_start, slur_end);
+    };
+    for element in notations.children().filter(|node| node.is_element()) {
+        match element.tag_name().name() {
+            "fermata" => fermata = true,
+            "slur" => match element.attribute("type") {
+                Some("start") => slur_start = true,
+                Some("stop") => slur_end = true,
+                _ => {}
+            },
+            "articulations" => {
+                if element
+                    .children()
+                    .filter(|node| node.is_element())
+                    .any(|node| node.tag_name().name() == "breath-mark")
+                {
+                    breath = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    (fermata, breath, slur_start, slur_end)
 }
 
 pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
@@ -568,6 +609,8 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
                             let voice = (voice_number - 1) as u8;
                             let start_beat = measure_start + note_start;
                             let (tie_start, tie_stop) = tie_types(element);
+                            let (fermata, breath, slur_start, slur_end) =
+                                notation_flags(element);
                             let key = (pitch, voice);
                             let mut merged = false;
                             if tie_stop && !grace {
@@ -609,6 +652,10 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
                                     lyric: read_note_text(element),
                                     grace,
                                     hairpin,
+                                    fermata,
+                                    breath,
+                                    slur_start,
+                                    slur_end,
                                 });
                                 if grace {
                                     let index = notes.len() - 1;
@@ -825,6 +872,12 @@ pub struct MusicXmlExportNote {
     /// Emit a `<wedge>` direction (batch 500): 0 = none,
     /// 1/2 = crescendo start/stop, 3/4 = decrescendo start/stop.
     pub hairpin: u8,
+    /// Emit `<notations>` marks (batch 501): fermata,
+    /// breath-mark articulation, slur start/stop.
+    pub fermata: bool,
+    pub breath: bool,
+    pub slur_start: bool,
+    pub slur_end: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1068,22 +1121,37 @@ pub fn export_musicxml(
                 let tie_stop_xml = if tie_stop { "<tie type=\"stop\"/>" } else { "" };
                 let (note_type, dot_count) = musicxml_type(duration_beats);
                 let dots = "<dot/>".repeat(dot_count);
-                let notations = if tie_stop || tie_start {
-                    format!(
-                        "<notations>{}{}</notations>",
-                        if tie_stop {
-                            "<tied type=\"stop\"/>"
-                        } else {
-                            ""
-                        },
-                        if tie_start {
-                            "<tied type=\"start\"/>"
-                        } else {
-                            ""
-                        }
-                    )
-                } else {
-                    String::new()
+                // Batch 501: one <notations> element carries ties
+                // plus the authored fermata / slur / breath marks.
+                // Fermata carries no type attribute (placement is
+                // derived from stem direction on read, declared);
+                // a note closing one slur and opening the next
+                // emits stop before start.
+                let notations = {
+                    let mut inner = String::new();
+                    if tie_stop {
+                        inner.push_str("<tied type=\"stop\"/>");
+                    }
+                    if tie_start {
+                        inner.push_str("<tied type=\"start\"/>");
+                    }
+                    if note.slur_end {
+                        inner.push_str("<slur type=\"stop\"/>");
+                    }
+                    if note.slur_start {
+                        inner.push_str("<slur type=\"start\"/>");
+                    }
+                    if note.fermata {
+                        inner.push_str("<fermata/>");
+                    }
+                    if note.breath {
+                        inner.push_str("<articulations><breath-mark/></articulations>");
+                    }
+                    if inner.is_empty() {
+                        String::new()
+                    } else {
+                        format!("<notations>{inner}</notations>")
+                    }
                 };
                 let lyric = if !tie_stop && !note.lyric.is_empty() {
                     format!("<lyric><text>{}</text></lyric>", xml_escape(&note.lyric))
@@ -1223,6 +1291,10 @@ mod tests {
                     lyric: "la".to_owned(),
                     grace: false,
                     hairpin: 0,
+                    fermata: false,
+                    breath: false,
+                    slur_start: false,
+                    slur_end: false,
                 },
                 MusicXmlExportNote {
                     start_beat: 1.0,
@@ -1233,6 +1305,10 @@ mod tests {
                     lyric: String::new(),
                     grace: false,
                     hairpin: 0,
+                    fermata: false,
+                    breath: false,
+                    slur_start: false,
+                    slur_end: false,
                 },
                 MusicXmlExportNote {
                     start_beat: 2.0,
@@ -1243,6 +1319,10 @@ mod tests {
                     lyric: String::new(),
                     grace: false,
                     hairpin: 0,
+                    fermata: false,
+                    breath: false,
+                    slur_start: false,
+                    slur_end: false,
                 },
             ],
         }]
@@ -1315,6 +1395,10 @@ mod tests {
                     lyric: String::new(),
                     grace: false,
                     hairpin: 0,
+                    fermata: false,
+                    breath: false,
+                    slur_start: false,
+                    slur_end: false,
                 },
                 MusicXmlExportNote {
                     start_beat: 5.0,
@@ -1325,6 +1409,10 @@ mod tests {
                     lyric: String::new(),
                     grace: false,
                     hairpin: 0,
+                    fermata: false,
+                    breath: false,
+                    slur_start: false,
+                    slur_end: false,
                 },
             ],
         }];
@@ -1387,6 +1475,10 @@ mod tests {
                     lyric: String::new(),
                     grace: false,
                     hairpin: 0,
+                    fermata: false,
+                    breath: false,
+                    slur_start: false,
+                    slur_end: false,
                 },
                 MusicXmlExportNote {
                     start_beat: 0.75,
@@ -1397,6 +1489,10 @@ mod tests {
                     lyric: String::new(),
                     grace: true,
                     hairpin: 0,
+                    fermata: false,
+                    breath: false,
+                    slur_start: false,
+                    slur_end: false,
                 },
                 MusicXmlExportNote {
                     start_beat: 0.75,
@@ -1407,6 +1503,10 @@ mod tests {
                     lyric: String::new(),
                     grace: true,
                     hairpin: 0,
+                    fermata: false,
+                    breath: false,
+                    slur_start: false,
+                    slur_end: false,
                 },
                 MusicXmlExportNote {
                     start_beat: 1.0,
@@ -1417,6 +1517,10 @@ mod tests {
                     lyric: String::new(),
                     grace: false,
                     hairpin: 0,
+                    fermata: false,
+                    breath: false,
+                    slur_start: false,
+                    slur_end: false,
                 },
             ],
         }];
@@ -1541,6 +1645,10 @@ mod tests {
                     lyric: String::new(),
                     grace: false,
                     hairpin: 3,
+                    fermata: false,
+                    breath: false,
+                    slur_start: false,
+                    slur_end: false,
                 },
                 MusicXmlExportNote {
                     start_beat: 1.0,
@@ -1551,6 +1659,10 @@ mod tests {
                     lyric: String::new(),
                     grace: false,
                     hairpin: 4,
+                    fermata: false,
+                    breath: false,
+                    slur_start: false,
+                    slur_end: false,
                 },
             ],
         });
@@ -1602,6 +1714,71 @@ mod tests {
         // C..E; decrescendo start + stop both land on G, and the
         // stop wins the shared boundary (one role per note).
         assert_eq!(roles, vec![1, 0, 2, 0, 4, 0]);
+    }
+
+    #[test]
+    fn notation_marks_round_trip_and_plain_notes_emit_none() {
+        // Batch 501: fermata / breath-mark / slur notations ride
+        // one <notations> element and parse back onto the notes.
+        let mut parts = export_part();
+        parts[0].notes[0].fermata = true;
+        parts[0].notes[1].breath = true;
+        parts[0].notes[2].slur_start = true;
+        parts[0].notes[2].slur_end = true;
+        let xml = export_musicxml(&parts, &[], &[], "Marks", &[], &KeySignatureContract::default()).unwrap();
+        assert!(xml.contains("<fermata/>"), "{xml}");
+        assert!(xml.contains("<breath-mark/>"), "{xml}");
+        assert!(xml.contains("<slur type=\"stop\"/>"), "{xml}");
+        assert!(xml.contains("<slur type=\"start\"/>"), "{xml}");
+        let score = parse_musicxml(&xml).unwrap();
+        let flags: Vec<(bool, bool, bool, bool)> = score.parts[0]
+            .notes
+            .iter()
+            .map(|note| (note.fermata, note.breath, note.slur_start, note.slur_end))
+            .collect();
+        assert_eq!(
+            flags,
+            vec![
+                (true, false, false, false),
+                (false, true, false, false),
+                (false, false, true, true),
+            ]
+        );
+
+        let plain = export_musicxml(&export_part(), &[], &[], "Plain", &[], &KeySignatureContract::default()).unwrap();
+        assert!(
+            !plain.contains("fermata") && !plain.contains("breath-mark") && !plain.contains("<slur"),
+            "mark-free export:\n{plain}"
+        );
+    }
+
+    #[test]
+    fn notations_import_maps_marks_and_ignores_placement_types() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1"><part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+<part id="P1">
+<measure number="1"><attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><notations><fermata type="inverted"/></notations></note>
+<note><pitch><step>D</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><notations><slur type="start"/><articulations><breath-mark/></articulations></notations></note>
+<note><pitch><step>E</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><notations><slur type="stop"/></notations></note>
+<note><pitch><step>F</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice></note>
+</measure>
+</part></score-partwise>"#;
+        let score = parse_musicxml(xml).unwrap();
+        let flags: Vec<(bool, bool, bool, bool)> = score.parts[0]
+            .notes
+            .iter()
+            .map(|note| (note.fermata, note.breath, note.slur_start, note.slur_end))
+            .collect();
+        assert_eq!(
+            flags,
+            vec![
+                (true, false, false, false),
+                (false, true, true, false),
+                (false, false, false, true),
+                (false, false, false, false),
+            ]
+        );
     }
 
     #[test]
