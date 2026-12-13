@@ -1793,6 +1793,16 @@ fn notation_beam_groups(notes: &[NotationRenderNote], bar_starts: &[f64]) -> Vec
     groups
 }
 
+/// Stemlet tip (batch 537): 6px short of the beam line on the
+/// head side. Pure so layout and tests share one definition.
+fn notation_stemlet_tip(beam_y: f64, stem_up: bool) -> f64 {
+    if stem_up {
+        beam_y + 6.0
+    } else {
+        beam_y - 6.0
+    }
+}
+
 /// Slanted beam-tip line for one group (batch 444): tips at the
 /// first/last stems follow the head-height slope, clamped to
 /// [`NOTATION_BEAM_MAX_SLOPE`], then shifted so the farthest head
@@ -2269,6 +2279,42 @@ fn notation_layout_notes(
                     layout[member].chord_stem_shared = Some(owner);
                 }
             }
+        }
+    }
+    // Batch 537: stemlets — an unbeamed note in another voice on
+    // the same staff, inside a beam group's span and stemming
+    // the group's way, stops its stem just short of the beam
+    // instead of crossing it at full length.
+    for group in &groups {
+        let Some(&first) = group.first() else {
+            continue;
+        };
+        let stem_up = layout[first].stem_up;
+        let (y_first, y_last) = notation_beam_tip_line(group, notes, stem_up);
+        let group_voice = notes[first].voice;
+        let on_treble = notes[first].steps >= 2;
+        let span_start = notes[first].start_beat;
+        let last_note = &notes[*group.last().unwrap()];
+        let span_end = last_note.start_beat + last_note.length_beats;
+        for note in layout.iter_mut() {
+            if note.beamed
+                || note.grace
+                || note.voice == group_voice
+                || (note.steps >= 2) != on_treble
+                || note.stem_up != stem_up
+                || note.start_beat < span_start - 1.0e-6
+                || note.start_beat > span_end + 1.0e-6
+            {
+                continue;
+            }
+            let beam_y = notation_beam_tip_y_at(
+                note.x,
+                notes[first].x,
+                y_first,
+                y_last,
+                last_note.x,
+            );
+            note.stem_tip_y = notation_stemlet_tip(beam_y, stem_up);
         }
     }
     // Batch 446: tuplet digits ride the layout (first member only).
@@ -9033,6 +9079,46 @@ mod tests {
         assert_eq!(layout[0].accidental_stagger, 11.0, "lower step shifts left");
         assert_eq!(layout[1].accidental_stagger, 0.0, "highest stays closest");
         assert_eq!(layout[2].accidental_stagger, 0.0, "single accidental unstaggered");
+    }
+
+    #[test]
+    fn stemlets_shorten_other_voice_stems_inside_beam_span() {
+        // Batch 537: a voice-2 quarter inside a stem-down beamed
+        // group stops just short of the beam; an opposite-
+        // direction voice note keeps its full stem.
+        assert_eq!(notation_stemlet_tip(100.0, true), 106.0);
+        assert_eq!(notation_stemlet_tip(100.0, false), 94.0);
+        let mut notes: Vec<NotationRenderNote> = [76u8, 74, 72, 71]
+            .into_iter()
+            .enumerate()
+            .map(|(i, pitch)| render_test_note(pitch, i as f64 * 0.5, 0.5))
+            .collect();
+        let mut secondary = render_test_note(72, 1.0, 1.0);
+        secondary.voice = 1;
+        notes.push(secondary);
+        let mut outside = render_test_note(72, 4.0, 1.0);
+        outside.voice = 1;
+        notes.push(outside);
+        let (layout, groups) = notation_layout_notes(&notes, &[0.0, 8.0]);
+        assert_eq!(groups.len(), 1, "one beam group: {groups:?}");
+        let beam_y = notation_beam_tip_y_at(
+            layout[4].x,
+            layout[0].x,
+            layout[0].stem_tip_y,
+            layout[3].stem_tip_y,
+            layout[3].x,
+        );
+        assert!(!layout[0].stem_up, "high group stems down");
+        assert_eq!(
+            layout[4].stem_tip_y,
+            beam_y - 6.0,
+            "voice-2 stem stops short of the beam"
+        );
+        assert_eq!(
+            layout[5].stem_tip_y,
+            layout[5].y + NOTATION_STEM_LENGTH,
+            "outside the span the full stem remains"
+        );
     }
 
     #[test]
