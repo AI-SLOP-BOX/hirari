@@ -21,6 +21,8 @@ fn authored_transform_note(start_sample: u64) -> crate::project_contracts::MidiN
         grace: false,
         stem_up: None,
         fermata: false,
+        slur_start: false,
+        slur_end: false,
     }
 }
 

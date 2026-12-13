@@ -138,6 +138,8 @@ pub fn notes_as_midi(
             grace: false,
             stem_up: None,
             fermata: false,
+            slur_start: false,
+            slur_end: false,
         };
         contract.validate().map_err(|error| error.to_string())?;
         result.push(contract);

@@ -2029,6 +2029,39 @@ impl HirariAmeApp {
                                 .into(),
                         );
                     }
+                    // Slur toggle (batch 496): same button and
+                    // semantics as the piano-roll toolbar's.
+                    {
+                        let slur_core = self.core.clone();
+                        let slur_notes = self.piano_notes.clone();
+                        let slur_selected = self.selected_note.clone();
+                        let slur_multi = self.selected_notes.clone();
+                        let slur_track = self.piano_track.clone();
+                        let slur_locked = self.arrange_locked.clone();
+                        let slur_feedback = self.transport_feedback.clone();
+                        let slur_status = self.status.clone();
+                        notation_voice_views.push(
+                            ButtonView::new("SLUR")
+                                .small()
+                                .secondary()
+                                .tooltip("Toggle a slur over the selected note(s) on this track (one undo entry)")
+                                .action_id("notation.toggle_slur")
+                                .on_press(move |_| {
+                                    let Some(core) = &slur_core else { return };
+                                    crate::ameui::shell::draw_piano::toggle_slur_on_selected_notes(
+                                        core,
+                                        &slur_notes,
+                                        &slur_selected,
+                                        &slur_multi,
+                                        &slur_track,
+                                        &slur_locked,
+                                        &slur_feedback,
+                                        &slur_status,
+                                    );
+                                })
+                                .into(),
+                        );
+                    }
                     let score_export_status = self.status.clone();
                     let score_export_slot = self.pending_score_export.clone();
                     let score_export_open = self.score_export_dialog_open.clone();

@@ -1326,6 +1326,185 @@ pub(in crate::ameui) fn toggle_fermata_on_selected_notes(
     }
 }
 
+/// Outcome of [`toggle_slur_on_selection`]: the new list plus
+/// the indexes whose slur flags actually changed. `marked`
+/// reports the pair's new state regardless of which edge
+/// actually changed (the first edge may already carry its flag).
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::ameui) struct PianoSlurOutcome {
+    pub notes: Vec<PianoNote>,
+    pub changed_indexes: Vec<usize>,
+    pub marked: bool,
+}
+
+/// Toggles a slur pair over the selection (batch 496): the
+/// first on-track selected note (onset order) gains slur_start
+/// and the last gains slur_end (a single selected note carries
+/// both); if that pair is already set, both flags clear.
+/// Other-track selections pass through untouched. Returns
+/// `None` when no selected note sits on `track_id`.
+pub(in crate::ameui) fn toggle_slur_on_selection(
+    notes: &[PianoNote],
+    track_id: u32,
+    selected: &[usize],
+) -> Option<PianoSlurOutcome> {
+    if track_id == 0 || selected.is_empty() {
+        return None;
+    }
+    let mut on_track: Vec<usize> = selected
+        .iter()
+        .copied()
+        .filter(|index| notes.get(*index).is_some_and(|note| note.track_id == track_id))
+        .collect();
+    on_track.sort_by(|&a, &b| {
+        notes[a]
+            .start_beat
+            .total_cmp(&notes[b].start_beat)
+            .then_with(|| notes[b].pitch.cmp(&notes[a].pitch))
+    });
+    on_track.dedup();
+    let first = *on_track.first()?;
+    let last = *on_track.last()?;
+    let already = notes[first].slur_start && notes[last].slur_end;
+    let mut out: Vec<PianoNote> = notes.to_vec();
+    let mut changed_indexes: Vec<usize> = Vec::new();
+    let target_start = !already;
+    let mut changed_first = false;
+    {
+        let note = &mut out[first];
+        if note.slur_start != target_start {
+            note.slur_start = target_start;
+            changed_first = true;
+        }
+    }
+    if changed_first {
+        changed_indexes.push(first);
+    }
+    let mut changed_last = false;
+    {
+        let note = &mut out[last];
+        if note.slur_end != target_start {
+            note.slur_end = target_start;
+            changed_last = true;
+        }
+    }
+    if changed_last && last != first {
+        changed_indexes.push(last);
+    }
+    if changed_indexes.is_empty() {
+        None
+    } else {
+        Some(PianoSlurOutcome {
+            notes: out,
+            changed_indexes,
+            marked: target_start,
+        })
+    }
+}
+
+/// Toggles a slur pair over the effective selection through the
+/// shared whole-list `replace_notes` commit — one undo
+/// transaction (batch 496; the fermata sibling above).
+#[allow(clippy::too_many_arguments)]
+pub(in crate::ameui) fn toggle_slur_on_selected_notes(
+    core: &HirariCore,
+    notes_state: &State<Vec<PianoNote>>,
+    selected_note: &State<Option<usize>>,
+    selected_notes: &State<Vec<usize>>,
+    piano_track: &State<u32>,
+    arrange_locked: &State<bool>,
+    feedback: &State<Option<String>>,
+    status: &State<String>,
+) {
+    if arrange_locked.get() {
+        feedback.set(Some("Arrange locked: slur toggle refused".to_owned()));
+        return;
+    }
+    let track_id = piano_track.get();
+    if track_id == 0 {
+        return;
+    }
+    let mut indexes = selected_notes.get();
+    if let Some(primary) = selected_note.get() {
+        if !indexes.contains(&primary) {
+            indexes.push(primary);
+        }
+    }
+    indexes.sort_unstable();
+    indexes.dedup();
+    if indexes.is_empty() {
+        feedback.set(Some("No note selected".to_owned()));
+        return;
+    }
+    let notes = notes_state.get();
+    let skipped_note = selected_other_track_indexes(&notes, track_id, &indexes).len();
+    let Some(outcome) = toggle_slur_on_selection(&notes, track_id, &indexes) else {
+        feedback.set(Some(format!(
+            "No selected note on this track; \
+             {skipped_note} selected on other tracks skipped"
+        )));
+        return;
+    };
+    let marked = outcome.marked;
+    let changed_count = outcome.changed_indexes.len();
+    let primary_before = selected_note.get();
+    let retained_indexes: Vec<usize> = indexes
+        .iter()
+        .copied()
+        .filter(|index| *index < notes.len())
+        .collect();
+    let retained_expected: Vec<PianoNote> = retained_indexes
+        .iter()
+        .map(|index| outcome.notes[*index].clone())
+        .collect();
+    let feedback_before = feedback.get();
+    let applied = replace_notes(core, notes_state, outcome.notes, Some(feedback));
+    let undo_commit_failed = !applied
+        && feedback.get() != feedback_before
+        && feedback
+            .get()
+            .is_some_and(|msg| msg.contains("applied but undo commit FAILED"));
+    if !applied && !undo_commit_failed {
+        if feedback.get() == feedback_before {
+            feedback.set(Some(if skipped_note == 0 {
+                "Slur toggle FAILED".to_owned()
+            } else {
+                format!(
+                    "Slur toggle FAILED; \
+                     {skipped_note} selected on other tracks skipped"
+                )
+            }));
+        }
+        return;
+    }
+    let republished = notes_state.get();
+    let located = locate_notes_by_value(&republished, &retained_expected);
+    let new_primary = primary_before.and_then(|primary| {
+        retained_indexes
+            .iter()
+            .position(|index| *index == primary)
+            .and_then(|position| located[position])
+    });
+    let retained_new: Vec<usize> = located
+        .into_iter()
+        .flatten()
+        .filter(|index| Some(*index) != new_primary)
+        .collect();
+    selected_note.set(new_primary);
+    selected_notes.set(retained_new);
+    if applied {
+        let verb = if marked { "SLUR MARKED ON" } else { "SLUR CLEARED FROM" };
+        status.set(if skipped_note == 0 {
+            format!("{verb} {changed_count} NOTES")
+        } else {
+            format!(
+                "{verb} {changed_count} NOTES; \
+                 {skipped_note} SELECTED ON OTHER TRACKS SKIPPED"
+            )
+        });
+    }
+}
+
 /// The locator identity shared by [`locate_notes_by_value`] and the
 /// split-produced reservation below: track, pitch, velocity and
 /// articulation exactly, start and length within the 0.01-beat
@@ -2557,6 +2736,8 @@ mod tests {
             grace: false,
             stem_up: None,
             fermata: false,
+            slur_start: false,
+            slur_end: false,
         }
     }
 
@@ -3240,6 +3421,53 @@ mod tests {
         assert_eq!(set_fermata_on_selection(&notes, 1, &[], true), None);
         assert_eq!(set_fermata_on_selection(&notes, 0, &[0], true), None);
         assert_eq!(set_fermata_on_selection(&notes, 1, &[9], true), None);
+    }
+
+    #[test]
+    fn toggle_slur_pairs_selection_edges_and_clears() {
+        let first = piano_note(1, 60);
+        let mut middle = piano_note(1, 64);
+        middle.start_beat = 1.0;
+        let mut last = piano_note(1, 67);
+        last.start_beat = 2.0;
+        let foreign = piano_note(2, 69);
+        let notes = vec![first, middle, last, foreign];
+
+        // Mark: first on-track selected (onset order) starts, the
+        // last ends; the foreign selection is untouched.
+        let marked = toggle_slur_on_selection(&notes, 1, &[0, 1, 2, 3])
+            .expect("pair sets");
+        assert_eq!(marked.changed_indexes, vec![0, 2]);
+        assert!(marked.marked);
+        assert!(marked.notes[0].slur_start && !marked.notes[0].slur_end);
+        assert!(!marked.notes[1].slur_start && !marked.notes[1].slur_end);
+        assert!(!marked.notes[2].slur_start && marked.notes[2].slur_end);
+        assert_eq!(marked.notes[3], notes[3]);
+
+        // Retoggle over the same notes clears both flags.
+        let cleared = toggle_slur_on_selection(&marked.notes, 1, &[0, 1, 2])
+            .expect("pair clears");
+        assert_eq!(cleared.changed_indexes, vec![0, 2]);
+        assert!(!cleared.marked);
+        assert!(!cleared.notes[0].slur_start && !cleared.notes[2].slur_end);
+
+        // Edge already carrying its flag: only the other edge
+        // changes, and `marked` still reports the new pair state.
+        let mut half = notes.clone();
+        half[0].slur_start = true;
+        let completed = toggle_slur_on_selection(&half, 1, &[0, 1, 2])
+            .expect("pair completes");
+        assert_eq!(completed.changed_indexes, vec![2]);
+        assert!(completed.marked);
+
+        // Single note carries both flags (one-note slur).
+        let single = toggle_slur_on_selection(&notes, 1, &[1]).expect("single marks");
+        assert_eq!(single.changed_indexes, vec![1]);
+        assert!(single.notes[1].slur_start && single.notes[1].slur_end);
+
+        assert_eq!(toggle_slur_on_selection(&notes, 1, &[3]), None);
+        assert_eq!(toggle_slur_on_selection(&notes, 1, &[]), None);
+        assert_eq!(toggle_slur_on_selection(&notes, 0, &[0]), None);
     }
 
     #[test]

@@ -648,6 +648,8 @@ impl HirariCore {
                     grace: note.grace,
                     stem_up: None,
                     fermata: false,
+                    slur_start: false,
+                    slur_end: false,
                 };
                 if contract.validate().is_err() {
                     return Err(fail(NoteImportFailure::new(

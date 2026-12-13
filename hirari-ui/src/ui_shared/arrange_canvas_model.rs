@@ -405,6 +405,10 @@ pub struct PianoNote {
     /// Fermata (hold) mark mirrored from the contract (batch 495).
     /// Carried through notes_to_contracts like take_id.
     pub fermata: bool,
+    /// Slur phrase start/end mirrored from the contract (batch 496).
+    /// Carried through notes_to_contracts like take_id.
+    pub slur_start: bool,
+    pub slur_end: bool,
 }
 
 /// Formats a MIDI pitch without underflowing at note 0 (`C-1`). Values above
@@ -491,6 +495,10 @@ pub(crate) fn try_parse_midi_notes_with_onsets(
         stem_up: Option<bool>,
         #[serde(default)]
         fermata: bool,
+        #[serde(default)]
+        slur_start: bool,
+        #[serde(default)]
+        slur_end: bool,
     }
     let layouts = serde_json::from_str::<Vec<NoteLayout>>(notes_json).ok()?;
     let mut notes = layouts
@@ -525,6 +533,8 @@ pub(crate) fn try_parse_midi_notes_with_onsets(
                     grace: layout.grace,
                     stem_up: layout.stem_up,
                     fermata: layout.fermata,
+                    slur_start: layout.slur_start,
+                    slur_end: layout.slur_end,
                 },
                 layout.start_sample,
             ))

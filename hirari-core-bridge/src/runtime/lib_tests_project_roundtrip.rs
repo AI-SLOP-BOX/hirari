@@ -1447,6 +1447,8 @@ fn an_expression_map_articulation_above_127_survives_a_project_reload() {
         grace: false,
         stem_up: None,
         fermata: false,
+        slur_start: false,
+        slur_end: false,
     });
     document.save_atomic(&fixture.path).unwrap();
 
@@ -8115,6 +8117,8 @@ fn note_voice_persists_and_validates() {
         grace: false,
         stem_up: None,
         fermata: false,
+        slur_start: false,
+        slur_end: false,
     };
     assert!(note.validate().is_ok());
     // Voice 1 (0) is skipped on serialize — legacy bytes unchanged.
@@ -8166,6 +8170,8 @@ fn note_grace_persists_and_legacy_loads_plain() {
         grace: false,
         stem_up: None,
         fermata: false,
+        slur_start: false,
+        slur_end: false,
     };
     let plain = serde_json::to_string(&note).unwrap();
     assert!(!plain.contains("\"grace\""), "plain note must not serialize grace: {plain}");
@@ -8209,6 +8215,8 @@ fn note_stem_up_persists_and_legacy_loads_none() {
         grace: false,
         stem_up: None,
         fermata: false,
+        slur_start: false,
+        slur_end: false,
     };
     let plain = serde_json::to_string(&note).unwrap();
     assert!(!plain.contains("\"stem_up\""), "auto must not serialize: {plain}");
@@ -8255,6 +8263,8 @@ fn note_fermata_persists_and_legacy_loads_unmarked() {
         grace: false,
         stem_up: None,
         fermata: false,
+        slur_start: false,
+        slur_end: false,
     };
     let plain = serde_json::to_string(&note).unwrap();
     assert!(!plain.contains("\"fermata\""), "plain note must not serialize fermata: {plain}");
@@ -8268,6 +8278,59 @@ fn note_fermata_persists_and_legacy_loads_unmarked() {
     let legacy_note: crate::project_contracts::MidiNoteContract =
         serde_json::from_str(&legacy).unwrap();
     assert!(!legacy_note.fermata);
+}
+
+// Batch 496: slur flags persist on the note contract
+// (additive fields): set flags serialize, unset stays
+// byte-identical, legacy documents load unmarked.
+#[test]
+fn note_slur_flags_persist_and_legacy_loads_unmarked() {
+    let mut note = crate::project_contracts::MidiNoteContract {
+        track_id: 1,
+        region_id: 0,
+        pitch: 64,
+        midi_channel: 0,
+        articulation: 0,
+        velocity: 100,
+        start_sample: 0,
+        length_samples: 600,
+        lyric: String::new(),
+        phoneme: String::new(),
+        pitch_curve_cents: Vec::new(),
+        vibrato_depth_cents: 0,
+        vibrato_rate_millihz: 5_000,
+        portamento_samples: 0,
+        probability: 100,
+        repeat_count: 1,
+        take_id: 0,
+        voice: 0,
+        grace: false,
+        stem_up: None,
+        fermata: false,
+        slur_start: false,
+        slur_end: false,
+    };
+    let plain = serde_json::to_string(&note).unwrap();
+    assert!(
+        !plain.contains("slur"),
+        "plain note must not serialize slur flags: {plain}"
+    );
+    note.slur_start = true;
+    note.slur_end = true;
+    let marked = serde_json::to_string(&note).unwrap();
+    assert!(
+        marked.contains("\"slur_start\":true") && marked.contains("\"slur_end\":true"),
+        "{marked}"
+    );
+    let back: crate::project_contracts::MidiNoteContract =
+        serde_json::from_str(&marked).unwrap();
+    assert!(back.slur_start && back.slur_end);
+    let legacy = marked
+        .replace(",\"slur_start\":true", "")
+        .replace(",\"slur_end\":true", "");
+    let legacy_note: crate::project_contracts::MidiNoteContract =
+        serde_json::from_str(&legacy).unwrap();
+    assert!(!legacy_note.slur_start && !legacy_note.slur_end);
 }
 
 // ARA2 region binding: the endpoint binds to a live engine region's

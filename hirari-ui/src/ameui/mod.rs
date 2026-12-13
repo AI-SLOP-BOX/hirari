@@ -640,6 +640,8 @@ mod undo_checked_tests {
             grace: false,
             stem_up: None,
             fermata: false,
+            slur_start: false,
+            slur_end: false,
         };
         assert!(replace_notes(
             &core,
@@ -871,6 +873,8 @@ fn notes_to_contracts(core: &HirariCore, notes: &[PianoNote]) -> Vec<MidiNoteCon
                 grace: note.grace,
                 stem_up: note.stem_up,
                 fermata: note.fermata,
+                slur_start: note.slur_start,
+                slur_end: note.slur_end,
             }
         })
         .collect()

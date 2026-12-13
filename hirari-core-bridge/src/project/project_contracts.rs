@@ -877,6 +877,13 @@ pub struct MidiNoteContract {
     /// true, so legacy documents stay byte-identical.
     #[serde(default, skip_serializing_if = "is_false")]
     pub fermata: bool,
+    /// Slur phrase start (batch 496): notation authorship only.
+    /// Pairs with the next slur_end in the same staff/voice.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub slur_start: bool,
+    /// Slur phrase end (batch 496).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub slur_end: bool,
 }
 
 /// MIDI messages emitted for an articulation at note-on or note-off.

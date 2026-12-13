@@ -176,6 +176,8 @@ fn midi_contracts_from_packed(
             grace: false,
             stem_up: None,
             fermata: false,
+            slur_start: false,
+            slur_end: false,
         };
         if note.validate().is_err() {
             return None;

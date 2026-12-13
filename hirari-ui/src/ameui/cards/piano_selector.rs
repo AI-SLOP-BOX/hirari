@@ -1132,6 +1132,36 @@ impl HirariAmeApp {
                 });
             piano_tool_buttons.push(fermata_button.into());
         }
+        // Slur toggle (batch 496): pairs the selection's first
+        // and last notes (press again to clear both flags).
+        {
+            let slur_core = self.core.clone();
+            let slur_notes = self.piano_notes.clone();
+            let slur_selected = self.selected_note.clone();
+            let slur_multi = self.selected_notes.clone();
+            let slur_track = self.piano_track.clone();
+            let slur_locked = self.arrange_locked.clone();
+            let slur_feedback = self.transport_feedback.clone();
+            let slur_status = self.status.clone();
+            let slur_button = ButtonView::new("SLUR")
+                .action_id("piano.toggle_slur")
+                .secondary()
+                .tooltip("Toggle a slur over the selected note(s) on this track (one undo entry)")
+                .on_press(move |_| {
+                    let Some(core) = &slur_core else { return };
+                    crate::ameui::shell::draw_piano::toggle_slur_on_selected_notes(
+                        core,
+                        &slur_notes,
+                        &slur_selected,
+                        &slur_multi,
+                        &slur_track,
+                        &slur_locked,
+                        &slur_feedback,
+                        &slur_status,
+                    );
+                });
+            piano_tool_buttons.push(slur_button.into());
+        }
         // Chord controls (piano roll): root/quality/length/inversion
         // steppers plus the insert action at the playhead.
         let chord_root_state = self.chord_root.clone();
@@ -1260,6 +1290,8 @@ impl HirariAmeApp {
                         grace: false,
                         stem_up: None,
                         fermata: false,
+                        slur_start: false,
+                        slur_end: false,
                     });
                 }
                 // Also record a chord-track event so progression-aware
@@ -1529,6 +1561,8 @@ impl HirariAmeApp {
                             grace: false,
                             stem_up: None,
                             fermata: false,
+                            slur_start: false,
+                            slur_end: false,
                         });
                     }
                     if (0..=127).contains(&chord_root) {
@@ -2792,6 +2826,96 @@ mod tests {
                 core.undo();
                 harness.app().refresh_arrange_state(&core);
                 assert_eq!(fermata_of(harness.app()), Some(true));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn slur_button_pairs_selection_and_undoes() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let track = core.add_midi_track();
+                assert_ne!(track, 0);
+                for pitch in [60u8, 64, 67] {
+                    let start = core.beats_to_samples(f64::from(pitch - 60) / 4.0);
+                    core.set_midi_note(
+                        track,
+                        pitch,
+                        90,
+                        start,
+                        core.beats_to_samples(f64::from(pitch - 60) / 4.0 + 0.2) - start,
+                    );
+                }
+                app.show_genesis.set(false);
+                app.workspace_screen.set("MIDI".to_owned());
+                app.piano_track.set(track);
+                app.refresh_arrange_state(&core);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1200,
+                    },
+                )
+                .unwrap();
+                let flags_of = |app: &HirariAmeApp| {
+                    let mut flags: Vec<(u8, bool, bool)> = app
+                        .piano_notes
+                        .get()
+                        .iter()
+                        .filter(|note| note.track_id == track)
+                        .map(|note| (note.pitch, note.slur_start, note.slur_end))
+                        .collect();
+                    flags.sort();
+                    flags
+                };
+                let slur_button = |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| {
+                    harness
+                        .find_button_by_action("piano.toggle_slur")
+                        .expect("slur button must paint")
+                };
+                assert_eq!(
+                    flags_of(harness.app()),
+                    vec![(60, false, false), (64, false, false), (67, false, false)]
+                );
+                let indexes: Vec<usize> = harness
+                    .app()
+                    .piano_notes
+                    .get()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, note)| note.track_id == track)
+                    .map(|(index, _)| index)
+                    .collect();
+                harness.app().selected_notes.set(indexes.clone());
+                harness.app().selected_note.set(indexes.first().copied());
+
+                assert!(harness.click_button(slur_button(&harness)).unwrap());
+                assert_eq!(harness.app().status.get(), "SLUR MARKED ON 2 NOTES");
+                assert_eq!(
+                    flags_of(harness.app()),
+                    vec![(60, true, false), (64, false, false), (67, false, true)]
+                );
+                harness.refresh().unwrap();
+                assert!(harness.click_button(slur_button(&harness)).unwrap());
+                assert_eq!(harness.app().status.get(), "SLUR CLEARED FROM 2 NOTES");
+                assert_eq!(
+                    flags_of(harness.app()),
+                    vec![(60, false, false), (64, false, false), (67, false, false)]
+                );
+
+                core.undo();
+                harness.app().refresh_arrange_state(&core);
+                assert_eq!(
+                    flags_of(harness.app()),
+                    vec![(60, true, false), (64, false, false), (67, false, true)]
+                );
             })
             .unwrap()
             .join()

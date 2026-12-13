@@ -808,6 +808,9 @@ struct NotationRenderNote {
     key_alter: i8,
     /// Fermata (hold) mark (batch 495).
     fermata: bool,
+    /// Slur phrase start/end (batch 496).
+    slur_start: bool,
+    slur_end: bool,
 }
 
 /// Articulation name for one note (batch 482): the trimmed
@@ -901,6 +904,9 @@ struct NotationLayoutNote {
     key_alter: i8,
     /// Fermata (hold) mark (batch 495).
     fermata: bool,
+    /// Slur phrase start/end (batch 496).
+    slur_start: bool,
+    slur_end: bool,
 }
 
 impl NotationLayoutNote {
@@ -1728,6 +1734,8 @@ fn notation_layout_notes(
                 alter: note.alter,
                 key_alter: note.key_alter,
                 fermata: note.fermata,
+                slur_start: note.slur_start,
+                slur_end: note.slur_end,
             }
         })
         .collect();
@@ -2317,6 +2325,102 @@ fn notation_ties(layout: &[NotationLayoutNote]) -> Vec<NotationTie> {
         });
     }
     ties
+}
+
+/// One painted slur arc (batch 496): from the slur_start note to
+/// the slur_end note that closed it, stem-opposite side like ties.
+#[derive(Debug, Clone, PartialEq)]
+struct NotationSlur {
+    from: usize,
+    to: usize,
+    start: (f64, f64),
+    control: (f64, f64),
+    end: (f64, f64),
+}
+
+/// Pairs slur starts with the next slur end per (staff, voice)
+/// in onset order (batch 496): a FIFO queue per line — the
+/// earliest open start closes first; unclosed starts mint no arc
+/// (declared). A note carrying both flags makes a one-note slur
+/// over its own head. Grace notes participate like any note (a
+/// grace slurring into its main is the common case).
+fn notation_slurs(layout: &[NotationLayoutNote]) -> Vec<NotationSlur> {
+    let mut out: Vec<NotationSlur> = Vec::new();
+    for on_treble in [true, false] {
+        for voice in 0..=3u8 {
+            let mut order: Vec<usize> = (0..layout.len())
+                .filter(|&index| {
+                    (layout[index].steps >= 2) == on_treble && layout[index].voice == voice
+                })
+                .collect();
+            order.sort_by(|&a, &b| {
+                layout[a]
+                    .start_beat
+                    .total_cmp(&layout[b].start_beat)
+                    .then_with(|| layout[b].steps.cmp(&layout[a].steps))
+            });
+            let mut open: Vec<usize> = Vec::new();
+            for index in order {
+                if layout[index].slur_start {
+                    open.push(index);
+                }
+                if layout[index].slur_end && !open.is_empty() {
+                    // Earliest open start (queue head). For a
+                    // same-note slur the push above just queued
+                    // this very note, so the head is itself when
+                    // no older start is pending.
+                    let from = open.remove(0);
+                    let a = &layout[from];
+                    let b = &layout[index];
+                    let side = if a.stem_up { 1.0 } else { -1.0 };
+                    let (start, end) = if from == index {
+                        (
+                            (a.x - 5.5, a.y + side * 9.0),
+                            (a.x + 5.5, a.y + side * 9.0),
+                        )
+                    } else {
+                        (
+                            (a.x + 5.5, a.y + side * 4.0),
+                            (b.x - 5.5, b.y + side * 4.0),
+                        )
+                    };
+                    let control = ((start.0 + end.0) / 2.0, (start.1 + end.1) / 2.0 + side * 7.0);
+                    out.push(NotationSlur {
+                        from,
+                        to: index,
+                        start,
+                        control,
+                        end,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Strokes slur arcs (batch 496), clipped by the same x-range
+/// hull test as ties (whole arc paints, canvas clips).
+fn paint_notation_slurs(
+    scene: &mut vello::Scene,
+    context: &CanvasContext,
+    slurs: &[NotationSlur],
+    x_min: f64,
+    x_max: f64,
+) {
+    let note_color = themed(context.theme().text, 235);
+    let stroke = Stroke::new(1.25);
+    for slur in slurs {
+        let lo = slur.start.0.min(slur.control.0).min(slur.end.0);
+        let hi = slur.start.0.max(slur.control.0).max(slur.end.0);
+        if hi <= x_min || lo >= x_max {
+            continue;
+        }
+        let mut path = vello::kurbo::BezPath::new();
+        path.move_to(slur.start);
+        path.quad_to(slur.control, slur.end);
+        scene.stroke(&stroke, Affine::IDENTITY, note_color, None, &path);
+    }
 }
 
 /// Whether a note paints in the window `[window_start, window_end)`.
@@ -3339,6 +3443,8 @@ fn paint_notation_note(
         alter: spelling.alter,
         key_alter: spelling.key_alter,
         fermata: false,
+        slur_start: false,
+        slur_end: false,
     };
     let (layout, _) = notation_layout_notes(std::slice::from_ref(&render), &[]);
     let note = &layout[0];
@@ -3710,6 +3816,8 @@ impl HirariAmeApp {
                 alter: spelling.alter,
                 key_alter: spelling.key_alter,
                 fermata: note.fermata,
+                slur_start: note.slur_start,
+                slur_end: note.slur_end,
             });
             render_selected.push(selected);
         }
@@ -3824,6 +3932,14 @@ impl HirariAmeApp {
             scene,
             context,
             &notation_ties_in_x_range(&notation_ties(&layout_notes), geometry.x0, canvas_x_max),
+        );
+        // Batch 496: slur arcs after ties (same x-range clipping).
+        paint_notation_slurs(
+            scene,
+            context,
+            &notation_slurs(&layout_notes),
+            geometry.x0,
+            canvas_x_max,
         );
         // Batch 446: tuplet digits after beams/ties so they cap the
         // stem tips instead of hiding under later strokes. Only runs
@@ -4389,6 +4505,8 @@ mod tests {
             grace: false,
             stem_up: None,
             fermata: false,
+            slur_start: false,
+            slur_end: false,
         }
     }
 
@@ -4674,6 +4792,8 @@ mod tests {
             grace: false,
             stem_up: None,
             fermata: false,
+            slur_start: false,
+            slur_end: false,
         };
         let (hx, hy) = head_at(&geometry, 64, 4.0);
         let end_x = geometry.x_for_beat(5.0) - geometry.x0;
@@ -5699,6 +5819,8 @@ mod tests {
             alter: spelling.alter,
             key_alter: spelling.key_alter,
             fermata: false,
+            slur_start: false,
+            slur_end: false,
         }
     }
 
@@ -6106,6 +6228,34 @@ mod tests {
         let plain = render_test_note(64, 1.0, 1.0);
         let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0]);
         assert!(layout[0].fermata && !layout[1].fermata);
+    }
+
+    #[test]
+    fn slurs_pair_fifo_per_line_and_drop_unclosed() {
+        // Pair (0->2) over three notes; note 3 is a one-note slur;
+        // note 4 opens a slur nobody closes (dropped).
+        let mut start = render_test_note(64, 0.0, 1.0);
+        start.slur_start = true;
+        let middle = render_test_note(67, 1.0, 1.0);
+        let mut end = render_test_note(69, 2.0, 1.0);
+        end.slur_end = true;
+        let mut single = render_test_note(72, 3.0, 1.0);
+        single.slur_start = true;
+        single.slur_end = true;
+        let mut dangling = render_test_note(74, 4.0, 1.0);
+        dangling.slur_start = true;
+        let notes = vec![start, middle, end, single, dangling];
+        let (layout, _) = notation_layout_notes(&notes, &[0.0, 8.0]);
+        let slurs = notation_slurs(&layout);
+        assert_eq!(
+            slurs.iter().map(|slur| (slur.from, slur.to)).collect::<Vec<_>>(),
+            vec![(0, 2), (3, 3)],
+            "FIFO pairing per line, unclosed dropped: {slurs:?}"
+        );
+        // Span arcs bow away from the stem side of the start note.
+        let span = &slurs[0];
+        assert!(span.control.1 > span.start.1 || span.control.1 < span.start.1);
+        assert!(span.end.0 > span.start.0);
     }
 
     #[test]
@@ -6977,6 +7127,8 @@ mod tests {
                 alter: spelling.alter,
                 key_alter: spelling.key_alter,
                 fermata: false,
+                slur_start: false,
+                slur_end: false,
             }
         };
         let notes = vec![

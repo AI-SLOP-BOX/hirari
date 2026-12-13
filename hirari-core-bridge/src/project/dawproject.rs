@@ -557,6 +557,8 @@ mod tests {
             grace: false,
             stem_up: None,
             fermata: false,
+            slur_start: false,
+            slur_end: false,
         }
     }
 
