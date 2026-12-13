@@ -62,6 +62,66 @@ pub(in crate::ameui) fn apply_step_seq_preset(
     true
 }
 
+/// Scale-generator table (batch 474): name + pitch-class set.
+/// Index 0 in the cycler is OFF (no snapping); the button cycles
+/// OFF -> each entry -> OFF.
+pub(in crate::ameui) const STEP_SEQ_SCALES: &[(&str, &[u8])] = &[
+    ("C MAJOR", &[0, 2, 4, 5, 7, 9, 11]),
+    ("A HARM MINOR", &[9, 11, 0, 2, 4, 5, 8]),
+    ("C PENTA", &[0, 2, 4, 7, 9]),
+    ("C BLUES", &[0, 3, 5, 6, 7, 10]),
+];
+
+/// Snaps lane pitches to a scale (batch 474): each pitch moves
+/// to the nearest scale tone (ties resolve DOWN, declared),
+/// then collisions bump upward to the next scale tone (wrapping
+/// downward only past the top of the range) so the pattern's
+/// uniqueness invariant survives. Already-in-scale pitches are
+/// unchanged. Pure so tests pin the musical outcomes directly.
+pub(in crate::ameui) fn snap_lane_pitches_to_scale(
+    pitches: &[u8; 6],
+    scale_pcs: &[u8],
+) -> [u8; 6] {
+    let in_scale = |pitch: u8| scale_pcs.contains(&(pitch % 12));
+    let nearest = |pitch: u8| -> u8 {
+        for distance in 0..=6u8 {
+            let below = pitch.checked_sub(distance);
+            if let Some(candidate) = below {
+                if in_scale(candidate) {
+                    return candidate;
+                }
+            }
+            if let Some(candidate) = pitch.checked_add(distance) {
+                if candidate <= 127 && in_scale(candidate) {
+                    return candidate;
+                }
+            }
+        }
+        pitch
+    };
+    let mut out = [0u8; 6];
+    for (slot, &pitch) in pitches.iter().enumerate() {
+        let mut candidate = nearest(pitch);
+        while out[..slot].contains(&candidate) {
+            // Bump to the next FREE scale tone above; wrap
+            // downward only when no free tone exists above.
+            let above = (candidate + 1..=127)
+                .find(|&value| in_scale(value) && !out[..slot].contains(&value));
+            let below = (0..candidate)
+                .rev()
+                .find(|&value| in_scale(value) && !out[..slot].contains(&value));
+            match above.or(below) {
+                Some(value) => candidate = value,
+                // No free scale tone exists (degenerate scale);
+                // keep the collision rather than loop forever.
+                None => break,
+            }
+        }
+        out[slot] = candidate;
+    }
+    out
+}
+
 /// Next per-lane length in the card cycler (batch 472):
 /// 4 -> 8 -> 16 -> 32 -> 64 -> 128 -> 4. Values outside the
 /// table advance to the next table step above them (or wrap).
@@ -378,6 +438,71 @@ impl HirariAmeApp {
                         }
                     }
                 });
+                // Scale generator (batch 474): cycles OFF -> each
+                // scale; choosing a scale snaps the lane pitches
+                // into it through the checked commit (OFF only
+                // changes the selector + status).
+                let scale_state = self.step_seq_scale.clone();
+                let scale_patterns_state = self.step_seq_patterns.clone();
+                let scale_core = self.core.clone();
+                let scale_feedback = self.transport_feedback.clone();
+                let scale_status = self.status.clone();
+                let scale_index = self.step_seq_scale.get() as usize;
+                let scale_label = match STEP_SEQ_SCALES.get(scale_index.wrapping_sub(1)) {
+                    _ if scale_index == 0 => "SCALE OFF".to_owned(),
+                    Some((name, _)) => format!("SCALE {name}"),
+                    None => "SCALE OFF".to_owned(),
+                };
+                let scale_button = ButtonView::new(scale_label)
+                    .action_id("step_seq.scale_cycle")
+                    .secondary()
+                    .tooltip("Snap lane pitches to a scale (cycles OFF/C major/A harmonic minor/C pentatonic/C blues)")
+                    .on_press(move |_| {
+                        let next = (scale_state.get() as usize + 1)
+                            % (STEP_SEQ_SCALES.len() + 1);
+                        if next == 0 {
+                            scale_state.set(0);
+                            scale_status.set("STEP SEQ SCALE OFF".to_owned());
+                            return;
+                        }
+                        let (name, pcs) = STEP_SEQ_SCALES[next - 1];
+                        let mut patterns = scale_patterns_state.get();
+                        let existing = match patterns
+                            .iter()
+                            .position(|p| p.track_id == track_id && p.region_id == 0)
+                        {
+                            Some(index) => index,
+                            None => {
+                                patterns.push(
+                                    hirari_core_bridge::project::StepSequencerPatternContract {
+                                        track_id,
+                                        region_id: 0,
+                                        lane_pitches: [36, 38, 42, 46, 40, 45],
+                                        resolution: 16,
+                                        feel: 0,
+                                        lane_steps: [128; 6],
+                                    },
+                                );
+                                patterns.len() - 1
+                            }
+                        };
+                        patterns[existing].lane_pitches =
+                            snap_lane_pitches_to_scale(&patterns[existing].lane_pitches, pcs);
+                        if let Some(core) = &scale_core {
+                            let report = scale_feedback.clone();
+                            if engine_checked(
+                                core.set_step_sequencer_patterns_json(
+                                    &serde_json::to_string(&patterns).unwrap_or_default(),
+                                ),
+                                "Set step sequencer scale",
+                                move |msg| report.set(Some(msg)),
+                            ) {
+                                scale_patterns_state.set(patterns);
+                                scale_state.set(next as u32);
+                                scale_status.set(format!("STEP SEQ SCALE {name}"));
+                            }
+                        }
+                    });
                 // Page cycler.
                 let page_back_state = self.step_page.clone();
                 let page_back = ButtonView::new("‹")
@@ -650,6 +775,7 @@ impl HirariAmeApp {
                     feel_button.into(),
                     reverse_button.into(),
                     preset_button.into(),
+                    scale_button.into(),
                     page_back.into(),
                     View::Caption(format!("PAGE {page}/8")),
                     page_forward.into(),
@@ -833,6 +959,84 @@ mod tests {
                     [16, 16, 128, 32, 32, 64],
                     "mirror moves only after the checked commit"
                 );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn snap_lane_pitches_picks_nearest_with_collision_bump() {
+        let defaults = [36u8, 38, 42, 46, 40, 45];
+        // C major: 42 (F#) ties F/G -> down to 41; 46 (A#) ties
+        // A/B -> down to 45, colliding with lane 6's 45 which
+        // then bumps up to 47.
+        assert_eq!(
+            snap_lane_pitches_to_scale(&defaults, STEP_SEQ_SCALES[0].1),
+            [36, 38, 41, 45, 40, 47]
+        );
+        // C pentatonic: 42 -> 43 (G nearer than E), 46 -> 45,
+        // lane 6's 45 then bumps to 48.
+        assert_eq!(
+            snap_lane_pitches_to_scale(&defaults, STEP_SEQ_SCALES[2].1),
+            [36, 38, 43, 45, 40, 48]
+        );
+        // Already in scale: identity.
+        let diatonic = [36u8, 38, 41, 43, 45, 47];
+        assert_eq!(
+            snap_lane_pitches_to_scale(&diatonic, STEP_SEQ_SCALES[0].1),
+            diatonic
+        );
+        // Top-of-range collision wraps downward: two lanes near
+        // 127 in C major (127=G?, 127 pc7 in scale; use 126/127:
+        // 126 pc6 -> nearest 127 (G? pc7) dist1 vs 125 pc5 dist1
+        // tie -> down 125; craft explicit: pitches [127,127]-style
+        // inputs are invalid patterns, so just pin range safety:
+        // every output stays <= 127 and unique.
+        let high = snap_lane_pitches_to_scale(&[120, 122, 124, 125, 126, 127], STEP_SEQ_SCALES[0].1);
+        let mut deduped = high.to_vec();
+        deduped.sort();
+        deduped.dedup();
+        assert_eq!(deduped.len(), 6, "snapped lanes stay unique: {high:?}");
+        assert!(high.iter().all(|pitch| *pitch <= 127));
+    }
+
+    #[test]
+    fn scale_button_snaps_pitches_through_checked_commit() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let track_id = core.add_midi_track();
+                assert_ne!(track_id, 0);
+                app.workspace_screen.set("MIDI".to_owned());
+                app.show_step_seq.set(true);
+                app.show_genesis.set(false);
+                for _ in 0..12 {
+                    app.poll_engine();
+                }
+                app.piano_track.set(track_id);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1200,
+                    },
+                )
+                .unwrap();
+                harness.refresh().unwrap();
+                let scale = harness
+                    .find_button_by_action("step_seq.scale_cycle")
+                    .expect("scale button must paint");
+                assert!(harness.click_button(scale).unwrap());
+                assert_eq!(harness.app().status.get(), "STEP SEQ SCALE C MAJOR");
+                let stored: Vec<hirari_core_bridge::project::StepSequencerPatternContract> =
+                    serde_json::from_str(&core.step_sequencer_patterns_json()).unwrap();
+                assert_eq!(stored.len(), 1);
+                assert_eq!(stored[0].lane_pitches, [36, 38, 41, 45, 40, 47]);
+                assert_eq!(harness.app().step_seq_scale.get(), 1);
             })
             .unwrap()
             .join()

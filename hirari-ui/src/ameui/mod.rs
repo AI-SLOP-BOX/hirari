@@ -1162,6 +1162,9 @@ pub struct HirariAmeApp {
     step_probability: State<f32>,
     /// Gate percent for newly inserted step notes.
     step_gate: State<f32>,
+    /// Scale-generator index for lane pitches (batch 474):
+    /// 0 = off, 1.. = STEP_SEQ_SCALES index-1.
+    step_seq_scale: State<u32>,
     /// Synth engine selector: 0=SYNTH, 1=WAVETABLE, 2=SAMPLER.
     synth_engine: State<u32>,
     /// Local echo of the 8 engine macro values (no engine getter exists).
@@ -1983,6 +1986,7 @@ pub fn create_app(
         step_velocity: context.state(100.0f32),
         step_probability: context.state(100.0f32),
         step_gate: context.state(80.0f32),
+        step_seq_scale: context.state(0u32),
         synth_engine: context.state(1u32),
         synth_macros: context.state([0.5f32; 8]),
         show_diagnostics: context.state(false),
