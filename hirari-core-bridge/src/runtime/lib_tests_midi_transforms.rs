@@ -35,6 +35,7 @@ fn authored_transform_note(start_sample: u64) -> crate::project_contracts::MidiN
         harmonic: false,
         fingering: 0,
         let_ring: false,
+        slash_head: false,
     }
 }
 

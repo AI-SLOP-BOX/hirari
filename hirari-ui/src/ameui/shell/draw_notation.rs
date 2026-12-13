@@ -1100,6 +1100,8 @@ struct NotationRenderNote {
     fingering: u8,
     /// Laissez-vibrer mark (batch 526).
     let_ring: bool,
+    /// Slash notehead (batch 531).
+    slash_head: bool,
 }
 
 /// Articulation name for one note (batch 482): the trimmed
@@ -1227,6 +1229,8 @@ struct NotationLayoutNote {
     fingering: u8,
     /// Laissez-vibrer mark (batch 526).
     let_ring: bool,
+    /// Slash notehead (batch 531).
+    slash_head: bool,
 }
 
 impl NotationLayoutNote {
@@ -2106,6 +2110,7 @@ fn notation_layout_notes(
                 harmonic: note.harmonic,
                 fingering: note.fingering,
                 let_ring: note.let_ring,
+                slash_head: note.slash_head,
             }
         })
         .collect();
@@ -4722,9 +4727,20 @@ fn paint_notation_note_model(
     let staff_background = themed(context.theme().background, 255);
     let note_stroke = Stroke::new(1.0);
     let head_scale = notation_head_scale(note.grace, note.cue);
-    // Batch 519: harmonic heads paint as diamonds (fill rule
-    // follows the duration class like ellipse heads).
-    if note.harmonic {
+    // Batch 531: slash heads paint one diagonal stroke (the
+    // rhythmic-notation head); batch 519 harmonic diamonds
+    // win when both marks are set (declared).
+    if note.slash_head && !note.harmonic {
+        let hw = NOTATION_HEAD_RADIUS * 0.72 * head_scale;
+        let hh = NOTATION_HEAD_RADIUS * head_scale * 0.7;
+        scene.stroke(
+            &Stroke::new(1.6),
+            Affine::IDENTITY,
+            note_color,
+            None,
+            &Line::new((x - hw, y + hh), (x + hw, y - hh)),
+        );
+    } else if note.harmonic {
         let points = notation_harmonic_head_points(x, y, head_scale);
         let mut diamond = vello::kurbo::BezPath::new();
         diamond.move_to(points[0]);
@@ -4883,6 +4899,7 @@ fn paint_notation_note(
         harmonic: false,
         fingering: 0,
         let_ring: false,
+        slash_head: false,
     };
     let (layout, _) = notation_layout_notes(std::slice::from_ref(&render), &[]);
     let note = &layout[0];
@@ -5283,6 +5300,7 @@ impl HirariAmeApp {
                 harmonic: note.harmonic,
                 fingering: note.fingering,
                 let_ring: note.let_ring,
+                slash_head: note.slash_head,
             });
             render_selected.push(selected);
         }
@@ -6243,6 +6261,7 @@ mod tests {
             harmonic: false,
             fingering: 0,
             let_ring: false,
+            slash_head: false,
         }
     }
 
@@ -6542,6 +6561,7 @@ mod tests {
             harmonic: false,
             fingering: 0,
             let_ring: false,
+            slash_head: false,
         };
         let (hx, hy) = head_at(&geometry, 64, 4.0);
         let end_x = geometry.x_for_beat(5.0) - geometry.x0;
@@ -7665,6 +7685,7 @@ mod tests {
             harmonic: false,
             fingering: 0,
             let_ring: false,
+            slash_head: false,
         }
     }
 
@@ -8709,6 +8730,16 @@ mod tests {
     }
 
     #[test]
+    fn slash_head_flag_carries_through_layout() {
+        // Batch 531: the flag rides render -> layout untouched.
+        let mut marked = render_test_note(64, 0.0, 1.0);
+        marked.slash_head = true;
+        let plain = render_test_note(64, 1.0, 1.0);
+        let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0]);
+        assert!(layout[0].slash_head && !layout[1].slash_head);
+    }
+
+    #[test]
     fn stem_direction_table_follows_the_middle_line_rule() {
         // Treble staff (steps >= 2): up below the middle line (step 6),
         // down on/above it — including ledger pitches far above.
@@ -9591,6 +9622,7 @@ mod tests {
                 harmonic: false,
                 fingering: 0,
                 let_ring: false,
+                slash_head: false,
             }
         };
         let notes = vec![

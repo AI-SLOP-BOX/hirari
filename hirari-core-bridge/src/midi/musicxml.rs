@@ -66,6 +66,8 @@ pub struct MusicXmlNote {
     /// Laissez-vibrer mark from `<laissez-vibrer/>` notations
     /// (batch 526).
     pub let_ring: bool,
+    /// Slash notehead from `<notehead>slash` (batch 531).
+    pub slash_head: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -847,6 +849,8 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
                         let cue = child(element, "cue").is_some();
                         let harmonic = child_text(element, "notehead")
                             .is_some_and(|value| value.trim() == "diamond");
+                        let slash_head = child_text(element, "notehead")
+                            .is_some_and(|value| value.trim() == "slash");
                         if duration == 0 && !grace {
                             continue;
                         }
@@ -973,6 +977,7 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
                                     harmonic,
                                     fingering,
                                     let_ring,
+                                    slash_head,
                                 });
                                 if grace {
                                     let index = notes.len() - 1;
@@ -1219,6 +1224,8 @@ pub struct MusicXmlExportNote {
     pub fingering: u8,
     /// Emit `<laissez-vibrer/>` (batch 526).
     pub let_ring: bool,
+    /// Emit `<notehead>slash</notehead>` (batch 531).
+    pub slash_head: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1701,6 +1708,8 @@ pub fn export_musicxml(
                 let cue_xml = if note.cue { "<cue/>" } else { "" };
                 let notehead_xml = if note.harmonic {
                     "<notehead>diamond</notehead>"
+                } else if note.slash_head {
+                    "<notehead>slash</notehead>"
                 } else {
                     ""
                 };
@@ -1820,6 +1829,7 @@ mod tests {
                     harmonic: false,
                     fingering: 0,
                     let_ring: false,
+                    slash_head: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1844,6 +1854,7 @@ mod tests {
                     harmonic: false,
                     fingering: 0,
                     let_ring: false,
+                    slash_head: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1868,6 +1879,7 @@ mod tests {
                     harmonic: false,
                     fingering: 0,
                     let_ring: false,
+                    slash_head: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1954,6 +1966,7 @@ mod tests {
                     harmonic: false,
                     fingering: 0,
                     let_ring: false,
+                    slash_head: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1978,6 +1991,7 @@ mod tests {
                     harmonic: false,
                     fingering: 0,
                     let_ring: false,
+                    slash_head: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2054,6 +2068,7 @@ mod tests {
                     harmonic: false,
                     fingering: 0,
                     let_ring: false,
+                    slash_head: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2078,6 +2093,7 @@ mod tests {
                     harmonic: false,
                     fingering: 0,
                     let_ring: false,
+                    slash_head: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2102,6 +2118,7 @@ mod tests {
                     harmonic: false,
                     fingering: 0,
                     let_ring: false,
+                    slash_head: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2126,6 +2143,7 @@ mod tests {
                     harmonic: false,
                     fingering: 0,
                     let_ring: false,
+                    slash_head: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2264,6 +2282,7 @@ mod tests {
                     harmonic: false,
                     fingering: 0,
                     let_ring: false,
+                    slash_head: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2288,6 +2307,7 @@ mod tests {
                     harmonic: false,
                     fingering: 0,
                     let_ring: false,
+                    slash_head: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2443,6 +2463,7 @@ mod tests {
                     harmonic: false,
                     fingering: 0,
                     let_ring: false,
+                    slash_head: false,
                 },
                 MusicXmlExportNote {
                     start_beat: 1.0,
@@ -2467,6 +2488,7 @@ mod tests {
                     harmonic: false,
                     fingering: 0,
                     let_ring: false,
+                    slash_head: false,
                 },
             ],
         });
@@ -2658,6 +2680,7 @@ mod tests {
                     harmonic: false,
                     fingering: 0,
                     let_ring: false,
+                    slash_head: false,
                 },
                 MusicXmlExportNote {
                     start_beat: 1.0,
@@ -2682,6 +2705,7 @@ mod tests {
                     harmonic: false,
                     fingering: 0,
                     let_ring: false,
+                    slash_head: false,
                 },
             ],
         });
@@ -3015,6 +3039,60 @@ mod tests {
             .map(|note| note.let_ring)
             .collect();
         assert_eq!(flags, vec![true, false]);
+    }
+
+    #[test]
+    fn slash_head_round_trip_and_plain_export_emits_none() {
+        // Batch 531: slash heads export <notehead>slash and
+        // parse back; harmonic diamond wins when both set.
+        let mut parts = export_part();
+        parts[0].notes[0].slash_head = true;
+        parts[0].notes[1].slash_head = true;
+        parts[0].notes[1].harmonic = true;
+        let xml = export_musicxml(&parts, &[], &[], "Slash", &[], &KeySignatureContract::default(), &[]).unwrap();
+        assert_eq!(xml.matches("<notehead>slash</notehead>").count(), 1, "{xml}");
+        assert_eq!(xml.matches("<notehead>diamond</notehead>").count(), 1, "{xml}");
+        let score = parse_musicxml(&xml).unwrap();
+        let slash: Vec<bool> = score.parts[0]
+            .notes
+            .iter()
+            .map(|note| note.slash_head)
+            .collect();
+        let harmonic: Vec<bool> = score.parts[0]
+            .notes
+            .iter()
+            .map(|note| note.harmonic)
+            .collect();
+        assert_eq!(slash, vec![true, false, false]);
+        assert_eq!(harmonic, vec![false, true, false]);
+
+        let plain = export_musicxml(&export_part(), &[], &[], "Plain", &[], &KeySignatureContract::default(), &[]).unwrap();
+        assert!(!plain.contains("notehead"), "notehead-free export:\n{plain}");
+    }
+
+    #[test]
+    fn slash_head_import_maps_notehead_value() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1"><part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+<part id="P1">
+<measure number="1"><attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><type>quarter</type><notehead>slash</notehead></note>
+<note><pitch><step>D</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><type>quarter</type><notehead>diamond</notehead></note>
+</measure>
+</part></score-partwise>"#;
+        let score = parse_musicxml(xml).unwrap();
+        let slash: Vec<bool> = score.parts[0]
+            .notes
+            .iter()
+            .map(|note| note.slash_head)
+            .collect();
+        let harmonic: Vec<bool> = score.parts[0]
+            .notes
+            .iter()
+            .map(|note| note.harmonic)
+            .collect();
+        assert_eq!(slash, vec![true, false]);
+        assert_eq!(harmonic, vec![false, true]);
     }
 
     #[test]

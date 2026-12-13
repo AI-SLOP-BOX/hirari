@@ -51,6 +51,7 @@ fn default_legacy_note(
         harmonic: false,
         fingering: 0,
         let_ring: false,
+        slash_head: false,
     }
 }
 

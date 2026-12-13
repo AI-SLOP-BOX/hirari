@@ -453,6 +453,10 @@ pub struct PianoNote {
     /// (batch 526). Carried through notes_to_contracts like
     /// take_id.
     pub let_ring: bool,
+    /// Slash-notehead mark mirrored from the contract
+    /// (batch 531). Carried through notes_to_contracts like
+    /// take_id.
+    pub slash_head: bool,
 }
 
 /// Formats a MIDI pitch without underflowing at note 0 (`C-1`). Values above
@@ -567,6 +571,8 @@ pub(crate) fn try_parse_midi_notes_with_onsets(
         fingering: u8,
         #[serde(default)]
         let_ring: bool,
+        #[serde(default)]
+        slash_head: bool,
     }
     let layouts = serde_json::from_str::<Vec<NoteLayout>>(notes_json).ok()?;
     let mut notes = layouts
@@ -615,6 +621,7 @@ pub(crate) fn try_parse_midi_notes_with_onsets(
                     harmonic: layout.harmonic,
                     fingering: layout.fingering,
                     let_ring: layout.let_ring,
+                    slash_head: layout.slash_head,
                 },
                 layout.start_sample,
             ))

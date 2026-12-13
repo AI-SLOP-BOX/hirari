@@ -507,6 +507,7 @@ fn midi_contract(
         harmonic: false,
         fingering: 0,
         let_ring: false,
+        slash_head: false,
     }
 }
 

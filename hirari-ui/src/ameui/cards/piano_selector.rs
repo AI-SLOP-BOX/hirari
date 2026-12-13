@@ -1467,6 +1467,36 @@ impl HirariAmeApp {
                 });
             piano_tool_buttons.push(let_ring_button.into());
         }
+        // Slash-head toggle (batch 531): diagonal heads on the
+        // effective selection (press again to clear).
+        {
+            let slash_core = self.core.clone();
+            let slash_notes = self.piano_notes.clone();
+            let slash_selected = self.selected_note.clone();
+            let slash_multi = self.selected_notes.clone();
+            let slash_track = self.piano_track.clone();
+            let slash_locked = self.arrange_locked.clone();
+            let slash_feedback = self.transport_feedback.clone();
+            let slash_status = self.status.clone();
+            let slash_button = ButtonView::new("SLASH")
+                .action_id("piano.toggle_slash_head")
+                .secondary()
+                .tooltip("Mark the selected note(s) on this track with slash heads (press again to clear; one undo entry)")
+                .on_press(move |_| {
+                    let Some(core) = &slash_core else { return };
+                    crate::ameui::shell::draw_piano::toggle_slash_head_on_selected_notes(
+                        core,
+                        &slash_notes,
+                        &slash_selected,
+                        &slash_multi,
+                        &slash_track,
+                        &slash_locked,
+                        &slash_feedback,
+                        &slash_status,
+                    );
+                });
+            piano_tool_buttons.push(slash_button.into());
+        }
         // Ottava toggles (batch 502): display spans from the
         // selection's first to its last note (press again to clear).
         for (label, action, above) in [
@@ -1646,6 +1676,7 @@ impl HirariAmeApp {
                         harmonic: false,
                         fingering: 0,
                         let_ring: false,
+                        slash_head: false,
                     });
                 }
                 // Also record a chord-track event so progression-aware
@@ -1929,6 +1960,7 @@ impl HirariAmeApp {
                             harmonic: false,
                             fingering: 0,
                             let_ring: false,
+                            slash_head: false,
                         });
                     }
                     if (0..=127).contains(&chord_root) {
@@ -4130,6 +4162,76 @@ mod tests {
                 core.undo();
                 harness.app().refresh_arrange_state(&core);
                 assert_eq!(let_ring_of(harness.app()), Some(true));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn slash_head_button_marks_and_clears_selected_notes_with_undo() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let track = core.add_midi_track();
+                assert_ne!(track, 0);
+                let start = core.beats_to_samples(0.0);
+                core.set_midi_note(
+                    track,
+                    60,
+                    90,
+                    start,
+                    core.beats_to_samples(1.0) - start,
+                );
+                app.show_genesis.set(false);
+                app.workspace_screen.set("MIDI".to_owned());
+                app.piano_track.set(track);
+                app.refresh_arrange_state(&core);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1200,
+                    },
+                )
+                .unwrap();
+                let slash_of = |app: &HirariAmeApp| {
+                    app.piano_notes
+                        .get()
+                        .iter()
+                        .find(|note| note.track_id == track)
+                        .map(|note| note.slash_head)
+                };
+                let slash_button =
+                    |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| {
+                        harness
+                            .find_button_by_action("piano.toggle_slash_head")
+                            .expect("slash-head button must paint")
+                    };
+                assert_eq!(slash_of(harness.app()), Some(false));
+                let first = harness
+                    .app()
+                    .piano_notes
+                    .get()
+                    .iter()
+                    .position(|note| note.track_id == track)
+                    .expect("note must mirror into the roll");
+                harness.app().selected_note.set(Some(first));
+
+                assert!(harness.click_button(slash_button(&harness)).unwrap());
+                assert_eq!(harness.app().status.get(), "SLASH HEAD MARKED ON 1 NOTES");
+                assert_eq!(slash_of(harness.app()), Some(true));
+                harness.refresh().unwrap();
+                assert!(harness.click_button(slash_button(&harness)).unwrap());
+                assert_eq!(harness.app().status.get(), "SLASH HEAD CLEARED FROM 1 NOTES");
+                assert_eq!(slash_of(harness.app()), Some(false));
+
+                core.undo();
+                harness.app().refresh_arrange_state(&core);
+                assert_eq!(slash_of(harness.app()), Some(true));
             })
             .unwrap()
             .join()

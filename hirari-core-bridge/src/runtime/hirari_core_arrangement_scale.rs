@@ -237,6 +237,7 @@ impl HirariCore {
                         harmonic: false,
                         fingering: 0,
                         let_ring: false,
+                        slash_head: false,
                     },
                 );
             }
@@ -307,6 +308,7 @@ impl HirariCore {
                         harmonic: false,
                         fingering: 0,
                         let_ring: false,
+                        slash_head: false,
                     },
                 );
             }

@@ -961,6 +961,12 @@ pub struct MidiNoteContract {
     /// so legacy documents stay byte-identical.
     #[serde(default, skip_serializing_if = "is_false")]
     pub let_ring: bool,
+    /// Slash notehead (batch 531): the head paints as a
+    /// diagonal slash (rhythmic notation). Notation authorship
+    /// only (playback ignores it, like `voice`). Serialized
+    /// only when true, so legacy documents stay byte-identical.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub slash_head: bool,
 }
 
 /// MIDI messages emitted for an articulation at note-on or note-off.

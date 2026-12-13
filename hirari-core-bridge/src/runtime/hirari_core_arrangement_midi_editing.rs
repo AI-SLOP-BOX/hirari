@@ -190,6 +190,7 @@ fn midi_contracts_from_packed(
             harmonic: false,
             fingering: 0,
             let_ring: false,
+            slash_head: false,
         };
         if note.validate().is_err() {
             return None;

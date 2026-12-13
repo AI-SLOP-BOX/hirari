@@ -2439,6 +2439,39 @@ impl HirariAmeApp {
                                 .into(),
                         );
                     }
+                    // Slash-head toggle (batch 531): same button
+                    // and semantics as the piano-roll toolbar's.
+                    {
+                        let slash_core = self.core.clone();
+                        let slash_notes = self.piano_notes.clone();
+                        let slash_selected = self.selected_note.clone();
+                        let slash_multi = self.selected_notes.clone();
+                        let slash_track = self.piano_track.clone();
+                        let slash_locked = self.arrange_locked.clone();
+                        let slash_feedback = self.transport_feedback.clone();
+                        let slash_status = self.status.clone();
+                        notation_voice_views.push(
+                            ButtonView::new("SLASH")
+                                .small()
+                                .secondary()
+                                .tooltip("Mark the selected note(s) on this track with slash heads (press again to clear; one undo entry)")
+                                .action_id("notation.toggle_slash_head")
+                                .on_press(move |_| {
+                                    let Some(core) = &slash_core else { return };
+                                    crate::ameui::shell::draw_piano::toggle_slash_head_on_selected_notes(
+                                        core,
+                                        &slash_notes,
+                                        &slash_selected,
+                                        &slash_multi,
+                                        &slash_track,
+                                        &slash_locked,
+                                        &slash_feedback,
+                                        &slash_status,
+                                    );
+                                })
+                                .into(),
+                        );
+                    }
                     let score_export_status = self.status.clone();
                     let score_export_slot = self.pending_score_export.clone();
                     let score_export_open = self.score_export_dialog_open.clone();
