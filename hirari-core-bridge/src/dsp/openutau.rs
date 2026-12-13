@@ -154,6 +154,7 @@ pub fn notes_as_midi(
             let_ring: false,
             slash_head: false,
             string_number: 0,
+            parenthesized: false,
         };
         contract.validate().map_err(|error| error.to_string())?;
         result.push(contract);

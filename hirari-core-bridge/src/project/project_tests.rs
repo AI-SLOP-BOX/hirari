@@ -1070,6 +1070,7 @@ mod tests {
             let_ring: false,
             slash_head: false,
             string_number: 0,
+            parenthesized: false,
         });
         document.midi_events = vec![
             crate::midi::MIDIEvent {

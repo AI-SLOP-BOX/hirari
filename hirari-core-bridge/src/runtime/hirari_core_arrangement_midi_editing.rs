@@ -192,6 +192,7 @@ fn midi_contracts_from_packed(
             let_ring: false,
             slash_head: false,
             string_number: 0,
+            parenthesized: false,
         };
         if note.validate().is_err() {
             return None;

@@ -973,6 +973,13 @@ pub struct MidiNoteContract {
     /// nonzero, so legacy documents stay byte-identical.
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub string_number: u8,
+    /// Parenthesized note (batch 533): parentheses paint
+    /// around the head (optional/editorial note). Notation
+    /// authorship only (playback ignores it, like `voice`).
+    /// Serialized only when true, so legacy documents stay
+    /// byte-identical.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub parenthesized: bool,
 }
 
 /// MIDI messages emitted for an articulation at note-on or note-off.

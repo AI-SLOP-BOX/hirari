@@ -352,6 +352,7 @@ impl HirariAmeApp {
                     let_ring: false,
                     slash_head: false,
                     string_number: 0,
+                    parenthesized: false,
                 });
             }
             PianoEditKind::Move => {

@@ -646,6 +646,7 @@ let mut media_path_by_source = HashMap::<String, String>::new();
                             .and_then(|value| value.parse::<u8>().ok())
                             .map(|value| value.min(6))
                             .unwrap_or(0);
+                        let parenthesized = truthy("parenthesized");
                         let id_velocity = (velocity * 127.0).round().clamp(1.0, 127.0) as u8;
                         midi_notes.push(MidiNoteContract {
                             region_id: 0,
@@ -685,6 +686,7 @@ let mut media_path_by_source = HashMap::<String, String>::new();
                             let_ring,
                             slash_head,
                             string_number,
+                            parenthesized,
                         });
                     }
                 }

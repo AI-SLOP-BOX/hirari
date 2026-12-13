@@ -629,6 +629,7 @@ fn piano_geometry_fits_notes_and_inverts() {
             let_ring: false,
             slash_head: false,
             string_number: 0,
+            parenthesized: false,
         },
         PianoNote {
             track_id: 0,
@@ -668,6 +669,7 @@ fn piano_geometry_fits_notes_and_inverts() {
             let_ring: false,
             slash_head: false,
             string_number: 0,
+            parenthesized: false,
         },
     ];
     // 640px / 128 beats = 5 px/beat; pitches 58..74 = 17 rows.
@@ -727,6 +729,7 @@ fn note_at_hits_pitch_and_beat() {
             let_ring: false,
             slash_head: false,
             string_number: 0,
+            parenthesized: false,
         },
         PianoNote {
             track_id: 0,
@@ -766,6 +769,7 @@ fn note_at_hits_pitch_and_beat() {
             let_ring: false,
             slash_head: false,
             string_number: 0,
+            parenthesized: false,
         },
     ];
     let geometry = piano_roll_geometry(640.0, 170.0, 128.0, &notes);

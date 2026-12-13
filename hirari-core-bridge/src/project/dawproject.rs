@@ -573,6 +573,7 @@ mod tests {
             let_ring: false,
             slash_head: false,
             string_number: 0,
+            parenthesized: false,
         }
     }
 
@@ -683,6 +684,8 @@ mod tests {
         document.midi_notes[0].slash_head = true;
         // Batch 532: string number on the authored note only.
         document.midi_notes[0].string_number = 4;
+        // Batch 533: parenthesized mark on the authored note only.
+        document.midi_notes[0].parenthesized = true;
         document.markers = vec![MarkerContract {
             id: 1,
             label: "Intro".to_string(),
@@ -746,6 +749,7 @@ mod tests {
         assert!(authored.let_ring, "let-ring must round-trip: {authored:?}");
         assert!(authored.slash_head, "slash head must round-trip: {authored:?}");
         assert_eq!(authored.string_number, 4, "string number must round-trip: {authored:?}");
+        assert!(authored.parenthesized, "parenthesized must round-trip: {authored:?}");
         let plain = loaded
             .midi_notes
             .iter()
@@ -767,6 +771,7 @@ mod tests {
         assert!(!plain.let_ring, "plain note stays let-ring-free: {plain:?}");
         assert!(!plain.slash_head, "plain note stays slash-free: {plain:?}");
         assert_eq!(plain.string_number, 0, "plain note stays string-free: {plain:?}");
+        assert!(!plain.parenthesized, "plain note stays paren-free: {plain:?}");
         assert_eq!(loaded.markers.len(), 1);
         assert_eq!(loaded.markers[0].label, "Intro");
         assert_eq!(loaded.markers[0].beat, 0.0);

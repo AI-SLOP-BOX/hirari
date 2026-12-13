@@ -939,6 +939,7 @@ impl HirariCore {
                 let_ring: false,
                 slash_head: false,
                 string_number: 0,
+                parenthesized: false,
             });
         }
         let count = extracted.len();

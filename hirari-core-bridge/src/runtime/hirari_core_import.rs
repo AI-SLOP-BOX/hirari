@@ -162,6 +162,9 @@ struct ImportBeatNote {
     /// String number (batch 532; MusicXML technical string
     /// element only — MIDI import leaves 0).
     string_number: u8,
+    /// Parenthesized mark (batch 533): always false here
+    /// (no MusicXML element read — declared).
+    parenthesized: bool,
 }
 
 struct ImportBeatTrack {
@@ -428,6 +431,7 @@ impl HirariCore {
                             let_ring: false,
                             slash_head: false,
                             string_number: 0,
+                            parenthesized: false,
                             slur_start: false,
                             slur_end: false,
                         }
@@ -497,6 +501,7 @@ impl HirariCore {
                         let_ring: note.let_ring,
                         slash_head: note.slash_head,
                         string_number: note.string_number,
+                        parenthesized: false,
                         slur_start: note.slur_start,
                         slur_end: note.slur_end,
                     })
@@ -755,6 +760,7 @@ impl HirariCore {
                     let_ring: note.let_ring,
                     slash_head: note.slash_head,
                     string_number: note.string_number,
+                    parenthesized: note.parenthesized,
                 };
                 if contract.validate().is_err() {
                     return Err(fail(NoteImportFailure::new(

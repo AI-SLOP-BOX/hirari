@@ -1526,6 +1526,36 @@ impl HirariAmeApp {
                 });
             piano_tool_buttons.push(string_button.into());
         }
+        // Parenthesized toggle (batch 533): parentheses around
+        // the heads of the effective selection.
+        {
+            let paren_core = self.core.clone();
+            let paren_notes = self.piano_notes.clone();
+            let paren_selected = self.selected_note.clone();
+            let paren_multi = self.selected_notes.clone();
+            let paren_track = self.piano_track.clone();
+            let paren_locked = self.arrange_locked.clone();
+            let paren_feedback = self.transport_feedback.clone();
+            let paren_status = self.status.clone();
+            let paren_button = ButtonView::new("PAREN")
+                .action_id("piano.toggle_parenthesized")
+                .secondary()
+                .tooltip("Mark the selected note(s) on this track as parenthesized (press again to clear; one undo entry)")
+                .on_press(move |_| {
+                    let Some(core) = &paren_core else { return };
+                    crate::ameui::shell::draw_piano::toggle_parenthesized_on_selected_notes(
+                        core,
+                        &paren_notes,
+                        &paren_selected,
+                        &paren_multi,
+                        &paren_track,
+                        &paren_locked,
+                        &paren_feedback,
+                        &paren_status,
+                    );
+                });
+            piano_tool_buttons.push(paren_button.into());
+        }
         // Ottava toggles (batch 502): display spans from the
         // selection's first to its last note (press again to clear).
         for (label, action, above) in [
@@ -1707,6 +1737,7 @@ impl HirariAmeApp {
                         let_ring: false,
                         slash_head: false,
                         string_number: 0,
+                        parenthesized: false,
                     });
                 }
                 // Also record a chord-track event so progression-aware
@@ -1992,6 +2023,7 @@ impl HirariAmeApp {
                             let_ring: false,
                             slash_head: false,
                             string_number: 0,
+                            parenthesized: false,
                         });
                     }
                     if (0..=127).contains(&chord_root) {
@@ -4342,6 +4374,76 @@ mod tests {
                 core.undo();
                 harness.app().refresh_arrange_state(&core);
                 assert_eq!(strings_of(harness.app()), vec![(60, 1), (64, 1), (67, 1)]);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn paren_button_marks_and_clears_selected_notes_with_undo() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let track = core.add_midi_track();
+                assert_ne!(track, 0);
+                let start = core.beats_to_samples(0.0);
+                core.set_midi_note(
+                    track,
+                    60,
+                    90,
+                    start,
+                    core.beats_to_samples(1.0) - start,
+                );
+                app.show_genesis.set(false);
+                app.workspace_screen.set("MIDI".to_owned());
+                app.piano_track.set(track);
+                app.refresh_arrange_state(&core);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1200,
+                    },
+                )
+                .unwrap();
+                let paren_of = |app: &HirariAmeApp| {
+                    app.piano_notes
+                        .get()
+                        .iter()
+                        .find(|note| note.track_id == track)
+                        .map(|note| note.parenthesized)
+                };
+                let paren_button =
+                    |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| {
+                        harness
+                            .find_button_by_action("piano.toggle_parenthesized")
+                            .expect("paren button must paint")
+                    };
+                assert_eq!(paren_of(harness.app()), Some(false));
+                let first = harness
+                    .app()
+                    .piano_notes
+                    .get()
+                    .iter()
+                    .position(|note| note.track_id == track)
+                    .expect("note must mirror into the roll");
+                harness.app().selected_note.set(Some(first));
+
+                assert!(harness.click_button(paren_button(&harness)).unwrap());
+                assert_eq!(harness.app().status.get(), "PARENTHESIZED MARKED ON 1 NOTES");
+                assert_eq!(paren_of(harness.app()), Some(true));
+                harness.refresh().unwrap();
+                assert!(harness.click_button(paren_button(&harness)).unwrap());
+                assert_eq!(harness.app().status.get(), "PARENTHESIZED CLEARED FROM 1 NOTES");
+                assert_eq!(paren_of(harness.app()), Some(false));
+
+                core.undo();
+                harness.app().refresh_arrange_state(&core);
+                assert_eq!(paren_of(harness.app()), Some(true));
             })
             .unwrap()
             .join()

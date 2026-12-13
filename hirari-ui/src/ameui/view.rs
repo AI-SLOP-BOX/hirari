@@ -2506,6 +2506,40 @@ impl HirariAmeApp {
                                 .into(),
                         );
                     }
+                    // Parenthesized toggle (batch 533): same
+                    // button and semantics as the piano-roll
+                    // toolbar's.
+                    {
+                        let paren_core = self.core.clone();
+                        let paren_notes = self.piano_notes.clone();
+                        let paren_selected = self.selected_note.clone();
+                        let paren_multi = self.selected_notes.clone();
+                        let paren_track = self.piano_track.clone();
+                        let paren_locked = self.arrange_locked.clone();
+                        let paren_feedback = self.transport_feedback.clone();
+                        let paren_status = self.status.clone();
+                        notation_voice_views.push(
+                            ButtonView::new("PAREN")
+                                .small()
+                                .secondary()
+                                .tooltip("Mark the selected note(s) on this track as parenthesized (press again to clear; one undo entry)")
+                                .action_id("notation.toggle_parenthesized")
+                                .on_press(move |_| {
+                                    let Some(core) = &paren_core else { return };
+                                    crate::ameui::shell::draw_piano::toggle_parenthesized_on_selected_notes(
+                                        core,
+                                        &paren_notes,
+                                        &paren_selected,
+                                        &paren_multi,
+                                        &paren_track,
+                                        &paren_locked,
+                                        &paren_feedback,
+                                        &paren_status,
+                                    );
+                                })
+                                .into(),
+                        );
+                    }
                     let score_export_status = self.status.clone();
                     let score_export_slot = self.pending_score_export.clone();
                     let score_export_open = self.score_export_dialog_open.clone();

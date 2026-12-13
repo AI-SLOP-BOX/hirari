@@ -1104,6 +1104,8 @@ struct NotationRenderNote {
     slash_head: bool,
     /// String number (batch 532): 0 none, 1..=6 circled digit.
     string_number: u8,
+    /// Parenthesized note (batch 533).
+    parenthesized: bool,
 }
 
 /// Articulation name for one note (batch 482): the trimmed
@@ -1235,6 +1237,8 @@ struct NotationLayoutNote {
     slash_head: bool,
     /// String number (batch 532): 0 none, 1..=6 circled digit.
     string_number: u8,
+    /// Parenthesized note (batch 533).
+    parenthesized: bool,
 }
 
 impl NotationLayoutNote {
@@ -2116,6 +2120,7 @@ fn notation_layout_notes(
                 let_ring: note.let_ring,
                 slash_head: note.slash_head,
                 string_number: note.string_number,
+                parenthesized: note.parenthesized,
             }
         })
         .collect();
@@ -4826,6 +4831,29 @@ fn paint_notation_note_model(
             scene.stroke(&note_stroke, Affine::IDENTITY, note_color, None, &ellipse);
         }
     }
+    // Batch 533: parentheses around parenthesized heads.
+    if note.parenthesized {
+        context.draw_text(
+            scene,
+            bounds,
+            "(",
+            x - 11.0,
+            y - 8.0,
+            15.0,
+            note_color,
+            None,
+        );
+        context.draw_text(
+            scene,
+            bounds,
+            ")",
+            x + 7.0,
+            y - 8.0,
+            15.0,
+            note_color,
+            None,
+        );
+    }
     // Batch 450: a shared chord tone paints no stem line of its own
     // (the owner's single stem covers the chord); whole notes have
     // no stem at all.
@@ -4945,6 +4973,7 @@ fn paint_notation_note(
         let_ring: false,
         slash_head: false,
         string_number: 0,
+        parenthesized: false,
     };
     let (layout, _) = notation_layout_notes(std::slice::from_ref(&render), &[]);
     let note = &layout[0];
@@ -5347,6 +5376,7 @@ impl HirariAmeApp {
                 let_ring: note.let_ring,
                 slash_head: note.slash_head,
                 string_number: note.string_number,
+                parenthesized: note.parenthesized,
             });
             render_selected.push(selected);
         }
@@ -6315,6 +6345,7 @@ mod tests {
             let_ring: false,
             slash_head: false,
             string_number: 0,
+            parenthesized: false,
         }
     }
 
@@ -6616,6 +6647,7 @@ mod tests {
             let_ring: false,
             slash_head: false,
             string_number: 0,
+            parenthesized: false,
         };
         let (hx, hy) = head_at(&geometry, 64, 4.0);
         let end_x = geometry.x_for_beat(5.0) - geometry.x0;
@@ -7741,6 +7773,7 @@ mod tests {
             let_ring: false,
             slash_head: false,
             string_number: 0,
+            parenthesized: false,
         }
     }
 
@@ -8811,6 +8844,16 @@ mod tests {
     }
 
     #[test]
+    fn parenthesized_flag_carries_through_layout() {
+        // Batch 533: the flag rides render -> layout untouched.
+        let mut marked = render_test_note(64, 0.0, 1.0);
+        marked.parenthesized = true;
+        let plain = render_test_note(64, 1.0, 1.0);
+        let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0]);
+        assert!(layout[0].parenthesized && !layout[1].parenthesized);
+    }
+
+    #[test]
     fn stem_direction_table_follows_the_middle_line_rule() {
         // Treble staff (steps >= 2): up below the middle line (step 6),
         // down on/above it — including ledger pitches far above.
@@ -9695,6 +9738,7 @@ mod tests {
                 let_ring: false,
                 slash_head: false,
                 string_number: 0,
+                parenthesized: false,
             }
         };
         let notes = vec![
