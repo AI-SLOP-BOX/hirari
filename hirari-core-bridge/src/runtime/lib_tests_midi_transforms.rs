@@ -32,6 +32,7 @@ fn authored_transform_note(start_sample: u64) -> crate::project_contracts::MidiN
         gliss_start: false,
         gliss_end: false,
         cue: false,
+        harmonic: false,
     }
 }
 

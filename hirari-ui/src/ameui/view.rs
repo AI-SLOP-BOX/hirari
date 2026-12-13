@@ -2340,6 +2340,39 @@ impl HirariAmeApp {
                                 .into(),
                         );
                     }
+                    // Harmonic toggle (batch 519): same button and
+                    // semantics as the piano-roll toolbar's.
+                    {
+                        let harmonic_core = self.core.clone();
+                        let harmonic_notes = self.piano_notes.clone();
+                        let harmonic_selected = self.selected_note.clone();
+                        let harmonic_multi = self.selected_notes.clone();
+                        let harmonic_track = self.piano_track.clone();
+                        let harmonic_locked = self.arrange_locked.clone();
+                        let harmonic_feedback = self.transport_feedback.clone();
+                        let harmonic_status = self.status.clone();
+                        notation_voice_views.push(
+                            ButtonView::new("HARMONIC")
+                                .small()
+                                .secondary()
+                                .tooltip("Mark the selected note(s) on this track as harmonic (diamond heads; press again to clear; one undo entry)")
+                                .action_id("notation.toggle_harmonic")
+                                .on_press(move |_| {
+                                    let Some(core) = &harmonic_core else { return };
+                                    crate::ameui::shell::draw_piano::toggle_harmonic_on_selected_notes(
+                                        core,
+                                        &harmonic_notes,
+                                        &harmonic_selected,
+                                        &harmonic_multi,
+                                        &harmonic_track,
+                                        &harmonic_locked,
+                                        &harmonic_feedback,
+                                        &harmonic_status,
+                                    );
+                                })
+                                .into(),
+                        );
+                    }
                     let score_export_status = self.status.clone();
                     let score_export_slot = self.pending_score_export.clone();
                     let score_export_open = self.score_export_dialog_open.clone();

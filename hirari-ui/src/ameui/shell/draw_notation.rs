@@ -569,6 +569,20 @@ const NOTATION_GRACE_HEAD_SCALE: f64 = 0.66;
 /// the duration class, unlike grace).
 const NOTATION_CUE_HEAD_SCALE: f64 = 0.78;
 
+/// Harmonic diamond head points (batch 519): rhombus around
+/// the head center at the note's head scale, taller than wide
+/// like the ellipse it replaces. Pure so painter and tests
+/// share one definition.
+fn notation_harmonic_head_points(
+    x: f64,
+    y: f64,
+    scale: f64,
+) -> [(f64, f64); 4] {
+    let rx = NOTATION_HEAD_RADIUS * 0.72 * scale;
+    let ry = NOTATION_HEAD_RADIUS * 1.18 * scale;
+    [(x, y - ry), (x + rx, y), (x, y + ry), (x - rx, y)]
+}
+
 /// Painted head scale for a note's authorship flags
 /// (batch 518): grace wins over cue when both are set
 /// (declared). Pure so painter and tests share one definition.
@@ -971,6 +985,8 @@ struct NotationRenderNote {
     gliss_end: bool,
     /// Cue note (batch 518): smaller head.
     cue: bool,
+    /// Harmonic diamond head (batch 519).
+    harmonic: bool,
 }
 
 /// Articulation name for one note (batch 482): the trimmed
@@ -1087,6 +1103,8 @@ struct NotationLayoutNote {
     gliss_end: bool,
     /// Cue note (batch 518): smaller head.
     cue: bool,
+    /// Harmonic diamond head (batch 519).
+    harmonic: bool,
 }
 
 impl NotationLayoutNote {
@@ -1951,6 +1969,7 @@ fn notation_layout_notes(
                 gliss_start: note.gliss_start,
                 gliss_end: note.gliss_end,
                 cue: note.cue,
+                harmonic: note.harmonic,
             }
         })
         .collect();
@@ -4333,25 +4352,49 @@ fn paint_notation_note_model(
     let staff_background = themed(context.theme().background, 255);
     let note_stroke = Stroke::new(1.0);
     let head_scale = notation_head_scale(note.grace, note.cue);
-    let ellipse = vello::kurbo::Ellipse::new(
-        (x, y),
-        vello::kurbo::Vec2::new(
-            NOTATION_HEAD_RADIUS * 0.72 * head_scale,
-            NOTATION_HEAD_RADIUS * head_scale,
-        ),
-        0.0,
-    );
-    if filled {
-        scene.fill(Fill::NonZero, Affine::IDENTITY, note_color, None, &ellipse);
+    // Batch 519: harmonic heads paint as diamonds (fill rule
+    // follows the duration class like ellipse heads).
+    if note.harmonic {
+        let points = notation_harmonic_head_points(x, y, head_scale);
+        let mut diamond = vello::kurbo::BezPath::new();
+        diamond.move_to(points[0]);
+        for point in &points[1..] {
+            diamond.line_to(*point);
+        }
+        diamond.close_path();
+        if filled {
+            scene.fill(Fill::NonZero, Affine::IDENTITY, note_color, None, &diamond);
+        } else {
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                staff_background,
+                None,
+                &diamond,
+            );
+            scene.stroke(&note_stroke, Affine::IDENTITY, note_color, None, &diamond);
+        }
     } else {
-        scene.fill(
-            Fill::NonZero,
-            Affine::IDENTITY,
-            staff_background,
-            None,
-            &ellipse,
+        let ellipse = vello::kurbo::Ellipse::new(
+            (x, y),
+            vello::kurbo::Vec2::new(
+                NOTATION_HEAD_RADIUS * 0.72 * head_scale,
+                NOTATION_HEAD_RADIUS * head_scale,
+            ),
+            0.0,
         );
-        scene.stroke(&note_stroke, Affine::IDENTITY, note_color, None, &ellipse);
+        if filled {
+            scene.fill(Fill::NonZero, Affine::IDENTITY, note_color, None, &ellipse);
+        } else {
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                staff_background,
+                None,
+                &ellipse,
+            );
+            scene.stroke(&note_stroke, Affine::IDENTITY, note_color, None, &ellipse);
+        }
     }
     // Batch 450: a shared chord tone paints no stem line of its own
     // (the owner's single stem covers the chord); whole notes have
@@ -4460,6 +4503,7 @@ fn paint_notation_note(
         gliss_start: false,
         gliss_end: false,
         cue: false,
+        harmonic: false,
     };
     let (layout, _) = notation_layout_notes(std::slice::from_ref(&render), &[]);
     let note = &layout[0];
@@ -4842,6 +4886,7 @@ impl HirariAmeApp {
                 gliss_start: note.gliss_start,
                 gliss_end: note.gliss_end,
                 cue: note.cue,
+                harmonic: note.harmonic,
             });
             render_selected.push(selected);
         }
@@ -5667,6 +5712,7 @@ mod tests {
             gliss_start: false,
             gliss_end: false,
             cue: false,
+            harmonic: false,
         }
     }
 
@@ -5963,6 +6009,7 @@ mod tests {
             gliss_start: false,
             gliss_end: false,
             cue: false,
+            harmonic: false,
         };
         let (hx, hy) = head_at(&geometry, 64, 4.0);
         let end_x = geometry.x_for_beat(5.0) - geometry.x0;
@@ -7083,6 +7130,7 @@ mod tests {
             gliss_start: false,
             gliss_end: false,
             cue: false,
+            harmonic: false,
         }
     }
 
@@ -7890,6 +7938,25 @@ mod tests {
         let plain = render_test_note(64, 1.0, 1.0);
         let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0]);
         assert!(layout[0].cue && !layout[1].cue);
+    }
+
+    #[test]
+    fn harmonic_head_points_form_scaled_rhombus_and_layout_carries_flag() {
+        // Batch 519: diamond points at the head scale, taller
+        // than wide like the ellipse; cue scale shrinks it too.
+        let points = notation_harmonic_head_points(100.0, 50.0, 1.0);
+        assert_eq!(points[0], (100.0, 50.0 - NOTATION_HEAD_RADIUS * 1.18));
+        assert_eq!(points[1], (100.0 + NOTATION_HEAD_RADIUS * 0.72, 50.0));
+        assert_eq!(points[2], (100.0, 50.0 + NOTATION_HEAD_RADIUS * 1.18));
+        assert_eq!(points[3], (100.0 - NOTATION_HEAD_RADIUS * 0.72, 50.0));
+        let cued = notation_harmonic_head_points(100.0, 50.0, NOTATION_CUE_HEAD_SCALE);
+        assert!(cued[0].1 > points[0].1, "cue scale shrinks the diamond vertically");
+        // Layout carries the flag through untouched.
+        let mut marked = render_test_note(64, 0.0, 1.0);
+        marked.harmonic = true;
+        let plain = render_test_note(64, 1.0, 1.0);
+        let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0]);
+        assert!(layout[0].harmonic && !layout[1].harmonic);
     }
 
     #[test]
@@ -8772,6 +8839,7 @@ mod tests {
                 gliss_start: false,
                 gliss_end: false,
                 cue: false,
+                harmonic: false,
             }
         };
         let notes = vec![

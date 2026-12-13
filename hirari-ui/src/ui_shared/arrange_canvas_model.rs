@@ -441,6 +441,10 @@ pub struct PianoNote {
     /// smaller painted head. Carried through notes_to_contracts
     /// like take_id.
     pub cue: bool,
+    /// Harmonic-notehead mark mirrored from the contract
+    /// (batch 519): diamond head. Carried through
+    /// notes_to_contracts like take_id.
+    pub harmonic: bool,
 }
 
 /// Formats a MIDI pitch without underflowing at note 0 (`C-1`). Values above
@@ -549,6 +553,8 @@ pub(crate) fn try_parse_midi_notes_with_onsets(
         gliss_end: bool,
         #[serde(default)]
         cue: bool,
+        #[serde(default)]
+        harmonic: bool,
     }
     let layouts = serde_json::from_str::<Vec<NoteLayout>>(notes_json).ok()?;
     let mut notes = layouts
@@ -594,6 +600,7 @@ pub(crate) fn try_parse_midi_notes_with_onsets(
                     gliss_start: layout.gliss_start,
                     gliss_end: layout.gliss_end,
                     cue: layout.cue,
+                    harmonic: layout.harmonic,
                 },
                 layout.start_sample,
             ))

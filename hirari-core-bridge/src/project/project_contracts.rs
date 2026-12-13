@@ -942,6 +942,12 @@ pub struct MidiNoteContract {
     /// only when true, so legacy documents stay byte-identical.
     #[serde(default, skip_serializing_if = "is_false")]
     pub cue: bool,
+    /// Harmonic notehead (batch 519): the head paints as a
+    /// diamond. Notation authorship only (playback ignores
+    /// it, like `voice`). Serialized only when true, so
+    /// legacy documents stay byte-identical.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub harmonic: bool,
 }
 
 /// MIDI messages emitted for an articulation at note-on or note-off.

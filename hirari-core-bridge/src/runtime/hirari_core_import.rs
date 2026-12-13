@@ -147,6 +147,9 @@ struct ImportBeatNote {
     /// Cue note (batch 518; MusicXML cue only — MIDI import
     /// leaves false).
     cue: bool,
+    /// Harmonic notehead (batch 519; MusicXML notehead only —
+    /// MIDI import leaves false).
+    harmonic: bool,
 }
 
 struct ImportBeatTrack {
@@ -408,6 +411,7 @@ impl HirariCore {
                             gliss_start: false,
                             gliss_end: false,
                             cue: false,
+                            harmonic: false,
                             slur_start: false,
                             slur_end: false,
                         }
@@ -472,6 +476,7 @@ impl HirariCore {
                         gliss_start: note.gliss_start,
                         gliss_end: note.gliss_end,
                         cue: note.cue,
+                        harmonic: note.harmonic,
                         slur_start: note.slur_start,
                         slur_end: note.slur_end,
                     })
@@ -725,6 +730,7 @@ impl HirariCore {
                     gliss_start: note.gliss_start,
                     gliss_end: note.gliss_end,
                     cue: note.cue,
+                    harmonic: note.harmonic,
                 };
                 if contract.validate().is_err() {
                     return Err(fail(NoteImportFailure::new(
@@ -1633,6 +1639,7 @@ mod import_tests {
                 gliss_start: false,
                 gliss_end: false,
                 cue: false,
+                harmonic: false,
             }],
         }];
         let bytes = crate::musicxml::export_musicxml_mxl(

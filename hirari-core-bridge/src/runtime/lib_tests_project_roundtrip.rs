@@ -1458,6 +1458,7 @@ fn an_expression_map_articulation_above_127_survives_a_project_reload() {
         gliss_start: false,
         gliss_end: false,
         cue: false,
+        harmonic: false,
     });
     document.save_atomic(&fixture.path).unwrap();
 
@@ -8137,6 +8138,7 @@ fn note_voice_persists_and_validates() {
         gliss_start: false,
         gliss_end: false,
         cue: false,
+        harmonic: false,
     };
     assert!(note.validate().is_ok());
     // Voice 1 (0) is skipped on serialize — legacy bytes unchanged.
@@ -8199,6 +8201,7 @@ fn note_grace_persists_and_legacy_loads_plain() {
         gliss_start: false,
         gliss_end: false,
         cue: false,
+        harmonic: false,
     };
     let plain = serde_json::to_string(&note).unwrap();
     assert!(!plain.contains("\"grace\""), "plain note must not serialize grace: {plain}");
@@ -8253,6 +8256,7 @@ fn note_stem_up_persists_and_legacy_loads_none() {
         gliss_start: false,
         gliss_end: false,
         cue: false,
+        harmonic: false,
     };
     let plain = serde_json::to_string(&note).unwrap();
     assert!(!plain.contains("\"stem_up\""), "auto must not serialize: {plain}");
@@ -8310,6 +8314,7 @@ fn note_fermata_persists_and_legacy_loads_unmarked() {
         gliss_start: false,
         gliss_end: false,
         cue: false,
+        harmonic: false,
     };
     let plain = serde_json::to_string(&note).unwrap();
     assert!(!plain.contains("\"fermata\""), "plain note must not serialize fermata: {plain}");
@@ -8363,6 +8368,7 @@ fn note_slur_flags_persist_and_legacy_loads_unmarked() {
         gliss_start: false,
         gliss_end: false,
         cue: false,
+        harmonic: false,
     };
     let plain = serde_json::to_string(&note).unwrap();
     assert!(
@@ -8426,6 +8432,7 @@ fn note_hairpin_role_persists_validates_bounds_and_legacy_loads_none() {
         gliss_start: false,
         gliss_end: false,
         cue: false,
+        harmonic: false,
     };
     let plain = serde_json::to_string(&note).unwrap();
     assert!(
@@ -8486,6 +8493,7 @@ fn note_breath_persists_and_legacy_loads_unmarked() {
         gliss_start: false,
         gliss_end: false,
         cue: false,
+        harmonic: false,
     };
     let plain = serde_json::to_string(&note).unwrap();
     assert!(
@@ -8543,6 +8551,7 @@ fn note_ottava_role_persists_validates_bounds_and_legacy_loads_none() {
         gliss_start: false,
         gliss_end: false,
         cue: false,
+        harmonic: false,
     };
     let plain = serde_json::to_string(&note).unwrap();
     assert!(
@@ -8603,6 +8612,7 @@ fn note_ornament_persists_validates_bounds_and_legacy_loads_none() {
         gliss_start: false,
         gliss_end: false,
         cue: false,
+        harmonic: false,
     };
     let plain = serde_json::to_string(&note).unwrap();
     assert!(
@@ -8663,6 +8673,7 @@ fn note_arpeggio_persists_and_legacy_loads_unmarked() {
         gliss_start: false,
         gliss_end: false,
         cue: false,
+        harmonic: false,
     };
     let plain = serde_json::to_string(&note).unwrap();
     assert!(
@@ -8720,6 +8731,7 @@ fn note_tremolo_persists_validates_bounds_and_legacy_loads_none() {
         gliss_start: false,
         gliss_end: false,
         cue: false,
+        harmonic: false,
     };
     let plain = serde_json::to_string(&note).unwrap();
     assert!(
@@ -8779,6 +8791,7 @@ fn note_gliss_flags_persist_and_legacy_loads_unmarked() {
         gliss_start: false,
         gliss_end: false,
         cue: false,
+        harmonic: false,
     };
     let plain = serde_json::to_string(&note).unwrap();
     assert!(
@@ -8842,6 +8855,7 @@ fn note_cue_persists_and_legacy_loads_unmarked() {
         gliss_start: false,
         gliss_end: false,
         cue: false,
+        harmonic: false,
     };
     let plain = serde_json::to_string(&note).unwrap();
     assert!(
@@ -8858,6 +8872,64 @@ fn note_cue_persists_and_legacy_loads_unmarked() {
     let legacy_note: crate::project_contracts::MidiNoteContract =
         serde_json::from_str(&legacy).unwrap();
     assert!(!legacy_note.cue);
+}
+
+// Batch 519: the harmonic flag persists on the note contract
+// (additive field): marked notes serialize with
+// `"harmonic":true`, plain notes (and legacy documents without
+// the field) stay byte-identical and load unmarked.
+#[test]
+fn note_harmonic_persists_and_legacy_loads_unmarked() {
+    let mut note = crate::project_contracts::MidiNoteContract {
+        track_id: 1,
+        region_id: 0,
+        pitch: 64,
+        midi_channel: 0,
+        articulation: 0,
+        velocity: 100,
+        start_sample: 0,
+        length_samples: 600,
+        lyric: String::new(),
+        phoneme: String::new(),
+        pitch_curve_cents: Vec::new(),
+        vibrato_depth_cents: 0,
+        vibrato_rate_millihz: 5_000,
+        portamento_samples: 0,
+        probability: 100,
+        repeat_count: 1,
+        take_id: 0,
+        voice: 0,
+        grace: false,
+        stem_up: None,
+        fermata: false,
+        slur_start: false,
+        slur_end: false,
+        hairpin: 0,
+        breath: false,
+        ottava: 0,
+        ornament: 0,
+        arpeggio: false,
+        tremolo: 0,
+        gliss_start: false,
+        gliss_end: false,
+        cue: false,
+        harmonic: false,
+    };
+    let plain = serde_json::to_string(&note).unwrap();
+    assert!(
+        !plain.contains("\"harmonic\""),
+        "plain note must not serialize harmonic: {plain}"
+    );
+    note.harmonic = true;
+    let marked = serde_json::to_string(&note).unwrap();
+    assert!(marked.contains("\"harmonic\":true"), "{marked}");
+    let back: crate::project_contracts::MidiNoteContract =
+        serde_json::from_str(&marked).unwrap();
+    assert!(back.harmonic);
+    let legacy = marked.replace(",\"harmonic\":true", "");
+    let legacy_note: crate::project_contracts::MidiNoteContract =
+        serde_json::from_str(&legacy).unwrap();
+    assert!(!legacy_note.harmonic);
 }
 
 // ARA2 region binding: the endpoint binds to a live engine region's

@@ -234,6 +234,7 @@ impl HirariCore {
                         gliss_start: false,
                         gliss_end: false,
                         cue: false,
+                        harmonic: false,
                     },
                 );
             }
@@ -301,6 +302,7 @@ impl HirariCore {
                         gliss_start: false,
                         gliss_end: false,
                         cue: false,
+                        harmonic: false,
                     },
                 );
             }

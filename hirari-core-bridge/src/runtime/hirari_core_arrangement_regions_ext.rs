@@ -934,6 +934,7 @@ impl HirariCore {
                 gliss_start: false,
                 gliss_end: false,
                 cue: false,
+                harmonic: false,
             });
         }
         let count = extracted.len();

@@ -4899,6 +4899,7 @@ mod navigation_tests {
                 gliss_start: false,
                 gliss_end: false,
                 cue: false,
+                harmonic: false,
             }
         };
         assert!(core.replace_midi_note_contracts(

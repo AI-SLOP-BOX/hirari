@@ -57,6 +57,9 @@ pub struct MusicXmlNote {
     pub gliss_end: bool,
     /// Cue note from the `<cue/>` note element (batch 518).
     pub cue: bool,
+    /// Harmonic diamond notehead from `<notehead>diamond`
+    /// (batch 519).
+    pub harmonic: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -828,6 +831,8 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
                             .unwrap_or(0);
                         let grace = child(element, "grace").is_some();
                         let cue = child(element, "cue").is_some();
+                        let harmonic = child_text(element, "notehead")
+                            .is_some_and(|value| value.trim() == "diamond");
                         if duration == 0 && !grace {
                             continue;
                         }
@@ -951,6 +956,7 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
                                     gliss_start,
                                     gliss_end,
                                     cue,
+                                    harmonic,
                                 });
                                 if grace {
                                     let index = notes.len() - 1;
@@ -1191,6 +1197,8 @@ pub struct MusicXmlExportNote {
     pub gliss_end: bool,
     /// Emit `<cue/>` (batch 518).
     pub cue: bool,
+    /// Emit `<notehead>diamond</notehead>` (batch 519).
+    pub harmonic: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1658,6 +1666,11 @@ pub fn export_musicxml(
                 };
                 let grace_xml = if note.grace { "<grace/>" } else { "" };
                 let cue_xml = if note.cue { "<cue/>" } else { "" };
+                let notehead_xml = if note.harmonic {
+                    "<notehead>diamond</notehead>"
+                } else {
+                    ""
+                };
                 let chord_xml = if note.grace && prev_grace_start == Some(start) {
                     "<chord/>"
                 } else {
@@ -1667,7 +1680,7 @@ pub fn export_musicxml(
                     prev_grace_start = Some(start);
                 }
                 xml.push_str(&format!(
-                    "{dynamic_xml}{wedge_xml}{octave_xml}<note>{grace_xml}{cue_xml}{chord_xml}<pitch><step>{step}</step>{alter}<octave>{octave}</octave></pitch><duration>{duration}</duration>{tie_stop_xml}<voice>{voice}</voice><type>{note_type}</type>{dots}<play><other-play type=\"velocity\">{}</other-play></play>{notations}{lyric}</note>",
+                    "{dynamic_xml}{wedge_xml}{octave_xml}<note>{grace_xml}{cue_xml}{chord_xml}<pitch><step>{step}</step>{alter}<octave>{octave}</octave></pitch><duration>{duration}</duration>{tie_stop_xml}<voice>{voice}</voice><type>{note_type}</type>{dots}{notehead_xml}<play><other-play type=\"velocity\">{}</other-play></play>{notations}{lyric}</note>",
                     note.velocity,
                 ));
                 if !note.grace {
@@ -1771,6 +1784,7 @@ mod tests {
                     gliss_start: false,
                     gliss_end: false,
                     cue: false,
+                    harmonic: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1792,6 +1806,7 @@ mod tests {
                     gliss_start: false,
                     gliss_end: false,
                     cue: false,
+                    harmonic: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1813,6 +1828,7 @@ mod tests {
                     gliss_start: false,
                     gliss_end: false,
                     cue: false,
+                    harmonic: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1896,6 +1912,7 @@ mod tests {
                     gliss_start: false,
                     gliss_end: false,
                     cue: false,
+                    harmonic: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1917,6 +1934,7 @@ mod tests {
                     gliss_start: false,
                     gliss_end: false,
                     cue: false,
+                    harmonic: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1990,6 +2008,7 @@ mod tests {
                     gliss_start: false,
                     gliss_end: false,
                     cue: false,
+                    harmonic: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2011,6 +2030,7 @@ mod tests {
                     gliss_start: false,
                     gliss_end: false,
                     cue: false,
+                    harmonic: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2032,6 +2052,7 @@ mod tests {
                     gliss_start: false,
                     gliss_end: false,
                     cue: false,
+                    harmonic: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2053,6 +2074,7 @@ mod tests {
                     gliss_start: false,
                     gliss_end: false,
                     cue: false,
+                    harmonic: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2188,6 +2210,7 @@ mod tests {
                     gliss_start: false,
                     gliss_end: false,
                     cue: false,
+                    harmonic: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2209,6 +2232,7 @@ mod tests {
                     gliss_start: false,
                     gliss_end: false,
                     cue: false,
+                    harmonic: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2361,6 +2385,7 @@ mod tests {
                     gliss_start: false,
                     gliss_end: false,
                     cue: false,
+                    harmonic: false,
                 },
                 MusicXmlExportNote {
                     start_beat: 1.0,
@@ -2382,6 +2407,7 @@ mod tests {
                     gliss_start: false,
                     gliss_end: false,
                     cue: false,
+                    harmonic: false,
                 },
             ],
         });
@@ -2570,6 +2596,7 @@ mod tests {
                     gliss_start: false,
                     gliss_end: false,
                     cue: false,
+                    harmonic: false,
                 },
                 MusicXmlExportNote {
                     start_beat: 1.0,
@@ -2591,6 +2618,7 @@ mod tests {
                     gliss_start: false,
                     gliss_end: false,
                     cue: false,
+                    harmonic: false,
                 },
             ],
         });
@@ -2798,6 +2826,45 @@ mod tests {
             .notes
             .iter()
             .map(|note| note.cue)
+            .collect();
+        assert_eq!(flags, vec![true, false]);
+    }
+
+    #[test]
+    fn harmonic_round_trip_and_plain_export_emits_none() {
+        // Batch 519: harmonic notes export <notehead>diamond
+        // and parse back; other noteheads read as normal.
+        let mut parts = export_part();
+        parts[0].notes[1].harmonic = true;
+        let xml = export_musicxml(&parts, &[], &[], "Harm", &[], &KeySignatureContract::default(), &[]).unwrap();
+        assert_eq!(xml.matches("<notehead>diamond</notehead>").count(), 1, "{xml}");
+        let score = parse_musicxml(&xml).unwrap();
+        let flags: Vec<bool> = score.parts[0]
+            .notes
+            .iter()
+            .map(|note| note.harmonic)
+            .collect();
+        assert_eq!(flags, vec![false, true, false]);
+
+        let plain = export_musicxml(&export_part(), &[], &[], "Plain", &[], &KeySignatureContract::default(), &[]).unwrap();
+        assert!(!plain.contains("notehead"), "harmonic-free export:\n{plain}");
+    }
+
+    #[test]
+    fn harmonic_import_maps_diamond_notehead_only() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1"><part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+<part id="P1">
+<measure number="1"><attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><type>quarter</type><notehead>diamond</notehead></note>
+<note><pitch><step>D</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><type>quarter</type><notehead>slash</notehead></note>
+</measure>
+</part></score-partwise>"#;
+        let score = parse_musicxml(xml).unwrap();
+        let flags: Vec<bool> = score.parts[0]
+            .notes
+            .iter()
+            .map(|note| note.harmonic)
             .collect();
         assert_eq!(flags, vec![true, false]);
     }

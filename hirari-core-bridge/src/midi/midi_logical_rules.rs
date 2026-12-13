@@ -276,6 +276,7 @@ mod tests {
             gliss_start: false,
             gliss_end: false,
             cue: false,
+            harmonic: false,
         }
     }
 

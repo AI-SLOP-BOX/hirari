@@ -52,6 +52,7 @@ impl HirariCore {
                 gliss_start: note.gliss_start,
                 gliss_end: note.gliss_end,
                 cue: note.cue,
+                harmonic: note.harmonic,
             });
         }
         let export_parts = grouped

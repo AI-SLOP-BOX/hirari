@@ -1065,6 +1065,7 @@ mod tests {
             gliss_start: false,
             gliss_end: false,
             cue: false,
+            harmonic: false,
         });
         document.midi_events = vec![
             crate::midi::MIDIEvent {
