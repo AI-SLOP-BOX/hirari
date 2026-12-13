@@ -301,6 +301,9 @@ impl HirariCore {
         document.punch_start_sample = punch_points.start_sample;
         document.punch_end_sample = punch_points.end_sample;
         document.punch_enabled = punch_points.enabled;
+        // Batch 477: the key-signature timeline mirror is
+        // authoritative for the document field (like punch points).
+        document.key_signature_events = self.key_signature_events_snapshot();
         document.metronome_enabled = engine.is_metronome_enabled();
         document.master_gain = engine.get_master_gain();
         // Root and scale are control-plane state, not engine state. This

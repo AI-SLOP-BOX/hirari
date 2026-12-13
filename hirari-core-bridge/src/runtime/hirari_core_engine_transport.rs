@@ -221,6 +221,102 @@ impl HirariCore {
         .to_string()
     }
 
+    /// Key-signature timeline snapshot (batch 477): canonical
+    /// strictly-increasing events, empty when the project uses
+    /// the single derived signature everywhere.
+    pub fn key_signature_events_json(&self) -> String {
+        self.key_signature_events
+            .lock()
+            .ok()
+            .and_then(|events| serde_json::to_string(&*events).ok())
+            .unwrap_or_else(|| "[]".to_owned())
+    }
+
+    pub(crate) fn key_signature_events_snapshot(
+        &self,
+    ) -> Vec<crate::project_contracts::KeySignatureEventContract> {
+        self.key_signature_events
+            .lock()
+            .map(|events| events.clone())
+            .unwrap_or_default()
+    }
+
+    /// Bulk restore for load/rollback hydration (records no
+    /// history, like `restore_markers_json`): refuses malformed
+    /// payloads, duplicate/non-increasing beats, and >4096 rows.
+    pub fn restore_key_signature_events_json(&self, snapshot: &str) -> bool {
+        let Ok(mut candidate) =
+            serde_json::from_str::<Vec<crate::project_contracts::KeySignatureEventContract>>(
+                snapshot,
+            )
+        else {
+            return false;
+        };
+        if candidate.len() > 4096
+            || candidate.iter().any(|event| event.validate().is_err())
+        {
+            return false;
+        }
+        candidate.sort_by(|a, b| a.beat.total_cmp(&b.beat));
+        if candidate.windows(2).any(|pair| pair[0].beat == pair[1].beat) {
+            return false;
+        }
+        let Ok(mut current) = self.key_signature_events.lock() else {
+            return false;
+        };
+        *current = candidate;
+        true
+    }
+
+    /// Upserts one timeline event at `beat` (same-beat replaces),
+    /// keeping canonical order. Not undo-recorded in v1 (declared
+    /// cut alongside the timeline itself).
+    pub fn set_key_signature_event(&self, beat: f64, fifths: i8, minor: bool) -> bool {
+        let event = crate::project_contracts::KeySignatureEventContract {
+            beat,
+            fifths,
+            minor,
+        };
+        if event.validate().is_err() {
+            return false;
+        }
+        let Ok(mut current) = self.key_signature_events.lock() else {
+            return false;
+        };
+        if let Some(existing) = current
+            .iter_mut()
+            .find(|item| item.beat.total_cmp(&event.beat) == std::cmp::Ordering::Equal)
+        {
+            *existing = event;
+        } else if current.len() >= 4096 {
+            return false;
+        } else {
+            current.push(event);
+            current.sort_by(|a, b| a.beat.total_cmp(&b.beat));
+        }
+        true
+    }
+
+    /// Removes the event at exactly `beat`; true when one existed.
+    pub fn remove_key_signature_event(&self, beat: f64) -> bool {
+        if !beat.is_finite() {
+            return false;
+        }
+        let Ok(mut current) = self.key_signature_events.lock() else {
+            return false;
+        };
+        let before = current.len();
+        current.retain(|item| item.beat.total_cmp(&beat) != std::cmp::Ordering::Equal);
+        current.len() != before
+    }
+
+    /// Signature active at `beat` on the timeline, falling back
+    /// to the derived project signature before the first event.
+    pub fn key_signature_at_beat(&self, beat: f64) -> crate::project_contracts::KeySignatureContract {
+        let events = self.key_signature_events_snapshot();
+        crate::project_contracts::key_signature_at(&events, beat, self.key_signature())
+    }
+
     pub fn is_playing(&self) -> bool {
         self.engine_opt().is_some_and(|e| e.is_playing())
     }

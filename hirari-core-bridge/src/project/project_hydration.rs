@@ -602,6 +602,7 @@ impl ProjectDocument {
             control_room: None,
             mix_snapshots: Vec::new(),
             ara2_document: None,
+            key_signature_events: Vec::new(),
         };
         let mut document = document;
         if let Some(project_dir) = &project_dir {

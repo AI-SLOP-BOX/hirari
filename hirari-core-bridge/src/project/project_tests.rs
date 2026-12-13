@@ -734,6 +734,7 @@ mod tests {
             control_room: None,
             mix_snapshots: Vec::new(),
             ara2_document: None,
+            key_signature_events: Vec::new(),
         };
         document.metadata.tracks_count = 2;
         assert!(document.validate().is_err());
@@ -900,6 +901,7 @@ mod tests {
             control_room: None,
             mix_snapshots: Vec::new(),
             ara2_document: None,
+            key_signature_events: Vec::new(),
         };
         assert!(document.validate().is_err());
 
@@ -1139,6 +1141,55 @@ mod tests {
         assert!(json.contains("\"lane_steps\":[16,128,8,128,128,4]"), "{json}");
         let back: StepSequencerPatternContract = serde_json::from_str(&json).unwrap();
         assert_eq!(back.lane_steps, short.lane_steps);
+    }
+
+    #[test]
+    fn key_signature_events_validate_and_resolve_at_beat() {
+        // Batch 477: canonical strictly-increasing beats are
+        // required; resolution falls back before the first event.
+        let ev = |beat: f64, fifths: i8, minor: bool| crate::project_contracts::KeySignatureEventContract {
+            beat,
+            fifths,
+            minor,
+        };
+        assert!(ev(0.0, 0, false).validate().is_ok());
+        assert!(ev(-1.0, 0, false).validate().is_err());
+        assert!(ev(0.0, 8, false).validate().is_err());
+        assert!(ev(f64::NAN, 0, false).validate().is_err());
+
+        let fallback =
+            crate::project_contracts::KeySignatureContract::from_fifths(0, crate::project_contracts::KeySignatureMode::Major).unwrap();
+        let events = vec![ev(4.0, 1, false), ev(8.0, -2, true)];
+        assert_eq!(crate::project_contracts::key_signature_at(&events, 0.0, fallback), fallback);
+        assert_eq!(crate::project_contracts::key_signature_at(&events, 3.99, fallback), fallback);
+        assert_eq!(
+            crate::project_contracts::key_signature_at(&events, 4.0, fallback),
+            crate::project_contracts::KeySignatureContract::from_fifths(1, crate::project_contracts::KeySignatureMode::Major).unwrap()
+        );
+        assert_eq!(
+            crate::project_contracts::key_signature_at(&events, 100.0, fallback),
+            crate::project_contracts::KeySignatureContract::from_fifths(-2, crate::project_contracts::KeySignatureMode::Minor).unwrap()
+        );
+        assert_eq!(crate::project_contracts::key_signature_at(&events, f64::NAN, fallback), fallback);
+
+        // Document validation: canonical order or refusal.
+        let mut document =
+            ProjectDocument::from_layout_json("Keys", 120.0, 48_000.0, "[]").unwrap();
+        document.key_signature_events = vec![ev(8.0, -2, true), ev(4.0, 1, false)];
+        assert!(
+            document.validate().is_err(),
+            "descending beats must refuse: {:?}",
+            document.key_signature_events
+        );
+        document.key_signature_events = vec![ev(4.0, 1, false), ev(4.0, 2, false)];
+        assert!(document.validate().is_err(), "duplicate beats must refuse");
+        document.key_signature_events = vec![ev(4.0, 1, false), ev(8.0, -2, true)];
+        document.validate().unwrap();
+        // Empty timeline serializes identically to legacy (field
+        // skipped), non-empty round-trips.
+        document.key_signature_events.clear();
+        let json = serde_json::to_string(&document).unwrap();
+        assert!(!json.contains("key_signature_events"), "{json}");
     }
 
 }

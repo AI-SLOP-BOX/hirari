@@ -576,6 +576,11 @@ impl HirariCore {
         if !self.restore_markers_json(&markers_json) {
             anyhow::bail!("failed to restore markers during project rollback");
         }
+        let key_events_json = serde_json::to_string(&state.document.key_signature_events)
+            .map_err(|_| anyhow::anyhow!("key signature rollback state is malformed"))?;
+        if !self.restore_key_signature_events_json(&key_events_json) {
+            anyhow::bail!("failed to restore key signature events during project rollback");
+        }
         let arranger_json = serde_json::to_string(&state.document.arranger_sections)
             .map_err(|_| anyhow::anyhow!("arranger rollback state is malformed"))?;
         if !self.restore_arranger_sections_json(&arranger_json) {

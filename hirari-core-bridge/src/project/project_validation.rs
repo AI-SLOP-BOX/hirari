@@ -808,6 +808,21 @@ impl ProjectDocument {
         {
             bail!("Track Stack base volumes do not cover every member track");
         }
+        if self.key_signature_events.len() > 4096 {
+            bail!("too many key signature events");
+        }
+        {
+            let mut previous_beat: Option<f64> = None;
+            for event in &self.key_signature_events {
+                event.validate()?;
+                if previous_beat.is_some_and(|previous| {
+                    event.beat.total_cmp(&previous) != std::cmp::Ordering::Greater
+                }) {
+                    bail!("key signature events are not in canonical beat order");
+                }
+                previous_beat = Some(event.beat);
+            }
+        }
         if self.markers.len() > 65_536 {
             bail!("too many arrangement markers");
         }

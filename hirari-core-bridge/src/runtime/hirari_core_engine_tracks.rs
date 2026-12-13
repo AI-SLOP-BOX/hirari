@@ -1139,6 +1139,8 @@ impl HirariCore {
         assignments.clear();
         let mut patterns = self.step_sequencer_patterns.lock_recover();
         patterns.clear();
+        let mut key_events = self.key_signature_events.lock_recover();
+        key_events.clear();
         let mut stacks = self.track_stacks.lock_recover();
         stacks.clear();
         let mut bases = self

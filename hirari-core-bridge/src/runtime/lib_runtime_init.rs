@@ -116,6 +116,7 @@ impl HirariCore {
                     end_beat: None,
                 },
             ]),
+            key_signature_events: RevisionedMutex::new(Vec::new()),
             arranger_sections: RevisionedMutex::new(Vec::new()),
             groove_templates: RevisionedMutex::new(Vec::new()),
             hitpoints: RevisionedMutex::new(Vec::new()),

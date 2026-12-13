@@ -443,6 +443,17 @@ impl HirariCore {
                 "loaded project contains invalid arrangement markers"
             )));
         }
+        let key_events_json =
+            serde_json::to_string(&document.key_signature_events).map_err(|error| {
+                rollback_error(anyhow::anyhow!(
+                    "key signature event serialization failed: {error}"
+                ))
+            })?;
+        if !self.restore_key_signature_events_json(&key_events_json) {
+            return Err(rollback_error(anyhow::anyhow!(
+                "loaded project contains invalid key signature events"
+            )));
+        }
 
         let arranger_json = serde_json::to_string(&document.arranger_sections).map_err(|error| {
             rollback_error(anyhow::anyhow!(

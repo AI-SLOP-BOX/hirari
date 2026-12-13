@@ -316,6 +316,7 @@ pub fn import_dawproject_file(
         control_room: None,
         mix_snapshots: Vec::new(),
         ara2_document: None,
+        key_signature_events: Vec::new(),
     };
     document
         .validate()

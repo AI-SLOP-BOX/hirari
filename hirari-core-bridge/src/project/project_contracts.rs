@@ -1699,6 +1699,71 @@ impl AutomationPointContract {
     }
 }
 
+/// One key-signature change on the project timeline (batch 477):
+/// from `beat` onward the signature is `fifths`/`minor` until the
+/// next event. Events are stored in strictly increasing beat
+/// order (document validation enforces the canonical order, like
+/// markers). The single derived project signature
+/// ([`KeySignatureContract`] via the tonal state) remains the
+/// fallback before the first event and drives tonal consumers;
+/// notation spelling and MusicXML interchange resolve per-onset
+/// through [`key_signature_at`].
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct KeySignatureEventContract {
+    pub beat: f64,
+    pub fifths: i8,
+    #[serde(default)]
+    pub minor: bool,
+}
+
+impl KeySignatureEventContract {
+    pub fn validate(&self) -> Result<()> {
+        if !self.beat.is_finite() || self.beat < 0.0 {
+            bail!("key signature event beat must be finite and non-negative");
+        }
+        if !(-7..=7).contains(&self.fifths) {
+            bail!("key signature event fifths is outside -7..=7");
+        }
+        Ok(())
+    }
+
+    pub fn signature(&self) -> KeySignatureContract {
+        KeySignatureContract::from_fifths(
+            self.fifths,
+            if self.minor {
+                KeySignatureMode::Minor
+            } else {
+                KeySignatureMode::Major
+            },
+        )
+        .unwrap_or_default()
+    }
+}
+
+/// Signature active at `beat`: the last event at-or-before it, or
+/// `fallback` (the derived project signature) before the first
+/// event. `events` must be in the canonical strictly-increasing
+/// beat order (document validation guarantees it); a non-finite
+/// beat resolves to the fallback.
+pub fn key_signature_at(
+    events: &[KeySignatureEventContract],
+    beat: f64,
+    fallback: KeySignatureContract,
+) -> KeySignatureContract {
+    if !beat.is_finite() {
+        return fallback;
+    }
+    let mut current = fallback;
+    for event in events {
+        if event.beat <= beat {
+            current = event.signature();
+        } else {
+            break;
+        }
+    }
+    current
+}
+
 /// A persisted macro fan-out edge.  Macro values stay normalized (0..=1),
 /// while the edge carries the target parameter range and curve so the same
 /// mapping can be reconstructed after reload on any plugin format.

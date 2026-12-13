@@ -319,6 +319,12 @@ pub struct HirariCore {
     /// multiplying an already-scaled native fader.
     track_stack_base_volumes: std::sync::Arc<std::sync::Mutex<HashMap<u32, f32>>>,
     markers: RevisionedMutex<Vec<MarkerContract>>,
+    /// Key-signature timeline mirror (batch 477): strictly
+    /// increasing beats, persisted in the document like markers.
+    /// Edits are not undo-recorded in v1 (declared cut; the
+    /// marker-history machinery is not extended to this table).
+    key_signature_events:
+        RevisionedMutex<Vec<crate::project_contracts::KeySignatureEventContract>>,
     arranger_sections: RevisionedMutex<Vec<crate::project_contracts::ArrangerSectionContract>>,
     groove_templates: RevisionedMutex<Vec<crate::project_contracts::GrooveMapContract>>,
     hitpoints: RevisionedMutex<Vec<crate::project_contracts::HitpointContract>>,

@@ -174,6 +174,12 @@ pub struct ProjectDocument {
     pub track_stack_base_volumes: Vec<TrackStackBaseVolumeContract>,
     #[serde(default)]
     pub markers: Vec<MarkerContract>,
+    /// Key-signature timeline (batch 477): strictly increasing
+    /// beats; empty in legacy documents (the derived single
+    /// project signature applies everywhere) and skipped on
+    /// serialize while empty so those files stay byte-identical.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub key_signature_events: Vec<crate::project_contracts::KeySignatureEventContract>,
     #[serde(default)]
     pub arranger_sections: Vec<crate::project_contracts::ArrangerSectionContract>,
     /// Groove templates. Empty in legacy documents; the

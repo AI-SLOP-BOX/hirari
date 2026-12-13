@@ -83,6 +83,7 @@ fn project(path: &str) -> ProjectDocument {
         control_room: None,
         mix_snapshots: Vec::new(),
         ara2_document: None,
+        key_signature_events: Vec::new(),
     }
 }
 

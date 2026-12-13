@@ -502,3 +502,55 @@ fn repeat_count_expands_in_packed_snapshot() {
     assert!(core.replace_midi_note_contracts(vec![single], false));
     assert_eq!(core.midi_notes_snapshot().len(), 9);
 }
+
+#[test]
+fn key_signature_timeline_upsert_restore_and_clear() {
+    // Batch 477 core mirror: upsert keeps canonical order,
+    // same-beat replaces, restore validates, at-beat resolves
+    // against the derived project key, new_project clears.
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core must initialize");
+    assert_eq!(core.key_signature_events_json(), "[]");
+    assert!(core.set_key_signature_event(8.0, -2, true));
+    assert!(core.set_key_signature_event(4.0, 1, false));
+    assert!(core.set_key_signature_event(8.0, -1, false), "same beat replaces");
+    let events: serde_json::Value =
+        serde_json::from_str(&core.key_signature_events_json()).unwrap();
+    assert_eq!(events.as_array().unwrap().len(), 2);
+    assert_eq!(events[0]["beat"], 4.0);
+    assert_eq!(events[1]["fifths"], -1);
+    assert_eq!(events[1]["minor"], false);
+    // at-beat resolution (fallback = derived project key, C major here)
+    let fallback = core.key_signature();
+    assert_eq!(core.key_signature_at_beat(0.0), fallback);
+    assert_eq!(
+        core.key_signature_at_beat(4.0),
+        crate::project_contracts::KeySignatureContract::from_fifths(
+            1,
+            crate::project_contracts::KeySignatureMode::Major,
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        core.key_signature_at_beat(99.0),
+        crate::project_contracts::KeySignatureContract::from_fifths(
+            -1,
+            crate::project_contracts::KeySignatureMode::Major,
+        )
+        .unwrap()
+    );
+    // Bulk restore refuses duplicates and garbage.
+    assert!(!core.restore_key_signature_events_json("not json"));
+    assert!(!core.restore_key_signature_events_json(
+        r#"[{"beat":1.0,"fifths":0},{"beat":1.0,"fifths":1}]"#
+    ));
+    assert!(core.restore_key_signature_events_json(
+        r#"[{"beat":2.0,"fifths":3,"minor":true}]"#
+    ));
+    assert_eq!(core.key_signature_events_json(), r#"[{"beat":2.0,"fifths":3,"minor":true}]"#);
+    assert!(core.remove_key_signature_event(2.0));
+    assert!(!core.remove_key_signature_event(2.0));
+    assert!(core.set_key_signature_event(0.0, 2, false));
+    core.new_project();
+    assert_eq!(core.key_signature_events_json(), "[]", "new project clears the timeline");
+}
