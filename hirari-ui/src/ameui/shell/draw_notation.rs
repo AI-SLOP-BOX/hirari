@@ -416,6 +416,32 @@ fn notation_final_barline(
     (end > window_start + 1.0e-6 && end <= window_end).then_some(end)
 }
 
+/// Change barline beats (batch 535): beats where the meter
+/// actually changes (prevailing comparison, 4/4 default) or a
+/// key-signature timeline event lands — those barlines paint
+/// double. Pure so placement policy is testable.
+fn notation_change_barline_beats(
+    meters: &[(f64, u8, u8)],
+    key_events: &[hirari_core_bridge::project_contracts::KeySignatureEventContract],
+) -> Vec<f64> {
+    let mut beats: Vec<f64> = Vec::new();
+    let mut prevailing: (u8, u8) = (4, 4);
+    for &(beat, num, den) in meters {
+        if beat.is_finite() && beat > 1.0e-6 && (num, den) != prevailing {
+            beats.push(beat);
+            prevailing = (num, den);
+        }
+    }
+    for event in key_events {
+        if event.beat.is_finite() && event.beat > 1.0e-6 {
+            beats.push(event.beat);
+        }
+    }
+    beats.sort_by(f64::total_cmp);
+    beats.dedup_by(|a, b| (*a - *b).abs() <= 1.0e-6);
+    beats
+}
+
 /// Measure numbers to paint (batch 529): every measure start
 /// inside `[window_start, window_end)` with its project
 /// number. Pure so placement policy is testable.
@@ -5146,6 +5172,15 @@ impl HirariAmeApp {
         }
         let bar_color = themed(context.theme().text, 130);
         let bar_s = Stroke::new(1.0);
+        // Batch 535: meter/key change beats paint double bars.
+        let change_bars = {
+            let meter_events = self.core.as_ref().map_or_else(Vec::new, |core| {
+                crate::ui_shared::arrange_model::valid_time_signatures(
+                    &core.get_time_signature_events(),
+                )
+            });
+            notation_change_barline_beats(&meter_events, &self.key_signature_events.get())
+        };
         for measure in &measure_starts {
             let beat = f64::from(measure.beat);
             if beat <= window_start || beat >= window_start + window_beats {
@@ -5159,6 +5194,15 @@ impl HirariAmeApp {
                 None,
                 &Line::new((x, treble_top), (x, geometry.treble_bottom())),
             );
+            if change_bars.iter().any(|change| (change - beat).abs() <= 1.0e-6) {
+                scene.stroke(
+                    &bar_s,
+                    Affine::IDENTITY,
+                    bar_color,
+                    None,
+                    &Line::new((x + 4.0, treble_top), (x + 4.0, geometry.treble_bottom())),
+                );
+            }
         }
         // Batch 534: final barline (thin-thick) at the project
         // end when the window reaches it.
@@ -8925,6 +8969,29 @@ mod tests {
         assert_eq!(notation_final_barline(&[], &measures, 0.0, 64.0), Some(12.0), "4/4 default");
         assert_eq!(notation_final_barline(&[(0.0, 4, 4)], &measures, 16.0, 32.0), None);
         assert_eq!(notation_final_barline(&[(0.0, 4, 4)], &[], 0.0, 64.0), None);
+    }
+
+    #[test]
+    fn change_barline_beats_collect_meter_and_key_changes() {
+        // Batch 535: real meter changes + key events, deduped;
+        // an initial 4/4 event and repeat meters do not count.
+        let meters: Vec<(f64, u8, u8)> = vec![
+            (0.0, 4, 4),
+            (8.0, 3, 4),
+            (12.0, 3, 4),
+            (16.0, 6, 8),
+        ];
+        let key = |beat: f64| {
+            hirari_core_bridge::project_contracts::KeySignatureEventContract {
+                beat,
+                fifths: 1,
+                minor: false,
+            }
+        };
+        let beats = notation_change_barline_beats(&meters, &[key(8.0), key(20.0), key(0.0)]);
+        assert_eq!(beats, vec![8.0, 16.0, 20.0]);
+        assert!(notation_change_barline_beats(&[], &[]).is_empty());
+        assert!(notation_change_barline_beats(&[(0.0, 4, 4)], &[]).is_empty());
     }
 
     #[test]
