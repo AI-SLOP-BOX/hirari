@@ -5314,20 +5314,33 @@ fn paint_notation_note(
     }
 }
 
-/// Page starts for the all-pages PDF (batch 542): beat 0 and
-/// every span multiple strictly below `end_beat`, capped at
-/// [`NOTATION_PDF_MAX_PAGES`]. Pure so paging is pinned in tests.
-fn notation_pdf_page_starts(end_beat: f64, span_beats: f64) -> Vec<f64> {
+/// Page starts for the all-pages PDF (batch 542; bar-aligned
+/// in batch 546): beat 0, then each next start one span later
+/// snapped BACK to the bar at-or-before that nominal offset
+/// (so a page never starts mid-bar; the overlap repeats at
+/// most one bar of music — declared). Without a measure map
+/// the plain span multiples stand. Progress is guaranteed
+/// even for bars longer than the span. Capped at
+/// [`NOTATION_PDF_MAX_PAGES`]. Pure so paging is pinned.
+fn notation_pdf_page_starts(
+    end_beat: f64,
+    span_beats: f64,
+    measure_starts: &[MeasureStart],
+) -> Vec<f64> {
     let span = sanitize_notation_window_beats(span_beats);
     let mut starts = vec![0.0];
-    let mut next = span;
-    while next.is_finite()
-        && end_beat.is_finite()
-        && next < end_beat
-        && starts.len() < NOTATION_PDF_MAX_PAGES
-    {
-        starts.push(next);
-        next += span;
+    while starts.len() < NOTATION_PDF_MAX_PAGES {
+        let last = *starts.last().unwrap();
+        let nominal = last + span;
+        if !(nominal.is_finite() && end_beat.is_finite() && nominal < end_beat) {
+            break;
+        }
+        let snapped = if measure_starts.is_empty() {
+            nominal
+        } else {
+            bar_start_at_or_before(nominal, measure_starts)
+        };
+        starts.push(if snapped > last { snapped } else { nominal });
     }
     starts
 }
@@ -7184,7 +7197,8 @@ impl HirariAmeApp {
             .filter(|note| note.track_id == track_id)
             .map(|note| f64::from(note.start_beat) + f64::from(note.length_beats))
             .fold(0.0f64, |a, b| a.max(b));
-        let starts = notation_pdf_page_starts(end_beat, span);
+        let measure_starts = self.measure_starts.get();
+        let starts = notation_pdf_page_starts(end_beat, span, &measure_starts);
         let saved = notation_view_snapshot();
         let mut images: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(starts.len());
         for start in &starts {
@@ -7274,7 +7288,8 @@ impl HirariAmeApp {
             .filter(|note| note.track_id == track_id)
             .map(|note| f64::from(note.start_beat) + f64::from(note.length_beats))
             .fold(0.0f64, |a, b| a.max(b));
-        let starts = notation_pdf_page_starts(end_beat, span);
+        let measure_starts = self.measure_starts.get();
+        let starts = notation_pdf_page_starts(end_beat, span, &measure_starts);
         let saved = notation_view_snapshot();
         let collected: Result<Vec<vello::Scene>, String> = starts
             .iter()
@@ -8766,15 +8781,53 @@ mod tests {
         // Batch 542: page starts are span multiples strictly
         // below the end (capped), and the multi writer emits one
         // Page object per image with a matching /Count.
-        assert_eq!(notation_pdf_page_starts(0.0, 64.0), vec![0.0]);
-        assert_eq!(notation_pdf_page_starts(64.0, 64.0), vec![0.0]);
-        assert_eq!(notation_pdf_page_starts(65.0, 64.0), vec![0.0, 64.0]);
-        assert_eq!(notation_pdf_page_starts(130.0, 64.0), vec![0.0, 64.0, 128.0]);
+        assert_eq!(notation_pdf_page_starts(0.0, 64.0, &[]), vec![0.0]);
+        assert_eq!(notation_pdf_page_starts(64.0, 64.0, &[]), vec![0.0]);
+        assert_eq!(notation_pdf_page_starts(65.0, 64.0, &[]), vec![0.0, 64.0]);
         assert_eq!(
-            notation_pdf_page_starts(100_000.0, 64.0).len(),
+            notation_pdf_page_starts(130.0, 64.0, &[]),
+            vec![0.0, 64.0, 128.0]
+        );
+        assert_eq!(
+            notation_pdf_page_starts(100_000.0, 64.0, &[]).len(),
             NOTATION_PDF_MAX_PAGES
         );
-        assert_eq!(notation_pdf_page_starts(65.0, f64::NAN), vec![0.0, 64.0]);
+        assert_eq!(notation_pdf_page_starts(65.0, f64::NAN, &[]), vec![0.0, 64.0]);
+
+        // Batch 546: with a measure map each start snaps back to
+        // the bar at-or-before the nominal offset (3/4 here:
+        // 64 -> 63, then 127 -> 126), never starting mid-bar.
+        let measures_3_4: Vec<MeasureStart> = (0..60)
+            .map(|i| MeasureStart {
+                beat: (i * 3) as f32,
+                number: i + 1,
+            })
+            .collect();
+        assert_eq!(
+            notation_pdf_page_starts(130.0, 64.0, &measures_3_4),
+            vec![0.0, 63.0, 126.0]
+        );
+        // 4/4-aligned nominal offsets stay put.
+        let measures_4_4: Vec<MeasureStart> = (0..40)
+            .map(|i| MeasureStart {
+                beat: (i * 4) as f32,
+                number: i + 1,
+            })
+            .collect();
+        assert_eq!(
+            notation_pdf_page_starts(130.0, 64.0, &measures_4_4),
+            vec![0.0, 64.0, 128.0]
+        );
+        // A bar longer than the span cannot stall paging: the
+        // nominal offset stands in for that step.
+        let long_bar = vec![
+            MeasureStart { beat: 0.0, number: 1 },
+            MeasureStart { beat: 100.0, number: 2 },
+        ];
+        assert_eq!(
+            notation_pdf_page_starts(200.0, 32.0, &long_bar)[..5],
+            [0.0, 32.0, 64.0, 96.0, 100.0]
+        );
 
         let red = vec![255u8, 0, 0, 255];
         let blue = vec![0u8, 0, 255, 255];
