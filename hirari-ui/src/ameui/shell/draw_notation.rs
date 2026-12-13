@@ -1668,7 +1668,39 @@ fn notation_chord_onsets(
 /// the middle line owns it), so chords beam like single notes.
 /// Mixed-length chords never beam (every tone must share the event
 /// length, eighth-or-shorter, to join).
-fn notation_beam_groups(notes: &[NotationRenderNote], bar_starts: &[f64]) -> Vec<Vec<usize>> {
+/// Beam subdivision length in beats (batch 538): the beat
+/// grid beam groups may not cross. Compound meters
+/// (6/8, 9/8, 12/8) group by three denominator units;
+/// sixteenth-and-shorter runs group per beat; eighth runs
+/// group per half bar in even meters and per beat otherwise
+/// (declared simplification of the Gould rules). Pure so
+/// grouping and tests share one definition.
+fn notation_beam_subdivision(meters: &[(f64, u8, u8)], beat: f64, flag_count: u32) -> f64 {
+    let (num, den) = meters
+        .iter()
+        .rev()
+        .find(|(event_beat, _, _)| *event_beat <= beat + 1.0e-6)
+        .map(|&(_, num, den)| (num, den))
+        .unwrap_or((4, 4));
+    if den >= 8 && num > 3 && num % 3 == 0 {
+        return 12.0 / f64::from(den);
+    }
+    if flag_count >= 2 {
+        return 1.0;
+    }
+    let bar_len = f64::from(num) * 4.0 / f64::from(den);
+    if num % 2 == 0 {
+        (bar_len / 2.0).max(1.0)
+    } else {
+        1.0
+    }
+}
+
+fn notation_beam_groups(
+    notes: &[NotationRenderNote],
+    bar_starts: &[f64],
+    meters: &[(f64, u8, u8)],
+) -> Vec<Vec<usize>> {
     let mut bars: Vec<f64> = bar_starts
         .iter()
         .copied()
@@ -1779,8 +1811,26 @@ fn notation_beam_groups(notes: &[NotationRenderNote], bar_starts: &[f64]) -> Vec
                     bars.get(first_past_prev)
                         .is_some_and(|&bar| bar <= event.start_beat + 1.0e-6)
                 };
+                // Batch 538: subdivision boundaries (half-bar /
+                // per-beat / compound groups) break the run too.
+                let crosses_subdivision = {
+                    let sub = notation_beam_subdivision(
+                        meters,
+                        prev.start_beat,
+                        u32::from(notation_flag_count(prev.length_beats)),
+                    );
+                    let bar_start = bars
+                        .iter()
+                        .rev()
+                        .find(|&&bar| bar <= prev.start_beat + 1.0e-6)
+                        .copied()
+                        .unwrap_or(0.0);
+                    let cell = |beat: f64| ((beat - bar_start) / sub).floor();
+                    cell(prev.start_beat) != cell(event.start_beat)
+                };
                 notation_abuts(prev.start_beat, prev.length_beats, event.start_beat)
                     && !crosses_bar
+                    && !crosses_subdivision
             });
             if !joins {
                 flush(&mut current_events, &mut groups);
@@ -2128,8 +2178,9 @@ fn notation_rests(
 fn notation_layout_notes(
     notes: &[NotationRenderNote],
     bar_starts: &[f64],
+    meters: &[(f64, u8, u8)],
 ) -> (Vec<NotationLayoutNote>, Vec<Vec<usize>>) {
-    let groups = notation_beam_groups(notes, bar_starts);
+    let groups = notation_beam_groups(notes, bar_starts, meters);
     let mut layout: Vec<NotationLayoutNote> = notes
         .iter()
         .map(|note| {
@@ -5097,7 +5148,7 @@ fn paint_notation_note(
         string_number: 0,
         parenthesized: false,
     };
-    let (layout, _) = notation_layout_notes(std::slice::from_ref(&render), &[]);
+    let (layout, _) = notation_layout_notes(std::slice::from_ref(&render), &[], &[]);
     let note = &layout[0];
     paint_notation_note_model(scene, context, bounds, geometry, note, selected);
     if !note.beamed {
@@ -5563,7 +5614,14 @@ impl HirariAmeApp {
         // (spans computed on unshifted steps; indexes carry over
         // to layout notes, which preserve render order).
         let ottava_spans = apply_ottava_shifts(&mut render_notes, &geometry);
-        let (layout_notes, beam_groups) = notation_layout_notes(&render_notes, &bar_starts);
+        // Batch 538: beam subdivision needs the meter timeline.
+        let meter_events = self.core.as_ref().map_or_else(Vec::new, |core| {
+            crate::ui_shared::arrange_model::valid_time_signatures(
+                &core.get_time_signature_events(),
+            )
+        });
+        let (layout_notes, beam_groups) =
+            notation_layout_notes(&render_notes, &bar_starts, &meter_events);
         // Paint-side window filter over the full-list layout: a head
         // paints when its sounding interval intersects the window (a
         // note sounding in from before the left edge paints its head
@@ -7959,7 +8017,7 @@ mod tests {
         let main1 = render_test_note(64, 0.5, 0.5);
         let main2 = render_test_note(67, 1.0, 0.5);
         let notes = vec![grace, chord_mate, main1, main2];
-        let (layout, groups) = notation_layout_notes(&notes, &[0.0, 4.0]);
+        let (layout, groups) = notation_layout_notes(&notes, &[0.0, 4.0], &[]);
         assert!(layout[0].grace);
         assert!(!layout[0].beamed, "grace notes never beam");
         assert!(
@@ -8169,7 +8227,7 @@ mod tests {
             at(72, 3.0, 102),  // f: silent
             at(48, 0.0, 50),   // bass p: marks on its own staff line
         ];
-        let (layout, _) = notation_layout_notes(&notes, &[0.0, 4.0]);
+        let (layout, _) = notation_layout_notes(&notes, &[0.0, 4.0], &[]);
         let dynamics: Vec<Option<&str>> = layout.iter().map(|note| note.dynamic).collect();
         assert_eq!(
             dynamics,
@@ -8194,7 +8252,7 @@ mod tests {
             render_test_note(67, 2.5, 0.5),
             grace_out,
         ];
-        let (layout, _) = notation_layout_notes(&notes, &[0.0, 8.0]);
+        let (layout, _) = notation_layout_notes(&notes, &[0.0, 8.0], &[]);
         let ties = notation_ties(&layout);
         assert_eq!(
             ties.iter().map(|tie| (tie.from, tie.to)).collect::<Vec<_>>(),
@@ -8209,16 +8267,16 @@ mod tests {
         // explicit override flips it UP. Voice 2 forces down by
         // rule; the override still wins for a single note.
         let mut high = render_test_note(79, 0.0, 1.0);
-        let (layout, _) = notation_layout_notes(std::slice::from_ref(&high), &[0.0, 4.0]);
+        let (layout, _) = notation_layout_notes(std::slice::from_ref(&high), &[0.0, 4.0], &[]);
         assert!(!layout[0].stem_up, "baseline: high note stems down");
         high.stem_up = Some(true);
-        let (layout, _) = notation_layout_notes(std::slice::from_ref(&high), &[0.0, 4.0]);
+        let (layout, _) = notation_layout_notes(std::slice::from_ref(&high), &[0.0, 4.0], &[]);
         assert!(layout[0].stem_up, "override flips the unbeamed stem up");
 
         let mut voice2 = render_test_note(79, 0.0, 1.0);
         voice2.voice = 1;
         voice2.stem_up = Some(true);
-        let (layout, _) = notation_layout_notes(std::slice::from_ref(&voice2), &[0.0, 4.0]);
+        let (layout, _) = notation_layout_notes(std::slice::from_ref(&voice2), &[0.0, 4.0], &[]);
         assert!(layout[0].stem_up, "override beats the voice-2 force-down");
 
         // Batch 507: a beamed pair takes the FIRST member's
@@ -8227,7 +8285,7 @@ mod tests {
         let mut first = render_test_note(79, 0.0, 0.5);
         first.stem_up = Some(true);
         let second = render_test_note(77, 0.5, 0.5);
-        let (layout, groups) = notation_layout_notes(&[first.clone(), second.clone()], &[0.0, 4.0]);
+        let (layout, groups) = notation_layout_notes(&[first.clone(), second.clone()], &[0.0, 4.0], &[]);
         assert_eq!(groups, vec![vec![0, 1]]);
         assert!(
             layout[0].stem_up && layout[1].stem_up,
@@ -8238,7 +8296,7 @@ mod tests {
         let first = render_test_note(79, 0.0, 0.5);
         let mut second = render_test_note(77, 0.5, 0.5);
         second.stem_up = Some(true);
-        let (layout, _) = notation_layout_notes(&[first, second], &[0.0, 4.0]);
+        let (layout, _) = notation_layout_notes(&[first, second], &[0.0, 4.0], &[]);
         assert!(
             !layout[0].stem_up && !layout[1].stem_up,
             "later-member override leaves the group rule in charge"
@@ -8250,7 +8308,7 @@ mod tests {
         vfirst.stem_up = Some(true);
         let mut vsecond = render_test_note(77, 0.5, 0.5);
         vsecond.voice = 1;
-        let (layout, _) = notation_layout_notes(&[vfirst, vsecond], &[0.0, 4.0]);
+        let (layout, _) = notation_layout_notes(&[vfirst, vsecond], &[0.0, 4.0], &[]);
         assert!(
             layout[0].stem_up && layout[1].stem_up,
             "first-member override beats the voice-2 force in a beam"
@@ -8260,13 +8318,13 @@ mod tests {
         // whole chord stem (the owner speaks for the chord).
         let mut low = render_test_note(72, 0.0, 1.0);
         let mut top = render_test_note(79, 0.0, 1.0);
-        let (layout, _) = notation_layout_notes(&[low.clone(), top.clone()], &[0.0, 4.0]);
+        let (layout, _) = notation_layout_notes(&[low.clone(), top.clone()], &[0.0, 4.0], &[]);
         assert!(
             !layout[1].stem_up,
             "baseline: farthest tone above the middle stems the chord down"
         );
         top.stem_up = Some(true);
-        let (layout, _) = notation_layout_notes(&[low, top], &[0.0, 4.0]);
+        let (layout, _) = notation_layout_notes(&[low, top], &[0.0, 4.0], &[]);
         assert!(layout[1].stem_up && layout[0].stem_up, "owner override flips the chord up");
         assert_eq!(layout[0].chord_stem_shared, Some(1));
         assert_eq!(layout[1].chord_stem_shared, None);
@@ -8286,7 +8344,7 @@ mod tests {
             natural,
             render_test_note(66, 4.0, 1.0),
         ];
-        let (layout, _) = notation_layout_notes(&notes, &[0.0, 4.0, 8.0]);
+        let (layout, _) = notation_layout_notes(&notes, &[0.0, 4.0, 8.0], &[]);
         let accidentals: Vec<Option<&str>> =
             layout.iter().map(|note| note.accidental).collect();
         assert_eq!(
@@ -8347,7 +8405,7 @@ mod tests {
         marked.articulation_mark =
             notation_articulation_mark(&entries, 3);
         let plain = render_test_note(64, 1.0, 1.0);
-        let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0]);
+        let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0], &[]);
         assert_eq!(layout[0].articulation_mark.as_deref(), Some("staccato"));
         assert_eq!(layout[1].articulation_mark, None);
     }
@@ -8363,7 +8421,7 @@ mod tests {
             render_test_note(65, 4.0, 1.0),
             render_test_note(65, 5.0, 1.0),
         ];
-        let (layout, _) = notation_layout_notes(&notes, &[0.0, 4.0, 8.0]);
+        let (layout, _) = notation_layout_notes(&notes, &[0.0, 4.0, 8.0], &[]);
         let accidentals: Vec<Option<&str>> =
             layout.iter().map(|note| note.accidental).collect();
         assert_eq!(
@@ -8379,7 +8437,7 @@ mod tests {
         assert_eq!(parenthesized, vec![false, false, true, false]);
         // No previous-bar alteration -> no courtesy glyph.
         let plain = vec![render_test_note(65, 4.0, 1.0)];
-        let (layout, _) = notation_layout_notes(&plain, &[0.0, 4.0, 8.0]);
+        let (layout, _) = notation_layout_notes(&plain, &[0.0, 4.0, 8.0], &[]);
         assert_eq!(layout[0].accidental, None);
     }
 
@@ -8401,7 +8459,7 @@ mod tests {
         let mut marked = render_test_note(64, 0.0, 1.0);
         marked.fermata = true;
         let plain = render_test_note(64, 1.0, 1.0);
-        let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0]);
+        let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0], &[]);
         assert!(layout[0].fermata && !layout[1].fermata);
     }
 
@@ -8420,7 +8478,7 @@ mod tests {
         let mut dangling = render_test_note(74, 4.0, 1.0);
         dangling.slur_start = true;
         let notes = vec![start, middle, end, single, dangling];
-        let (layout, _) = notation_layout_notes(&notes, &[0.0, 8.0]);
+        let (layout, _) = notation_layout_notes(&notes, &[0.0, 8.0], &[]);
         let slurs = notation_slurs(&layout);
         assert_eq!(
             slurs.iter().map(|slur| (slur.from, slur.to)).collect::<Vec<_>>(),
@@ -8459,7 +8517,7 @@ mod tests {
             dangling,
             unmatched,
         ];
-        let (layout, _) = notation_layout_notes(&notes, &[0.0, 8.0]);
+        let (layout, _) = notation_layout_notes(&notes, &[0.0, 8.0], &[]);
         let geometry = test_geometry();
         let hairpins = notation_hairpins(&layout, &geometry);
         assert_eq!(
@@ -8499,7 +8557,7 @@ mod tests {
         let mut marked = render_test_note(64, 0.0, 1.0);
         marked.breath = true;
         let plain = render_test_note(64, 1.0, 1.0);
-        let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0]);
+        let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0], &[]);
         assert!(layout[0].breath && !layout[1].breath);
     }
 
@@ -8567,7 +8625,7 @@ mod tests {
             assert_eq!(note.y, geometry.y_for_steps(note.steps));
         }
         // Layout keeps the displaced steps.
-        let (layout, _) = notation_layout_notes(&notes, &[0.0, 4.0]);
+        let (layout, _) = notation_layout_notes(&notes, &[0.0, 4.0], &[]);
         assert_eq!(layout[0].steps, sounding_steps[0] - 7);
 
         // Hit-test resolves the displaced head only with shifts.
@@ -8661,7 +8719,7 @@ mod tests {
         let mut marked = render_test_note(64, 0.0, 1.0);
         marked.ornament = 4;
         let plain = render_test_note(64, 1.0, 1.0);
-        let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0]);
+        let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0], &[]);
         assert_eq!(layout[0].ornament, 4);
         assert_eq!(layout[1].ornament, 0);
     }
@@ -8677,7 +8735,7 @@ mod tests {
         let mut lone = render_test_note(64, 2.0, 1.0);
         lone.arpeggio = true;
         let plain = render_test_note(64, 4.0, 1.0);
-        let (layout, _) = notation_layout_notes(&[low, mid, high, lone, plain], &[0.0, 8.0]);
+        let (layout, _) = notation_layout_notes(&[low, mid, high, lone, plain], &[0.0, 8.0], &[]);
         let spans = notation_arpeggio_spans(&layout);
         assert_eq!(spans.len(), 2, "flagged chord + lone note: {spans:?}");
         let chord = &spans[0];
@@ -8716,7 +8774,7 @@ mod tests {
         let mut marked = render_test_note(64, 0.0, 1.0);
         marked.tremolo = 2;
         let plain = render_test_note(64, 1.0, 1.0);
-        let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0]);
+        let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0], &[]);
         assert_eq!(layout[0].tremolo, 2);
         assert_eq!(layout[1].tremolo, 0);
     }
@@ -8736,7 +8794,7 @@ mod tests {
         let mut dangling = render_test_note(74, 4.0, 1.0);
         dangling.gliss_start = true;
         let notes = vec![start, middle, end, single, dangling];
-        let (layout, _) = notation_layout_notes(&notes, &[0.0, 8.0]);
+        let (layout, _) = notation_layout_notes(&notes, &[0.0, 8.0], &[]);
         let gliss = notation_glissandos(&layout);
         assert_eq!(
             gliss.iter().map(|g| (g.from, g.to)).collect::<Vec<_>>(),
@@ -8763,7 +8821,7 @@ mod tests {
         let mut marked = render_test_note(64, 0.0, 1.0);
         marked.cue = true;
         let plain = render_test_note(64, 1.0, 1.0);
-        let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0]);
+        let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0], &[]);
         assert!(layout[0].cue && !layout[1].cue);
     }
 
@@ -8782,7 +8840,7 @@ mod tests {
         let mut marked = render_test_note(64, 0.0, 1.0);
         marked.harmonic = true;
         let plain = render_test_note(64, 1.0, 1.0);
-        let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0]);
+        let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0], &[]);
         assert!(layout[0].harmonic && !layout[1].harmonic);
     }
 
@@ -8797,7 +8855,7 @@ mod tests {
         let mut marked = render_test_note(64, 0.0, 1.0);
         marked.fingering = 3;
         let plain = render_test_note(64, 1.0, 1.0);
-        let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0]);
+        let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0], &[]);
         assert_eq!(layout[0].fingering, 3);
         assert_eq!(layout[1].fingering, 0);
     }
@@ -8816,7 +8874,7 @@ mod tests {
             n.voice = 1;
             n
         };
-        let (layout, _) = notation_layout_notes(&[trill, next, trailing, other_voice], &[0.0, 8.0]);
+        let (layout, _) = notation_layout_notes(&[trill, next, trailing, other_voice], &[0.0, 8.0], &[]);
         let lines = notation_trill_lines(&layout);
         assert_eq!(
             lines.iter().map(|l| (l.from, l.to)).collect::<Vec<_>>(),
@@ -8874,7 +8932,7 @@ mod tests {
             .enumerate()
             .map(|(i, pitch)| render_test_note(pitch, i as f64 / 3.0, 1.0 / 3.0))
             .collect();
-        let (layout, _) = notation_layout_notes(&notes, &[0.0, 4.0]);
+        let (layout, _) = notation_layout_notes(&notes, &[0.0, 4.0], &[]);
         assert_eq!(layout[0].tuplet_label, Some(3));
         let (x0, x1, y) = layout[0].tuplet_bracket.expect("bracket rides first member");
         assert_eq!(x0, layout[0].stem_x);
@@ -8892,7 +8950,7 @@ mod tests {
             .enumerate()
             .map(|(i, pitch)| render_test_note(pitch, i as f64 / 3.0, 1.0 / 3.0))
             .collect();
-        let (layout, _) = notation_layout_notes(&notes, &[0.0, 4.0]);
+        let (layout, _) = notation_layout_notes(&notes, &[0.0, 4.0], &[]);
         let (_, _, y) = layout[0].tuplet_bracket.expect("stem-up bracket");
         assert!(layout[0].stem_up, "low triplet stems up");
         assert_eq!(
@@ -8917,7 +8975,7 @@ mod tests {
         let mut marked = render_test_note(64, 0.0, 1.0);
         marked.let_ring = true;
         let plain = render_test_note(64, 1.0, 1.0);
-        let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0]);
+        let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0], &[]);
         assert!(layout[0].let_ring && !layout[1].let_ring);
     }
 
@@ -8994,7 +9052,7 @@ mod tests {
         let mut marked = render_test_note(64, 0.0, 1.0);
         marked.slash_head = true;
         let plain = render_test_note(64, 1.0, 1.0);
-        let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0]);
+        let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0], &[]);
         assert!(layout[0].slash_head && !layout[1].slash_head);
     }
 
@@ -9009,7 +9067,7 @@ mod tests {
         let mut marked = render_test_note(64, 0.0, 1.0);
         marked.string_number = 4;
         let plain = render_test_note(64, 1.0, 1.0);
-        let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0]);
+        let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0], &[]);
         assert_eq!(layout[0].string_number, 4);
         assert_eq!(layout[1].string_number, 0);
     }
@@ -9020,7 +9078,7 @@ mod tests {
         let mut marked = render_test_note(64, 0.0, 1.0);
         marked.parenthesized = true;
         let plain = render_test_note(64, 1.0, 1.0);
-        let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0]);
+        let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0], &[]);
         assert!(layout[0].parenthesized && !layout[1].parenthesized);
     }
 
@@ -9073,7 +9131,7 @@ mod tests {
             render_test_note(68, 0.0, 1.0),
             render_test_note(67, 2.0, 1.0),
         ];
-        let (layout, _) = notation_layout_notes(&notes, &[0.0, 4.0]);
+        let (layout, _) = notation_layout_notes(&notes, &[0.0, 4.0], &[]);
         assert_eq!(layout[0].accidental, Some("#"), "F# paints");
         assert_eq!(layout[1].accidental, Some("#"), "G# paints");
         assert_eq!(layout[0].accidental_stagger, 11.0, "lower step shifts left");
@@ -9099,7 +9157,7 @@ mod tests {
         let mut outside = render_test_note(72, 4.0, 1.0);
         outside.voice = 1;
         notes.push(outside);
-        let (layout, groups) = notation_layout_notes(&notes, &[0.0, 8.0]);
+        let (layout, groups) = notation_layout_notes(&notes, &[0.0, 8.0], &[]);
         assert_eq!(groups.len(), 1, "one beam group: {groups:?}");
         let beam_y = notation_beam_tip_y_at(
             layout[4].x,
@@ -9119,6 +9177,36 @@ mod tests {
             layout[5].y + NOTATION_STEM_LENGTH,
             "outside the span the full stem remains"
         );
+    }
+
+    #[test]
+    fn beam_groups_break_at_meter_subdivisions() {
+        // Batch 538: eighth runs split at the half bar in 4/4,
+        // sixteenth runs per beat, compound meters by three.
+        assert_eq!(notation_beam_subdivision(&[], 0.0, 1), 2.0);
+        assert_eq!(notation_beam_subdivision(&[], 0.0, 2), 1.0);
+        assert_eq!(notation_beam_subdivision(&[(0.0, 6, 8)], 0.0, 1), 1.5);
+        assert_eq!(notation_beam_subdivision(&[(0.0, 3, 4)], 0.0, 1), 1.0);
+        assert_eq!(notation_beam_subdivision(&[(0.0, 3, 4)], 0.0, 2), 1.0);
+
+        let eighths: Vec<NotationRenderNote> = (0..8)
+            .map(|i| render_test_note(64, i as f64 * 0.5, 0.5))
+            .collect();
+        let (_, groups) = notation_layout_notes(&eighths, &[0.0, 4.0], &[]);
+        assert_eq!(groups, vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]]);
+
+        let sixteenths: Vec<NotationRenderNote> = (0..8)
+            .map(|i| render_test_note(64, i as f64 * 0.25, 0.25))
+            .collect();
+        let (_, groups) = notation_layout_notes(&sixteenths, &[0.0, 4.0], &[]);
+        assert_eq!(groups, vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]]);
+
+        // Compound 6/8: two groups of three eighths per bar.
+        let compound: Vec<NotationRenderNote> = (0..6)
+            .map(|i| render_test_note(64, i as f64 * 0.5, 0.5))
+            .collect();
+        let (_, groups) = notation_layout_notes(&compound, &[0.0, 3.0], &[(0.0, 6, 8)]);
+        assert_eq!(groups, vec![vec![0, 1, 2], vec![3, 4, 5]]);
     }
 
     #[test]
@@ -9300,7 +9388,7 @@ mod tests {
             render_test_note(77, 8.5, 0.5),   // 10 F5 eighth after the chord: alone
             render_test_note(40, 0.0, 0.5),   // 11 E2 bass eighth: own staff
         ];
-        let groups = notation_beam_groups(&notes, &[0.0, 4.0, 8.0]);
+        let groups = notation_beam_groups(&notes, &[0.0, 4.0, 8.0], &[]);
         assert_eq!(
             groups,
             vec![vec![0, 1, 2], vec![5, 6], vec![9, 8, 10]],
@@ -9315,7 +9403,7 @@ mod tests {
             render_test_note(65, 2.0, 0.5),
         ];
         assert!(
-            notation_beam_groups(&sloppy, &[]).is_empty(),
+            notation_beam_groups(&sloppy, &[], &[]).is_empty(),
             "a real gap (1.5 beats) must not beam"
         );
         let abutting_sloppy = vec![
@@ -9323,7 +9411,7 @@ mod tests {
             render_test_note(65, 0.5, 0.5),
         ];
         assert_eq!(
-            notation_beam_groups(&abutting_sloppy, &[]),
+            notation_beam_groups(&abutting_sloppy, &[], &[]),
             vec![vec![0, 1]],
             "sub-tolerance abutment joins"
         );
@@ -9352,7 +9440,7 @@ mod tests {
             v(65, 0.5, 0), // F4 v1
             v(69, 0.5, 1), // A4 v2
         ];
-        let (layout, groups) = notation_layout_notes(&notes, &[]);
+        let (layout, groups) = notation_layout_notes(&notes, &[], &[]);
         assert_eq!(groups.len(), 2, "one beam group per voice: {groups:?}");
         assert!(groups.iter().all(|g| {
             let voices: std::collections::HashSet<u8> =
@@ -9368,11 +9456,11 @@ mod tests {
         assert_eq!(layout[1].chord_stem_shared, None);
         // Voice 3 forces up even high on the staff.
         let high = vec![v(84, 0.0, 2)];
-        let (high_layout, _) = notation_layout_notes(&high, &[]);
+        let (high_layout, _) = notation_layout_notes(&high, &[], &[]);
         assert!(high_layout[0].stem_up, "voice 3 (stored 2) stems up");
         // Voice 4 forces down even low on the staff.
         let low = vec![v(52, 0.0, 3)];
-        let (low_layout, _) = notation_layout_notes(&low, &[]);
+        let (low_layout, _) = notation_layout_notes(&low, &[], &[]);
         assert!(!low_layout[0].stem_up, "voice 4 (stored 3) stems down");
     }
 
@@ -9388,11 +9476,11 @@ mod tests {
             render_test_note(69, 0.5, 0.5), // 2 A4
             render_test_note(71, 1.0, 0.5), // 3 B4
         ];
-        let groups = notation_beam_groups(&notes, &[]);
+        let groups = notation_beam_groups(&notes, &[], &[]);
         // Chord tones ride in onset order (steps descending within
         // the onset: G4 before E4), matching the shipped ordering.
         assert_eq!(groups, vec![vec![1, 0, 2, 3]]);
-        let (layout, _) = notation_layout_notes(&notes, &[]);
+        let (layout, _) = notation_layout_notes(&notes, &[], &[]);
         assert!(layout.iter().all(|n| n.beamed));
         // Exactly one stem owner per event: the chord owner is the
         // tone farthest from the treble middle line (step 6 = B4):
@@ -9418,8 +9506,8 @@ mod tests {
             render_test_note(67, 0.0, 1.0),
             render_test_note(69, 1.0, 0.5),
         ];
-        assert!(notation_beam_groups(&mixed, &[]).is_empty());
-        let (mixed_layout, _) = notation_layout_notes(&mixed, &[]);
+        assert!(notation_beam_groups(&mixed, &[], &[]).is_empty());
+        let (mixed_layout, _) = notation_layout_notes(&mixed, &[], &[]);
         // Unbeamed mixed chord still shares one stem (owner E4 by
         // distance), G4 flagged with no stem line of its own.
         assert_eq!(mixed_layout[1].chord_stem_shared, Some(0));
@@ -9429,7 +9517,7 @@ mod tests {
             render_test_note(64, 0.0, 0.5),
             render_test_note(67, 0.0, 0.5),
         ];
-        let (pair_layout, pair_groups) = notation_layout_notes(&pair, &[]);
+        let (pair_layout, pair_groups) = notation_layout_notes(&pair, &[], &[]);
         assert!(pair_groups.is_empty());
         assert_eq!(pair_layout[1].chord_stem_shared, Some(0));
         assert!(!pair_layout[0].beamed && !pair_layout[1].beamed);
@@ -9545,7 +9633,7 @@ mod tests {
         assert_eq!(found6[&0].label, 3, "six in a row still labels the first triplet");
 
         // Layout carries the digit on the first member only.
-        let (layout, _) = notation_layout_notes(&triplet, &[]);
+        let (layout, _) = notation_layout_notes(&triplet, &[], &[]);
         assert_eq!(layout[0].tuplet_label, Some(3));
         assert_eq!(layout[1].tuplet_label, None);
         assert_eq!(layout[2].tuplet_label, None);
@@ -9595,7 +9683,7 @@ mod tests {
         let mut with_lyric = render_test_note(64, 4.0, 1.0);
         with_lyric.lyric = Some("hello".to_owned());
         let plain = render_test_note(64, 4.0, 1.0);
-        let (layout, _) = notation_layout_notes(&[with_lyric, plain], &[]);
+        let (layout, _) = notation_layout_notes(&[with_lyric, plain], &[], &[]);
         assert_eq!(layout[0].lyric.as_deref(), Some("hello"));
         assert_eq!(layout[1].lyric, None);
 
@@ -9665,7 +9753,7 @@ mod tests {
             render_test_note(67, 0.25, 0.25),
             render_test_note(71, 0.5, 0.25),
         ];
-        let (layout, groups) = notation_layout_notes(&notes, &[]);
+        let (layout, groups) = notation_layout_notes(&notes, &[], &[]);
         assert!(layout.iter().all(|note| note.beamed && note.stem_up));
         let tip = layout[0].stem_tip_y;
         // Ascending heads -> tips descend toward the heads' end:
@@ -9710,7 +9798,7 @@ mod tests {
             render_test_note(76, 0.25, 0.25),
             render_test_note(79, 0.5, 0.25),
         ];
-        let (layout, groups) = notation_layout_notes(&high, &[]);
+        let (layout, groups) = notation_layout_notes(&high, &[], &[]);
         assert!(layout.iter().all(|note| note.beamed && !note.stem_up));
         assert!(layout.iter().all(|note| note.stem_x < note.x));
         let quads = notation_beam_quads(&layout, &groups);
@@ -9728,7 +9816,7 @@ mod tests {
             render_test_note(67, 0.5, 0.25),
             render_test_note(69, 0.75, 0.5),
         ];
-        let (layout, groups) = notation_layout_notes(&mixed, &[]);
+        let (layout, groups) = notation_layout_notes(&mixed, &[], &[]);
         let quads = notation_beam_quads(&layout, &groups);
         assert_eq!(quads.len(), 2, "primary + stub");
         let stub = quads[1];
@@ -9753,7 +9841,7 @@ mod tests {
             render_test_note(72, 12.0, 1.0), // 8 C5 quarter (down-stem)
             render_test_note(72, 13.0, 1.0), // 9 C5: ties from 8
         ];
-        let (layout, _) = notation_layout_notes(&notes, &[]);
+        let (layout, _) = notation_layout_notes(&notes, &[], &[]);
         let ties = notation_ties(&layout);
         assert_eq!(
             ties.iter()
@@ -9780,7 +9868,7 @@ mod tests {
             render_test_note(76, 0.25, 0.25),
             render_test_note(88, 0.5, 0.25),
         ];
-        let (layout, groups) = notation_layout_notes(&steep, &[]);
+        let (layout, groups) = notation_layout_notes(&steep, &[], &[]);
         assert_eq!(groups.len(), 1);
         let rise = layout[2].stem_tip_y - layout[0].stem_tip_y;
         let run = layout[2].stem_x - layout[0].stem_x;
@@ -9825,7 +9913,7 @@ mod tests {
             render_test_note(69, 0.25, 0.125),
             render_test_note(71, 0.375, 0.125),
         ];
-        let (layout, groups) = notation_layout_notes(&notes, &[]);
+        let (layout, groups) = notation_layout_notes(&notes, &[], &[]);
         assert_eq!(groups, vec![vec![0, 1, 2, 3]]);
         assert!(layout.iter().all(|note| note.beamed && note.stem_up));
         let tip = layout[0].stem_tip_y;
@@ -9871,7 +9959,7 @@ mod tests {
             render_test_note(76, 0.25, 0.125),
             render_test_note(77, 0.375, 0.125),
         ];
-        let (layout, groups) = notation_layout_notes(&high, &[]);
+        let (layout, groups) = notation_layout_notes(&high, &[], &[]);
         assert!(layout.iter().all(|note| note.beamed && !note.stem_up));
         let tip = layout[0].stem_tip_y;
         let quads = notation_beam_quads(&layout, &groups);
@@ -9894,7 +9982,7 @@ mod tests {
             render_test_note(67, 0.5, 0.125),
             render_test_note(69, 0.625, 0.125),
         ];
-        let (layout, groups) = notation_layout_notes(&mixed_len, &[]);
+        let (layout, groups) = notation_layout_notes(&mixed_len, &[], &[]);
         let quads = notation_beam_quads(&layout, &groups);
         assert_eq!(
             quads.len(),
@@ -9912,7 +10000,7 @@ mod tests {
             render_test_note(67, 0.5, 0.125),
             render_test_note(69, 0.625, 0.5),
         ];
-        let (layout, groups) = notation_layout_notes(&isolated, &[]);
+        let (layout, groups) = notation_layout_notes(&isolated, &[], &[]);
         let tip = layout[0].stem_tip_y;
         let quads = notation_beam_quads(&layout, &groups);
         assert_eq!(quads.len(), 3, "primary + secondary stub + tertiary stub");
@@ -9952,7 +10040,7 @@ mod tests {
             render_test_note(67, 0.5, 0.5),
             render_test_note(69, 1.0, 0.125),
         ];
-        let (layout, groups) = notation_layout_notes(&run_final, &[]);
+        let (layout, groups) = notation_layout_notes(&run_final, &[], &[]);
         let quads = notation_beam_quads(&layout, &groups);
         assert_eq!(quads.len(), 3);
         assert_eq!(quads[1].points[1].0, layout[2].stem_x);
@@ -10018,61 +10106,73 @@ mod tests {
             at(74, 2.5, 0.5), // 5 D5 in-window
             at(76, 3.0, 0.5), // 6 E5 in-window
             at(77, 3.5, 0.5), // 7 F5 in-window (ends exactly at 4)
-            at(64, 4.0, 0.5), // 8 E4 starts at the right edge: still grouped
+            at(64, 4.0, 0.5), // 8 E4 at the right edge: subdivision singleton (batch 538)
             at(48, 0.0, 0.5), // 9 C3: tie pair entirely left of the window
             at(48, 0.5, 0.5), // 10 C3
             at(60, 1.5, 0.5), // 11 C4: ties into the window
             at(60, 2.0, 1.0), // 12 C4 in-window
             at(60, 3.0, 1.0), // 13 C4 in-window
         ];
-        let (layout, groups) = notation_layout_notes(&notes, &[]);
+        let (layout, groups) = notation_layout_notes(&notes, &[], &[]);
+        // Batch 538: the run subdivides at the half-bar boundary
+        // (beat 2) even though it crosses both window edges.
         assert!(
-            groups.contains(&vec![0, 1, 2, 3, 4, 5, 6, 7, 8]),
-            "the run crossing both edges groups over the full list: {groups:?}"
+            groups.contains(&vec![0, 1, 2, 3])
+                && groups.contains(&vec![4, 5, 6, 7]),
+            "the crossing run groups per subdivision over the full list: {groups:?}"
         );
         assert!(
-            layout[0].beamed && layout[8].beamed,
-            "pre/post-window members are grouped even though they do not paint"
+            layout[0].beamed && layout[7].beamed && !layout[8].beamed,
+            "pre-window members group; the right-edge singleton does not"
         );
         assert!(
-            layout[4..=7].iter().all(|note| note.beamed && note.stem_up),
-            "full-list direction (up, from the pre-window low notes) reaches in-window notes"
+            layout[0..=3].iter().all(|note| note.beamed && note.stem_up),
+            "low pre-window cell stems up"
+        );
+        assert!(
+            layout[4..=7].iter().all(|note| note.beamed && !note.stem_up),
+            "high in-window cell stems down on its own"
         );
         assert!(
             layout[0].x < geometry.x0,
             "pre-window heads sit offscreen-left by the window geometry"
         );
 
-        // The truncated in-window subset alone stems the other way —
-        // the discrepancy full-list grouping exists to prevent.
-        let (truncated, _) = notation_layout_notes(&notes[4..=8], &[]);
+        // The truncated in-window subset stems its cell the same
+        // way (batch 538 subdivision aligns the two contexts).
+        let (truncated, _) = notation_layout_notes(&notes[4..=8], &[], &[]);
         assert!(
-            truncated.iter().all(|note| !note.stem_up),
-            "in-window-only grouping would stem this run down"
+            truncated[..4].iter().all(|note| !note.stem_up),
+            "in-window cell stems down either way"
         );
-        assert_ne!(layout[4].stem_tip_y, truncated[0].stem_tip_y);
+        assert_eq!(layout[4].stem_tip_y, truncated[0].stem_tip_y);
 
-        // Paint clipping: the full primary beam, cut flush to the
-        // window's canvas x-range on both edges.
+        // Paint clipping: each subdivision cell's primary beam,
+        // cut flush to the window's canvas x-range on both edges.
         let quads = notation_beam_quads(&layout, &groups);
         assert_eq!(
             quads.len(),
-            2,
-            "two eighth runs (treble crossing + bass pair): primary only each"
+            3,
+            "two treble subdivision cells + bass pair: primary only each"
         );
         let tip = layout[0].stem_tip_y;
         assert_eq!(quads[0].points[0], (layout[0].stem_x, tip));
         assert!(quads[0].points[0].0 < geometry.x0);
-        assert!(quads[0].points[1].0 > geometry.x_for_beat(4.0));
+        assert_eq!(quads[1].points[0], (layout[4].stem_x, layout[4].stem_tip_y));
         let clipped = notation_clip_beam_quads_to_x_range(
             &quads,
             geometry.x_for_beat(2.0),
             geometry.x_for_beat(4.0),
         );
         assert_eq!(clipped.len(), 1);
-        assert_eq!(clipped[0].points[0], (geometry.x0, tip));
-        assert_eq!(clipped[0].points[1].0, geometry.x_for_beat(4.0));
-        assert_eq!(clipped[0].points[2].1, tip + NOTATION_BEAM_THICKNESS);
+        // The cell quad starts left of the clip edge, so its
+        // first point is the edge-clamped interpolation.
+        assert_eq!(clipped[0].points[0].0, geometry.x_for_beat(2.0));
+        assert_eq!(clipped[0].points[1].0, layout[7].stem_x);
+        assert_eq!(
+            clipped[0].points[2].1,
+            layout[7].stem_tip_y - NOTATION_BEAM_THICKNESS
+        );
         assert!(
             notation_clip_beam_quads_to_x_range(&quads, 1_000.0, 1_100.0).is_empty(),
             "a beam entirely outside the range clips away"
@@ -10146,23 +10246,23 @@ mod tests {
         // Perf-structure pin (no wall-clock assertion — the test runner's
         // timeout is the bound, and the bucket indexes make this
         // O(N log N) instead of the old O(N^2) scans): 12,000 abutting
-        // 32nds in same-pitch pairs. One beam group of all 12k (three
-        // beam levels), one tie per pair.
+        // 32nds in same-pitch pairs. Batch 538 subdivides per beat:
+        // 1500 groups of 8 (three beam levels each), one tie per pair.
         let mut notes = Vec::with_capacity(12_000);
         for index in 0..12_000u32 {
             let pitch = [64u8, 65, 67, 69][((index / 2) % 4) as usize];
             notes.push(render_test_note(pitch, f64::from(index) * 0.125, 0.125));
         }
-        let (layout, groups) = notation_layout_notes(&notes, &[]);
+        let (layout, groups) = notation_layout_notes(&notes, &[], &[]);
         assert_eq!(layout.len(), 12_000);
-        assert_eq!(groups.len(), 1, "one unbroken abutting run");
-        assert_eq!(groups[0].len(), 12_000);
+        assert_eq!(groups.len(), 1_500, "one group per beat (8 32nds)");
+        assert_eq!(groups[0].len(), 8);
         assert!(layout.iter().all(|note| note.beamed));
         let quads = notation_beam_quads(&layout, &groups);
         assert_eq!(
             quads.len(),
-            3,
-            "primary + secondary + tertiary over the run"
+            4_500,
+            "primary + secondary + tertiary per subdivided group"
         );
         let ties = notation_ties(&layout);
         assert_eq!(ties.len(), 6_000, "one tie per same-pitch pair");
