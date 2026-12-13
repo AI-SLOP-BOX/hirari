@@ -327,6 +327,11 @@ fn notation_signature_glyphs(
 struct NotationNoteSpelling {
     steps: i32,
     accidental: Option<&'static str>,
+    /// Full chromatic alteration of the spelled letter (batch 487).
+    alter: i8,
+    /// The signature's own alteration for that letter (batch 487):
+    /// courtesy-accidental detection compares against it.
+    key_alter: i8,
 }
 
 fn notation_note_spelling(pitch: u8, signature: KeySignatureContract) -> NotationNoteSpelling {
@@ -334,6 +339,8 @@ fn notation_note_spelling(pitch: u8, signature: KeySignatureContract) -> Notatio
     NotationNoteSpelling {
         steps: spelling.diatonic_step,
         accidental: spelling.accidental.map(NotationAccidental::symbol),
+        alter: spelling.alter,
+        key_alter: signature.key_alteration(spelling.letter),
     }
 }
 
@@ -736,6 +743,10 @@ struct NotationRenderNote {
     /// when the note's articulation id resolves in the track's
     /// expression map.
     articulation_mark: Option<String>,
+    /// Chromatic alteration of the spelled letter (batch 487).
+    alter: i8,
+    /// Signature alteration for that letter (batch 487).
+    key_alter: i8,
 }
 
 /// Articulation name for one note (batch 482): the trimmed
@@ -823,6 +834,10 @@ struct NotationLayoutNote {
     dynamic: Option<&'static str>,
     /// Expression-map articulation name (batch 482).
     articulation_mark: Option<String>,
+    /// Chromatic alteration of the spelled letter (batch 487).
+    alter: i8,
+    /// Signature alteration for that letter (batch 487).
+    key_alter: i8,
 }
 
 impl NotationLayoutNote {
@@ -1647,6 +1662,8 @@ fn notation_layout_notes(
                 velocity: note.velocity,
                 dynamic: None,
                 articulation_mark: note.articulation_mark.clone(),
+                alter: note.alter,
+                key_alter: note.key_alter,
             }
         })
         .collect();
@@ -1750,6 +1767,10 @@ fn notation_layout_notes(
     // bar, later notes needing the SAME alteration on that step
     // in the same bar paint no glyph. The prevailing map resets
     // at barlines; different alterations repaint and re-seat it.
+    // Batch 487 courtesy: when the previous bar altered a step
+    // away from the signature and this note is in-key again
+    // (spelling painted no glyph), print a courtesy accidental
+    // for its key alteration so the cancellation is explicit.
     {
         let mut sorted_bars: Vec<f64> = bar_starts
             .iter()
@@ -1767,6 +1788,8 @@ fn notation_layout_notes(
         });
         let mut prevailing: std::collections::HashMap<i32, i8> =
             std::collections::HashMap::new();
+        let mut previous_bar: std::collections::HashMap<i32, i8> =
+            std::collections::HashMap::new();
         let mut current_bar: Option<f64> = None;
         for index in order {
             let start = layout[index].start_beat;
@@ -1779,23 +1802,27 @@ fn notation_layout_notes(
                 .filter(|bar| *bar <= start + 1.0e-6)
                 .next_back();
             if bar != current_bar {
-                prevailing.clear();
+                previous_bar = std::mem::take(&mut prevailing);
                 current_bar = bar;
             }
-            let Some(symbol) = layout[index].accidental else {
-                continue;
-            };
-            let alter = match symbol {
-                "#" => 1,
-                "b" => -1,
-                _ => 0,
-            };
             let step = layout[index].steps;
-            if prevailing.get(&step) == Some(&alter) {
-                layout[index].accidental = None;
-            } else {
-                prevailing.insert(step, alter);
+            let alter = layout[index].alter;
+            if layout[index].accidental.is_some() {
+                if prevailing.get(&step) == Some(&alter) {
+                    layout[index].accidental = None;
+                }
+            } else if prevailing.get(&step).is_none()
+                && previous_bar
+                    .get(&step)
+                    .is_some_and(|&prev| prev != layout[index].key_alter)
+            {
+                layout[index].accidental = Some(match alter {
+                    1 => "#",
+                    -1 => "b",
+                    _ => "\u{266e}",
+                });
             }
+            prevailing.insert(step, alter);
         }
     }
     // Batch 467: dynamic markings at level changes, per staff in
@@ -3202,6 +3229,8 @@ fn paint_notation_note(
         velocity: 100,
         stem_up: None,
         articulation_mark: None,
+        alter: spelling.alter,
+        key_alter: spelling.key_alter,
     };
     let (layout, _) = notation_layout_notes(std::slice::from_ref(&render), &[]);
     let note = &layout[0];
@@ -3570,6 +3599,8 @@ impl HirariAmeApp {
                     &articulation_entries,
                     note.articulation,
                 ),
+                alter: spelling.alter,
+                key_alter: spelling.key_alter,
             });
             render_selected.push(selected);
         }
@@ -5470,6 +5501,8 @@ mod tests {
             velocity: 90,
             stem_up: None,
             articulation_mark: None,
+            alter: spelling.alter,
+            key_alter: spelling.key_alter,
         }
     }
 
@@ -5815,6 +5848,31 @@ mod tests {
         let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0]);
         assert_eq!(layout[0].articulation_mark.as_deref(), Some("staccato"));
         assert_eq!(layout[1].articulation_mark, None);
+    }
+
+    #[test]
+    fn courtesy_accidental_prints_when_key_alteration_returns() {
+        // Batch 487: F# in bar 0 (printed, then carried), F
+        // natural back in key in bar 1 prints a courtesy natural;
+        // its repeat later in bar 1 does not.
+        let notes = vec![
+            render_test_note(66, 0.0, 1.0),
+            render_test_note(66, 1.0, 1.0),
+            render_test_note(65, 4.0, 1.0),
+            render_test_note(65, 5.0, 1.0),
+        ];
+        let (layout, _) = notation_layout_notes(&notes, &[0.0, 4.0, 8.0]);
+        let accidentals: Vec<Option<&str>> =
+            layout.iter().map(|note| note.accidental).collect();
+        assert_eq!(
+            accidentals,
+            vec![Some("#"), None, Some("\u{266e}"), None],
+            "courtesy natural only on the first in-key return: {accidentals:?}"
+        );
+        // No previous-bar alteration -> no courtesy glyph.
+        let plain = vec![render_test_note(65, 4.0, 1.0)];
+        let (layout, _) = notation_layout_notes(&plain, &[0.0, 4.0, 8.0]);
+        assert_eq!(layout[0].accidental, None);
     }
 
     #[test]
@@ -6683,6 +6741,8 @@ mod tests {
                 velocity: 90,
                 stem_up: None,
                 articulation_mark: None,
+                alter: spelling.alter,
+                key_alter: spelling.key_alter,
             }
         };
         let notes = vec![
