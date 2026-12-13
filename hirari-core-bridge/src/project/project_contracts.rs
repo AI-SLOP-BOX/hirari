@@ -948,6 +948,13 @@ pub struct MidiNoteContract {
     /// legacy documents stay byte-identical.
     #[serde(default, skip_serializing_if = "is_false")]
     pub harmonic: bool,
+    /// Fingering digit (batch 522): 0 = none, 1..=5 = the
+    /// suggested finger, painted above the head. Notation
+    /// authorship only (playback ignores it, like `voice`).
+    /// Serialized only when nonzero, so legacy documents stay
+    /// byte-identical.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub fingering: u8,
 }
 
 /// MIDI messages emitted for an articulation at note-on or note-off.
@@ -1286,6 +1293,9 @@ impl MidiNoteContract {
         }
         if self.tremolo > 3 {
             bail!("MIDI note tremolo count is outside the supported range (0..=3)");
+        }
+        if self.fingering > 5 {
+            bail!("MIDI note fingering is outside the supported range (0..=5)");
         }
         Ok(())
     }

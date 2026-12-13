@@ -348,6 +348,7 @@ impl HirariAmeApp {
                     gliss_end: false,
                     cue: false,
                     harmonic: false,
+                    fingering: 0,
                 });
             }
             PianoEditKind::Move => {

@@ -634,6 +634,11 @@ let mut media_path_by_source = HashMap::<String, String>::new();
                         let gliss_end = truthy("gliss-end");
                         let cue = truthy("cue");
                         let harmonic = truthy("harmonic");
+                        let fingering = note
+                            .attribute("fingering")
+                            .and_then(|value| value.parse::<u8>().ok())
+                            .map(|value| value.min(5))
+                            .unwrap_or(0);
                         let id_velocity = (velocity * 127.0).round().clamp(1.0, 127.0) as u8;
                         midi_notes.push(MidiNoteContract {
                             region_id: 0,
@@ -669,6 +674,7 @@ let mut media_path_by_source = HashMap::<String, String>::new();
                             gliss_end,
                             cue,
                             harmonic,
+                            fingering,
                         });
                     }
                 }

@@ -235,6 +235,7 @@ impl HirariCore {
                         gliss_end: false,
                         cue: false,
                         harmonic: false,
+                        fingering: 0,
                     },
                 );
             }
@@ -303,6 +304,7 @@ impl HirariCore {
                         gliss_end: false,
                         cue: false,
                         harmonic: false,
+                        fingering: 0,
                     },
                 );
             }

@@ -987,6 +987,8 @@ struct NotationRenderNote {
     cue: bool,
     /// Harmonic diamond head (batch 519).
     harmonic: bool,
+    /// Fingering digit (batch 522): 0 none, 1..=5 the finger.
+    fingering: u8,
 }
 
 /// Articulation name for one note (batch 482): the trimmed
@@ -1105,6 +1107,8 @@ struct NotationLayoutNote {
     cue: bool,
     /// Harmonic diamond head (batch 519).
     harmonic: bool,
+    /// Fingering digit (batch 522): 0 none, 1..=5 the finger.
+    fingering: u8,
 }
 
 impl NotationLayoutNote {
@@ -1970,6 +1974,7 @@ fn notation_layout_notes(
                 gliss_end: note.gliss_end,
                 cue: note.cue,
                 harmonic: note.harmonic,
+                fingering: note.fingering,
             }
         })
         .collect();
@@ -4176,6 +4181,42 @@ fn paint_notation_tremolos(scene: &mut vello::Scene, context: &CanvasContext, la
     }
 }
 
+/// Fingering digit position (batch 522): centered on the
+/// head column, farther opposite the stem than the ornament
+/// row (±26px vs ±17px) so both marks can coexist. Pure so
+/// painter and tests share one definition.
+fn notation_fingering_position(x: f64, y: f64, stem_up: bool) -> (f64, f64) {
+    if stem_up {
+        (x, y + 26.0)
+    } else {
+        (x, y - 26.0)
+    }
+}
+
+/// Paints one fingering digit (batch 522) beyond the ornament
+/// row, opposite the stem.
+fn paint_notation_fingering(
+    scene: &mut vello::Scene,
+    context: &CanvasContext,
+    bounds: &CanvasBounds,
+    note: &NotationLayoutNote,
+) {
+    if note.fingering == 0 || note.fingering > 5 {
+        return;
+    }
+    let (cx, cy) = notation_fingering_position(note.x, note.y, note.stem_up);
+    context.draw_text(
+        scene,
+        bounds,
+        &note.fingering.to_string(),
+        cx - 3.0,
+        cy - 5.0,
+        11.0,
+        themed(context.theme().text, 235),
+        None,
+    );
+}
+
 /// Paints one articulation name (batch 482) beyond the stem
 /// tip, centered on the stem — clear of the tuplet digit row,
 /// which sits closer to the tip.
@@ -4504,6 +4545,7 @@ fn paint_notation_note(
         gliss_end: false,
         cue: false,
         harmonic: false,
+        fingering: 0,
     };
     let (layout, _) = notation_layout_notes(std::slice::from_ref(&render), &[]);
     let note = &layout[0];
@@ -4887,6 +4929,7 @@ impl HirariAmeApp {
                 gliss_end: note.gliss_end,
                 cue: note.cue,
                 harmonic: note.harmonic,
+                fingering: note.fingering,
             });
             render_selected.push(selected);
         }
@@ -5133,6 +5176,12 @@ impl HirariAmeApp {
         paint_notation_arpeggios(scene, context, &notation_arpeggio_spans(&layout_notes));
         // Batch 516: tremolo slashes across stem midpoints.
         paint_notation_tremolos(scene, context, &layout_notes);
+        // Batch 522: fingering digits beyond the ornament row.
+        for (note, &visible) in layout_notes.iter().zip(&in_window) {
+            if visible && note.fingering != 0 {
+                paint_notation_fingering(scene, context, &bounds, note);
+            }
+        }
         // Batch 448: live Shift-marquee rectangle over the staves
         // (same accent fill/stroke idiom as the piano roll).
         if let Some((x1, y1, x2, y2)) = self.notation_marquee {
@@ -5713,6 +5762,7 @@ mod tests {
             gliss_end: false,
             cue: false,
             harmonic: false,
+            fingering: 0,
         }
     }
 
@@ -6010,6 +6060,7 @@ mod tests {
             gliss_end: false,
             cue: false,
             harmonic: false,
+            fingering: 0,
         };
         let (hx, hy) = head_at(&geometry, 64, 4.0);
         let end_x = geometry.x_for_beat(5.0) - geometry.x0;
@@ -7131,6 +7182,7 @@ mod tests {
             gliss_end: false,
             cue: false,
             harmonic: false,
+            fingering: 0,
         }
     }
 
@@ -7957,6 +8009,22 @@ mod tests {
         let plain = render_test_note(64, 1.0, 1.0);
         let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0]);
         assert!(layout[0].harmonic && !layout[1].harmonic);
+    }
+
+    #[test]
+    fn fingering_position_sits_beyond_ornament_row_and_layout_carries_digit() {
+        // Batch 522: digits sit farther opposite the stem than
+        // ornaments (±26 vs ±17) so both marks coexist.
+        assert_eq!(notation_fingering_position(100.0, 50.0, true), (100.0, 76.0));
+        assert_eq!(notation_fingering_position(100.0, 50.0, false), (100.0, 24.0));
+        assert_eq!(notation_ornament_center(100.0, 50.0, true), (100.0, 67.0));
+        // Layout carries the digit through untouched.
+        let mut marked = render_test_note(64, 0.0, 1.0);
+        marked.fingering = 3;
+        let plain = render_test_note(64, 1.0, 1.0);
+        let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0]);
+        assert_eq!(layout[0].fingering, 3);
+        assert_eq!(layout[1].fingering, 0);
     }
 
     #[test]
@@ -8840,6 +8908,7 @@ mod tests {
                 gliss_end: false,
                 cue: false,
                 harmonic: false,
+                fingering: 0,
             }
         };
         let notes = vec![

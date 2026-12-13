@@ -49,6 +49,7 @@ fn default_legacy_note(
         gliss_end: false,
         cue: false,
         harmonic: false,
+        fingering: 0,
     }
 }
 

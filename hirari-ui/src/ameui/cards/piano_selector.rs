@@ -1408,6 +1408,35 @@ impl HirariAmeApp {
                 });
             piano_tool_buttons.push(harmonic_button.into());
         }
+        // Fingering cycler (batch 522): none -> 1..=5 -> none.
+        {
+            let fingering_core = self.core.clone();
+            let fingering_notes = self.piano_notes.clone();
+            let fingering_selected = self.selected_note.clone();
+            let fingering_multi = self.selected_notes.clone();
+            let fingering_track = self.piano_track.clone();
+            let fingering_locked = self.arrange_locked.clone();
+            let fingering_feedback = self.transport_feedback.clone();
+            let fingering_status = self.status.clone();
+            let fingering_button = ButtonView::new("FINGERING")
+                .action_id("piano.cycle_fingering")
+                .secondary()
+                .tooltip("Cycle the fingering digit on the selected note(s) on this track: none, 1, 2, 3, 4, 5 (one undo entry)")
+                .on_press(move |_| {
+                    let Some(core) = &fingering_core else { return };
+                    crate::ameui::shell::draw_piano::cycle_fingering_on_selected_notes(
+                        core,
+                        &fingering_notes,
+                        &fingering_selected,
+                        &fingering_multi,
+                        &fingering_track,
+                        &fingering_locked,
+                        &fingering_feedback,
+                        &fingering_status,
+                    );
+                });
+            piano_tool_buttons.push(fingering_button.into());
+        }
         // Ottava toggles (batch 502): display spans from the
         // selection's first to its last note (press again to clear).
         for (label, action, above) in [
@@ -1585,6 +1614,7 @@ impl HirariAmeApp {
                         gliss_end: false,
                         cue: false,
                         harmonic: false,
+                        fingering: 0,
                     });
                 }
                 // Also record a chord-track event so progression-aware
@@ -1866,6 +1896,7 @@ impl HirariAmeApp {
                             gliss_end: false,
                             cue: false,
                             harmonic: false,
+                            fingering: 0,
                         });
                     }
                     if (0..=127).contains(&chord_root) {
@@ -3918,6 +3949,85 @@ mod tests {
                 core.undo();
                 harness.app().refresh_arrange_state(&core);
                 assert_eq!(harmonic_of(harness.app()), Some(true));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn fingering_button_cycles_digits_with_undo() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let track = core.add_midi_track();
+                assert_ne!(track, 0);
+                for pitch in [60u8, 64, 67] {
+                    let start = core.beats_to_samples(f64::from(pitch - 60) / 4.0);
+                    core.set_midi_note(
+                        track,
+                        pitch,
+                        90,
+                        start,
+                        core.beats_to_samples(f64::from(pitch - 60) / 4.0 + 0.2) - start,
+                    );
+                }
+                app.show_genesis.set(false);
+                app.workspace_screen.set("MIDI".to_owned());
+                app.piano_track.set(track);
+                app.refresh_arrange_state(&core);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1200,
+                    },
+                )
+                .unwrap();
+                let digits_of = |app: &HirariAmeApp| {
+                    let mut digits: Vec<(u8, u8)> = app
+                        .piano_notes
+                        .get()
+                        .iter()
+                        .filter(|note| note.track_id == track)
+                        .map(|note| (note.pitch, note.fingering))
+                        .collect();
+                    digits.sort();
+                    digits
+                };
+                let fingering_button =
+                    |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| {
+                        harness
+                            .find_button_by_action("piano.cycle_fingering")
+                            .expect("fingering button must paint")
+                    };
+                assert_eq!(digits_of(harness.app()), vec![(60, 0), (64, 0), (67, 0)]);
+                let indexes: Vec<usize> = harness
+                    .app()
+                    .piano_notes
+                    .get()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, note)| note.track_id == track)
+                    .map(|(index, _)| index)
+                    .collect();
+                harness.app().selected_notes.set(indexes.clone());
+                harness.app().selected_note.set(indexes.first().copied());
+
+                assert!(harness.click_button(fingering_button(&harness)).unwrap());
+                assert_eq!(harness.app().status.get(), "FINGERING 1 ON 3 NOTES");
+                assert_eq!(digits_of(harness.app()), vec![(60, 1), (64, 1), (67, 1)]);
+                harness.refresh().unwrap();
+                assert!(harness.click_button(fingering_button(&harness)).unwrap());
+                assert_eq!(harness.app().status.get(), "FINGERING 2 ON 3 NOTES");
+                assert_eq!(digits_of(harness.app()), vec![(60, 2), (64, 2), (67, 2)]);
+
+                core.undo();
+                harness.app().refresh_arrange_state(&core);
+                assert_eq!(digits_of(harness.app()), vec![(60, 1), (64, 1), (67, 1)]);
             })
             .unwrap()
             .join()

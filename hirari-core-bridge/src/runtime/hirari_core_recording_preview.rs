@@ -900,6 +900,7 @@ impl MidiRecordingSession {
                 gliss_end: false,
                 cue: false,
                 harmonic: false,
+                fingering: 0,
             });
         }
     }

@@ -188,6 +188,7 @@ fn midi_contracts_from_packed(
             gliss_end: false,
             cue: false,
             harmonic: false,
+            fingering: 0,
         };
         if note.validate().is_err() {
             return None;

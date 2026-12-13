@@ -797,6 +797,7 @@ impl HirariAmeApp {
                                         gliss_end: false,
                                         cue: false,
                                         harmonic: false,
+                                        fingering: 0,
                                     });
                                     changed = true;
                                 }
@@ -919,6 +920,7 @@ mod tests {
             gliss_end: false,
             cue: false,
             harmonic: false,
+            fingering: 0,
         }
     }
 

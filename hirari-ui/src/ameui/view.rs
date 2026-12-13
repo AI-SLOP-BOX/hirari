@@ -2373,6 +2373,39 @@ impl HirariAmeApp {
                                 .into(),
                         );
                     }
+                    // Fingering cycler (batch 522): same button
+                    // and semantics as the piano-roll toolbar's.
+                    {
+                        let fingering_core = self.core.clone();
+                        let fingering_notes = self.piano_notes.clone();
+                        let fingering_selected = self.selected_note.clone();
+                        let fingering_multi = self.selected_notes.clone();
+                        let fingering_track = self.piano_track.clone();
+                        let fingering_locked = self.arrange_locked.clone();
+                        let fingering_feedback = self.transport_feedback.clone();
+                        let fingering_status = self.status.clone();
+                        notation_voice_views.push(
+                            ButtonView::new("FINGERING")
+                                .small()
+                                .secondary()
+                                .tooltip("Cycle the fingering digit on the selected note(s) on this track: none, 1, 2, 3, 4, 5 (one undo entry)")
+                                .action_id("notation.cycle_fingering")
+                                .on_press(move |_| {
+                                    let Some(core) = &fingering_core else { return };
+                                    crate::ameui::shell::draw_piano::cycle_fingering_on_selected_notes(
+                                        core,
+                                        &fingering_notes,
+                                        &fingering_selected,
+                                        &fingering_multi,
+                                        &fingering_track,
+                                        &fingering_locked,
+                                        &fingering_feedback,
+                                        &fingering_status,
+                                    );
+                                })
+                                .into(),
+                        );
+                    }
                     let score_export_status = self.status.clone();
                     let score_export_slot = self.pending_score_export.clone();
                     let score_export_open = self.score_export_dialog_open.clone();

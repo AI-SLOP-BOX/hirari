@@ -60,6 +60,9 @@ pub struct MusicXmlNote {
     /// Harmonic diamond notehead from `<notehead>diamond`
     /// (batch 519).
     pub harmonic: bool,
+    /// Fingering digit from articulations `<fingering>`
+    /// (batch 522): 0 none, 1..=5 the suggested finger.
+    pub fingering: u8,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -496,11 +499,11 @@ fn tie_types(note: Node<'_, '_>) -> (bool, bool) {
 /// (default 1), `double` reads 2, start/stop read none.
 fn notation_flags(
     note: Node<'_, '_>,
-) -> (bool, bool, bool, bool, u8, bool, u8, bool, bool) {
-    let (mut fermata, mut breath, mut slur_start, mut slur_end, mut ornament, mut arpeggio, mut tremolo, mut gliss_start, mut gliss_end) =
-        (false, false, false, false, 0u8, false, 0u8, false, false);
+) -> (bool, bool, bool, bool, u8, bool, u8, bool, bool, u8) {
+    let (mut fermata, mut breath, mut slur_start, mut slur_end, mut ornament, mut arpeggio, mut tremolo, mut gliss_start, mut gliss_end, mut fingering) =
+        (false, false, false, false, 0u8, false, 0u8, false, false, 0u8);
     let Some(notations) = child(note, "notations") else {
-        return (fermata, breath, slur_start, slur_end, ornament, arpeggio, tremolo, gliss_start, gliss_end);
+        return (fermata, breath, slur_start, slur_end, ornament, arpeggio, tremolo, gliss_start, gliss_end, fingering);
     };
     for element in notations.children().filter(|node| node.is_element()) {
         match element.tag_name().name() {
@@ -516,12 +519,19 @@ fn notation_flags(
                 _ => {}
             },
             "articulations" => {
-                if element
-                    .children()
-                    .filter(|node| node.is_element())
-                    .any(|node| node.tag_name().name() == "breath-mark")
-                {
-                    breath = true;
+                for child in element.children().filter(|node| node.is_element()) {
+                    match child.tag_name().name() {
+                        "breath-mark" => breath = true,
+                        // Batch 522: first fingering wins.
+                        "fingering" if fingering == 0 => {
+                            fingering = child
+                                .text()
+                                .and_then(|value| value.trim().parse::<u8>().ok())
+                                .map(|digit| digit.clamp(1, 5))
+                                .unwrap_or(0);
+                        }
+                        _ => {}
+                    }
                 }
             }
             "arpeggiate" => arpeggio = true,
@@ -554,7 +564,7 @@ fn notation_flags(
             _ => {}
         }
     }
-    (fermata, breath, slur_start, slur_end, ornament, arpeggio, tremolo, gliss_start, gliss_end)
+    (fermata, breath, slur_start, slur_end, ornament, arpeggio, tremolo, gliss_start, gliss_end, fingering)
 }
 
 pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
@@ -896,7 +906,7 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
                             let voice = (voice_number - 1) as u8;
                             let start_beat = measure_start + note_start;
                             let (tie_start, tie_stop) = tie_types(element);
-                            let (fermata, breath, slur_start, slur_end, ornament, arpeggio, tremolo, gliss_start, gliss_end) =
+                            let (fermata, breath, slur_start, slur_end, ornament, arpeggio, tremolo, gliss_start, gliss_end, fingering) =
                                 notation_flags(element);
                             let key = (pitch, voice);
                             let mut merged = false;
@@ -957,6 +967,7 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
                                     gliss_end,
                                     cue,
                                     harmonic,
+                                    fingering,
                                 });
                                 if grace {
                                     let index = notes.len() - 1;
@@ -1199,6 +1210,8 @@ pub struct MusicXmlExportNote {
     pub cue: bool,
     /// Emit `<notehead>diamond</notehead>` (batch 519).
     pub harmonic: bool,
+    /// Emit articulations `<fingering>` (batch 522): 0..=5.
+    pub fingering: u8,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1586,8 +1599,18 @@ pub fn export_musicxml(
                     if note.fermata {
                         inner.push_str("<fermata/>");
                     }
+                    // Batch 522: breath-mark and fingering share
+                    // one articulations element (codes above the
+                    // supported ranges emit nothing — declared).
+                    let mut articulations = String::new();
                     if note.breath {
-                        inner.push_str("<articulations><breath-mark/></articulations>");
+                        articulations.push_str("<breath-mark/>");
+                    }
+                    if (1..=5).contains(&note.fingering) {
+                        articulations.push_str(&format!("<fingering>{}</fingering>", note.fingering));
+                    }
+                    if !articulations.is_empty() {
+                        inner.push_str(&format!("<articulations>{articulations}</articulations>"));
                     }
                     if note.arpeggio {
                         inner.push_str("<arpeggiate/>");
@@ -1785,6 +1808,7 @@ mod tests {
                     gliss_end: false,
                     cue: false,
                     harmonic: false,
+                    fingering: 0,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1807,6 +1831,7 @@ mod tests {
                     gliss_end: false,
                     cue: false,
                     harmonic: false,
+                    fingering: 0,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1829,6 +1854,7 @@ mod tests {
                     gliss_end: false,
                     cue: false,
                     harmonic: false,
+                    fingering: 0,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1913,6 +1939,7 @@ mod tests {
                     gliss_end: false,
                     cue: false,
                     harmonic: false,
+                    fingering: 0,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1935,6 +1962,7 @@ mod tests {
                     gliss_end: false,
                     cue: false,
                     harmonic: false,
+                    fingering: 0,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2009,6 +2037,7 @@ mod tests {
                     gliss_end: false,
                     cue: false,
                     harmonic: false,
+                    fingering: 0,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2031,6 +2060,7 @@ mod tests {
                     gliss_end: false,
                     cue: false,
                     harmonic: false,
+                    fingering: 0,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2053,6 +2083,7 @@ mod tests {
                     gliss_end: false,
                     cue: false,
                     harmonic: false,
+                    fingering: 0,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2075,6 +2106,7 @@ mod tests {
                     gliss_end: false,
                     cue: false,
                     harmonic: false,
+                    fingering: 0,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2211,6 +2243,7 @@ mod tests {
                     gliss_end: false,
                     cue: false,
                     harmonic: false,
+                    fingering: 0,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2233,6 +2266,7 @@ mod tests {
                     gliss_end: false,
                     cue: false,
                     harmonic: false,
+                    fingering: 0,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2386,6 +2420,7 @@ mod tests {
                     gliss_end: false,
                     cue: false,
                     harmonic: false,
+                    fingering: 0,
                 },
                 MusicXmlExportNote {
                     start_beat: 1.0,
@@ -2408,6 +2443,7 @@ mod tests {
                     gliss_end: false,
                     cue: false,
                     harmonic: false,
+                    fingering: 0,
                 },
             ],
         });
@@ -2597,6 +2633,7 @@ mod tests {
                     gliss_end: false,
                     cue: false,
                     harmonic: false,
+                    fingering: 0,
                 },
                 MusicXmlExportNote {
                     start_beat: 1.0,
@@ -2619,6 +2656,7 @@ mod tests {
                     gliss_end: false,
                     cue: false,
                     harmonic: false,
+                    fingering: 0,
                 },
             ],
         });
@@ -2867,6 +2905,52 @@ mod tests {
             .map(|note| note.harmonic)
             .collect();
         assert_eq!(flags, vec![true, false]);
+    }
+
+    #[test]
+    fn fingering_round_trip_and_plain_export_emits_none() {
+        // Batch 522: fingering digits export inside
+        // articulations and parse back onto the same notes.
+        let mut parts = export_part();
+        parts[0].notes[0].fingering = 3;
+        parts[0].notes[0].breath = true;
+        parts[0].notes[2].fingering = 5;
+        let xml = export_musicxml(&parts, &[], &[], "Finger", &[], &KeySignatureContract::default(), &[]).unwrap();
+        assert!(
+            xml.contains("<articulations><breath-mark/><fingering>3</fingering></articulations>"),
+            "{xml}"
+        );
+        assert!(xml.contains("<fingering>5</fingering>"), "{xml}");
+        let score = parse_musicxml(&xml).unwrap();
+        let digits: Vec<u8> = score.parts[0]
+            .notes
+            .iter()
+            .map(|note| note.fingering)
+            .collect();
+        assert_eq!(digits, vec![3, 0, 5]);
+        assert!(score.parts[0].notes[0].breath);
+
+        let plain = export_musicxml(&export_part(), &[], &[], "Plain", &[], &KeySignatureContract::default(), &[]).unwrap();
+        assert!(!plain.contains("fingering"), "fingering-free export:\n{plain}");
+    }
+
+    #[test]
+    fn fingering_import_maps_first_digit_and_clamps() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1"><part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+<part id="P1">
+<measure number="1"><attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><notations><articulations><fingering>4</fingering><fingering>2</fingering></articulations></notations></note>
+<note><pitch><step>D</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><notations><articulations><fingering>9</fingering></articulations></notations></note>
+</measure>
+</part></score-partwise>"#;
+        let score = parse_musicxml(xml).unwrap();
+        let digits: Vec<u8> = score.parts[0]
+            .notes
+            .iter()
+            .map(|note| note.fingering)
+            .collect();
+        assert_eq!(digits, vec![4, 5]);
     }
 
     #[test]

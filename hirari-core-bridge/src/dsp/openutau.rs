@@ -150,6 +150,7 @@ pub fn notes_as_midi(
             gliss_end: false,
             cue: false,
             harmonic: false,
+            fingering: 0,
         };
         contract.validate().map_err(|error| error.to_string())?;
         result.push(contract);

@@ -569,6 +569,7 @@ mod tests {
             gliss_end: false,
             cue: false,
             harmonic: false,
+            fingering: 0,
         }
     }
 
@@ -671,6 +672,8 @@ mod tests {
         document.midi_notes[0].cue = true;
         // Batch 519: harmonic diamond on the authored note only.
         document.midi_notes[0].harmonic = true;
+        // Batch 522: fingering digit on the authored note only.
+        document.midi_notes[0].fingering = 3;
         document.markers = vec![MarkerContract {
             id: 1,
             label: "Intro".to_string(),
@@ -730,6 +733,7 @@ mod tests {
         assert!(authored.gliss_start && !authored.gliss_end);
         assert!(authored.cue, "cue must round-trip: {authored:?}");
         assert!(authored.harmonic, "harmonic must round-trip: {authored:?}");
+        assert_eq!(authored.fingering, 3, "fingering must round-trip: {authored:?}");
         let plain = loaded
             .midi_notes
             .iter()
@@ -747,6 +751,7 @@ mod tests {
         assert!(plain.gliss_end && !plain.gliss_start);
         assert!(!plain.cue, "plain note stays cue-free: {plain:?}");
         assert!(!plain.harmonic, "plain note stays harmonic-free: {plain:?}");
+        assert_eq!(plain.fingering, 0, "plain note stays fingering-free: {plain:?}");
         assert_eq!(loaded.markers.len(), 1);
         assert_eq!(loaded.markers[0].label, "Intro");
         assert_eq!(loaded.markers[0].beat, 0.0);
