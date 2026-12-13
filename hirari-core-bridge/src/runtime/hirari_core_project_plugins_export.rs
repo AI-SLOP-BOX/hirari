@@ -42,6 +42,7 @@ impl HirariCore {
                 grace: note.grace,
                 hairpin: note.hairpin,
                 fermata: note.fermata,
+                volta: note.volta,
                 breath: note.breath,
                 slur_start: note.slur_start,
                 slur_end: note.slur_end,

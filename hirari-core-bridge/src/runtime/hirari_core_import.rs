@@ -125,6 +125,9 @@ struct ImportBeatNote {
     /// Notation flags (batch 501; MusicXML `<notations>` only —
     /// MIDI import leaves them false).
     fermata: bool,
+    /// Volta ending role (batch 568; MusicXML endings only —
+    /// MIDI import leaves 0).
+    volta: u8,
     breath: bool,
     slur_start: bool,
     slur_end: bool,
@@ -418,6 +421,7 @@ impl HirariCore {
                             grace: false,
                             hairpin: 0,
                             fermata: false,
+                            volta: 0,
                             breath: false,
                             ottava: 0,
                             ornament: 0,
@@ -488,6 +492,7 @@ impl HirariCore {
                         grace: note.grace,
                         hairpin: note.hairpin,
                         fermata: note.fermata,
+                        volta: note.volta,
                         breath: note.breath,
                         ottava: note.ottava,
                         ornament: note.ornament,
@@ -744,7 +749,7 @@ impl HirariCore {
                     grace: note.grace,
                     stem_up: None,
                     fermata: note.fermata,
-                    volta: 0,
+                    volta: note.volta,
                     slur_start: note.slur_start,
                     slur_end: note.slur_end,
                     hairpin: note.hairpin.min(4),
@@ -1660,6 +1665,7 @@ mod import_tests {
                 grace: false,
                 hairpin: 0,
                 fermata: false,
+                volta: 0,
                 breath: false,
                 slur_start: false,
                 slur_end: false,

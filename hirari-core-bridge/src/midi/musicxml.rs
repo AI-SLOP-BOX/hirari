@@ -35,6 +35,10 @@ pub struct MusicXmlNote {
     /// Placement/type attributes are not read (the score painter
     /// derives sides from stem direction, like its own marks).
     pub fermata: bool,
+    /// Volta ending role from `<ending>` directions (batch 568):
+    /// 0 = none, 1 = first ending, 2 = second ending (the
+    /// contract's codes).
+    pub volta: u8,
     pub breath: bool,
     pub slur_start: bool,
     pub slur_end: bool,
@@ -258,6 +262,20 @@ fn velocity_dynamic(velocity: u8) -> Option<&'static str> {
         .iter()
         .find(|(_, value)| *value == velocity)
         .map(|(name, _)| *name)
+}
+
+/// The `<ending>` number/type of a direction (batch 568):
+/// `(number, type)` with number clamped to 0..=2 (first digit
+/// of the attribute; combined numbers like "1, 2" read as
+/// their first ending — declared).
+fn direction_ending<'input>(direction: Node<'input, '_>) -> Option<(u8, &'input str)> {
+    let ending = child(child(direction, "direction-type")?, "ending")?;
+    let number = ending
+        .attribute("number")
+        .and_then(|value| value.trim().chars().next())
+        .and_then(|c| c.to_digit(10))
+        .unwrap_or(0) as u8;
+    Some((number.min(2), ending.attribute("type")?))
 }
 
 /// The `<wedge>` type of a direction, if any (batch 500):
@@ -663,6 +681,10 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
         let mut ottava_open: Option<u8> = None;
         let mut pending_ottava_start: Option<u8> = None;
         let mut pending_ottava_stop: Option<u8> = None;
+        // Batch 568 volta state (per part, persists across
+        // measures): the currently open ending number, applied
+        // to every note until a stop ending clears it.
+        let mut volta_open: u8 = 0;
         let mut part_time_signatures = Vec::new();
         let mut part_tempo_events = Vec::new();
         for measure in part
@@ -792,6 +814,17 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
                             }
                             _ => {}
                         }
+                        // Batch 568: ending directions open/
+                        // close the volta state for following notes.
+                        match direction_ending(element) {
+                            Some((number, "start")) if number > 0 => {
+                                volta_open = number;
+                            }
+                            Some((_, "stop")) => {
+                                volta_open = 0;
+                            }
+                            _ => {}
+                        }
                         match direction_octave_change_type(element) {
                             Some("up") => {
                                 ottava_open = Some(1);
@@ -825,6 +858,15 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
                                         bpm,
                                     });
                                 }
+                            }
+                        }
+                    }
+                    // Batch 568: <barline><ending type="stop"/>
+                    // closes the open volta after the bar's notes.
+                    "barline" => {
+                        if let Some(ending) = child(element, "ending") {
+                            if ending.attribute("type") == Some("stop") {
+                                volta_open = 0;
                             }
                         }
                     }
@@ -978,6 +1020,7 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
                                     grace,
                                     hairpin,
                                     fermata,
+                                    volta: volta_open,
                                     breath,
                                     slur_start,
                                     slur_end,
@@ -1214,6 +1257,9 @@ pub struct MusicXmlExportNote {
     /// Emit `<notations>` marks (batch 501): fermata,
     /// breath-mark articulation, slur start/stop.
     pub fermata: bool,
+    /// Emit `<ending>` directions (batch 568): 0 = none,
+    /// 1 = first ending start, 2 = second ending start.
+    pub volta: u8,
     pub breath: bool,
     pub slur_start: bool,
     pub slur_end: bool,
@@ -1472,6 +1518,29 @@ pub fn export_musicxml(
                 .total_cmp(&b.start_beat)
                 .then(a.pitch.cmp(&b.pitch))
         });
+        // Batch 568: volta spans for this part (dedupe by
+        // start beat; each span ends at the next volta start
+        // or at the part end).
+        let mut volta_starts: Vec<(f64, u8)> = notes
+            .iter()
+            .filter(|note| note.volta > 0)
+            .map(|note| (note.start_beat, note.volta))
+            .collect();
+        volta_starts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        volta_starts.dedup_by(|a, b| (a.0 - b.0).abs() < 1.0e-6);
+        let volta_spans: Vec<(f64, f64, u8)> = volta_starts
+            .iter()
+            .enumerate()
+            .map(|(i, (start, ending))| {
+                let end = volta_starts
+                    .get(i + 1)
+                    .map(|next| next.0)
+                    .unwrap_or(f64::INFINITY);
+                (*start, end, *ending)
+            })
+            .collect();
+        let mut volta_started = vec![false; volta_spans.len()];
+        let mut volta_stopped = vec![false; volta_spans.len()];
         for (bar_index, (bar_start, bar_length, numerator, denominator)) in bars.iter().enumerate()
         {
             xml.push_str(&format!("<measure number=\"{}\">", bar_index + 1));
@@ -1727,6 +1796,26 @@ pub fn export_musicxml(
                         _ => String::new(),
                     }
                 };
+                // Batch 568: volta ending directions — start
+                // once per span at its first note, stop before
+                // the first segment at/after the span end.
+                let mut volta_xml = String::new();
+                if !note.grace && !tie_stop {
+                    for (idx, (span_start, span_end, ending)) in volta_spans.iter().enumerate() {
+                        if (note.start_beat - span_start).abs() < 1.0e-6 && !volta_started[idx] {
+                            volta_started[idx] = true;
+                            volta_xml.push_str(&format!(
+                                "<direction placement=\"above\"><direction-type><ending number=\"{ending}\" type=\"start\"/></direction-type></direction>"
+                            ));
+                        }
+                        if !volta_stopped[idx] && start >= *span_end - 1.0e-6 {
+                            volta_stopped[idx] = true;
+                            volta_xml.push_str(
+                                "<direction><direction-type><ending type=\"stop\"/></direction-type></direction>",
+                            );
+                        }
+                    }
+                }
                 let grace_xml = if note.grace { "<grace/>" } else { "" };
                 let cue_xml = if note.cue { "<cue/>" } else { "" };
                 let notehead_xml = if note.harmonic {
@@ -1745,11 +1834,31 @@ pub fn export_musicxml(
                     prev_grace_start = Some(start);
                 }
                 xml.push_str(&format!(
-                    "{dynamic_xml}{wedge_xml}{octave_xml}<note>{grace_xml}{cue_xml}{chord_xml}<pitch><step>{step}</step>{alter}<octave>{octave}</octave></pitch><duration>{duration}</duration>{tie_stop_xml}<voice>{voice}</voice><type>{note_type}</type>{dots}{notehead_xml}<play><other-play type=\"velocity\">{}</other-play></play>{notations}{lyric}</note>",
+                    "{volta_xml}{dynamic_xml}{wedge_xml}{octave_xml}<note>{grace_xml}{cue_xml}{chord_xml}<pitch><step>{step}</step>{alter}<octave>{octave}</octave></pitch><duration>{duration}</duration>{tie_stop_xml}<voice>{voice}</voice><type>{note_type}</type>{dots}{notehead_xml}<play><other-play type=\"velocity\">{}</other-play></play>{notations}{lyric}</note>",
                     note.velocity,
                 ));
                 if !note.grace {
                     cursor = start_tick.saturating_add(duration);
+                }
+            }
+            // Batch 568: close any volta span ending in this
+            // bar (or still open at the part end) before the
+            // measure closes.
+            {
+                let closing: Vec<usize> = volta_spans
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, (_, span_end, _))| {
+                        !volta_stopped[*idx]
+                            && (*span_end <= bar_end + 1.0e-6 || bar_index + 1 == bars.len())
+                    })
+                    .map(|(idx, _)| idx)
+                    .collect();
+                for idx in closing {
+                    volta_stopped[idx] = true;
+                    xml.push_str(
+                        "<direction><direction-type><ending type=\"stop\"/></direction-type></direction>",
+                    );
                 }
             }
             xml.push_str("</measure>");
@@ -1855,6 +1964,7 @@ mod tests {
                     slash_head: false,
                     string_number: 0,
                     fermata: false,
+                    volta: 0,
                     breath: false,
                     slur_start: false,
                     slur_end: false,
@@ -1881,6 +1991,7 @@ mod tests {
                     slash_head: false,
                     string_number: 0,
                     fermata: false,
+                    volta: 0,
                     breath: false,
                     slur_start: false,
                     slur_end: false,
@@ -1907,6 +2018,7 @@ mod tests {
                     slash_head: false,
                     string_number: 0,
                     fermata: false,
+                    volta: 0,
                     breath: false,
                     slur_start: false,
                     slur_end: false,
@@ -1995,6 +2107,7 @@ mod tests {
                     slash_head: false,
                     string_number: 0,
                     fermata: false,
+                    volta: 0,
                     breath: false,
                     slur_start: false,
                     slur_end: false,
@@ -2021,6 +2134,7 @@ mod tests {
                     slash_head: false,
                     string_number: 0,
                     fermata: false,
+                    volta: 0,
                     breath: false,
                     slur_start: false,
                     slur_end: false,
@@ -2099,6 +2213,7 @@ mod tests {
                     slash_head: false,
                     string_number: 0,
                     fermata: false,
+                    volta: 0,
                     breath: false,
                     slur_start: false,
                     slur_end: false,
@@ -2125,6 +2240,7 @@ mod tests {
                     slash_head: false,
                     string_number: 0,
                     fermata: false,
+                    volta: 0,
                     breath: false,
                     slur_start: false,
                     slur_end: false,
@@ -2151,6 +2267,7 @@ mod tests {
                     slash_head: false,
                     string_number: 0,
                     fermata: false,
+                    volta: 0,
                     breath: false,
                     slur_start: false,
                     slur_end: false,
@@ -2177,6 +2294,7 @@ mod tests {
                     slash_head: false,
                     string_number: 0,
                     fermata: false,
+                    volta: 0,
                     breath: false,
                     slur_start: false,
                     slur_end: false,
@@ -2285,6 +2403,122 @@ mod tests {
     }
 
     #[test]
+    fn volta_endings_round_trip_and_plain_notes_emit_none() {
+        // Batch 568: first/second ending roles export as
+        // <ending> directions (start per span, stop at the
+        // span end) and parse back onto every note inside the
+        // span; role-free parts emit no ending at all.
+        let note = |start_beat: f64, pitch: u8, volta: u8| MusicXmlExportNote {
+            start_beat,
+            length_beats: 2.0,
+            pitch,
+            velocity: 84,
+            voice: 0,
+            lyric: String::new(),
+            grace: false,
+            hairpin: 0,
+            fermata: false,
+            volta,
+            breath: false,
+            slur_start: false,
+            slur_end: false,
+            ottava: 0,
+            ornament: 0,
+            arpeggio: false,
+            tremolo: 0,
+            gliss_start: false,
+            gliss_end: false,
+            cue: false,
+            harmonic: false,
+            fingering: 0,
+            let_ring: false,
+            slash_head: false,
+            string_number: 0,
+        };
+        let parts = vec![MusicXmlExportPart {
+            name: "Piano".to_owned(),
+            notes: vec![
+                note(0.0, 60, 1),
+                note(2.0, 62, 0),
+                note(4.0, 64, 2),
+                note(6.0, 65, 0),
+            ],
+        }];
+        let xml = export_musicxml(
+            &parts,
+            &[],
+            &[],
+            "Volta",
+            &[],
+            &KeySignatureContract::default(),
+            &[],
+        )
+        .unwrap();
+        assert!(
+            xml.contains("<ending number=\"1\" type=\"start\"/>"),
+            "first ending start: {xml}"
+        );
+        assert!(
+            xml.contains("<ending number=\"2\" type=\"start\"/>"),
+            "second ending start: {xml}"
+        );
+        assert_eq!(
+            xml.matches("<ending type=\"stop\"/>").count(),
+            2,
+            "both endings stop exactly once: {xml}"
+        );
+        let score = parse_musicxml(&xml).unwrap();
+        let voltas: Vec<(u8, u8)> = score.parts[0]
+            .notes
+            .iter()
+            .map(|n| (n.pitch, n.volta))
+            .collect();
+        assert_eq!(
+            voltas,
+            vec![(60, 1), (62, 1), (64, 2), (65, 2)],
+            "span notes carry their ending on re-import: {voltas:?}"
+        );
+
+        // Plain export emits no ending elements.
+        let plain_parts = vec![MusicXmlExportPart {
+            name: "Piano".to_owned(),
+            notes: vec![note(0.0, 60, 0)],
+        }];
+        let plain_xml = export_musicxml(
+            &plain_parts,
+            &[],
+            &[],
+            "Plain",
+            &[],
+            &KeySignatureContract::default(),
+            &[],
+        )
+        .unwrap();
+        assert!(!plain_xml.contains("<ending"), "plain: {plain_xml}");
+
+        // Hand-written stop-in-barline form also closes the span.
+        let hand = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1"><part-list><score-part id="P1"><part-name>P</part-name></score-part></part-list>
+<part id="P1">
+<measure number="1"><attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+<direction><direction-type><ending number="1" type="start"/></direction-type></direction>
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice></note>
+<barline><ending type="stop"/></barline>
+</measure>
+<measure number="2">
+<note><pitch><step>D</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice></note>
+</measure>
+</part></score-partwise>"#;
+        let hand_score = parse_musicxml(hand).unwrap();
+        let hand_voltas: Vec<u8> = hand_score.parts[0]
+            .notes
+            .iter()
+            .map(|n| n.volta)
+            .collect();
+        assert_eq!(hand_voltas, vec![1, 0], "barline stop closes the ending");
+    }
+
+    #[test]
     fn hairpin_wedges_round_trip_and_plain_notes_emit_none() {
         // Batch 500: crescendo/decrescendo span roles export as
         // <wedge> directions and parse back onto the same notes;
@@ -2317,6 +2551,7 @@ mod tests {
                     slash_head: false,
                     string_number: 0,
                     fermata: false,
+                    volta: 0,
                     breath: false,
                     slur_start: false,
                     slur_end: false,
@@ -2343,6 +2578,7 @@ mod tests {
                     slash_head: false,
                     string_number: 0,
                     fermata: false,
+                    volta: 0,
                     breath: false,
                     slur_start: false,
                     slur_end: false,
@@ -2484,6 +2720,7 @@ mod tests {
                     grace: false,
                     hairpin: 0,
                     fermata: false,
+                    volta: 0,
                     breath: false,
                     slur_start: false,
                     slur_end: false,
@@ -2510,6 +2747,7 @@ mod tests {
                     grace: false,
                     hairpin: 0,
                     fermata: false,
+                    volta: 0,
                     breath: false,
                     slur_start: false,
                     slur_end: false,
@@ -2703,6 +2941,7 @@ mod tests {
                     grace: false,
                     hairpin: 0,
                     fermata: false,
+                    volta: 0,
                     breath: false,
                     slur_start: false,
                     slur_end: false,
@@ -2729,6 +2968,7 @@ mod tests {
                     grace: false,
                     hairpin: 0,
                     fermata: false,
+                    volta: 0,
                     breath: false,
                     slur_start: false,
                     slur_end: false,
