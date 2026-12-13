@@ -1748,9 +1748,12 @@ fn notation_beam_groups(
             members: vec![index],
             start_beat: note.start_beat,
             length_beats: note.length_beats,
-            // Grace notes never beam (batch 456): they stand alone
-            // with their small slashed head and stem.
-            eligible: notation_flag_count(note.length_beats) > 0 && !note.grace,
+            // Batch 539: grace notes beam into the following
+            // abutting run (the conventional grace-to-main beam);
+            // an isolated grace still drops out as a singleton
+            // flush. Grace CHORDS (same-onset graces) beam only
+            // from their last tone — declared v1 limit.
+            eligible: notation_flag_count(note.length_beats) > 0,
         });
     }
     let event_on_treble = |event: &BeamEvent| notes[event.members[0]].steps >= 2;
@@ -8008,10 +8011,11 @@ mod tests {
 
     #[test]
     fn grace_notes_stand_alone_from_beams_chords_and_tuplets() {
-        // A grace eighth at beat 0, a plain eighth sharing its
-        // onset (must NOT chord with the grace), then an abutting
-        // main run that beams normally.
-        let mut grace = render_test_note(62, 0.0, 0.5);
+        // Batch 539: a grace eighth at beat 0 beams into the
+        // following abutting main run (but never chords with a
+        // plain note sharing its onset — that mate stands alone
+        // because the grace does not abut it).
+        let mut grace = render_test_note(64, 0.0, 0.5);
         grace.grace = true;
         let chord_mate = render_test_note(65, 0.0, 0.5);
         let main1 = render_test_note(64, 0.5, 0.5);
@@ -8019,19 +8023,27 @@ mod tests {
         let notes = vec![grace, chord_mate, main1, main2];
         let (layout, groups) = notation_layout_notes(&notes, &[0.0, 4.0], &[]);
         assert!(layout[0].grace);
-        assert!(!layout[0].beamed, "grace notes never beam");
+        assert!(layout[0].beamed, "grace beams into the following run (batch 539): {groups:?}");
         assert!(
-            groups.iter().all(|group| !group.contains(&0)),
-            "no beam group may claim the grace note: {groups:?}"
+            groups.iter().any(|group| group == &vec![0, 2, 3]),
+            "grace + abutting mains beam together: {groups:?}"
+        );
+        assert!(
+            groups.iter().all(|group| !group.contains(&1)),
+            "the same-onset plain mate does not chord/beam with the grace: {groups:?}"
         );
         assert_eq!(
             layout[0].chord_stem_shared, None,
             "grace keeps its own stem (never a chord tone)"
         );
-        assert!(
-            groups.iter().any(|group| group == &vec![1, 2, 3]),
-            "the plain abutting run still beams: {groups:?}"
-        );
+        // An isolated grace (no abutting eligible follower)
+        // still stands alone with its flagged stem.
+        let mut lone_grace = render_test_note(62, 0.0, 0.5);
+        lone_grace.grace = true;
+        let quarter = render_test_note(64, 1.0, 1.0);
+        let (layout, groups) =
+            notation_layout_notes(&[lone_grace, quarter], &[0.0, 4.0], &[]);
+        assert!(!layout[0].beamed && groups.is_empty(), "isolated grace stands alone");
         // Slash geometry: crosses the stem a quarter from the tip.
         let (from, to) = notation_grace_slash(100.0, 50.0, 28.0);
         assert_eq!(from, (97.0, 36.5));
