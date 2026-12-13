@@ -1091,6 +1091,9 @@ pub struct HirariAmeApp {
     /// Export format (engine native numbering: 0=PCM16, 1=Wave64,
     /// 2=Float32, 3=PCM24).
     export_format: State<u32>,
+    /// Auto-split bounced WAV mixes into four classical stem
+    /// files on single-export completion (batch 557, opt-in).
+    export_auto_separate: State<bool>,
     /// Effect-tail preset index into `[0, 1, 2, 5, 10, 30]`f32 seconds.
     export_tail_index: State<u32>,
     /// Set while the stems queue is armed; the poll then watches for
@@ -1996,6 +1999,7 @@ pub fn create_app(
         auto_points: context.state(Vec::new()),
         auto_track: context.state(0u32),
         export_format: context.state(0u32),
+        export_auto_separate: context.state(false),
         export_tail_index: context.state(2u32),
         stem_export_active: context.state(false),
         render_caption: context.state(String::new()),

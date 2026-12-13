@@ -770,6 +770,49 @@ impl HirariAmeApp {
         }
     }
 
+    /// Batch 557: when auto-split is on, separate a finished
+    /// single WAV bounce into classical stem files beside it
+    /// and append the outcome to the render caption. No-ops
+    /// when disabled, for queue jobs, and for non-WAV
+    /// destinations (declared v1: encoder/loudness-async
+    /// settles are not auto-split).
+    pub(in crate::ameui) fn maybe_auto_separate_bounce(
+        &self,
+        core: &HirariCore,
+        destination: &std::path::Path,
+    ) {
+        if !self.export_auto_separate.get() {
+            return;
+        }
+        if self.export_queue_progress_prefix(core).is_some() {
+            return;
+        }
+        let is_wav = destination
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| ext.eq_ignore_ascii_case("wav"))
+            .unwrap_or(false);
+        if !is_wav {
+            return;
+        }
+        let document: serde_json::Value = serde_json::from_str(
+            &core.separate_four_stems_diagnostic_json(&destination.to_string_lossy()),
+        )
+        .unwrap_or_default();
+        let caption = self.render_caption.get();
+        if document["ok"].as_bool() == Some(true) {
+            self.render_caption
+                .set(format!("{caption} · stems separated beside it"));
+            self.set_transport_feedback(
+                "Bounce separated into vocals/drums/bass/other WAVs (classical)".to_owned(),
+            );
+        } else {
+            let error = document["error"].as_str().unwrap_or("unknown error");
+            self.render_caption
+                .set(format!("{caption} · stem separation failed: {error}"));
+        }
+    }
+
     pub(in crate::ameui) fn poll_audio_export_dialog(&self, core: &HirariCore) {
         // FIFO drain (round 9 A1): each drained outcome pairs with
         // at most one pending request, in launch order; an outcome
@@ -1802,6 +1845,11 @@ impl HirariAmeApp {
                         _ => "Audio exported".to_owned(),
                     };
                     self.render_caption.set(caption);
+                    // Batch 557: opt-in classical stem split of
+                    // the just-published WAV bounce.
+                    if let Some(destination) = self.audio_export_destination.get() {
+                        self.maybe_auto_separate_bounce(&core, &destination);
+                    }
                 }
             }
             4 => {
@@ -2372,6 +2420,51 @@ mod tests {
         assert_eq!(harness.app().render_caption.get(), "Audio exported");
         let wav = std::fs::read(&path).unwrap();
         assert_eq!(&wav[..4], b"RIFF");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn auto_separate_bounce_writes_stems_when_enabled_and_stays_idle_when_off() {
+        // Batch 557: the opt-in auto-split helper writes the
+        // four plane files beside a finished WAV bounce only
+        // when enabled, and captions the outcome.
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().unwrap();
+        let dir = destination();
+        let path = dir.join("bounce.wav");
+        let frames = 8192usize;
+        let mut samples = vec![0.0f32; frames * 2];
+        for i in 0..frames {
+            let t = i as f64;
+            let center = 0.5 * (2.0 * std::f64::consts::PI * 32.0 * t / 2048.0).sin();
+            let side = 0.5 * (2.0 * std::f64::consts::PI * 96.0 * t / 2048.0).sin();
+            samples[2 * i] = (center + side) as f32;
+            samples[2 * i + 1] = (center - side) as f32;
+        }
+        hirari_core_bridge::export::write_wav_pcm16(&path, &samples, 48_000, 2).unwrap();
+        app.render_caption.set("Audio exported".to_owned());
+
+        app.maybe_auto_separate_bounce(&core, &path);
+        assert!(
+            !dir.join("bounce_vocals.wav").exists(),
+            "disabled auto-split must not write stems"
+        );
+        assert_eq!(app.render_caption.get(), "Audio exported");
+
+        app.export_auto_separate.set(true);
+        app.maybe_auto_separate_bounce(&core, &path);
+        for name in ["vocals", "drums", "bass", "other"] {
+            assert!(
+                dir.join(format!("bounce_{name}.wav")).exists(),
+                "{name} stem file must exist beside the bounce"
+            );
+        }
+        assert!(
+            app.render_caption.get().contains("stems separated beside it"),
+            "caption must report the split: {}",
+            app.render_caption.get()
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

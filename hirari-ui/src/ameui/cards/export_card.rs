@@ -92,6 +92,29 @@ impl HirariAmeApp {
                 store_dialog_handle(&center_pending, dialog.pick_file_handle());
                 center_status.set("CHOOSE MIX WAV FOR CENTER SEPARATION".to_owned());
             });
+        // Batch 557: opt-in auto-split of bounced WAV mixes.
+        let auto_separate_state = self.export_auto_separate.clone();
+        let auto_status = self.status.clone();
+        let auto_button = ButtonView::new("Auto-split")
+            .content(export_action(
+                if auto_separate_state.get() {
+                    "Auto-split: On"
+                } else {
+                    "Auto-split: Off"
+                },
+                "mixer",
+            ))
+            .action_id("export.auto_separate")
+            .secondary()
+            .disabled(busy)
+            .tooltip(
+                "After a single WAV mix bounce, also write vocals/drums/bass/other stems beside it (classical separation)",
+            )
+            .on_press(move |_| {
+                let on = !auto_separate_state.get();
+                auto_separate_state.set(on);
+                auto_status.set(if on { "AUTO-SPLIT ON" } else { "AUTO-SPLIT OFF" }.to_owned());
+            });
         let musicxml_pending = self.pending_musicxml.clone();
         let musicxml_busy = dialog_slot_pending(&musicxml_pending);
         let musicxml_save_dialog_open = self.save_dialog_open.clone();
@@ -373,6 +396,7 @@ impl HirariAmeApp {
             cycle_button.into(),
             stems_button.into(),
             separate_button.into(),
+            auto_button.into(),
             View::Spacer,
             midi_button.into(),
             musicxml_button.into(),
@@ -517,6 +541,10 @@ mod tests {
         assert!(
             texts.iter().any(|t| t == "Separate stems"),
             "separate-stems button must paint: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "Auto-split: Off"),
+            "auto-split toggle must paint its off state: {texts:?}"
         );
     }
 
