@@ -264,8 +264,40 @@ pub(in crate::dawproject) fn build_project_xml(
                     String::new()
                 };
                 let grace_attr = if note.grace { " grace=\"true\"" } else { "" };
+                // Batch 506: the remaining authored notation marks
+                // ride the same way (only when set).
+                let fermata_attr = if note.fermata {
+                    " fermata=\"true\""
+                } else {
+                    ""
+                };
+                let breath_attr = if note.breath {
+                    " breath=\"true\""
+                } else {
+                    ""
+                };
+                let slur_start_attr = if note.slur_start {
+                    " slur-start=\"true\""
+                } else {
+                    ""
+                };
+                let slur_end_attr = if note.slur_end {
+                    " slur-end=\"true\""
+                } else {
+                    ""
+                };
+                let hairpin_attr = if note.hairpin > 0 {
+                    format!(" hairpin=\"{}\"", note.hairpin)
+                } else {
+                    String::new()
+                };
+                let ottava_attr = if note.ottava > 0 {
+                    format!(" ottava=\"{}\"", note.ottava)
+                } else {
+                    String::new()
+                };
                 lanes.push_str(&format!(
-                    "<Note time=\"{:.9}\" duration=\"{:.9}\" channel=\"{}\" key=\"{}\" vel=\"{:.6}\" rel=\"0.5\"{voice_attr}{grace_attr}/>",
+                    "<Note time=\"{:.9}\" duration=\"{:.9}\" channel=\"{}\" key=\"{}\" vel=\"{:.6}\" rel=\"0.5\"{voice_attr}{grace_attr}{fermata_attr}{breath_attr}{slur_start_attr}{slur_end_attr}{hairpin_attr}{ottava_attr}/>",
                     start - clip_start,
                     (end - start).max(0.000_001),
                     note.midi_channel,
@@ -706,11 +738,17 @@ mod tests {
             early < late,
             "notes must be written chronologically: {project_xml}"
         );
-        // Batch 462: plain notes carry no notation-authorship
+        // Batches 462/506: plain notes carry no notation-authorship
         // attributes (historical byte shape preserved).
         assert!(
-            !project_xml.contains("voice=") && !project_xml.contains("grace="),
-            "plain notes must not serialize voice/grace: {project_xml}"
+            !project_xml.contains("voice=")
+                && !project_xml.contains("grace=")
+                && !project_xml.contains("fermata=")
+                && !project_xml.contains("breath=")
+                && !project_xml.contains("slur-")
+                && !project_xml.contains("hairpin=")
+                && !project_xml.contains("ottava="),
+            "plain notes must not serialize notation attributes: {project_xml}"
         );
         let _ = fs::remove_dir_all(root);
     }

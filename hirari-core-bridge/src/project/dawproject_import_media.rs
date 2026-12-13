@@ -599,6 +599,24 @@ let mut media_path_by_source = HashMap::<String, String>::new();
                         let grace = note.attribute("grace").is_some_and(|value| {
                             value == "true" || value == "1"
                         });
+                        // Batch 506: fermata/slur/hairpin/ottava/
+                        // breath authorship, same forgiving parse.
+                        let truthy = |name: &str| {
+                            note.attribute(name)
+                                .is_some_and(|value| value == "true" || value == "1")
+                        };
+                        let fermata = truthy("fermata");
+                        let breath = truthy("breath");
+                        let slur_start = truthy("slur-start");
+                        let slur_end = truthy("slur-end");
+                        let role = |name: &str| {
+                            note.attribute(name)
+                                .and_then(|value| value.parse::<u8>().ok())
+                                .map(|value| value.min(4))
+                                .unwrap_or(0)
+                        };
+                        let hairpin = role("hairpin");
+                        let ottava = role("ottava");
                         let id_velocity = (velocity * 127.0).round().clamp(1.0, 127.0) as u8;
                         midi_notes.push(MidiNoteContract {
                             region_id: 0,
@@ -621,12 +639,12 @@ let mut media_path_by_source = HashMap::<String, String>::new();
                             voice,
                             grace,
                             stem_up: None,
-                            fermata: false,
-                            slur_start: false,
-                            slur_end: false,
-                            hairpin: 0,
-                            breath: false,
-                            ottava: 0,
+                            fermata,
+                            slur_start,
+                            slur_end,
+                            hairpin,
+                            breath,
+                            ottava,
                         });
                     }
                 }

@@ -640,6 +640,16 @@ mod tests {
         // stay attribute-free for byte stability).
         document.midi_notes[0].voice = 2;
         document.midi_notes[0].grace = true;
+        // Batch 506: the remaining authored marks ride along too
+        // (end roles on the plain note).
+        document.midi_notes[0].fermata = true;
+        document.midi_notes[0].breath = true;
+        document.midi_notes[0].slur_start = true;
+        document.midi_notes[0].hairpin = 1;
+        document.midi_notes[0].ottava = 1;
+        document.midi_notes[1].slur_end = true;
+        document.midi_notes[1].hairpin = 2;
+        document.midi_notes[1].ottava = 4;
         document.markers = vec![MarkerContract {
             id: 1,
             label: "Intro".to_string(),
@@ -688,6 +698,11 @@ mod tests {
             .expect("authored note survives the round trip");
         assert_eq!(authored.voice, 2, "voice 3 must round-trip: {authored:?}");
         assert!(authored.grace, "grace must round-trip: {authored:?}");
+        assert!(authored.fermata, "fermata must round-trip: {authored:?}");
+        assert!(authored.breath, "breath must round-trip: {authored:?}");
+        assert!(authored.slur_start && !authored.slur_end);
+        assert_eq!(authored.hairpin, 1);
+        assert_eq!(authored.ottava, 1);
         let plain = loaded
             .midi_notes
             .iter()
@@ -695,6 +710,10 @@ mod tests {
             .expect("plain note survives the round trip");
         assert_eq!(plain.voice, 0);
         assert!(!plain.grace);
+        assert!(!plain.fermata && !plain.breath);
+        assert!(plain.slur_end && !plain.slur_start);
+        assert_eq!(plain.hairpin, 2);
+        assert_eq!(plain.ottava, 4);
         assert_eq!(loaded.markers.len(), 1);
         assert_eq!(loaded.markers[0].label, "Intro");
         assert_eq!(loaded.markers[0].beat, 0.0);
