@@ -650,6 +650,7 @@ impl HirariCore {
                     fermata: false,
                     slur_start: false,
                     slur_end: false,
+                    hairpin: 0,
                 };
                 if contract.validate().is_err() {
                     return Err(fail(NoteImportFailure::new(

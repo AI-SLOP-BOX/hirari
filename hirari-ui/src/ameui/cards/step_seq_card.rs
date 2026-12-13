@@ -787,6 +787,7 @@ impl HirariAmeApp {
                                         fermata: false,
                                         slur_start: false,
                                         slur_end: false,
+                                        hairpin: 0,
                                     });
                                     changed = true;
                                 }
@@ -899,6 +900,7 @@ mod tests {
             fermata: false,
             slur_start: false,
             slur_end: false,
+            hairpin: 0,
         }
     }
 

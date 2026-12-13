@@ -178,6 +178,7 @@ fn midi_contracts_from_packed(
             fermata: false,
             slur_start: false,
             slur_end: false,
+            hairpin: 0,
         };
         if note.validate().is_err() {
             return None;

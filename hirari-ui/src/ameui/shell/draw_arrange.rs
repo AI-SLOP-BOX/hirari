@@ -4890,6 +4890,7 @@ mod navigation_tests {
                 fermata: false,
                 slur_start: false,
                 slur_end: false,
+                hairpin: 0,
             }
         };
         assert!(core.replace_midi_note_contracts(

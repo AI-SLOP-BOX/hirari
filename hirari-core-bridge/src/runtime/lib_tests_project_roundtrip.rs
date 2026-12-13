@@ -1449,6 +1449,7 @@ fn an_expression_map_articulation_above_127_survives_a_project_reload() {
         fermata: false,
         slur_start: false,
         slur_end: false,
+        hairpin: 0,
     });
     document.save_atomic(&fixture.path).unwrap();
 
@@ -8119,6 +8120,7 @@ fn note_voice_persists_and_validates() {
         fermata: false,
         slur_start: false,
         slur_end: false,
+        hairpin: 0,
     };
     assert!(note.validate().is_ok());
     // Voice 1 (0) is skipped on serialize — legacy bytes unchanged.
@@ -8172,6 +8174,7 @@ fn note_grace_persists_and_legacy_loads_plain() {
         fermata: false,
         slur_start: false,
         slur_end: false,
+        hairpin: 0,
     };
     let plain = serde_json::to_string(&note).unwrap();
     assert!(!plain.contains("\"grace\""), "plain note must not serialize grace: {plain}");
@@ -8217,6 +8220,7 @@ fn note_stem_up_persists_and_legacy_loads_none() {
         fermata: false,
         slur_start: false,
         slur_end: false,
+        hairpin: 0,
     };
     let plain = serde_json::to_string(&note).unwrap();
     assert!(!plain.contains("\"stem_up\""), "auto must not serialize: {plain}");
@@ -8265,6 +8269,7 @@ fn note_fermata_persists_and_legacy_loads_unmarked() {
         fermata: false,
         slur_start: false,
         slur_end: false,
+        hairpin: 0,
     };
     let plain = serde_json::to_string(&note).unwrap();
     assert!(!plain.contains("\"fermata\""), "plain note must not serialize fermata: {plain}");
@@ -8309,6 +8314,7 @@ fn note_slur_flags_persist_and_legacy_loads_unmarked() {
         fermata: false,
         slur_start: false,
         slur_end: false,
+        hairpin: 0,
     };
     let plain = serde_json::to_string(&note).unwrap();
     assert!(
@@ -8331,6 +8337,58 @@ fn note_slur_flags_persist_and_legacy_loads_unmarked() {
     let legacy_note: crate::project_contracts::MidiNoteContract =
         serde_json::from_str(&legacy).unwrap();
     assert!(!legacy_note.slur_start && !legacy_note.slur_end);
+}
+
+// Batch 498: the hairpin role persists on the note contract
+// (additive field): nonzero roles serialize, zero stays
+// byte-identical, legacy documents load as none, and validate
+// bounds the role to 0..=4.
+#[test]
+fn note_hairpin_role_persists_validates_bounds_and_legacy_loads_none() {
+    let mut note = crate::project_contracts::MidiNoteContract {
+        track_id: 1,
+        region_id: 0,
+        pitch: 64,
+        midi_channel: 0,
+        articulation: 0,
+        velocity: 100,
+        start_sample: 0,
+        length_samples: 600,
+        lyric: String::new(),
+        phoneme: String::new(),
+        pitch_curve_cents: Vec::new(),
+        vibrato_depth_cents: 0,
+        vibrato_rate_millihz: 5_000,
+        portamento_samples: 0,
+        probability: 100,
+        repeat_count: 1,
+        take_id: 0,
+        voice: 0,
+        grace: false,
+        stem_up: None,
+        fermata: false,
+        slur_start: false,
+        slur_end: false,
+        hairpin: 0,
+    };
+    let plain = serde_json::to_string(&note).unwrap();
+    assert!(
+        !plain.contains("hairpin"),
+        "plain note must not serialize hairpin: {plain}"
+    );
+    assert!(note.validate().is_ok());
+    note.hairpin = 1;
+    let marked = serde_json::to_string(&note).unwrap();
+    assert!(marked.contains("\"hairpin\":1"), "{marked}");
+    let back: crate::project_contracts::MidiNoteContract =
+        serde_json::from_str(&marked).unwrap();
+    assert_eq!(back.hairpin, 1);
+    let legacy = marked.replace(",\"hairpin\":1", "");
+    let legacy_note: crate::project_contracts::MidiNoteContract =
+        serde_json::from_str(&legacy).unwrap();
+    assert_eq!(legacy_note.hairpin, 0);
+    note.hairpin = 5;
+    assert!(note.validate().is_err(), "role 5 must refuse validation");
 }
 
 // ARA2 region binding: the endpoint binds to a live engine region's

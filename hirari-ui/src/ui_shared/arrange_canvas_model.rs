@@ -409,6 +409,10 @@ pub struct PianoNote {
     /// Carried through notes_to_contracts like take_id.
     pub slur_start: bool,
     pub slur_end: bool,
+    /// Hairpin span role mirrored from the contract (batch 498):
+    /// 0 = none, 1/2 = crescendo start/end, 3/4 = decrescendo
+    /// start/end. Carried through notes_to_contracts like take_id.
+    pub hairpin: u8,
 }
 
 /// Formats a MIDI pitch without underflowing at note 0 (`C-1`). Values above
@@ -499,6 +503,8 @@ pub(crate) fn try_parse_midi_notes_with_onsets(
         slur_start: bool,
         #[serde(default)]
         slur_end: bool,
+        #[serde(default)]
+        hairpin: u8,
     }
     let layouts = serde_json::from_str::<Vec<NoteLayout>>(notes_json).ok()?;
     let mut notes = layouts
@@ -535,6 +541,7 @@ pub(crate) fn try_parse_midi_notes_with_onsets(
                     fermata: layout.fermata,
                     slur_start: layout.slur_start,
                     slur_end: layout.slur_end,
+                    hairpin: layout.hairpin,
                 },
                 layout.start_sample,
             ))

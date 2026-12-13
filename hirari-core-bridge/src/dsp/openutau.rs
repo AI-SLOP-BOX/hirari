@@ -140,6 +140,7 @@ pub fn notes_as_midi(
             fermata: false,
             slur_start: false,
             slur_end: false,
+            hairpin: 0,
         };
         contract.validate().map_err(|error| error.to_string())?;
         result.push(contract);

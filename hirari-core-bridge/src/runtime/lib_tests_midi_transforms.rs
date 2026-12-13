@@ -23,6 +23,7 @@ fn authored_transform_note(start_sample: u64) -> crate::project_contracts::MidiN
         fermata: false,
         slur_start: false,
         slur_end: false,
+        hairpin: 0,
     }
 }
 

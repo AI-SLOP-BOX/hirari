@@ -925,6 +925,7 @@ impl HirariCore {
                 fermata: false,
                 slur_start: false,
                 slur_end: false,
+                hairpin: 0,
             });
         }
         let count = extracted.len();

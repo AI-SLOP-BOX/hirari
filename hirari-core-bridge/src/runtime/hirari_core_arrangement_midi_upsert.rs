@@ -39,6 +39,7 @@ fn default_legacy_note(
         fermata: false,
         slur_start: false,
         slur_end: false,
+        hairpin: 0,
     }
 }
 

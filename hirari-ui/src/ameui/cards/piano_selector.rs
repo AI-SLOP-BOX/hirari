@@ -1162,6 +1162,43 @@ impl HirariAmeApp {
                 });
             piano_tool_buttons.push(slur_button.into());
         }
+        // Hairpin toggles (batch 498): spans from the selection's
+        // first to its last note (press again to clear).
+        for (label, action, crescendo) in [
+            ("CRESC", "piano.toggle_cresc", true),
+            ("DECRESC", "piano.toggle_decresc", false),
+        ] {
+            let hairpin_core = self.core.clone();
+            let hairpin_notes = self.piano_notes.clone();
+            let hairpin_selected = self.selected_note.clone();
+            let hairpin_multi = self.selected_notes.clone();
+            let hairpin_track = self.piano_track.clone();
+            let hairpin_locked = self.arrange_locked.clone();
+            let hairpin_feedback = self.transport_feedback.clone();
+            let hairpin_status = self.status.clone();
+            let direction = if crescendo { "crescendo" } else { "decrescendo" };
+            let hairpin_button = ButtonView::new(label)
+                .action_id(action)
+                .secondary()
+                .tooltip(&format!(
+                    "Toggle a {direction} hairpin over the selected notes on this track (one undo entry)"
+                ))
+                .on_press(move |_| {
+                    let Some(core) = &hairpin_core else { return };
+                    crate::ameui::shell::draw_piano::toggle_hairpin_on_selected_notes(
+                        core,
+                        &hairpin_notes,
+                        &hairpin_selected,
+                        &hairpin_multi,
+                        &hairpin_track,
+                        &hairpin_locked,
+                        &hairpin_feedback,
+                        &hairpin_status,
+                        crescendo,
+                    );
+                });
+            piano_tool_buttons.push(hairpin_button.into());
+        }
         // Chord controls (piano roll): root/quality/length/inversion
         // steppers plus the insert action at the playhead.
         let chord_root_state = self.chord_root.clone();
@@ -1292,6 +1329,7 @@ impl HirariAmeApp {
                         fermata: false,
                         slur_start: false,
                         slur_end: false,
+                        hairpin: 0,
                     });
                 }
                 // Also record a chord-track event so progression-aware
@@ -1563,6 +1601,7 @@ impl HirariAmeApp {
                             fermata: false,
                             slur_start: false,
                             slur_end: false,
+                            hairpin: 0,
                         });
                     }
                     if (0..=127).contains(&chord_root) {
@@ -2916,6 +2955,98 @@ mod tests {
                     flags_of(harness.app()),
                     vec![(60, true, false), (64, false, false), (67, false, true)]
                 );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn hairpin_buttons_span_selection_and_undo() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let track = core.add_midi_track();
+                assert_ne!(track, 0);
+                for pitch in [60u8, 64, 67] {
+                    let start = core.beats_to_samples(f64::from(pitch - 60) / 4.0);
+                    core.set_midi_note(
+                        track,
+                        pitch,
+                        90,
+                        start,
+                        core.beats_to_samples(f64::from(pitch - 60) / 4.0 + 0.2) - start,
+                    );
+                }
+                app.show_genesis.set(false);
+                app.workspace_screen.set("MIDI".to_owned());
+                app.piano_track.set(track);
+                app.refresh_arrange_state(&core);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1200,
+                    },
+                )
+                .unwrap();
+                let roles_of = |app: &HirariAmeApp| {
+                    let mut roles: Vec<(u8, u8)> = app
+                        .piano_notes
+                        .get()
+                        .iter()
+                        .filter(|note| note.track_id == track)
+                        .map(|note| (note.pitch, note.hairpin))
+                        .collect();
+                    roles.sort();
+                    roles
+                };
+                let button = |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>,
+                              action: &str| {
+                    harness
+                        .find_button_by_action(action)
+                        .expect("hairpin button must paint")
+                };
+                assert_eq!(roles_of(harness.app()), vec![(60, 0), (64, 0), (67, 0)]);
+                let indexes: Vec<usize> = harness
+                    .app()
+                    .piano_notes
+                    .get()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, note)| note.track_id == track)
+                    .map(|(index, _)| index)
+                    .collect();
+                harness.app().selected_notes.set(indexes.clone());
+                harness.app().selected_note.set(indexes.first().copied());
+
+                assert!(harness
+                    .click_button(button(&harness, "piano.toggle_cresc"))
+                    .unwrap());
+                assert_eq!(harness.app().status.get(), "Crescendo MARKED ON 2 NOTES");
+                assert_eq!(roles_of(harness.app()), vec![(60, 1), (64, 0), (67, 2)]);
+                harness.refresh().unwrap();
+                assert!(harness
+                    .click_button(button(&harness, "piano.toggle_cresc"))
+                    .unwrap());
+                assert_eq!(
+                    harness.app().status.get(),
+                    "Crescendo CLEARED FROM 2 NOTES"
+                );
+                assert_eq!(roles_of(harness.app()), vec![(60, 0), (64, 0), (67, 0)]);
+                harness.refresh().unwrap();
+                assert!(harness
+                    .click_button(button(&harness, "piano.toggle_decresc"))
+                    .unwrap());
+                assert_eq!(harness.app().status.get(), "Decrescendo MARKED ON 2 NOTES");
+                assert_eq!(roles_of(harness.app()), vec![(60, 3), (64, 0), (67, 4)]);
+
+                core.undo();
+                harness.app().refresh_arrange_state(&core);
+                assert_eq!(roles_of(harness.app()), vec![(60, 0), (64, 0), (67, 0)]);
             })
             .unwrap()
             .join()

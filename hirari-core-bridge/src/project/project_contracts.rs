@@ -884,6 +884,15 @@ pub struct MidiNoteContract {
     /// Slur phrase end (batch 496).
     #[serde(default, skip_serializing_if = "is_false")]
     pub slur_end: bool,
+    /// Hairpin (crescendo/decrescendo) span role (batch 498):
+    /// 0 = none, 1 = crescendo start, 2 = crescendo end,
+    /// 3 = decrescendo start, 4 = decrescendo end. A start pairs
+    /// with the next same-direction end in the same staff/voice.
+    /// Notation authorship only (playback ignores it, like
+    /// `voice`); serialized only when nonzero, so legacy
+    /// documents stay byte-identical.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub hairpin: u8,
 }
 
 /// MIDI messages emitted for an articulation at note-on or note-off.
@@ -1210,6 +1219,9 @@ impl MidiNoteContract {
         }
         if self.voice > 3 {
             bail!("MIDI note voice is outside the supported range (0..=3)");
+        }
+        if self.hairpin > 4 {
+            bail!("MIDI note hairpin role is outside the supported range (0..=4)");
         }
         Ok(())
     }

@@ -858,6 +858,9 @@ struct NotationRenderNote {
     /// Slur phrase start/end (batch 496).
     slur_start: bool,
     slur_end: bool,
+    /// Hairpin span role (batch 498): 0 none, 1/2 crescendo
+    /// start/end, 3/4 decrescendo start/end.
+    hairpin: u8,
 }
 
 /// Articulation name for one note (batch 482): the trimmed
@@ -954,6 +957,9 @@ struct NotationLayoutNote {
     /// Slur phrase start/end (batch 496).
     slur_start: bool,
     slur_end: bool,
+    /// Hairpin span role (batch 498): 0 none, 1/2 crescendo
+    /// start/end, 3/4 decrescendo start/end.
+    hairpin: u8,
 }
 
 impl NotationLayoutNote {
@@ -1783,6 +1789,7 @@ fn notation_layout_notes(
                 fermata: note.fermata,
                 slur_start: note.slur_start,
                 slur_end: note.slur_end,
+                hairpin: note.hairpin,
             }
         })
         .collect();
@@ -2467,6 +2474,157 @@ fn paint_notation_slurs(
         path.move_to(slur.start);
         path.quad_to(slur.control, slur.end);
         scene.stroke(&stroke, Affine::IDENTITY, note_color, None, &path);
+    }
+}
+
+/// Hairpin row center below a staff's bottom line (batch 498):
+/// clear of the dynamic letters row (which starts at
+/// [`NOTATION_DYNAMIC_OFFSET_BELOW_STAFF`] and paints ~11px text).
+const NOTATION_HAIRPIN_OFFSET_BELOW_STAFF: f64 = 42.0;
+
+/// Half opening of a fully open hairpin end, in px (batch 498).
+const NOTATION_HAIRPIN_HALF_OPENING: f64 = 4.5;
+
+/// One painted hairpin span (batch 498): from the start-role
+/// note's head center to the end-role note's, on the staff's
+/// dynamics row below the staff.
+#[derive(Debug, Clone, PartialEq)]
+struct NotationHairpin {
+    from: usize,
+    to: usize,
+    crescendo: bool,
+    x0: f64,
+    x1: f64,
+    center_y: f64,
+}
+
+/// Zero-origin geometry of one hairpin end (batch 498): pure so
+/// the painter and tests share one definition. Crescendo opens
+/// toward the end note; decrescendo toward the start note.
+fn notation_hairpin_endpoints(
+    hairpin: &NotationHairpin,
+) -> ((f64, f64), (f64, f64), (f64, f64), (f64, f64)) {
+    let open = NOTATION_HAIRPIN_HALF_OPENING;
+    let cy = hairpin.center_y;
+    if hairpin.crescendo {
+        (
+            (hairpin.x0, cy),
+            (hairpin.x0, cy),
+            (hairpin.x1, cy - open),
+            (hairpin.x1, cy + open),
+        )
+    } else {
+        (
+            (hairpin.x0, cy - open),
+            (hairpin.x0, cy + open),
+            (hairpin.x1, cy),
+            (hairpin.x1, cy),
+        )
+    }
+}
+
+/// Pairs hairpin starts with the next same-direction end per
+/// (staff, voice) in onset order (batch 498): a FIFO queue per
+/// direction — the earliest open start closes first; unclosed
+/// starts and unmatched ends mint no span (declared). An end at
+/// the same x as its start (a chord tone) is consumed but paints
+/// nothing (zero-width spans are skipped, like ties). Grace
+/// notes participate like any note (like slurs).
+fn notation_hairpins(
+    layout: &[NotationLayoutNote],
+    geometry: &NotationGeometry,
+) -> Vec<NotationHairpin> {
+    let mut out: Vec<NotationHairpin> = Vec::new();
+    for on_treble in [true, false] {
+        for voice in 0..=3u8 {
+            let mut order: Vec<usize> = (0..layout.len())
+                .filter(|&index| {
+                    (layout[index].steps >= 2) == on_treble && layout[index].voice == voice
+                })
+                .collect();
+            order.sort_by(|&a, &b| {
+                layout[a]
+                    .start_beat
+                    .total_cmp(&layout[b].start_beat)
+                    .then_with(|| layout[b].steps.cmp(&layout[a].steps))
+            });
+            let staff_bottom = if on_treble {
+                geometry.treble_bottom()
+            } else {
+                geometry.bass_top + 4.0 * geometry.line_w
+            };
+            let center_y = staff_bottom + NOTATION_HAIRPIN_OFFSET_BELOW_STAFF;
+            let mut open_cresc: Vec<usize> = Vec::new();
+            let mut open_decresc: Vec<usize> = Vec::new();
+            for index in order {
+                let queue = match layout[index].hairpin {
+                    1 => {
+                        open_cresc.push(index);
+                        continue;
+                    }
+                    3 => {
+                        open_decresc.push(index);
+                        continue;
+                    }
+                    2 => &mut open_cresc,
+                    4 => &mut open_decresc,
+                    _ => continue,
+                };
+                if queue.is_empty() {
+                    continue;
+                }
+                let from = queue.remove(0);
+                let a = &layout[from];
+                let b = &layout[index];
+                if b.x <= a.x {
+                    continue;
+                }
+                out.push(NotationHairpin {
+                    from,
+                    to: index,
+                    crescendo: layout[index].hairpin == 2,
+                    x0: a.x,
+                    x1: b.x,
+                    center_y,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Strokes hairpin spans (batch 498): two straight lines per
+/// span, clipped by the same x-range hull test as slurs (whole
+/// span paints, canvas clips).
+fn paint_notation_hairpins(
+    scene: &mut vello::Scene,
+    context: &CanvasContext,
+    hairpins: &[NotationHairpin],
+    x_min: f64,
+    x_max: f64,
+) {
+    let note_color = themed(context.theme().text, 235);
+    let stroke = Stroke::new(1.25);
+    for hairpin in hairpins {
+        if hairpin.x1 <= x_min || hairpin.x0 >= x_max {
+            continue;
+        }
+        let (start_top, start_bottom, end_top, end_bottom) =
+            notation_hairpin_endpoints(hairpin);
+        scene.stroke(
+            &stroke,
+            Affine::IDENTITY,
+            note_color,
+            None,
+            &Line::new(start_top, end_top),
+        );
+        scene.stroke(
+            &stroke,
+            Affine::IDENTITY,
+            note_color,
+            None,
+            &Line::new(start_bottom, end_bottom),
+        );
     }
 }
 
@@ -3492,6 +3650,7 @@ fn paint_notation_note(
         fermata: false,
         slur_start: false,
         slur_end: false,
+        hairpin: 0,
     };
     let (layout, _) = notation_layout_notes(std::slice::from_ref(&render), &[]);
     let note = &layout[0];
@@ -3865,6 +4024,7 @@ impl HirariAmeApp {
                 fermata: note.fermata,
                 slur_start: note.slur_start,
                 slur_end: note.slur_end,
+                hairpin: note.hairpin,
             });
             render_selected.push(selected);
         }
@@ -4034,6 +4194,17 @@ impl HirariAmeApp {
                 paint_notation_dynamic(scene, context, &bounds, &geometry, note);
             }
         }
+        // Batch 498: hairpin spans on the row below the dynamic
+        // letters (same x-range clipping as slurs; spans are
+        // grouped over the full list so a span entering the
+        // window from an offscreen start still paints its arc).
+        paint_notation_hairpins(
+            scene,
+            context,
+            &notation_hairpins(&layout_notes, &geometry),
+            geometry.x0,
+            geometry.x0 + geometry.width,
+        );
         // Batch 482: articulation names beyond the stem tips.
         for (note, &visible) in layout_notes.iter().zip(&in_window) {
             if visible && note.articulation_mark.is_some() {
@@ -4579,6 +4750,7 @@ mod tests {
             fermata: false,
             slur_start: false,
             slur_end: false,
+            hairpin: 0,
         }
     }
 
@@ -4866,6 +5038,7 @@ mod tests {
             fermata: false,
             slur_start: false,
             slur_end: false,
+            hairpin: 0,
         };
         let (hx, hy) = head_at(&geometry, 64, 4.0);
         let end_x = geometry.x_for_beat(5.0) - geometry.x0;
@@ -5936,6 +6109,7 @@ mod tests {
             fermata: false,
             slur_start: false,
             slur_end: false,
+            hairpin: 0,
         }
     }
 
@@ -6371,6 +6545,60 @@ mod tests {
         let span = &slurs[0];
         assert!(span.control.1 > span.start.1 || span.control.1 < span.start.1);
         assert!(span.end.0 > span.start.0);
+    }
+
+    #[test]
+    fn hairpins_pair_fifo_per_direction_and_drop_unmatched() {
+        // Crescendo 0->2, decrescendo 3->4; note 5 opens a
+        // crescendo nobody closes; note 6's end matches nothing.
+        let mut cresc_start = render_test_note(64, 0.0, 1.0);
+        cresc_start.hairpin = 1;
+        let middle = render_test_note(67, 1.0, 1.0);
+        let mut cresc_end = render_test_note(69, 2.0, 1.0);
+        cresc_end.hairpin = 2;
+        let mut decresc_start = render_test_note(71, 3.0, 1.0);
+        decresc_start.hairpin = 3;
+        let mut decresc_end = render_test_note(72, 4.0, 1.0);
+        decresc_end.hairpin = 4;
+        let mut dangling = render_test_note(74, 5.0, 1.0);
+        dangling.hairpin = 1;
+        let mut unmatched = render_test_note(76, 6.0, 1.0);
+        unmatched.hairpin = 4;
+        let notes = vec![
+            cresc_start,
+            middle,
+            cresc_end,
+            decresc_start,
+            decresc_end,
+            dangling,
+            unmatched,
+        ];
+        let (layout, _) = notation_layout_notes(&notes, &[0.0, 8.0]);
+        let geometry = test_geometry();
+        let hairpins = notation_hairpins(&layout, &geometry);
+        assert_eq!(
+            hairpins
+                .iter()
+                .map(|hp| (hp.from, hp.to, hp.crescendo))
+                .collect::<Vec<_>>(),
+            vec![(0, 2, true), (3, 4, false)],
+            "FIFO pairing per direction, unmatched dropped: {hairpins:?}"
+        );
+        // Geometry: crescendo opens to the right, decrescendo to
+        // the left; both sit on the treble dynamics row.
+        let cresc = notation_hairpin_endpoints(&hairpins[0]);
+        assert_eq!(cresc.0, cresc.1, "cresc start is a point");
+        assert!(cresc.2.1 < hairpins[0].center_y && cresc.3.1 > hairpins[0].center_y);
+        assert_eq!(cresc.2.0, hairpins[0].x1);
+        let decresc = notation_hairpin_endpoints(&hairpins[1]);
+        assert_eq!(decresc.2, decresc.3, "decresc end is a point");
+        assert!(decresc.0.1 < hairpins[1].center_y && decresc.1.1 > hairpins[1].center_y);
+        assert_eq!(decresc.0.0, hairpins[1].x0);
+        assert_eq!(
+            hairpins[0].center_y,
+            geometry.treble_bottom() + NOTATION_HAIRPIN_OFFSET_BELOW_STAFF
+        );
+        assert!(hairpins[0].x1 > hairpins[0].x0);
     }
 
     #[test]
@@ -7244,6 +7472,7 @@ mod tests {
                 fermata: false,
                 slur_start: false,
                 slur_end: false,
+                hairpin: 0,
             }
         };
         let notes = vec![

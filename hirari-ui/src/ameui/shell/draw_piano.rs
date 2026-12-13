@@ -1505,6 +1505,207 @@ pub(in crate::ameui) fn toggle_slur_on_selected_notes(
     }
 }
 
+/// Outcome of [`toggle_hairpin_on_selection`]: the new list plus
+/// the indexes whose hairpin role actually changed. `marked`
+/// reports the spans new state regardless of which edge changed
+/// (batch 498; the slur sibling).
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::ameui) struct PianoHairpinOutcome {
+    pub notes: Vec<PianoNote>,
+    pub changed_indexes: Vec<usize>,
+    pub marked: bool,
+}
+
+/// Toggles a hairpin span over the selection (batch 498): the
+/// first on-track selected note (onset order) gains the start
+/// role and the last gains the end role for `crescendo`;
+/// if that pair is already set, both roles clear to none.
+/// Other-track selections pass through untouched. Returns
+/// `None` when fewer than two selected notes sit on `track_id`
+/// (a hairpin spans at least two notes — declared).
+pub(in crate::ameui) fn toggle_hairpin_on_selection(
+    notes: &[PianoNote],
+    track_id: u32,
+    selected: &[usize],
+    crescendo: bool,
+) -> Option<PianoHairpinOutcome> {
+    if track_id == 0 || selected.is_empty() {
+        return None;
+    }
+    let mut on_track: Vec<usize> = selected
+        .iter()
+        .copied()
+        .filter(|index| notes.get(*index).is_some_and(|note| note.track_id == track_id))
+        .collect();
+    on_track.sort_by(|&a, &b| {
+        notes[a]
+            .start_beat
+            .total_cmp(&notes[b].start_beat)
+            .then_with(|| notes[b].pitch.cmp(&notes[a].pitch))
+    });
+    on_track.dedup();
+    if on_track.len() < 2 {
+        return None;
+    }
+    let first = on_track[0];
+    let last = on_track[on_track.len() - 1];
+    let (start_code, end_code) = if crescendo { (1u8, 2u8) } else { (3u8, 4u8) };
+    let already = notes[first].hairpin == start_code && notes[last].hairpin == end_code;
+    let (target_start, target_end) = if already {
+        (0u8, 0u8)
+    } else {
+        (start_code, end_code)
+    };
+    let mut out: Vec<PianoNote> = notes.to_vec();
+    let mut changed_indexes: Vec<usize> = Vec::new();
+    if out[first].hairpin != target_start {
+        out[first].hairpin = target_start;
+        changed_indexes.push(first);
+    }
+    if out[last].hairpin != target_end {
+        out[last].hairpin = target_end;
+        changed_indexes.push(last);
+    }
+    if changed_indexes.is_empty() {
+        None
+    } else {
+        Some(PianoHairpinOutcome {
+            notes: out,
+            changed_indexes,
+            marked: !already,
+        })
+    }
+}
+
+/// Toggles a crescendo/decrescendo hairpin over the effective
+/// selection through the shared whole-list `replace_notes`
+/// commit — one undo transaction (batch 498; the slur sibling).
+#[allow(clippy::too_many_arguments)]
+pub(in crate::ameui) fn toggle_hairpin_on_selected_notes(
+    core: &HirariCore,
+    notes_state: &State<Vec<PianoNote>>,
+    selected_note: &State<Option<usize>>,
+    selected_notes: &State<Vec<usize>>,
+    piano_track: &State<u32>,
+    arrange_locked: &State<bool>,
+    feedback: &State<Option<String>>,
+    status: &State<String>,
+    crescendo: bool,
+) {
+    let title = if crescendo {
+        "Crescendo"
+    } else {
+        "Decrescendo"
+    };
+    if arrange_locked.get() {
+        feedback.set(Some(format!(
+            "Arrange locked: {title} hairpin toggle refused"
+        )));
+        return;
+    }
+    let track_id = piano_track.get();
+    if track_id == 0 {
+        return;
+    }
+    let mut indexes = selected_notes.get();
+    if let Some(primary) = selected_note.get() {
+        if !indexes.contains(&primary) {
+            indexes.push(primary);
+        }
+    }
+    indexes.sort_unstable();
+    indexes.dedup();
+    if indexes.is_empty() {
+        feedback.set(Some("No note selected".to_owned()));
+        return;
+    }
+    let notes = notes_state.get();
+    let skipped_note = selected_other_track_indexes(&notes, track_id, &indexes).len();
+    let on_track_count = indexes
+        .iter()
+        .filter(|index| notes.get(**index).is_some_and(|note| note.track_id == track_id))
+        .count();
+    let Some(outcome) = toggle_hairpin_on_selection(&notes, track_id, &indexes, crescendo)
+    else {
+        feedback.set(Some(if on_track_count == 0 {
+            format!(
+                "No selected note on this track; \
+                 {skipped_note} selected on other tracks skipped"
+            )
+        } else if skipped_note == 0 {
+            "Hairpin needs at least two selected notes on this track".to_owned()
+        } else {
+            format!(
+                "Hairpin needs at least two selected notes on this track; \
+                 {skipped_note} selected on other tracks skipped"
+            )
+        }));
+        return;
+    };
+    let marked = outcome.marked;
+    let changed_count = outcome.changed_indexes.len();
+    let primary_before = selected_note.get();
+    let retained_indexes: Vec<usize> = indexes
+        .iter()
+        .copied()
+        .filter(|index| *index < notes.len())
+        .collect();
+    let retained_expected: Vec<PianoNote> = retained_indexes
+        .iter()
+        .map(|index| outcome.notes[*index].clone())
+        .collect();
+    let feedback_before = feedback.get();
+    let applied = replace_notes(core, notes_state, outcome.notes, Some(feedback));
+    let undo_commit_failed = !applied
+        && feedback.get() != feedback_before
+        && feedback
+            .get()
+            .is_some_and(|msg| msg.contains("applied but undo commit FAILED"));
+    if !applied && !undo_commit_failed {
+        if feedback.get() == feedback_before {
+            feedback.set(Some(if skipped_note == 0 {
+                format!("{title} hairpin toggle FAILED")
+            } else {
+                format!(
+                    "{title} hairpin toggle FAILED; \
+                     {skipped_note} selected on other tracks skipped"
+                )
+            }));
+        }
+        return;
+    }
+    let republished = notes_state.get();
+    let located = locate_notes_by_value(&republished, &retained_expected);
+    let new_primary = primary_before.and_then(|primary| {
+        retained_indexes
+            .iter()
+            .position(|index| *index == primary)
+            .and_then(|position| located[position])
+    });
+    let retained_new: Vec<usize> = located
+        .into_iter()
+        .flatten()
+        .filter(|index| Some(*index) != new_primary)
+        .collect();
+    selected_note.set(new_primary);
+    selected_notes.set(retained_new);
+    if applied {
+        let verb = if marked {
+            format!("{title} MARKED ON")
+        } else {
+            format!("{title} CLEARED FROM")
+        };
+        status.set(if skipped_note == 0 {
+            format!("{verb} {changed_count} NOTES")
+        } else {
+            format!(
+                "{verb} {changed_count} NOTES; \
+                 {skipped_note} SELECTED ON OTHER TRACKS SKIPPED"
+            )
+        });
+    }
+}
+
 /// The locator identity shared by [`locate_notes_by_value`] and the
 /// split-produced reservation below: track, pitch, velocity and
 /// articulation exactly, start and length within the 0.01-beat
@@ -2738,6 +2939,7 @@ mod tests {
             fermata: false,
             slur_start: false,
             slur_end: false,
+            hairpin: 0,
         }
     }
 
@@ -3468,6 +3670,57 @@ mod tests {
         assert_eq!(toggle_slur_on_selection(&notes, 1, &[3]), None);
         assert_eq!(toggle_slur_on_selection(&notes, 1, &[]), None);
         assert_eq!(toggle_slur_on_selection(&notes, 0, &[0]), None);
+    }
+
+    #[test]
+    fn toggle_hairpin_marks_clears_and_needs_two_notes() {
+        let first = piano_note(1, 60);
+        let mut middle = piano_note(1, 64);
+        middle.start_beat = 1.0;
+        let mut last = piano_note(1, 67);
+        last.start_beat = 2.0;
+        let foreign = piano_note(2, 69);
+        let notes = vec![first, middle, last, foreign];
+
+        // Crescendo: first on-track selected starts (1), last
+        // ends (2); foreign selection untouched.
+        let marked = toggle_hairpin_on_selection(&notes, 1, &[0, 1, 2, 3], true)
+            .expect("cresc pair sets");
+        assert_eq!(marked.changed_indexes, vec![0, 2]);
+        assert!(marked.marked);
+        assert_eq!(marked.notes[0].hairpin, 1);
+        assert_eq!(marked.notes[1].hairpin, 0);
+        assert_eq!(marked.notes[2].hairpin, 2);
+        assert_eq!(marked.notes[3], notes[3]);
+
+        // Retoggle clears both roles.
+        let cleared = toggle_hairpin_on_selection(&marked.notes, 1, &[0, 1, 2], true)
+            .expect("cresc pair clears");
+        assert_eq!(cleared.changed_indexes, vec![0, 2]);
+        assert!(!cleared.marked);
+        assert_eq!(cleared.notes[0].hairpin, 0);
+        assert_eq!(cleared.notes[2].hairpin, 0);
+
+        // Decrescendo overwrites a crescendo pair's roles.
+        let decresc = toggle_hairpin_on_selection(&marked.notes, 1, &[0, 2], false)
+            .expect("decresc pair sets");
+        assert!(decresc.marked);
+        assert_eq!(decresc.notes[0].hairpin, 3);
+        assert_eq!(decresc.notes[2].hairpin, 4);
+
+        // Edge already carrying its role: only the other changes.
+        let mut half = notes.clone();
+        half[0].hairpin = 1;
+        let completed = toggle_hairpin_on_selection(&half, 1, &[0, 2], true)
+            .expect("cresc pair completes");
+        assert_eq!(completed.changed_indexes, vec![2]);
+        assert!(completed.marked);
+
+        // Fewer than two on-track notes cannot span a hairpin.
+        assert_eq!(toggle_hairpin_on_selection(&notes, 1, &[1], true), None);
+        assert_eq!(toggle_hairpin_on_selection(&notes, 1, &[3], true), None);
+        assert_eq!(toggle_hairpin_on_selection(&notes, 1, &[], true), None);
+        assert_eq!(toggle_hairpin_on_selection(&notes, 0, &[0, 2], true), None);
     }
 
     #[test]

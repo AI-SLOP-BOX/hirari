@@ -2062,6 +2062,46 @@ impl HirariAmeApp {
                                 .into(),
                         );
                     }
+                    // Hairpin toggles (batch 498): same buttons and
+                    // semantics as the piano-roll toolbar's.
+                    for (label, action, crescendo) in [
+                        ("CRESC", "notation.toggle_cresc", true),
+                        ("DECRESC", "notation.toggle_decresc", false),
+                    ] {
+                        let hairpin_core = self.core.clone();
+                        let hairpin_notes = self.piano_notes.clone();
+                        let hairpin_selected = self.selected_note.clone();
+                        let hairpin_multi = self.selected_notes.clone();
+                        let hairpin_track = self.piano_track.clone();
+                        let hairpin_locked = self.arrange_locked.clone();
+                        let hairpin_feedback = self.transport_feedback.clone();
+                        let hairpin_status = self.status.clone();
+                        let direction = if crescendo { "crescendo" } else { "decrescendo" };
+                        notation_voice_views.push(
+                            ButtonView::new(label)
+                                .small()
+                                .secondary()
+                                .tooltip(&format!(
+                                    "Toggle a {direction} hairpin over the selected notes on this track (one undo entry)"
+                                ))
+                                .action_id(action)
+                                .on_press(move |_| {
+                                    let Some(core) = &hairpin_core else { return };
+                                    crate::ameui::shell::draw_piano::toggle_hairpin_on_selected_notes(
+                                        core,
+                                        &hairpin_notes,
+                                        &hairpin_selected,
+                                        &hairpin_multi,
+                                        &hairpin_track,
+                                        &hairpin_locked,
+                                        &hairpin_feedback,
+                                        &hairpin_status,
+                                        crescendo,
+                                    );
+                                })
+                                .into(),
+                        );
+                    }
                     let score_export_status = self.status.clone();
                     let score_export_slot = self.pending_score_export.clone();
                     let score_export_open = self.score_export_dialog_open.clone();
