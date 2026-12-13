@@ -295,6 +295,61 @@ fn notation_rehearsal_marks(
     marks
 }
 
+/// One chord symbol (batch 504): a chord-lane event's name at
+/// its beat (960 PPQN ticks), painted above the treble staff.
+#[derive(Debug, Clone, PartialEq)]
+struct NotationChordSymbol {
+    beat: f64,
+    label: String,
+}
+
+/// Parses chord symbols from `chord_track_json` output inside
+/// the painted window (batch 504). Malformed JSON reads as an
+/// empty lane; empty labels and out-of-window events are
+/// skipped; multiple events at one beat all paint (declared).
+fn notation_chord_symbols(
+    json: &str,
+    window_start: f64,
+    window_beats: f64,
+) -> Vec<NotationChordSymbol> {
+    #[derive(serde::Deserialize)]
+    struct ChordEventJson {
+        tick: u64,
+        #[serde(default)]
+        name: String,
+    }
+    let window_start = if window_start.is_finite() {
+        window_start.max(0.0)
+    } else {
+        0.0
+    };
+    let window_end = window_start + sanitize_notation_window_beats(window_beats);
+    let Ok(events) = serde_json::from_str::<Vec<ChordEventJson>>(json) else {
+        return Vec::new();
+    };
+    let mut symbols: Vec<NotationChordSymbol> = events
+        .iter()
+        .filter_map(|event| {
+            let label = event.name.trim();
+            let beat = event.tick as f64 / 960.0;
+            if !beat.is_finite() || beat < window_start || beat >= window_end || label.is_empty()
+            {
+                return None;
+            }
+            Some(NotationChordSymbol {
+                beat,
+                label: label.to_owned(),
+            })
+        })
+        .collect();
+    symbols.sort_by(|a, b| {
+        a.beat
+            .total_cmp(&b.beat)
+            .then_with(|| a.label.cmp(&b.label))
+    });
+    symbols
+}
+
 /// Diatonic step of a chromatic pitch, with C4 == 0 and 7 steps per
 /// octave. Black keys share the step of the white key below them
 /// (`DIATONIC` repeats each natural's step for its sharp), so the
@@ -4601,6 +4656,35 @@ impl HirariAmeApp {
                 None,
             );
         }
+        // Batch 504: chord-lane symbols on their own row above
+        // the rehearsal row (canvas clips on short canvases,
+        // declared — the parser reads the lane live like tempo
+        // events above).
+        let chord_json = self
+            .core
+            .as_ref()
+            .map(|core| core.chord_track_json())
+            .unwrap_or_default();
+        for symbol in notation_chord_symbols(&chord_json, window_start, window_beats) {
+            let x = geometry.x_for_beat(symbol.beat);
+            scene.stroke(
+                &bar_s,
+                Affine::IDENTITY,
+                rehearsal_color,
+                None,
+                &Line::new((x, treble_top - 48.0), (x, treble_top - 40.0)),
+            );
+            context.draw_text(
+                scene,
+                &bounds,
+                &symbol.label,
+                x,
+                treble_top - 58.0,
+                10.0,
+                themed(context.theme().text, 235),
+                None,
+            );
+        }
     }
 
     /// Notation gestures, mirroring `on_piano_pointer` arm for arm but
@@ -7036,6 +7120,39 @@ mod tests {
             None,
             "without the shift the displayed row is empty staff space"
         );
+    }
+
+    #[test]
+    fn chord_symbols_parse_window_sort_and_trim() {
+        // Batch 504: ticks are 960 PPQN; symbols inside the
+        // painted window paint at their beat, sorted.
+        let json = r#"[
+            {"tick":7680,"root":67,"intervals":[0,4,10],"name":"G7"},
+            {"tick":0,"root":60,"intervals":[0,4,7],"name":" C "},
+            {"tick":3840,"root":69,"intervals":[0,3,7],"name":"Am"},
+            {"tick":3840,"root":65,"intervals":[0,4,7],"name":""},
+            {"tick":61440,"root":62,"intervals":[0,3,7],"name":"Dm"}
+        ]"#;
+        let symbols = notation_chord_symbols(json, 0.0, 32.0);
+        assert_eq!(
+            symbols
+                .iter()
+                .map(|s| (s.beat, s.label.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(0.0, "C"), (4.0, "Am"), (8.0, "G7")],
+            "windowed (32 beats), trimmed, beat-sorted: {symbols:?}"
+        );
+        // The zoom span widens the window like the other marks.
+        let wide = notation_chord_symbols(json, 0.0, 128.0);
+        assert_eq!(wide.len(), 4);
+        assert_eq!(wide.last().unwrap().label, "Dm");
+        // A later window drops earlier symbols (Dm at beat 64
+        // is inside [64,128) but outside [80,144)).
+        assert_eq!(notation_chord_symbols(json, 64.0, 64.0).len(), 1);
+        assert!(notation_chord_symbols(json, 80.0, 64.0).is_empty());
+        // Malformed JSON reads as an empty lane.
+        assert!(notation_chord_symbols("not json", 0.0, 64.0).is_empty());
+        assert!(notation_chord_symbols("[]", 0.0, 64.0).is_empty());
     }
 
     #[test]
