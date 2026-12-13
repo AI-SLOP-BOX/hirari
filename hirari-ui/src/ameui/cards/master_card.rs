@@ -529,7 +529,7 @@ impl HirariAmeApp {
                 View::Text("MASTER".to_owned()),
                 View::canvas("master_meter").frame(Some(300), Some(40)),
                 View::Caption(format!("G {:.2}", self.master_gain.get())),
-                gain.into(),
+                View::from(gain).with_accessibility_name("Master gain"),
                 View::Caption(format!("{} dBTP", true_peak_label(peak_l.max(peak_r)))),
             ])
         } else {
@@ -547,7 +547,7 @@ impl HirariAmeApp {
                 View::Text("MASTER".to_owned()),
                 View::canvas("master_meter").frame(Some(300), Some(40)),
                 View::Caption(format!("GAIN {:.2}", self.master_gain.get())),
-                gain.into(),
+                View::from(gain).with_accessibility_name("Master gain"),
             ];
             row.extend(readouts);
             View::HStack(row)

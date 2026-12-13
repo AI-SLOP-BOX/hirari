@@ -65,6 +65,11 @@ mod tests {
         )
         .expect("harness must build");
         for screen in ["ARRANGE", "MIXER", "MIDI", "AUDIO", "PLUGINS", "PROJECT"] {
+            // Batch 562: MIXER paints its strip widgets only
+            // with native controls on; audit that state too.
+            if screen == "MIXER" {
+                harness.app_mut().show_native_mixer_controls.set(true);
+            }
             harness
                 .app_mut()
                 .workspace_screen
