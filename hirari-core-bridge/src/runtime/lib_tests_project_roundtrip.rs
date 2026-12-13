@@ -9078,6 +9078,108 @@ fn long_session_bounce_soak_is_stable() {
     let _ = std::fs::remove_file(&bounce_path);
 }
 
+// Batch 549: large-project soak (ignored by default; run
+// explicitly with --ignored on a host). Builds a 64-track
+// project (32 audio regions + 32 MIDI tracks), then runs
+// save -> load -> bounce cycles on fresh cores, pinning:
+// every cycle succeeds, the track count survives the round
+// trip, bounce length is identical, and RSS growth after
+// the first cycle stays bounded.
+#[test]
+#[ignore = "large-project soak: run explicitly with --ignored"]
+fn large_project_save_load_bounce_cycles_are_stable() {
+    let fixture = CoreProjectLoadFixture::new("large-soak");
+    let core = &fixture.core;
+    let wav = fixture.directory.join("large-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 48_000 * 4);
+    for _ in 0..32 {
+        let audio = core.add_audio_track();
+        assert_ne!(audio, 0);
+        assert!(core.add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    }
+    for track_index in 0..32u32 {
+        let midi = core.add_midi_track();
+        assert_ne!(midi, 0);
+        for beat in 0..16 {
+            let start = core.beats_to_samples(f64::from(beat) * 2.0);
+            core.set_midi_note(
+                midi,
+                48 + ((beat + track_index) % 24) as u8,
+                90,
+                start,
+                core.beats_to_samples(f64::from(beat) * 2.0 + 0.9) - start,
+            );
+        }
+    }
+    assert_eq!(
+        fixture.document().tracks.len(),
+        64,
+        "64 tracks before cycling"
+    );
+
+    let rss_kb = || {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|status| {
+                status.lines().find_map(|line| {
+                    line.strip_prefix("VmRSS:")
+                        .and_then(|rest| rest.trim().strip_suffix(" kB"))
+                        .and_then(|value| value.trim().parse::<u64>().ok())
+                })
+            })
+            .unwrap_or(0)
+    };
+    let bounce_path = fixture.directory.join("large-soak-bounce.wav");
+    let mut expected_len: Option<u64> = None;
+    let mut warm_rss_kb = 0u64;
+    for cycle in 0..6 {
+        assert!(
+            core.save_project(&fixture.path),
+            "large soak save cycle {cycle} must succeed"
+        );
+        let fresh =
+            crate::HirariCore::new_offline().expect("fresh offline Core must initialize");
+        assert!(
+            fresh.load_project(&fixture.path),
+            "large soak load cycle {cycle} must succeed"
+        );
+        let document = fresh
+            .project_document_snapshot_v2("large-soak", fresh.get_tempo())
+            .expect("fresh document snapshot must succeed");
+        assert_eq!(
+            document.tracks.len(),
+            64,
+            "track count survived cycle {cycle}"
+        );
+        assert!(
+            fresh.bounce_project(bounce_path.to_str().unwrap(), 0),
+            "large soak bounce cycle {cycle} must succeed"
+        );
+        let len = std::fs::metadata(&bounce_path).unwrap().len();
+        assert!(len > 44, "bounce cycle {cycle} wrote audio (len {len})");
+        match expected_len {
+            None => expected_len = Some(len),
+            Some(expected) => {
+                assert_eq!(len, expected, "bounce length drifted at cycle {cycle}")
+            }
+        }
+        if cycle == 0 {
+            warm_rss_kb = rss_kb();
+        }
+    }
+    let final_rss_kb = rss_kb();
+    let growth_kb = final_rss_kb.saturating_sub(warm_rss_kb);
+    eprintln!(
+        "large-soak: tracks=64 cycles=6 out_len={} warm_rss={warm_rss_kb} kB final_rss={final_rss_kb} kB growth={growth_kb} kB",
+        expected_len.unwrap_or(0)
+    );
+    assert!(
+        growth_kb < 512 * 1024,
+        "RSS growth over 6 large cycles must stay bounded: {growth_kb} kB"
+    );
+    let _ = std::fs::remove_file(&bounce_path);
+}
+
 // Batch 520/521: host audio/MIDI device enumeration probe
 // (ignored by default; run explicitly with --ignored on a host
 // with devices). Pins only the catalog contract (JSON arrays

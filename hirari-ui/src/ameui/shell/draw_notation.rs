@@ -9590,6 +9590,78 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "large-project PDF soak: run explicitly with --ignored"]
+    fn score_pdf_large_project_soak() {
+        // Batch 549: a 64-track project whose edited track
+        // spans 500+ beats exports both all-pages PDFs
+        // (raster + vector) inside the 32-page cap, with the
+        // expected system/page arithmetic. Structural asserts
+        // only (no wall-clock); sizes printed for the record.
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let Some(core) = app.core.clone() else {
+            return;
+        };
+        let mut edited = 0u32;
+        for track_index in 0..64u32 {
+            let track = core.add_midi_track();
+            assert_ne!(track, 0);
+            if track_index == 0 {
+                edited = track;
+            }
+        }
+        for beat in 0..500 {
+            let start = core.beats_to_samples(f64::from(beat));
+            core.set_midi_note(
+                edited,
+                60 + (beat % 8) as u8,
+                90,
+                start,
+                core.beats_to_samples(f64::from(beat) + 0.9) - start,
+            );
+        }
+        app.piano_track.set(edited);
+        app.refresh_arrange_state(&core);
+        let dir = std::env::temp_dir().join(format!(
+            "hirari-score-pdf-soak-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 500 beats at the 64-beat span in 4/4: starts
+        // 0,64,...,448 = 8 systems -> 4 pages at 2 per page.
+        for (label, raster) in [("raster", true), ("vector", false)] {
+            let path = dir.join(format!("soak-{label}.pdf"));
+            let result = if raster {
+                app.export_score_pdf_all(&path)
+            } else {
+                app.export_score_pdf_vector_all(&path)
+            };
+            match result {
+                Ok(()) => {
+                    let bytes = std::fs::read(&path).expect("soak PDF exists");
+                    assert!(
+                        bytes.windows(8).any(|w| w == b"/Count 4"),
+                        "{label} soak must paginate to 4 pages"
+                    );
+                    eprintln!(
+                        "pdf-soak {label}: {} bytes, 8 systems, 4 pages",
+                        bytes.len()
+                    );
+                }
+                Err(error) if error.contains("no wgpu adapter") => {
+                    eprintln!("pdf soak {label} skipped: {error}");
+                }
+                Err(error) => panic!("pdf soak {label} failed: {error}"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn signature_glyphs_count_and_steps_follow_the_fifths() {
         use hirari_core_bridge::project_contracts::KeySignatureMode;
         // Every signature: glyph count equals |fifths| on both staves,
