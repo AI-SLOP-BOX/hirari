@@ -390,6 +390,33 @@ fn notation_pedal_spans(
     spans
 }
 
+/// Measure numbers to paint (batch 529): every measure start
+/// inside `[window_start, window_end)` with its project
+/// number. Pure so placement policy is testable.
+fn notation_measure_numbers(
+    measures: &[MeasureStart],
+    window_start: f64,
+    window_beats: f64,
+) -> Vec<(f64, i32)> {
+    let window_start = if window_start.is_finite() {
+        window_start.max(0.0)
+    } else {
+        0.0
+    };
+    let window_end = window_start + sanitize_notation_window_beats(window_beats);
+    measures
+        .iter()
+        .filter_map(|measure| {
+            let beat = f64::from(measure.beat);
+            (beat.is_finite()
+                && beat >= window_start - 1.0e-6
+                && beat < window_end
+                && measure.number > 0)
+                .then_some((beat, measure.number))
+        })
+        .collect()
+}
+
 /// Time-signature glyphs to paint (batch 528): the prevailing
 /// meter at the window start (marked initial) plus every
 /// meter change strictly inside the window. Meters are
@@ -5004,6 +5031,21 @@ impl HirariAmeApp {
                 &Line::new((x, treble_top), (x, geometry.treble_bottom())),
             );
         }
+        // Batch 529: measure numbers above the staff at each
+        // barline in the window (canvas clips on short canvases,
+        // declared — the row sits above the chord-symbol row).
+        for (beat, number) in notation_measure_numbers(&measure_starts, window_start, window_beats) {
+            context.draw_text(
+                scene,
+                &bounds,
+                &number.to_string(),
+                geometry.x_for_beat(beat) + 3.0,
+                treble_top - 70.0,
+                9.0,
+                context.theme().secondary_text,
+                None,
+            );
+        }
         // Playhead through both staves (under the notes), when inside
         // the followed window — the window math above keeps it inside
         // while the playhead is sane.
@@ -8622,6 +8664,30 @@ mod tests {
                 (16.0, 2, 2, false),
             ]
         );
+    }
+
+    #[test]
+    fn measure_numbers_filter_to_window_and_keep_project_numbers() {
+        // Batch 529: numbers are the project's own measure
+        // numbers, painting from the window-start bar inside.
+        let measures: Vec<MeasureStart> = [0.0f32, 4.0, 8.0, 12.0, 1024.0]
+            .into_iter()
+            .enumerate()
+            .map(|(i, beat)| MeasureStart {
+                beat,
+                number: i as i32 + 1,
+            })
+            .collect();
+        assert_eq!(
+            notation_measure_numbers(&measures, 0.0, 64.0),
+            vec![(0.0, 1), (4.0, 2), (8.0, 3), (12.0, 4)]
+        );
+        assert_eq!(
+            notation_measure_numbers(&measures, 4.0, 32.0),
+            vec![(4.0, 2), (8.0, 3), (12.0, 4)]
+        );
+        assert!(notation_measure_numbers(&measures, 32.0, 32.0).is_empty());
+        assert!(notation_measure_numbers(&[], 0.0, 64.0).is_empty());
     }
 
     #[test]
