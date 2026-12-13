@@ -46,6 +46,7 @@ impl HirariCore {
                 slur_start: note.slur_start,
                 slur_end: note.slur_end,
                 ottava: note.ottava,
+                ornament: note.ornament,
             });
         }
         let export_parts = grouped

@@ -131,8 +131,8 @@ struct ImportBeatNote {
     /// Ottava role (batch 503; MusicXML octave-change only —
     /// MIDI import leaves 0).
     ottava: u8,
-    /// Ornament mark (batch 511): always 0 here until MusicXML
-    /// ornament import lands (declared).
+    /// Ornament mark (batch 512; MusicXML ornaments only —
+    /// MIDI import leaves 0).
     ornament: u8,
 }
 
@@ -448,7 +448,7 @@ impl HirariCore {
                         fermata: note.fermata,
                         breath: note.breath,
                         ottava: note.ottava,
-                        ornament: 0,
+                        ornament: note.ornament,
                         slur_start: note.slur_start,
                         slur_end: note.slur_end,
                     })
@@ -1599,6 +1599,7 @@ mod import_tests {
                 slur_start: false,
                 slur_end: false,
                 ottava: 0,
+                ornament: 0,
             }],
         }];
         let bytes = crate::musicxml::export_musicxml_mxl(
