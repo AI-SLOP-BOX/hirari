@@ -2692,6 +2692,44 @@ impl HirariAmeApp {
                                 score_vec_status
                                     .set("CHOOSE SCORE PDF DESTINATION".to_owned());
                             });
+                    let score_vecall_status = self.status.clone();
+                    let score_vecall_slot = self.pending_score_export.clone();
+                    let score_vecall_open = self.score_export_dialog_open.clone();
+                    let score_vecall_project_open = self.save_dialog_open.clone();
+                    let score_vecall_pdf = self.score_export_pdf.clone();
+                    let score_vecall_pages = self.score_export_all_pages.clone();
+                    let score_vecall_vector = self.score_export_vector.clone();
+                    let score_vecall_button =
+                        ButtonView::new("VEC ALL")
+                            .small()
+                            .secondary()
+                            .tooltip(
+                                "Export the whole score as a multi-page vector PDF (geometry paths; text stays raster strips)",
+                            )
+                            .action_id("notation.export_pdf_vector_all")
+                            .on_press(move |_| {
+                                if score_vecall_open.get() || score_vecall_project_open.get() {
+                                    score_vecall_status.set(
+                                        "SCORE EXPORT: ANOTHER FILE DIALOG IS OPEN"
+                                            .to_owned(),
+                                    );
+                                    return;
+                                }
+                                score_vecall_open.set(true);
+                                score_vecall_pdf.set(true);
+                                score_vecall_pages.set(true);
+                                score_vecall_vector.set(true);
+                                let dialog =
+                                    ame_ui::platform::NativeFileDialog::new()
+                                        .set_file_name("score-vector-all.pdf")
+                                        .add_filter("PDF document", &["pdf"]);
+                                crate::ameui::store_dialog_handle(
+                                    &score_vecall_slot,
+                                    dialog.save_file_handle(),
+                                );
+                                score_vecall_status
+                                    .set("CHOOSE SCORE PDF DESTINATION".to_owned());
+                            });
                     page_views.push(View::Card(vec![View::VStack(vec![
                         View::HStack(vec![
                             icon("note"),
@@ -2715,6 +2753,7 @@ impl HirariAmeApp {
                             View::from(score_pdf_export_button).frame(Some(84), Some(30)),
                             View::from(score_all_button).frame(Some(96), Some(30)),
                             View::from(score_vec_button).frame(Some(96), Some(30)),
+                            View::from(score_vecall_button).frame(Some(96), Some(30)),
                         ]),
                         View::canvas("notation").frame(None, Some(260)),
                     ])]));

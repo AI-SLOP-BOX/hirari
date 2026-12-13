@@ -5758,11 +5758,44 @@ fn process_vector_image(
     ))
 }
 
+struct VectorPageContent {
+    content: String,
+    images: Vec<(Vec<u8>, Option<Vec<u8>>, u32, u32)>,
+    gs_alphas: Vec<u8>,
+}
+
 fn score_pdf_vector_bytes(
     scene: &vello::Scene,
     canvas_w: f64,
     canvas_h: f64,
 ) -> Result<Vec<u8>, String> {
+    Ok(assemble_vector_pdf(&[decode_vector_page(
+        scene,
+        canvas_w,
+        canvas_h,
+    )?]))
+}
+
+fn score_pdf_vector_bytes_multi(
+    scenes: &[vello::Scene],
+    canvas_w: f64,
+    canvas_h: f64,
+) -> Result<Vec<u8>, String> {
+    if scenes.is_empty() {
+        return Err("vector export: needs at least one page".to_owned());
+    }
+    let mut pages: Vec<VectorPageContent> = Vec::with_capacity(scenes.len());
+    for scene in scenes {
+        pages.push(decode_vector_page(scene, canvas_w, canvas_h)?);
+    }
+    Ok(assemble_vector_pdf(&pages))
+}
+
+fn decode_vector_page(
+    scene: &vello::Scene,
+    canvas_w: f64,
+    canvas_h: f64,
+) -> Result<VectorPageContent, String> {
     use std::collections::HashMap;
     use vello::low_level::vello_encoding::Patch;
 
@@ -5971,98 +6004,137 @@ fn score_pdf_vector_bytes(
         return Err("vector export: path/draw count mismatch".to_owned());
     }
 
-    // Object layout: 1 catalog, 2 pages, 3 page, 4 content,
-    // then image (+smask) objects, then ExtGState, info last.
-    let mut image_ids: Vec<(usize, Option<usize>)> = Vec::with_capacity(images.len());
-    let mut next_id = 5usize;
-    for (_, smask, _, _) in &images {
-        let id = next_id;
-        next_id += 1;
-        let smask_id = if smask.is_some() {
-            let s = next_id;
-            next_id += 1;
-            Some(s)
-        } else {
-            None
-        };
-        image_ids.push((id, smask_id));
+    Ok(VectorPageContent {
+        content,
+        images,
+        gs_alphas,
+    })
+}
+
+fn assemble_vector_pdf(pages: &[VectorPageContent]) -> Vec<u8> {
+    // Object layout: 1 catalog, 2 pages, then per page (page,
+    // content, image (+smask) objects, ExtGState), info last.
+    struct PageLayout {
+        page_id: usize,
+        content_id: usize,
+        image_ids: Vec<(usize, Option<usize>)>,
+        gs_ids: Vec<usize>,
     }
-    let mut gs_ids: Vec<usize> = Vec::with_capacity(gs_alphas.len());
-    for _ in &gs_alphas {
-        gs_ids.push(next_id);
+    let mut layouts: Vec<PageLayout> = Vec::with_capacity(pages.len());
+    let mut next_id = 3usize;
+    for page in pages {
+        let page_id = next_id;
         next_id += 1;
+        let content_id = next_id;
+        next_id += 1;
+        let mut image_ids: Vec<(usize, Option<usize>)> = Vec::with_capacity(page.images.len());
+        for (_, smask, _, _) in &page.images {
+            let id = next_id;
+            next_id += 1;
+            let smask_id = if smask.is_some() {
+                let s = next_id;
+                next_id += 1;
+                Some(s)
+            } else {
+                None
+            };
+            image_ids.push((id, smask_id));
+        }
+        let mut gs_ids: Vec<usize> = Vec::with_capacity(page.gs_alphas.len());
+        for _ in &page.gs_alphas {
+            gs_ids.push(next_id);
+            next_id += 1;
+        }
+        layouts.push(PageLayout {
+            page_id,
+            content_id,
+            image_ids,
+            gs_ids,
+        });
     }
     let info_id = next_id;
-
-    let xobject_dict = image_ids
+    let kids = layouts
         .iter()
-        .enumerate()
-        .map(|(i, (id, _))| format!("/Im{} {id} 0 R", i + 1))
+        .map(|layout| format!("{} 0 R", layout.page_id))
         .collect::<Vec<_>>()
         .join(" ");
-    let mut resources = String::from("<< ");
-    if !xobject_dict.is_empty() {
-        resources.push_str(&format!("/XObject << {xobject_dict} >> "));
-    }
-    if !gs_ids.is_empty() {
-        let gs_dict = gs_ids
-            .iter()
-            .enumerate()
-            .map(|(i, id)| format!("/GS{} {id} 0 R", i + 1))
-            .collect::<Vec<_>>()
-            .join(" ");
-        resources.push_str(&format!("/ExtGState << {gs_dict} >> "));
-    }
-    resources.push_str(">>");
 
     let mut objects: Vec<Vec<u8>> = vec![
         b"<< /Type /Catalog /Pages 2 0 R >>\n".to_vec(),
-        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>\n".to_vec(),
-        format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {NOTATION_PDF_PAGE_WIDTH_PT} {NOTATION_PDF_PAGE_HEIGHT_PT}] \
-/Resources {resources} /Contents 4 0 R >>\n"
-        )
-        .into_bytes(),
-        format!(
-            "<< /Length {} >>\nstream\n{content}endstream\n",
-            content.len()
-        )
-        .into_bytes(),
+        format!("<< /Type /Pages /Kids [{kids}] /Count {} >>\n", pages.len()).into_bytes(),
     ];
-    for (slot, (rgb, smask, w, h)) in images.iter().enumerate() {
-        let (id, smask_id) = image_ids[slot];
-        let _ = id;
-        let mut dict = format!(
-            "<< /Type /XObject /Subtype /Image /Width {w} /Height {h} \
-/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode "
-        );
-        if let Some(sid) = smask_id {
-            dict.push_str(&format!("/SMask {sid} 0 R "));
+    for (page, layout) in pages.iter().zip(&layouts) {
+        let xobject_dict = layout
+            .image_ids
+            .iter()
+            .enumerate()
+            .map(|(i, (id, _))| format!("/Im{} {id} 0 R", i + 1))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut resources = String::from("<< ");
+        if !xobject_dict.is_empty() {
+            resources.push_str(&format!("/XObject << {xobject_dict} >> "));
         }
-        dict.push_str(&format!("/Length {} >>\nstream\n", rgb.len()));
-        let mut obj = dict.into_bytes();
-        obj.extend_from_slice(rgb);
-        obj.extend_from_slice(b"\nendstream\n");
-        objects.push(obj);
-        if let (Some(smask_stream), Some(sid)) = (smask, smask_id) {
-            let _ = sid;
-            let mut sobj = format!(
+        if !layout.gs_ids.is_empty() {
+            let gs_dict = layout
+                .gs_ids
+                .iter()
+                .enumerate()
+                .map(|(i, id)| format!("/GS{} {id} 0 R", i + 1))
+                .collect::<Vec<_>>()
+                .join(" ");
+            resources.push_str(&format!("/ExtGState << {gs_dict} >> "));
+        }
+        resources.push_str(">>");
+        objects.push(
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {NOTATION_PDF_PAGE_WIDTH_PT} {NOTATION_PDF_PAGE_HEIGHT_PT}] \
+/Resources {resources} /Contents {} 0 R >>\n",
+                layout.content_id
+            )
+            .into_bytes(),
+        );
+        objects.push(
+            format!(
+                "<< /Length {} >>\nstream\n{}endstream\n",
+                page.content.len(),
+                page.content
+            )
+            .into_bytes(),
+        );
+        for (slot, (rgb, smask, w, h)) in page.images.iter().enumerate() {
+            let (_, smask_id) = layout.image_ids[slot];
+            let mut dict = format!(
                 "<< /Type /XObject /Subtype /Image /Width {w} /Height {h} \
+/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode "
+            );
+            if let Some(sid) = smask_id {
+                dict.push_str(&format!("/SMask {sid} 0 R "));
+            }
+            dict.push_str(&format!("/Length {} >>\nstream\n", rgb.len()));
+            let mut obj = dict.into_bytes();
+            obj.extend_from_slice(rgb);
+            obj.extend_from_slice(b"\nendstream\n");
+            objects.push(obj);
+            if let (Some(smask_stream), Some(_sid)) = (smask, smask_id) {
+                let mut sobj = format!(
+                    "<< /Type /XObject /Subtype /Image /Width {w} /Height {h} \
 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode \
 /Length {} >>\nstream\n",
-                smask_stream.len()
-            )
-            .into_bytes();
-            sobj.extend_from_slice(smask_stream);
-            sobj.extend_from_slice(b"\nendstream\n");
-            objects.push(sobj);
+                    smask_stream.len()
+                )
+                .into_bytes();
+                sobj.extend_from_slice(smask_stream);
+                sobj.extend_from_slice(b"\nendstream\n");
+                objects.push(sobj);
+            }
         }
-    }
-    for alpha in &gs_alphas {
-        let a = f64::from(*alpha) / 255.0;
-        objects.push(
-            format!("<< /Type /ExtGState /CA {a:.4} /ca {a:.4} >>\n").into_bytes(),
-        );
+        for alpha in &page.gs_alphas {
+            let a = f64::from(*alpha) / 255.0;
+            objects.push(
+                format!("<< /Type /ExtGState /CA {a:.4} /ca {a:.4} >>\n").into_bytes(),
+            );
+        }
     }
     objects.push(b"<< /Producer (Hirari) /Title (Hirari score vector) >>\n".to_vec());
     debug_assert_eq!(objects.len(), info_id);
@@ -6092,7 +6164,7 @@ fn score_pdf_vector_bytes(
         )
         .as_bytes(),
     );
-    Ok(pdf)
+    pdf
 }
 
 impl HirariAmeApp {
@@ -7178,6 +7250,48 @@ impl HirariAmeApp {
         let scene = self.capture_score_scene()?;
         let bytes = score_pdf_vector_bytes(
             &scene,
+            f64::from(NOTATION_EXPORT_WIDTH),
+            f64::from(NOTATION_EXPORT_HEIGHT),
+        )?;
+        std::fs::write(path, bytes).map_err(|error| format!("PDF write failed: {error}"))
+    }
+
+    /// Exports the whole score as a multi-page vector PDF
+    /// (batch 545): the batch-542 page slicing applied to scene
+    /// captures (32-page cap, span boundaries — declared, like
+    /// the raster all-pages export).
+    pub(in crate::ameui) fn export_score_pdf_vector_all(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<(), String> {
+        let view = notation_view_snapshot();
+        let span = sanitize_notation_window_beats(view.window_beats);
+        let track_id = self.piano_track.get();
+        let end_beat = self
+            .piano_notes
+            .get()
+            .iter()
+            .filter(|note| note.track_id == track_id)
+            .map(|note| f64::from(note.start_beat) + f64::from(note.length_beats))
+            .fold(0.0f64, |a, b| a.max(b));
+        let starts = notation_pdf_page_starts(end_beat, span);
+        let saved = notation_view_snapshot();
+        let collected: Result<Vec<vello::Scene>, String> = starts
+            .iter()
+            .map(|start| {
+                NOTATION_VIEW.with(|cell| {
+                    let mut view = cell.borrow_mut();
+                    view.follow = false;
+                    view.manual_start = Some(*start);
+                    view.window_beats = span;
+                });
+                self.capture_score_scene()
+            })
+            .collect();
+        NOTATION_VIEW.with(|cell| *cell.borrow_mut() = saved);
+        let scenes = collected?;
+        let bytes = score_pdf_vector_bytes_multi(
+            &scenes,
             f64::from(NOTATION_EXPORT_WIDTH),
             f64::from(NOTATION_EXPORT_HEIGHT),
         )?;
@@ -8857,6 +8971,86 @@ mod tests {
                 eprintln!("score PDF vector export skipped: {error}");
             }
             Err(error) => panic!("score PDF vector export failed: {error}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn score_pdf_vector_multi_pages_count_and_kids() {
+        // Batch 545: two decoded scenes assemble into a 2-page
+        // PDF whose Kids/page objects and xref stay consistent.
+        let mut first = vello::Scene::new();
+        first.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::from_rgba8(255, 0, 0, 255),
+            None,
+            &Rect::new(0.0, 0.0, 10.0, 20.0),
+        );
+        let mut second = vello::Scene::new();
+        second.stroke(
+            &Stroke::new(2.0),
+            Affine::IDENTITY,
+            Color::from_rgba8(0, 0, 255, 255),
+            None,
+            &Line::new((0.0, 0.0), (30.0, 40.0)),
+        );
+        let pdf = score_pdf_vector_bytes_multi(&[first, second], 1280.0, 520.0)
+            .expect("2-page vector PDF");
+        let contains = |needle: &[u8]| {
+            pdf.windows(needle.len()).any(|window| window == needle)
+        };
+        assert!(contains(b"/Count 2"), "two vector pages");
+        // Page 1: page(3) content(4); page 2 starts at 5.
+        assert!(contains(b"/Kids [3 0 R 5 0 R]"), "kids pinned");
+        assert!(contains(b"1.0000 0.0000 0.0000 rg"), "page 1 fill");
+        assert!(contains(b"0.0000 0.0000 1.0000 RG"), "page 2 stroke");
+        assert!(
+            score_pdf_vector_bytes_multi(&[], 1280.0, 520.0).is_err(),
+            "empty scene list rejected"
+        );
+    }
+
+    #[test]
+    fn score_pdf_vector_all_export_renders_every_window() {
+        // Batch 545: a note past the first window makes the
+        // vector all-pages export produce a 2-page PDF.
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let dir = std::env::temp_dir().join(format!(
+            "hirari-score-pdf-vecall-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("score-vector-all.pdf");
+        let Some(core) = app.core.clone() else {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        let track = core.add_midi_track();
+        let s = core.beats_to_samples(70.0);
+        core.set_midi_note(track, 64, 90, s, core.beats_to_samples(71.0) - s);
+        app.piano_track.set(track);
+        app.refresh_arrange_state(&core);
+        match app.export_score_pdf_vector_all(&path) {
+            Ok(()) => {
+                let bytes = std::fs::read(&path).expect("exported PDF exists");
+                let contains = |needle: &[u8]| {
+                    bytes
+                        .windows(needle.len())
+                        .any(|window| window == needle)
+                };
+                assert!(contains(b"/Count 2"), "note at beat 70 needs page 2");
+                assert!(contains(b" rg\n"), "vector fills present");
+            }
+            Err(error) if error.contains("no wgpu adapter") => {
+                eprintln!("score PDF vector all export skipped: {error}");
+            }
+            Err(error) => panic!("score PDF vector all export failed: {error}"),
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

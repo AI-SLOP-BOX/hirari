@@ -490,7 +490,9 @@ impl HirariAmeApp {
                             if path.extension().is_none() {
                                 path.set_extension(if pdf { "pdf" } else { "png" });
                             }
-                            let result = if vector {
+                            let result = if vector && all_pages {
+                                self.export_score_pdf_vector_all(&path)
+                            } else if vector {
                                 self.export_score_pdf_vector(&path)
                             } else if all_pages {
                                 self.export_score_pdf_all(&path)
