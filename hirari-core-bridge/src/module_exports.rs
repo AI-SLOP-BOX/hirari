@@ -499,6 +499,8 @@ pub mod smart;
 pub mod smoothing;
 #[path = "project/snapshots.rs"]
 pub mod snapshots;
+#[path = "analysis/center_stem_separation.rs"]
+pub mod center_stem_separation;
 #[path = "analysis/spectral.rs"]
 pub mod spectral;
 #[path = "analysis/spectrogram.rs"]
