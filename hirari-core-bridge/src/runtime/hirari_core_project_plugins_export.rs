@@ -123,8 +123,18 @@ impl HirariCore {
                     .collect()
             })
             .unwrap_or_default();
+        // Batch 571: an enabled cycle range rides along as
+        // MusicXML <repeat> barlines (the same range the score
+        // painter draws repeat barlines for).
+        let repeat_range = if self.is_loop_enabled() {
+            let start = self.samples_to_beats(self.cycle_start_sample());
+            let end = self.samples_to_beats(self.cycle_end_sample());
+            (end > start).then_some((start, end))
+        } else {
+            None
+        };
         if is_mxl {
-            let bytes = crate::musicxml::export_musicxml_mxl(
+            let bytes = crate::musicxml::export_musicxml_mxl_with_repeat(
                 &export_parts,
                 &time_signatures,
                 &tempo_events,
@@ -132,12 +142,13 @@ impl HirariCore {
                 &key_signature_events,
                 &key_signature,
                 &chord_events,
+                repeat_range,
             )
             .map_err(anyhow::Error::msg)?;
             std::fs::write(path, &bytes)
                 .map_err(|error| anyhow::anyhow!("could not write MusicXML: {error}"))?;
         } else {
-            let xml = crate::musicxml::export_musicxml(
+            let xml = crate::musicxml::export_musicxml_with_repeat(
                 &export_parts,
                 &time_signatures,
                 &tempo_events,
@@ -145,6 +156,7 @@ impl HirariCore {
                 &key_signature_events,
                 &key_signature,
                 &chord_events,
+                repeat_range,
             )
             .map_err(anyhow::Error::msg)?;
             crate::musicxml::write_musicxml(std::path::Path::new(path), &xml)

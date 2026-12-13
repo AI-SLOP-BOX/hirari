@@ -468,6 +468,10 @@ impl HirariCore {
         }
         let score = crate::musicxml::read_musicxml(std::path::Path::new(path))
             .map_err(|error| NoteImportFailure::new("musicxml_parse_failed", error))?;
+        // Batch 571: repeat range applies only after the import
+        // transaction succeeds (below), so a refused import
+        // leaves the current cycle untouched.
+        let repeat_range = score.repeat_range;
         let tracks = score
             .parts
             .into_iter()
@@ -537,7 +541,7 @@ impl HirariCore {
                 })
                 .collect::<Vec<_>>(),
         );
-        self.import_parsed_notes(
+        let report = self.import_parsed_notes(
             ParsedNoteImport {
                 tracks,
                 tempo,
@@ -555,7 +559,20 @@ impl HirariCore {
                     .collect(),
             },
             "Import MusicXML Score",
-        )
+        )?;
+        // Batch 571: restore the imported repeat range as the
+        // cycle (best-effort engine state, like other transport
+        // settings; a refused setter leaves the cycle as-is).
+        if let Some((start_beat, end_beat)) = repeat_range {
+            if end_beat > start_beat {
+                let _ = self.set_cycle_range(
+                    self.beats_to_samples(start_beat),
+                    self.beats_to_samples(end_beat),
+                    true,
+                );
+            }
+        }
+        Ok(report)
     }
 
     /// Shared import transaction for both parsers. Everything that can
@@ -1609,6 +1626,81 @@ mod import_tests {
             "one undo removes the MusicXML import"
         );
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn musicxml_import_restores_repeat_range_as_cycle() {
+        // Batch 571: <repeat> barlines restore the cycle range
+        // after a successful import (engine transport state).
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1"><part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+<part id="P1">
+<measure number="1"><attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice></note>
+</measure>
+<measure number="2"><barline location="left"><repeat direction="forward"/></barline>
+<note><pitch><step>D</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice></note>
+</measure>
+<measure number="3">
+<note><pitch><step>E</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice></note>
+<barline location="right"><repeat direction="backward"/></barline>
+</measure>
+</part></score-partwise>"#;
+        let path = temp_path("score_repeat.musicxml");
+        std::fs::write(&path, xml).expect("fixture must write");
+        let report = core
+            .import_musicxml_file(path.to_str().unwrap())
+            .expect("MusicXML import must succeed");
+        assert_eq!(report.notes, 3);
+        assert_eq!(
+            core.cycle_start_sample(),
+            core.beats_to_samples(4.0),
+            "forward repeat at beat 4 becomes the cycle start"
+        );
+        assert_eq!(
+            core.cycle_end_sample(),
+            core.beats_to_samples(12.0),
+            "backward repeat at beat 12 becomes the cycle end"
+        );
+        assert!(core.is_loop_enabled(), "cycle is enabled after import");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn musicxml_export_emits_cycle_as_repeat_barlines() {
+        // Batch 571: exporting with an enabled cycle writes
+        // <repeat> barlines that parse back to the same range.
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let track = core.add_midi_track();
+        assert_ne!(track, 0);
+        for beat in 0..16 {
+            let start = core.beats_to_samples(f64::from(beat));
+            core.set_midi_note(
+                track,
+                60,
+                90,
+                start,
+                core.beats_to_samples(f64::from(beat) + 1.0) - start,
+            );
+        }
+        assert!(core.set_cycle_range(
+            core.beats_to_samples(4.0),
+            core.beats_to_samples(12.0),
+            true,
+        ));
+        let path = temp_path("score_export_repeat.musicxml");
+        let count = core
+            .export_musicxml(path.to_str().unwrap())
+            .expect("MusicXML export must succeed");
+        assert_eq!(count, 16);
+        let score = crate::musicxml::read_musicxml(&path).expect("export re-reads");
+        let (start, end) = score.repeat_range.expect("repeat range exported");
+        assert!((start - 4.0).abs() < 1.0e-3, "repeat start {start}");
+        assert!((end - 12.0).abs() < 1.0e-3, "repeat end {end}");
         let _ = std::fs::remove_file(&path);
     }
 
