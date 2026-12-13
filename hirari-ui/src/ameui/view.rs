@@ -1795,6 +1795,81 @@ impl HirariAmeApp {
                                 let beats = notation_view_cycle_zoom();
                                 zoom_status.set(format!("NOTATION WINDOW {beats:.0} BEATS"));
                             });
+                    // Key-signature timeline edit (batch 478):
+                    // KEY-/KEY+ move the signature active at the
+                    // playhead bar by one fifth (wrap -7..=7),
+                    // written as a timeline event at that bar.
+                    let key_bar = crate::ameui::shell::draw_notation::bar_start_at_or_before(
+                        f64::from(self.playhead_beats.get()),
+                        &self.measure_starts.get(),
+                    );
+                    let key_events_now = self.key_signature_events.get();
+                    let key_fallback = self
+                        .core
+                        .as_ref()
+                        .map_or_else(
+                            hirari_core_bridge::project_contracts::KeySignatureContract::default,
+                            |core| core.key_signature(),
+                        );
+                    let active_key = hirari_core_bridge::project_contracts::key_signature_at(
+                        &key_events_now,
+                        key_bar,
+                        key_fallback,
+                    );
+                    let key_caption = View::Caption(format!("KEY {}", active_key.tonic_name()));
+                    let mut key_buttons: Vec<View> = Vec::new();
+                    for (label, down) in [("-", true), ("+", false)] {
+                        let key_core = self.core.clone();
+                        let key_status = self.status.clone();
+                        let active_minor =
+                            active_key.mode == hirari_core_bridge::project_contracts::KeySignatureMode::Minor;
+                        let active_fifths = active_key.fifths;
+                        key_buttons.push(
+                            ButtonView::new(label)
+                                .small()
+                                .secondary()
+                                .tooltip("Shift the key signature at the playhead bar by one fifth")
+                                .action_id(if down {
+                                    "notation.key_down"
+                                } else {
+                                    "notation.key_up"
+                                })
+                                .on_press(move |_| {
+                                    let Some(core) = &key_core else { return };
+                                    let next_fifths = if down {
+                                        if active_fifths <= -7 {
+                                            7
+                                        } else {
+                                            active_fifths - 1
+                                        }
+                                    } else if active_fifths >= 7 {
+                                        -7
+                                    } else {
+                                        active_fifths + 1
+                                    };
+                                    if core.set_key_signature_event(
+                                        key_bar,
+                                        next_fifths,
+                                        active_minor,
+                                    ) {
+                                        let name = hirari_core_bridge::project_contracts::KeySignatureContract::from_fifths(
+                                            next_fifths,
+                                            if active_minor {
+                                                hirari_core_bridge::project_contracts::KeySignatureMode::Minor
+                                            } else {
+                                                hirari_core_bridge::project_contracts::KeySignatureMode::Major
+                                            },
+                                        )
+                                        .map(|sig| sig.tonic_name())
+                                        .unwrap_or_default();
+                                        key_status.set(format!(
+                                            "KEY SIGNATURE {name} AT BAR {key_bar:.0}"
+                                        ));
+                                    }
+                                })
+                                .into(),
+                        );
+                    }
                     // Notation voice assign (batch 455): the same
                     // V1..V4 buttons as the piano-roll toolbar, over
                     // the same note list/track/selection (one undo
@@ -1928,6 +2003,8 @@ impl HirariAmeApp {
                             scroll_right.into(),
                             follow_button,
                             zoom_button.into(),
+                            key_caption,
+                            View::HStack(key_buttons),
                             View::HStack(notation_voice_views),
                             score_export_button.into(),
                         ]),
@@ -7381,6 +7458,41 @@ mod menu_table_tests {
             scale_factor: 4.0,
         });
         assert_eq!(app.editor_content_scale, 1.5);
+    }
+
+    #[test]
+    fn notation_key_button_writes_timeline_event_at_playhead_bar() {
+        // Batch 478: KEY+ at bar 0 writes a beat-0 event one fifth
+        // up from the derived C major (G major) through the core.
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        app.show_notation.set(true);
+        app.workspace_screen.set("MIDI".to_owned());
+        let core = app.core.clone().expect("headless core must exist");
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1600,
+                height: 1200,
+            },
+        )
+        .unwrap();
+        harness.refresh().unwrap();
+        let key_up = harness
+            .find_button_by_action("notation.key_up")
+            .expect("key-up button must paint in the notation header");
+        assert!(harness.click_button(key_up).unwrap());
+        assert_eq!(
+            harness.app().status.get(),
+            "KEY SIGNATURE G major AT BAR 0"
+        );
+        let events: serde_json::Value =
+            serde_json::from_str(&core.key_signature_events_json()).unwrap();
+        assert_eq!(events.as_array().unwrap().len(), 1);
+        assert_eq!(events[0]["beat"], 0.0);
+        assert_eq!(events[0]["fifths"], 1);
+        assert_eq!(events[0]["minor"], false);
     }
 
     #[test]

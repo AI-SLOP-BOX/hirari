@@ -1152,6 +1152,10 @@ pub struct HirariAmeApp {
     control_room_active_cue: State<Option<u32>>,
     /// Step-sequencer panel toggle.
     show_step_seq: State<bool>,
+    /// Key-signature timeline mirror (batch 477/478), refreshed
+    /// from the core on the 10-tick poll cadence.
+    key_signature_events:
+        State<Vec<hirari_core_bridge::project_contracts::KeySignatureEventContract>>,
     /// Persisted step-sequencer patterns (from the engine each refresh).
     step_seq_patterns: State<Vec<hirari_core_bridge::project::StepSequencerPatternContract>>,
     /// Page index within the pattern (1..=8).
@@ -1981,6 +1985,7 @@ pub fn create_app(
         control_room_cues: context.state(Vec::new()),
         control_room_active_cue: context.state(None),
         show_step_seq: context.state(false),
+        key_signature_events: context.state(Vec::new()),
         step_seq_patterns: context.state(Vec::new()),
         step_page: context.state(1u32),
         step_velocity: context.state(100.0f32),

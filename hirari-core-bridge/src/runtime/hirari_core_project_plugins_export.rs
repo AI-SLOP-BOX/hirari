@@ -87,12 +87,14 @@ impl HirariCore {
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("mxl"));
         let key_signature = self.key_signature();
+        let key_signature_events = self.key_signature_events_snapshot();
         if is_mxl {
             let bytes = crate::musicxml::export_musicxml_mxl(
                 &export_parts,
                 &time_signatures,
                 &tempo_events,
                 title,
+                &key_signature_events,
                 &key_signature,
             )
             .map_err(anyhow::Error::msg)?;
@@ -104,6 +106,7 @@ impl HirariCore {
                 &time_signatures,
                 &tempo_events,
                 title,
+                &key_signature_events,
                 &key_signature,
             )
             .map_err(anyhow::Error::msg)?;

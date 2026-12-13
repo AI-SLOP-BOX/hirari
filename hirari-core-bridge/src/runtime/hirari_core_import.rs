@@ -215,7 +215,7 @@ struct ParsedNoteImport {
     tempo: Option<Vec<crate::project_contracts::TempoEventContract>>,
     signatures: Option<Vec<crate::project_contracts::TimeSignatureEventContract>>,
     /// MusicXML only (batch 465): SMF carries no key signature.
-    key_signature: Option<crate::project_contracts::KeySignatureContract>,
+    key_signature_events: Vec<crate::project_contracts::KeySignatureEventContract>,
 }
 
 fn sanitize_import_name(name: &str) -> String {
@@ -378,7 +378,7 @@ impl HirariCore {
                 tempo: parsed.has_explicit_tempo_map.then_some(parsed.tempo_map),
                 signatures: (!parsed.time_signature_map.is_empty())
                     .then_some(parsed.time_signature_map),
-                key_signature: None,
+                key_signature_events: Vec::new(),
             },
             "Import MIDI",
         )?)
@@ -451,7 +451,7 @@ impl HirariCore {
                 tracks,
                 tempo,
                 signatures,
-                key_signature: score.key_signature,
+                key_signature_events: score.key_signature_events,
             },
             "Import MusicXML Score",
         )
@@ -528,6 +528,7 @@ impl HirariCore {
         // transaction, so snapshot the previous key signature for
         // the abort path to restore (like the controller mirror).
         let previous_key_signature = self.key_signature();
+        let previous_key_events = self.key_signature_events_json();
         self.begin_undo_transaction(undo_name);
         if !engine.is_undo_transaction_active() {
             return Err(NoteImportFailure::retryable(
@@ -538,6 +539,7 @@ impl HirariCore {
         let fail = |failure: NoteImportFailure| {
             let _ = self.abort_undo_transaction();
             let _ = self.restore_clip_controller_events_json(&controllers_snapshot);
+            let _ = self.restore_key_signature_events_json(&previous_key_events);
             let _ = self.set_key_signature(
                 previous_key_signature.fifths,
                 previous_key_signature.mode
@@ -572,12 +574,25 @@ impl HirariCore {
             }
             _ => 0,
         };
-        // Batch 465: the file's key signature (MusicXML only)
-        // becomes the project key inside the same transaction;
-        // the abort path above restores the previous one.
-        if let Some(key) = &parsed.key_signature {
-            let minor = key.mode == crate::project_contracts::KeySignatureMode::Minor;
-            if !self.set_key_signature(key.fifths, minor) {
+        // Batches 465/478: the file's key timeline (MusicXML
+        // only) becomes the project timeline inside the same
+        // transaction, and the derived project key follows the
+        // signature at beat 0; the abort path above restores
+        // both previous states.
+        if !parsed.key_signature_events.is_empty() {
+            let snapshot =
+                serde_json::to_string(&parsed.key_signature_events).unwrap_or_default();
+            let at_zero = crate::project_contracts::key_signature_at(
+                &parsed.key_signature_events,
+                0.0,
+                previous_key_signature,
+            );
+            if !self.restore_key_signature_events_json(&snapshot)
+                || !self.set_key_signature(
+                    at_zero.fifths,
+                    at_zero.mode == crate::project_contracts::KeySignatureMode::Minor,
+                )
+            {
                 return Err(fail(NoteImportFailure::new(
                     "key_signature_apply_failed",
                     "the file's key signature could not be applied",
@@ -1482,11 +1497,12 @@ mod import_tests {
             &[],
             &[],
             "Mxl Import",
-            &crate::project_contracts::KeySignatureContract::from_fifths(
-                1,
-                crate::project_contracts::KeySignatureMode::Major,
-            )
-            .expect("one sharp is valid"),
+            &[crate::project_contracts::KeySignatureEventContract {
+                beat: 0.0,
+                fifths: 1,
+                minor: false,
+            }],
+            &crate::project_contracts::KeySignatureContract::default(),
         )
             .expect("mxl fixture must export");
         let path = temp_path("score.mxl");

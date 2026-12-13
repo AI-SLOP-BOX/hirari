@@ -75,7 +75,7 @@ fn sanitize_notation_start(start: f64, fallback: f64) -> f64 {
 /// starts end before the playhead (they only run to the timeline end),
 /// the last supplied bar length (4/4 when unknown) is extrapolated, so
 /// a playhead past the list still snaps to a plausible barline.
-fn bar_start_at_or_before(playhead: f64, measure_starts: &[MeasureStart]) -> f64 {
+pub(in crate::ameui) fn bar_start_at_or_before(playhead: f64, measure_starts: &[MeasureStart]) -> f64 {
     let playhead = playhead.max(0.0);
     let mut beats: Vec<f64> = measure_starts
         .iter()
@@ -2470,7 +2470,8 @@ pub(in crate::ameui) fn notation_scene_revision(piano_revision: u64) -> u64 {
 /// `window_start` (the notes the paint shows).
 ///
 /// A note hits when the click resolves to its spelled diatonic step
-/// under `key_signature` (the pitch-row mapping exactly as painted, so
+/// under the signature active at the note's onset (the pitch-row
+/// mapping exactly as painted, so
 /// C# hits on C's row and Eb on E's row) and
 /// either lands within half a beat of its painted head — the head is
 /// drawn at the note start only, minimum 6px like the piano roll's other
@@ -2483,7 +2484,8 @@ pub(in crate::ameui) fn notation_scene_revision(piano_revision: u64) -> u64 {
 /// The nearest head wins when rows/notes overlap.
 fn notation_note_at(
     geometry: &NotationGeometry,
-    key_signature: KeySignatureContract,
+    key_events: &[hirari_core_bridge::project_contracts::KeySignatureEventContract],
+    fallback_key: KeySignatureContract,
     visible: &[(usize, PianoNote)],
     x: f64,
     y: f64,
@@ -2497,7 +2499,12 @@ fn notation_note_at(
     let head_half_width = (geometry.px_per_beat * 0.5).max(6.0);
     let mut best: Option<(f64, usize)> = None;
     for (index, note) in visible {
-        if notation_note_spelling(note.pitch, key_signature).steps != click_step {
+        let signature = hirari_core_bridge::project_contracts::key_signature_at(
+            key_events,
+            f64::from(note.start_beat.max(0.0)),
+            fallback_key,
+        );
+        if notation_note_spelling(note.pitch, signature).steps != click_step {
             continue;
         }
         let head_x = geometry.x_for_beat(f64::from(note.start_beat.max(0.0)));
@@ -2519,7 +2526,8 @@ fn notation_note_at(
 /// share one definition. The head itself is never a resize handle.
 fn notation_resize_hit(
     geometry: &NotationGeometry,
-    key_signature: KeySignatureContract,
+    key_events: &[hirari_core_bridge::project_contracts::KeySignatureEventContract],
+    fallback_key: KeySignatureContract,
     note: &PianoNote,
     x: f64,
     y: f64,
@@ -2529,7 +2537,12 @@ fn notation_resize_hit(
         return false;
     }
     // Same row the head paints on (spelled steps, key-aware).
-    if geometry.steps_at_local_y(y) != notation_note_spelling(note.pitch, key_signature).steps {
+    let signature = hirari_core_bridge::project_contracts::key_signature_at(
+        key_events,
+        f64::from(note.start_beat.max(0.0)),
+        fallback_key,
+    );
+    if geometry.steps_at_local_y(y) != notation_note_spelling(note.pitch, signature).steps {
         return false;
     }
     let start = f64::from(note.start_beat.max(0.0));
@@ -2553,7 +2566,8 @@ fn notation_resize_hit(
 /// `notation_note_at`.
 fn notation_notes_in_marquee(
     geometry: &NotationGeometry,
-    key_signature: KeySignatureContract,
+    key_events: &[hirari_core_bridge::project_contracts::KeySignatureEventContract],
+    fallback_key: KeySignatureContract,
     visible: &[(usize, PianoNote)],
     x1: f64,
     y1: f64,
@@ -2572,7 +2586,12 @@ fn notation_notes_in_marquee(
     visible
         .iter()
         .filter_map(|(index, note)| {
-            let steps = notation_note_spelling(note.pitch, key_signature).steps;
+            let signature = hirari_core_bridge::project_contracts::key_signature_at(
+                key_events,
+                f64::from(note.start_beat.max(0.0)),
+                fallback_key,
+            );
+            let steps = notation_note_spelling(note.pitch, signature).steps;
             if steps < min_step || steps > max_step {
                 return None;
             }
@@ -3216,8 +3235,18 @@ impl HirariAmeApp {
             .core
             .as_ref()
             .map_or_else(KeySignatureContract::default, |core| core.key_signature());
+        // Batch 478: the timeline resolves spelling per onset;
+        // staff-start glyphs show the signature at the window
+        // start (mid-window changes respell notes but do not
+        // reprint the signature — declared v1 cut).
+        let key_events = self.key_signature_events.get();
+        let glyph_signature = hirari_core_bridge::project_contracts::key_signature_at(
+            &key_events,
+            window_start,
+            key_signature,
+        );
         for treble in [true, false] {
-            for (index, glyph) in notation_signature_glyphs(key_signature, treble)
+            for (index, glyph) in notation_signature_glyphs(glyph_signature, treble)
                 .iter()
                 .enumerate()
             {
@@ -3290,7 +3319,11 @@ impl HirariAmeApp {
                             context,
                             &bounds,
                             &geometry,
-                            key_signature,
+                            hirari_core_bridge::project_contracts::key_signature_at(
+                                &key_events,
+                                f64::from(edit.orig_start.max(0.0)),
+                                key_signature,
+                            ),
                             edit.orig_pitch,
                             f64::from(edit.orig_start.max(0.0)),
                             f64::from(length_beats),
@@ -3317,7 +3350,11 @@ impl HirariAmeApp {
                                 context,
                                 &bounds,
                                 &geometry,
-                                key_signature,
+                                hirari_core_bridge::project_contracts::key_signature_at(
+                                    &key_events,
+                                    f64::from(other_start.max(0.0)),
+                                    key_signature,
+                                ),
                                 other_pitch,
                                 f64::from(other_start.max(0.0)),
                                 f64::from(length_beats),
@@ -3331,8 +3368,15 @@ impl HirariAmeApp {
             }
             let selected =
                 selected_primary == Some(global_index) || selected_extras.contains(&global_index);
-            let spelling = notation_note_spelling(pitch, key_signature);
             let start = f64::from(start_beat.max(0.0));
+            let spelling = notation_note_spelling(
+                pitch,
+                hirari_core_bridge::project_contracts::key_signature_at(
+                    &key_events,
+                    start,
+                    key_signature,
+                ),
+            );
             render_notes.push(NotationRenderNote {
                 pitch,
                 steps: spelling.steps,
@@ -3437,7 +3481,11 @@ impl HirariAmeApp {
                     context,
                     &bounds,
                     &geometry,
-                    key_signature,
+                    hirari_core_bridge::project_contracts::key_signature_at(
+                        &key_events,
+                        f64::from(start.max(0.0)),
+                        key_signature,
+                    ),
                     edit.orig_pitch,
                     f64::from(start.max(0.0)),
                     f64::from(edit.delta_beats.max(step)),
@@ -3598,6 +3646,7 @@ impl HirariAmeApp {
                     .core
                     .as_ref()
                     .map_or_else(KeySignatureContract::default, |core| core.key_signature());
+                let key_events = self.key_signature_events.get();
                 // Batch 447: a press on a note's end edge must arm
                 // Resize even when it lands at/after the exclusive
                 // end beat (where `notation_note_at`'s half-open body
@@ -3616,6 +3665,7 @@ impl HirariAmeApp {
                         .find(|(_, candidate)| {
                             notation_resize_hit(
                                 &geometry,
+                                &key_events,
                                 key_signature,
                                 candidate,
                                 event.x,
@@ -3625,7 +3675,14 @@ impl HirariAmeApp {
                         })
                         .map(|(index, _)| *index)
                 };
-                match notation_note_at(&geometry, key_signature, &visible, event.x, event.y) {
+                match notation_note_at(
+                    &geometry,
+                    &key_events,
+                    key_signature,
+                    &visible,
+                    event.x,
+                    event.y,
+                ) {
                     Some(global_index) => {
                         let Some(note) = notes.get(global_index).cloned() else {
                             return false;
@@ -3684,6 +3741,7 @@ impl HirariAmeApp {
                             && !copy_drag
                             && notation_resize_hit(
                                 &geometry,
+                                &key_events,
                                 key_signature,
                                 &note,
                                 event.x,
@@ -3868,8 +3926,10 @@ impl HirariAmeApp {
                         })
                         .map(|(index, note)| (index, note.clone()))
                         .collect();
+                    let marquee_key_events = self.key_signature_events.get();
                     let hits = notation_notes_in_marquee(
                         &geometry,
+                        &marquee_key_events,
                         self.notation_key_signature(),
                         &visible_now,
                         x1,
@@ -4023,6 +4083,7 @@ mod tests {
         assert_eq!(
             notation_note_at(
                 &geometry,
+                &[],
                 KeySignatureContract::default(),
                 &visible,
                 head.0,
@@ -4034,6 +4095,7 @@ mod tests {
         assert_eq!(
             notation_note_at(
                 &geometry,
+                &[],
                 KeySignatureContract::default(),
                 &visible,
                 head.0 - 5.0,
@@ -4045,6 +4107,7 @@ mod tests {
         assert_eq!(
             notation_note_at(
                 &geometry,
+                &[],
                 KeySignatureContract::default(),
                 &visible,
                 head.0 + 5.0,
@@ -4058,6 +4121,7 @@ mod tests {
         assert_eq!(
             notation_note_at(
                 &geometry,
+                &[],
                 KeySignatureContract::default(),
                 &visible,
                 head.0,
@@ -4069,6 +4133,7 @@ mod tests {
         assert_eq!(
             notation_note_at(
                 &geometry,
+                &[],
                 KeySignatureContract::default(),
                 &visible,
                 head.0 + 100.0,
@@ -4233,12 +4298,12 @@ mod tests {
         };
         let (hx, hy) = head_at(&geometry, 64, 4.0);
         let end_x = geometry.x_for_beat(5.0) - geometry.x0;
-        assert!(notation_resize_hit(&geometry, key, &note, end_x, hy, 8.0));
-        assert!(notation_resize_hit(&geometry, key, &note, end_x + 5.0, hy, 8.0));
-        assert!(!notation_resize_hit(&geometry, key, &note, hx, hy, 8.0), "head is a Move handle");
-        assert!(!notation_resize_hit(&geometry, key, &note, end_x + 30.0, hy, 8.0), "far past the end");
+        assert!(notation_resize_hit(&geometry, &[], key, &note, end_x, hy, 8.0));
+        assert!(notation_resize_hit(&geometry, &[], key, &note, end_x + 5.0, hy, 8.0));
+        assert!(!notation_resize_hit(&geometry, &[], key, &note, hx, hy, 8.0), "head is a Move handle");
+        assert!(!notation_resize_hit(&geometry, &[], key, &note, end_x + 30.0, hy, 8.0), "far past the end");
         let other_row_y = geometry.y_for_pitch(65) - geometry.y0;
-        assert!(!notation_resize_hit(&geometry, key, &note, end_x, other_row_y, 8.0), "wrong row");
+        assert!(!notation_resize_hit(&geometry, &[], key, &note, end_x, other_row_y, 8.0), "wrong row");
     }
 
     #[test]
@@ -4322,6 +4387,7 @@ mod tests {
         let (x_hi, _) = head_at(&geometry, 64, 8.0);
         let hits = notation_notes_in_marquee(
             &geometry,
+            &[],
             key,
             &visible,
             x_lo,
@@ -4331,13 +4397,13 @@ mod tests {
         );
         assert_eq!(hits, vec![3, 5], "E4+G4 inside, C4 below the rect");
         // Reversed corners give the same set.
-        let hits_rev = notation_notes_in_marquee(&geometry, key, &visible, x_hi, y64, x_lo, y67);
+        let hits_rev = notation_notes_in_marquee(&geometry, &[], key, &visible, x_hi, y64, x_lo, y67);
         assert_eq!(hits_rev, vec![3, 5]);
         // A rect on C4's row only.
-        let hits_c = notation_notes_in_marquee(&geometry, key, &visible, x_lo, y60 - 1.0, x_hi, y60 + 1.0);
+        let hits_c = notation_notes_in_marquee(&geometry, &[], key, &visible, x_lo, y60 - 1.0, x_hi, y60 + 1.0);
         assert_eq!(hits_c, vec![9]);
         // Non-finite corners never hit.
-        assert!(notation_notes_in_marquee(&geometry, key, &visible, f64::NAN, y64, x_hi, y67).is_empty());
+        assert!(notation_notes_in_marquee(&geometry, &[], key, &visible, f64::NAN, y64, x_hi, y67).is_empty());
         let _ = (x64, x67, x60);
     }
 
@@ -4701,7 +4767,7 @@ mod tests {
         let visible = vec![(7usize, test_note(64, 68.0, 1.0))];
         let (hx, hy) = head_at(&geometry, 64, 68.0);
         assert_eq!(
-            notation_note_at(&geometry, KeySignatureContract::default(), &visible, hx, hy),
+            notation_note_at(&geometry, &[], KeySignatureContract::default(), &visible, hx, hy),
             Some(7)
         );
         // A click at the window's left edge is beat 64, not beat 0:
@@ -4709,6 +4775,7 @@ mod tests {
         assert_eq!(
             notation_note_at(
                 &geometry,
+                &[],
                 KeySignatureContract::default(),
                 &visible,
                 0.0,
@@ -4858,6 +4925,40 @@ mod tests {
     }
 
     #[test]
+    fn key_timeline_resolves_spelling_per_onset_in_hit_test() {
+        // Batch 478: the same pitch 63 spells D# (D row) under the
+        // C-major fallback before the event, Eb (E row) after it;
+        // hit testing follows the per-onset spelling exactly as
+        // painted.
+        let geometry = test_geometry();
+        let visible = vec![(0usize, test_note(63, 4.0, 1.0)), (1, test_note(63, 0.0, 1.0))];
+        let events = [hirari_core_bridge::project_contracts::KeySignatureEventContract {
+            beat: 4.0,
+            fifths: -3,
+            minor: false,
+        }];
+        let fallback = KeySignatureContract::default();
+        let (ex, ey) = head_at(&geometry, 64, 4.0);
+        assert_eq!(
+            notation_note_at(&geometry, &events, fallback, &visible, ex, ey),
+            Some(0),
+            "beat-4 note hits on the E row under the Eb event"
+        );
+        let (dx, dy) = head_at(&geometry, 62, 0.0);
+        assert_eq!(
+            notation_note_at(&geometry, &events, fallback, &visible, dx, dy),
+            Some(1),
+            "beat-0 note still hits on the D row under the fallback"
+        );
+        let (dx4, dy4) = head_at(&geometry, 62, 4.0);
+        assert_eq!(
+            notation_note_at(&geometry, &events, fallback, &visible, dx4, dy4),
+            None,
+            "the beat-4 note no longer lives on the D row"
+        );
+    }
+
+    #[test]
     fn flat_key_notes_spell_on_their_flat_letter_row() {
         use hirari_core_bridge::project_contracts::KeySignatureMode;
         let eb = KeySignatureContract::from_fifths(-3, KeySignatureMode::Major).unwrap();
@@ -4887,9 +4988,9 @@ mod tests {
         let geometry = test_geometry();
         let visible = vec![(3usize, test_note(63, 4.0, 1.0))];
         let (hx, hy) = head_at(&geometry, 64, 4.0);
-        assert_eq!(notation_note_at(&geometry, eb, &visible, hx, hy), Some(3));
+        assert_eq!(notation_note_at(&geometry, &[], eb, &visible, hx, hy), Some(3));
         let (dx, dy) = head_at(&geometry, 62, 4.0);
-        assert_eq!(notation_note_at(&geometry, eb, &visible, dx, dy), None);
+        assert_eq!(notation_note_at(&geometry, &[], eb, &visible, dx, dy), None);
 
         // Sharp-key contrast (G major): F# is in key on the F row with
         // no glyph; F natural cancels with a natural sign.
@@ -5073,13 +5174,14 @@ mod tests {
         let visible = vec![(7usize, test_note(64, 84.0, 1.0))];
         let (hx, hy) = head_at(&geometry, 64, 84.0);
         assert_eq!(
-            notation_note_at(&geometry, KeySignatureContract::default(), &visible, hx, hy),
+            notation_note_at(&geometry, &[], KeySignatureContract::default(), &visible, hx, hy),
             Some(7),
             "the head hits at its zoomed, manually offset position"
         );
         assert_eq!(
             notation_note_at(
                 &geometry,
+                &[],
                 KeySignatureContract::default(),
                 &visible,
                 0.0,

@@ -53,11 +53,10 @@ pub struct MusicXmlScore {
     pub parts: Vec<MusicXmlPart>,
     pub time_signatures: Vec<MusicXmlTimeSignature>,
     pub tempo_events: Vec<MusicXmlTempoEvent>,
-    /// First `<key>` in the document (batch 465): the project
-    /// model carries a single signature, so later key changes
-    /// are ignored on import (declared). `None` when the file
-    /// declares no key.
-    pub key_signature: Option<KeySignatureContract>,
+    /// Key-signature timeline from part 0 (batches 465/478): one
+    /// event per actual signature change at its measure start,
+    /// in beat order. Empty when the file declares no key.
+    pub key_signature_events: Vec<crate::project_contracts::KeySignatureEventContract>,
 }
 
 fn child<'a, 'input>(node: Node<'a, 'input>, name: &str) -> Option<Node<'a, 'input>> {
@@ -300,7 +299,9 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
     let mut parts = Vec::with_capacity(xml_parts.len());
     let mut score_time_signatures = Vec::new();
     let mut score_tempo_events = Vec::new();
-    let mut score_key_signature: Option<KeySignatureContract> = None;
+    let mut score_key_signature_events: Vec<
+        crate::project_contracts::KeySignatureEventContract,
+    > = Vec::new();
     for (part_index, part) in xml_parts.into_iter().enumerate() {
         let part_name = names
             .get(part.attribute("id").unwrap_or_default())
@@ -333,22 +334,38 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
                     }
                     divisions = value;
                 }
-                // Batch 465: first <key> wins (single project
-                // signature model); invalid fifths read as absent.
-                if score_key_signature.is_none() {
+                // Batches 465/478: part 0's <key> stream becomes
+                // the timeline — one event per actual change at
+                // its measure start (same-beat repeats replace).
+                // Invalid fifths read as absent.
+                if part_index == 0 {
                     if let Some(key) = child(attributes, "key") {
                         let fifths = child_text(key, "fifths")
                             .and_then(|value| value.trim().parse::<i32>().ok())
                             .and_then(|value| i8::try_from(value).ok());
                         if let Some(fifths) = fifths {
-                            let mode = if child_text(key, "mode")
-                                .is_some_and(|value| value.trim() == "minor")
-                            {
-                                KeySignatureMode::Minor
-                            } else {
-                                KeySignatureMode::Major
-                            };
-                            score_key_signature = KeySignatureContract::from_fifths(fifths, mode);
+                            let minor = child_text(key, "mode")
+                                .is_some_and(|value| value.trim() == "minor");
+                            let current = score_key_signature_events
+                                .last()
+                                .map(|event| (event.fifths, event.minor));
+                            if current != Some((fifths, minor)) {
+                                let event =
+                                    crate::project_contracts::KeySignatureEventContract {
+                                        beat: measure_start,
+                                        fifths,
+                                        minor,
+                                    };
+                                match score_key_signature_events.last_mut() {
+                                    Some(last)
+                                        if last.beat.total_cmp(&measure_start)
+                                            == std::cmp::Ordering::Equal =>
+                                    {
+                                        *last = event;
+                                    }
+                                    _ => score_key_signature_events.push(event),
+                                }
+                            }
                         }
                     }
                 }
@@ -585,7 +602,7 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
         parts,
         time_signatures: score_time_signatures,
         tempo_events: score_tempo_events,
-        key_signature: score_key_signature,
+        key_signature_events: score_key_signature_events,
     })
 }
 
@@ -754,7 +771,8 @@ pub fn export_musicxml(
     time_signatures: &[MusicXmlTimeSignature],
     tempo_events: &[MusicXmlExportTempoEvent],
     title: &str,
-    key_signature: &KeySignatureContract,
+    key_signature_events: &[crate::project_contracts::KeySignatureEventContract],
+    fallback_key_signature: &KeySignatureContract,
 ) -> Result<String, String> {
     if parts.is_empty() || parts.len() > MAX_PARTS || title.trim().is_empty() || title.len() > 256 {
         return Err("MusicXML export needs a title and 1–256 parts".into());
@@ -850,6 +868,7 @@ pub fn export_musicxml(
         }
         xml.push_str(&format!("<part id=\"P{}\">", part_index + 1));
         let mut emitted_dynamic: Option<u8> = None;
+        let mut emitted_key: Option<KeySignatureContract> = None;
         let mut notes = part.notes.clone();
         notes.sort_by(|a, b| {
             a.start_beat
@@ -859,21 +878,31 @@ pub fn export_musicxml(
         for (bar_index, (bar_start, bar_length, numerator, denominator)) in bars.iter().enumerate()
         {
             xml.push_str(&format!("<measure number=\"{}\">", bar_index + 1));
+            // Batches 465/478: key signature rides the first
+            // measure and every bar where the timeline signature
+            // changes (attributes open for time-signature events
+            // too).
+            let bar_key = crate::project_contracts::key_signature_at(
+                key_signature_events,
+                *bar_start,
+                *fallback_key_signature,
+            );
+            let key_changed = emitted_key != Some(bar_key);
             if bar_index == 0
+                || key_changed
                 || sorted_signatures
                     .iter()
                     .any(|event| (event.beat - bar_start).abs() < 0.000001)
             {
-                // Batch 465: the single project key signature
-                // rides the first measure's attributes.
-                let key_xml = if bar_index == 0 {
-                    let mode = match key_signature.mode {
+                let key_xml = if bar_index == 0 || key_changed {
+                    let mode = match bar_key.mode {
                         KeySignatureMode::Major => "major",
                         KeySignatureMode::Minor => "minor",
                     };
+                    emitted_key = Some(bar_key);
                     format!(
                         "<key><fifths>{}</fifths><mode>{mode}</mode></key>",
-                        key_signature.fifths
+                        bar_key.fifths
                     )
                 } else {
                     String::new()
@@ -1028,10 +1057,18 @@ pub fn export_musicxml_mxl(
     time_signatures: &[MusicXmlTimeSignature],
     tempo_events: &[MusicXmlExportTempoEvent],
     title: &str,
-    key_signature: &KeySignatureContract,
+    key_signature_events: &[crate::project_contracts::KeySignatureEventContract],
+    fallback_key_signature: &KeySignatureContract,
 ) -> Result<Vec<u8>, String> {
     use std::io::Write as _;
-    let xml = export_musicxml(parts, time_signatures, tempo_events, title, key_signature)?;
+    let xml = export_musicxml(
+        parts,
+        time_signatures,
+        tempo_events,
+        title,
+        key_signature_events,
+        fallback_key_signature,
+    )?;
     let container = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<container><rootfiles><rootfile full-path=\"score.xml\" media-type=\"application/vnd.recordare.musicxml+xml\"/></rootfiles></container>\n";
     let cursor = std::io::Cursor::new(Vec::<u8>::new());
     let mut archive = zip::ZipWriter::new(cursor);
@@ -1127,29 +1164,80 @@ mod tests {
 
     #[test]
     fn key_signature_round_trips_through_export_and_parse() {
-        // Batch 465: D minor (2 flats) exports into the first
-        // measure's attributes and parses back as the score key.
-        let key = KeySignatureContract::from_fifths(2, KeySignatureMode::Minor)
-            .expect("two flats is valid");
-        let xml = export_musicxml(&export_part(), &[], &[], "Round Trip", &key).unwrap();
-        assert!(
-            xml.contains("<key><fifths>2</fifths><mode>minor</mode></key>"),
-            "key must export in the first attributes: {xml}"
-        );
-        let score = parse_musicxml(&xml).unwrap();
-        assert_eq!(score.key_signature, Some(key));
-        // The default export still declares C major explicitly.
+        // Batches 465/478: the timeline exports into measure
+        // attributes (first measure always, later changes at
+        // their bars) and parses back as score events.
+        let ev = |beat: f64, fifths: i8, minor: bool| {
+            crate::project_contracts::KeySignatureEventContract { beat, fifths, minor }
+        };
         let xml = export_musicxml(
             &export_part(),
             &[],
             &[],
             "Round Trip",
+            &[ev(0.0, 2, true)],
+            &KeySignatureContract::default(),
+        )
+        .unwrap();
+        assert!(
+            xml.contains("<key><fifths>2</fifths><mode>minor</mode></key>"),
+            "key must export in the first attributes: {xml}"
+        );
+        let score = parse_musicxml(&xml).unwrap();
+        assert_eq!(score.key_signature_events, vec![ev(0.0, 2, true)]);
+        // The default export still declares C major explicitly,
+        // which parses back as a beat-0 event.
+        let xml = export_musicxml(
+            &export_part(),
+            &[],
+            &[],
+            "Round Trip",
+            &[],
             &KeySignatureContract::default(),
         )
         .unwrap();
         assert!(xml.contains("<fifths>0</fifths>"), "{xml}");
         let score = parse_musicxml(&xml).unwrap();
-        assert_eq!(score.key_signature, Some(KeySignatureContract::default()));
+        assert_eq!(score.key_signature_events, vec![ev(0.0, 0, false)]);
+        // Mid-score change: G major at 0, Eb major at beat 4
+        // (second bar) — both emit, both parse back.
+        let parts = vec![MusicXmlExportPart {
+            name: "Piano".to_owned(),
+            notes: vec![
+                MusicXmlExportNote {
+                    start_beat: 0.0,
+                    length_beats: 1.0,
+                    pitch: 60,
+                    velocity: 90,
+                    voice: 0,
+                    lyric: String::new(),
+                    grace: false,
+                },
+                MusicXmlExportNote {
+                    start_beat: 5.0,
+                    length_beats: 1.0,
+                    pitch: 62,
+                    velocity: 90,
+                    voice: 0,
+                    lyric: String::new(),
+                    grace: false,
+                },
+            ],
+        }];
+        let events = [ev(0.0, 1, false), ev(4.0, -3, false)];
+        let xml = export_musicxml(
+            &parts,
+            &[],
+            &[],
+            "Key Change",
+            &events,
+            &KeySignatureContract::default(),
+        )
+        .unwrap();
+        assert!(xml.contains("<key><fifths>1</fifths>"), "{xml}");
+        assert!(xml.contains("<key><fifths>-3</fifths>"), "{xml}");
+        let score = parse_musicxml(&xml).unwrap();
+        assert_eq!(score.key_signature_events, events.to_vec());
     }
 
     #[test]
@@ -1219,6 +1307,7 @@ mod tests {
             &[],
             &[],
             "Grace Trip",
+            &[],
             &KeySignatureContract::default(),
         )
         .unwrap();
@@ -1247,7 +1336,7 @@ mod tests {
 
     #[test]
     fn plain_xml_round_trip_preserves_notes_and_emits_dynamics() {
-        let xml = export_musicxml(&export_part(), &[], &[], "Round Trip", &KeySignatureContract::default()).unwrap();
+        let xml = export_musicxml(&export_part(), &[], &[], "Round Trip", &[], &KeySignatureContract::default()).unwrap();
         // Velocities 84/100/52 map exactly onto mf/f/p markings.
         assert!(xml.contains("<dynamics><mf/></dynamics>"), "{xml}");
         assert!(xml.contains("<dynamics><f/></dynamics>"), "{xml}");
@@ -1259,10 +1348,10 @@ mod tests {
     #[test]
     fn mxl_round_trip_via_bytes_and_file_and_is_deterministic() {
         let parts = export_part();
-        let bytes = export_musicxml_mxl(&parts, &[], &[], "Round Trip", &KeySignatureContract::default()).unwrap();
+        let bytes = export_musicxml_mxl(&parts, &[], &[], "Round Trip", &[], &KeySignatureContract::default()).unwrap();
         assert!(bytes.starts_with(b"PK\x03\x04"));
         // Deterministic: fixed timestamps, same input, same bytes.
-        let again = export_musicxml_mxl(&parts, &[], &[], "Round Trip", &KeySignatureContract::default()).unwrap();
+        let again = export_musicxml_mxl(&parts, &[], &[], "Round Trip", &[], &KeySignatureContract::default()).unwrap();
         assert_eq!(bytes, again);
 
         let score = parse_musicxml_bytes(&bytes).unwrap();
@@ -1276,7 +1365,7 @@ mod tests {
         let _ = fs::remove_file(&path);
 
         // Plain XML through the bytes entry point behaves the same.
-        let xml = export_musicxml(&parts, &[], &[], "Round Trip", &KeySignatureContract::default()).unwrap();
+        let xml = export_musicxml(&parts, &[], &[], "Round Trip", &[], &KeySignatureContract::default()).unwrap();
         assert_round_tripped(&parse_musicxml_bytes(xml.as_bytes()).unwrap());
     }
 

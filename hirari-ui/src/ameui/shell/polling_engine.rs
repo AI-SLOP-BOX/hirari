@@ -226,6 +226,20 @@ impl HirariAmeApp {
             // ARA auto-harvest on the same cadence (batch 466):
             // applies only when the plug-in published new analysis.
             self.poll_ara_harvest(&core);
+            // Key-signature timeline mirror (batch 478): notation
+            // spelling resolves per-onset from this table.
+            match serde_json::from_str::<
+                Vec<hirari_core_bridge::project_contracts::KeySignatureEventContract>,
+            >(&core.key_signature_events_json())
+            {
+                Ok(events) => {
+                    self.clear_poll_mirror_error("key signature events");
+                    self.key_signature_events.set(events);
+                }
+                Err(err) => {
+                    self.note_poll_mirror_error("key signature events", err.to_string());
+                }
+            }
             self.control_room_dim.set(core.control_room_dimmed());
             self.control_room_dim_db.set(core.control_room_dim_db());
             self.talkback_enabled
