@@ -867,9 +867,10 @@ pub struct MidiNoteContract {
     /// Per-note stem-direction override (batch 479): `Some(true)`
     /// forces stem up, `Some(false)` forces stem down, `None`
     /// follows the voice/middle-line rules. Notation authorship
-    /// only (playback ignores it); beamed groups keep the group
-    /// rule regardless (declared). Serialized only when set, so
-    /// legacy documents stay byte-identical.
+    /// only (playback ignores it); in a beamed group the FIRST
+    /// member's override speaks for the whole beam (batch 507).
+    /// Serialized only when set, so legacy documents stay
+    /// byte-identical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stem_up: Option<bool>,
     /// Fermata (hold) mark (batch 495): notation authorship only

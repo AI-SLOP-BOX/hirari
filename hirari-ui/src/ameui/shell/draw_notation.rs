@@ -1074,6 +1074,26 @@ fn notation_beam_group_stem_up(group_steps: &[i32]) -> bool {
     }
 }
 
+/// Beam-group stem direction with authorship precedence
+/// (batch 507): the FIRST member's explicit `stem_up`
+/// override wins for the whole group (it speaks for the beam,
+/// mirroring the chord-owner rule of batch 489), then the
+/// voice force, then the farthest-from-middle group rule.
+/// Overrides on later members do not flip the group (declared).
+fn notation_beam_group_stem_up_for(notes: &[NotationRenderNote], group: &[usize]) -> bool {
+    let Some(&first) = group.first() else {
+        return true;
+    };
+    if let Some(override_up) = notes[first].stem_up {
+        return override_up;
+    }
+    if let Some(forced) = notation_voice_forces_stem_up(notes[first].voice) {
+        return forced;
+    }
+    let group_steps: Vec<i32> = group.iter().map(|&index| notes[index].steps).collect();
+    notation_beam_group_stem_up(&group_steps)
+}
+
 /// One detected tuplet (batch 446): `count` abutting equal-length
 /// members on one staff whose sounding length matches a standard
 /// monotonic shape (`2/3`, `4/5`, `4/6` — see
@@ -1244,9 +1264,15 @@ fn notation_tuplets(
                 let members: Vec<usize> = run.iter().take(label as usize).copied().collect();
                 let stem_up = match group_of.get(&first) {
                     Some(&gi) => {
-                        let group_steps: Vec<i32> =
-                            beam_groups[gi].iter().map(|&idx| notes[idx].steps).collect();
-                        notation_beam_group_stem_up(&group_steps)
+                        // Batch 507: the tuplet run's first member
+                        // speaks for the digit side too.
+                        if let Some(override_up) = notes[first].stem_up {
+                            override_up
+                        } else {
+                            let group_steps: Vec<i32> =
+                                beam_groups[gi].iter().map(|&idx| notes[idx].steps).collect();
+                            notation_beam_group_stem_up(&group_steps)
+                        }
                     }
                     None => {
                         let mid = members[members.len() / 2];
@@ -1818,9 +1844,9 @@ fn notation_layout_notes(
         .iter()
         .map(|note| {
             // Batch 479: an explicit per-note override wins over
-            // the voice/middle-line rules. Beam groups overwrite
-            // this below (declared); unbeamed chord owners keep
-            // theirs since batch 489.
+            // the voice/middle-line rules. Beam groups take the
+            // FIRST member's override (batch 507) below; unbeamed
+            // chord owners keep theirs since batch 489.
             let stem_up = note.stem_up.unwrap_or_else(|| {
                 notation_voice_forces_stem_up(note.voice)
                     .unwrap_or_else(|| notation_stem_up_for_steps(note.steps))
@@ -1861,13 +1887,10 @@ fn notation_layout_notes(
         })
         .collect();
     for group in &groups {
-        let group_steps: Vec<i32> = group.iter().map(|&index| notes[index].steps).collect();
-        // Batch 453: a group is single-voice by construction; voices
-        // 2..=4 force their direction over the middle-line rule.
-        let stem_up = group
-            .first()
-            .and_then(|&first| notation_voice_forces_stem_up(notes[first].voice))
-            .unwrap_or_else(|| notation_beam_group_stem_up(&group_steps));
+        // Batches 453/507: a group is single-voice by construction;
+        // voices 2..=4 force their direction over the middle-line
+        // rule, and the first member's explicit override beats both.
+        let stem_up = notation_beam_group_stem_up_for(notes, group);
         let (y_first, y_last) = notation_beam_tip_line(group, notes, stem_up);
         let (Some(&first_index), Some(&last_index)) = (group.first(), group.last()) else {
             continue;
@@ -6772,7 +6795,7 @@ mod tests {
     }
 
     #[test]
-    fn stem_override_wins_unbeamed_and_chord_owner_but_not_beamed() {
+    fn stem_override_wins_unbeamed_chord_owner_and_beam_first_member() {
         // High treble note: middle-line rule stems DOWN; an
         // explicit override flips it UP. Voice 2 forces down by
         // rule; the override still wins for a single note.
@@ -6789,16 +6812,39 @@ mod tests {
         let (layout, _) = notation_layout_notes(std::slice::from_ref(&voice2), &[0.0, 4.0]);
         assert!(layout[0].stem_up, "override beats the voice-2 force-down");
 
-        // Beamed pair: the group rule owns both stems; an
-        // override on the first note does not break the beam.
+        // Batch 507: a beamed pair takes the FIRST member's
+        // override for the whole beam (group rule would stem
+        // both down here); stems stay unified either way.
         let mut first = render_test_note(79, 0.0, 0.5);
         first.stem_up = Some(true);
         let second = render_test_note(77, 0.5, 0.5);
-        let (layout, groups) = notation_layout_notes(&[first, second], &[0.0, 4.0]);
+        let (layout, groups) = notation_layout_notes(&[first.clone(), second.clone()], &[0.0, 4.0]);
         assert_eq!(groups, vec![vec![0, 1]]);
-        assert_eq!(
-            layout[0].stem_up, layout[1].stem_up,
-            "beamed stems stay unified under the group rule"
+        assert!(
+            layout[0].stem_up && layout[1].stem_up,
+            "first-member override flips the whole beam up: {:?}",
+            layout.iter().map(|n| n.stem_up).collect::<Vec<_>>()
+        );
+        // An override on a LATER member does not flip the beam.
+        let first = render_test_note(79, 0.0, 0.5);
+        let mut second = render_test_note(77, 0.5, 0.5);
+        second.stem_up = Some(true);
+        let (layout, _) = notation_layout_notes(&[first, second], &[0.0, 4.0]);
+        assert!(
+            !layout[0].stem_up && !layout[1].stem_up,
+            "later-member override leaves the group rule in charge"
+        );
+        // The first-member override also beats the voice force
+        // inside a beam (voice 2 would force down).
+        let mut vfirst = render_test_note(79, 0.0, 0.5);
+        vfirst.voice = 1;
+        vfirst.stem_up = Some(true);
+        let mut vsecond = render_test_note(77, 0.5, 0.5);
+        vsecond.voice = 1;
+        let (layout, _) = notation_layout_notes(&[vfirst, vsecond], &[0.0, 4.0]);
+        assert!(
+            layout[0].stem_up && layout[1].stem_up,
+            "first-member override beats the voice-2 force in a beam"
         );
 
         // Batch 489: an unbeamed chord's OWNER override flips the
