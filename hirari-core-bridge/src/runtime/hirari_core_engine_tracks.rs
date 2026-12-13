@@ -1141,6 +1141,8 @@ impl HirariCore {
         patterns.clear();
         let mut key_events = self.key_signature_events.lock_recover();
         key_events.clear();
+        let mut expression_maps = self.expression_maps.lock_recover();
+        expression_maps.clear();
         let mut stacks = self.track_stacks.lock_recover();
         stacks.clear();
         let mut bases = self

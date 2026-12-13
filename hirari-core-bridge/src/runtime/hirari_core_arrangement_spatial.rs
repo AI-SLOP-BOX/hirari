@@ -692,9 +692,29 @@ impl HirariCore {
             json_entries.push(entry.clone());
         }
         let Ok(json) = serde_json::to_string(&json_entries) else { return false };
-        self.engine_opt().is_some_and(|engine| {
+        let applied = self.engine_opt().is_some_and(|engine| {
             engine.set_expression_map(tid, packed, json, u32::from(edited_articulation_id))
-        })
+        });
+        if applied {
+            if let Ok(mut maps) = self.expression_maps.lock() {
+                maps.insert(tid, json_entries);
+            }
+        }
+        applied
+    }
+
+    /// Legacy expression-map entries for one track (batch 482):
+    /// the notation painter's articulation-name source. Empty
+    /// when the track never had a map applied.
+    pub fn midi_expression_map_entries(
+        &self,
+        tid: u32,
+    ) -> Vec<crate::project_contracts::ExpressionMapEntry> {
+        self.expression_maps
+            .lock()
+            .ok()
+            .and_then(|maps| maps.get(&tid).cloned())
+            .unwrap_or_default()
     }
 
     /// Stores a validated track-local rich expression map in the native

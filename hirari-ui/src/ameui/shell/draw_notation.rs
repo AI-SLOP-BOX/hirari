@@ -732,6 +732,28 @@ struct NotationRenderNote {
     /// Per-note stem override (batch 479): `None` follows the
     /// voice/middle-line rules.
     stem_up: Option<bool>,
+    /// Expression-map articulation name (batch 482): `Some` only
+    /// when the note's articulation id resolves in the track's
+    /// expression map.
+    articulation_mark: Option<String>,
+}
+
+/// Articulation name for one note (batch 482): the trimmed
+/// expression-map entry name for `articulation_id`, or `None`
+/// for id 0 / unknown ids / blank names. Pure so the painter
+/// and tests share one definition.
+fn notation_articulation_mark(
+    entries: &[hirari_core_bridge::project_contracts::ExpressionMapEntry],
+    articulation_id: u8,
+) -> Option<String> {
+    if articulation_id == 0 {
+        return None;
+    }
+    entries
+        .iter()
+        .find(|entry| entry.articulation_id == articulation_id)
+        .map(|entry| entry.name.trim().to_owned())
+        .filter(|name| !name.is_empty())
 }
 
 /// Printable lyric for paint (batch 449): trims authoring
@@ -799,6 +821,8 @@ struct NotationLayoutNote {
     /// `Some` only on the first note of each per-staff run of
     /// equal dynamic level.
     dynamic: Option<&'static str>,
+    /// Expression-map articulation name (batch 482).
+    articulation_mark: Option<String>,
 }
 
 impl NotationLayoutNote {
@@ -1575,6 +1599,7 @@ fn notation_layout_notes(
                 grace: note.grace,
                 velocity: note.velocity,
                 dynamic: None,
+                articulation_mark: note.articulation_mark.clone(),
             }
         })
         .collect();
@@ -2860,6 +2885,41 @@ fn paint_notation_tuplet_label(
 /// [`NOTATION_LYRIC_MIN_WIDTH`]). Called after beams/ties so the
 /// text caps every stem; color follows the note text at reduced
 /// alpha so lyrics read as annotation, not as staff content.
+/// Paints one articulation name (batch 482) beyond the stem
+/// tip, centered on the stem — clear of the tuplet digit row,
+/// which sits closer to the tip.
+fn paint_notation_articulation(
+    scene: &mut vello::Scene,
+    context: &CanvasContext,
+    bounds: &CanvasBounds,
+    note: &NotationLayoutNote,
+) {
+    let Some(mark) = &note.articulation_mark else {
+        return;
+    };
+    if mark.is_empty() {
+        return;
+    }
+    let y = if note.stem_up {
+        note.stem_tip_y - 16.0
+    } else {
+        note.stem_tip_y + 6.0
+    };
+    context.draw_text_in_rect(
+        scene,
+        bounds,
+        mark,
+        note.stem_x - 32.0,
+        y,
+        64.0,
+        10.0,
+        10.0,
+        themed(context.theme().text, 220),
+        None,
+        ame_ui::app::CanvasTextVAlign::Top,
+    );
+}
+
 /// Paints one dynamic marking (batch 467) under its staff,
 /// centered on the notehead, on its own row below the lyric row.
 fn paint_notation_dynamic(
@@ -3094,6 +3154,7 @@ fn paint_notation_note(
         grace: false,
         velocity: 100,
         stem_up: None,
+        articulation_mark: None,
     };
     let (layout, _) = notation_layout_notes(std::slice::from_ref(&render), &[]);
     let note = &layout[0];
@@ -3303,6 +3364,11 @@ impl HirariAmeApp {
         // start (mid-window changes respell notes but do not
         // reprint the signature — declared v1 cut).
         let key_events = self.key_signature_events.get();
+        // Batch 482: expression-map names for articulation marks.
+        let articulation_entries = self
+            .core
+            .as_ref()
+            .map_or_else(Vec::new, |core| core.midi_expression_map_entries(track_id));
         let glyph_signature = hirari_core_bridge::project_contracts::key_signature_at(
             &key_events,
             window_start,
@@ -3453,6 +3519,10 @@ impl HirariAmeApp {
                 grace: note.grace,
                 velocity: note.velocity,
                 stem_up: note.stem_up,
+                articulation_mark: notation_articulation_mark(
+                    &articulation_entries,
+                    note.articulation,
+                ),
             });
             render_selected.push(selected);
         }
@@ -3570,6 +3640,12 @@ impl HirariAmeApp {
         for (note, &visible) in layout_notes.iter().zip(&in_window) {
             if visible && note.dynamic.is_some() {
                 paint_notation_dynamic(scene, context, &bounds, &geometry, note);
+            }
+        }
+        // Batch 482: articulation names beyond the stem tips.
+        for (note, &visible) in layout_notes.iter().zip(&in_window) {
+            if visible && note.articulation_mark.is_some() {
+                paint_notation_articulation(scene, context, &bounds, note);
             }
         }
         // Batch 448: live Shift-marquee rectangle over the staves
@@ -5340,6 +5416,7 @@ mod tests {
             grace: false,
             velocity: 90,
             stem_up: None,
+            articulation_mark: None,
         }
     }
 
@@ -5630,6 +5707,40 @@ mod tests {
             vec![Some("#"), None, Some("\u{266e}"), Some("#")],
             "carry within the bar, reprint after the barline: {accidentals:?}"
         );
+    }
+
+    #[test]
+    fn articulation_mark_resolves_names_and_carries_to_layout() {
+        // Batch 482 resolution: id 0 and unknown ids never mark;
+        // blank names never mark; found names trim and carry.
+        let entry = |id: u8, name: &str| {
+            hirari_core_bridge::project_contracts::ExpressionMapEntry {
+                articulation_id: id,
+                name: name.to_owned(),
+                keyswitch_pitch: None,
+                channel: 0,
+                group: 0,
+                outputs: Vec::new(),
+                off_outputs: Vec::new(),
+                transition_off_outputs: Vec::new(),
+            }
+        };
+        let entries = vec![entry(1, " legato "), entry(2, "  "), entry(3, "staccato")];
+        assert_eq!(notation_articulation_mark(&entries, 0), None);
+        assert_eq!(notation_articulation_mark(&entries, 9), None);
+        assert_eq!(notation_articulation_mark(&entries, 2), None);
+        assert_eq!(
+            notation_articulation_mark(&entries, 1).as_deref(),
+            Some("legato")
+        );
+
+        let mut marked = render_test_note(64, 0.0, 1.0);
+        marked.articulation_mark =
+            notation_articulation_mark(&entries, 3);
+        let plain = render_test_note(64, 1.0, 1.0);
+        let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0]);
+        assert_eq!(layout[0].articulation_mark.as_deref(), Some("staccato"));
+        assert_eq!(layout[1].articulation_mark, None);
     }
 
     #[test]
@@ -6497,6 +6608,7 @@ mod tests {
                 grace: false,
                 velocity: 90,
                 stem_up: None,
+                articulation_mark: None,
             }
         };
         let notes = vec![

@@ -554,3 +554,41 @@ fn key_signature_timeline_upsert_restore_and_clear() {
     core.new_project();
     assert_eq!(core.key_signature_events_json(), "[]", "new project clears the timeline");
 }
+
+#[test]
+fn expression_map_mirror_resolves_names_for_notation() {
+    // Batch 482: the setter's accepted entries (empty names
+    // filled) mirror for the notation painter; unknown tracks
+    // read empty and new_project clears the mirror.
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core must initialize");
+    let track = core.add_midi_track();
+    assert_ne!(track, 0);
+    assert!(core.midi_expression_map_entries(track).is_empty());
+    let entry = |id: u8, name: &str| crate::project_contracts::ExpressionMapEntry {
+        articulation_id: id,
+        name: name.to_owned(),
+        keyswitch_pitch: None,
+        channel: 0,
+        group: 0,
+        outputs: vec![crate::project_contracts::ExpressionMapOutput::KeySwitch {
+            note: 36,
+            velocity: 127,
+            length_ticks: 0,
+        }],
+        off_outputs: Vec::new(),
+        transition_off_outputs: Vec::new(),
+    };
+    assert!(core.set_midi_expression_map(
+        track,
+        vec![entry(1, ""), entry(2, "legato")],
+        1,
+    ));
+    let entries = core.midi_expression_map_entries(track);
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].name, "Articulation 1", "empty names fill at set time");
+    assert_eq!(entries[1].name, "legato");
+    assert!(core.midi_expression_map_entries(track + 999).is_empty());
+    core.new_project();
+    assert!(core.midi_expression_map_entries(track).is_empty(), "new project clears");
+}

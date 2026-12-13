@@ -325,6 +325,13 @@ pub struct HirariCore {
     /// marker-history machinery is not extended to this table).
     key_signature_events:
         RevisionedMutex<Vec<crate::project_contracts::KeySignatureEventContract>>,
+    /// Track-local legacy expression-map entries (batch 482):
+    /// the notation painter reads names from this mirror (the
+    /// engine owns playback packing; the document carries the
+    /// same entries through layout JSON on save/load).
+    expression_maps: RevisionedMutex<
+        HashMap<u32, Vec<crate::project_contracts::ExpressionMapEntry>>,
+    >,
     arranger_sections: RevisionedMutex<Vec<crate::project_contracts::ArrangerSectionContract>>,
     groove_templates: RevisionedMutex<Vec<crate::project_contracts::GrooveMapContract>>,
     hitpoints: RevisionedMutex<Vec<crate::project_contracts::HitpointContract>>,

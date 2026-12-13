@@ -57,6 +57,11 @@ impl HirariCore {
                 track.id
             )));
         }
+        // Batch 482: mirror what the engine just accepted so the
+        // notation painter can resolve articulation names.
+        if let Ok(mut maps) = self.expression_maps.lock() {
+            maps.insert(native_track_id, effective_expression_map.clone());
+        }
         let expression_map_pro_json = track
             .expression_map_pro
             .as_ref()
