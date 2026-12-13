@@ -2666,7 +2666,7 @@ impl HirariAmeApp {
                             .small()
                             .secondary()
                             .tooltip(
-                                "Export the current notation window as a vector PDF (geometry paths; text stays raster strips)",
+                                "Export the current notation window as a vector PDF (geometry + traced text outlines)",
                             )
                             .action_id("notation.export_pdf_vector")
                             .on_press(move |_| {
@@ -2704,7 +2704,7 @@ impl HirariAmeApp {
                             .small()
                             .secondary()
                             .tooltip(
-                                "Export the whole score as a multi-page vector PDF (geometry paths; text stays raster strips)",
+                                "Export the whole score as a multi-page vector PDF (geometry + traced text outlines)",
                             )
                             .action_id("notation.export_pdf_vector_all")
                             .on_press(move |_| {

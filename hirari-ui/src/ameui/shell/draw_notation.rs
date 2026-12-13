@@ -5582,7 +5582,9 @@ fn score_pdf_bytes_multi_paper(
 //
 // The notation painter emits solid-color fills/strokes plus
 // rasterized-text image strips (CanvasContext::draw_text goes
-// through draw_image). The Encoding streams pair up as: paths
+// through draw_image); batch 550 traces those strips' alpha
+// silhouettes into outline paths instead of embedding them.
+// The Encoding streams pair up as: paths
 // in path-tag order (TRANSFORM/STYLE markers consume the next
 // transform/style entry; move points carry no tag; stroke
 // subpaths end with a cap-marker segment on the END bit), and
@@ -5772,18 +5774,6 @@ fn emit_vector_path(
     }
 }
 
-fn flate_bytes(data: &[u8]) -> Result<Vec<u8>, String> {
-    use std::io::Write as _;
-    let mut encoder =
-        flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
-    encoder
-        .write_all(data)
-        .map_err(|error| format!("PDF compression failed: {error}"))?;
-    encoder
-        .finish()
-        .map_err(|error| format!("PDF compression failed: {error}"))
-}
-
 fn f16_bits_to_f64(bits: u16) -> f64 {
     let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
     let exp = ((bits >> 10) & 0x1f) as i32;
@@ -5797,12 +5787,16 @@ fn f16_bits_to_f64(bits: u16) -> f64 {
     }
 }
 
-/// Processes one vello image patch into PDF-ready streams:
-/// (RGB flate stream, optional alpha SMask flate stream).
-fn process_vector_image(
+/// Traces the alpha silhouette of one vello image patch
+/// (batch 550): returns the dominant color and the boundary
+/// loops in image pixel coordinates, Douglas-Peucker
+/// simplified. Text strips rasterized by the painter
+/// (CanvasContext::draw_text) become true outline paths;
+/// monochrome-dominant patches trace best (declared).
+fn trace_image_alpha(
     image: &vello::peniko::ImageData,
     sample_alpha: u8,
-) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
+) -> Result<((f64, f64, f64), Vec<Vec<(f64, f64)>>), String> {
     use vello::peniko::{ImageAlphaType, ImageFormat};
     let w = image.width as usize;
     let h = image.height as usize;
@@ -5819,12 +5813,9 @@ fn process_vector_image(
     }
     let premultiplied = image.alpha_type == ImageAlphaType::AlphaPremultiplied;
     let bgra = image.format == ImageFormat::Bgra8;
-    let mut rgb: Vec<u8> = Vec::with_capacity((3 * w + 1) * h);
-    let mut alpha: Vec<u8> = Vec::with_capacity((w + 1) * h);
-    let mut has_alpha = false;
+    let mut mask = vec![false; w * h];
+    let mut best: Option<(u8, u8, u8, u8)> = None;
     for y in 0..h {
-        rgb.push(0);
-        alpha.push(0);
         for x in 0..w {
             let i = (y * w + x) * 4;
             let (mut r, mut g, mut b) = if bgra {
@@ -5840,21 +5831,164 @@ fn process_vector_image(
                 b = un(b);
             }
             let a1 = ((u32::from(a0) * u32::from(sample_alpha) + 127) / 255) as u8;
-            rgb.extend_from_slice(&[r, g, b]);
-            alpha.push(a1);
-            if a1 < 255 {
-                has_alpha = true;
+            mask[y * w + x] = a1 >= 128;
+            if best.is_none_or(|(ba, _, _, _)| a1 > ba) {
+                best = Some((a1, r, g, b));
             }
         }
     }
-    Ok((
-        flate_bytes(&rgb)?,
-        if has_alpha {
-            Some(flate_bytes(&alpha)?)
-        } else {
-            None
-        },
-    ))
+    let (_, br, bg, bb) = best.unwrap_or((0, 0, 0, 0));
+    let color = (
+        f64::from(br) / 255.0,
+        f64::from(bg) / 255.0,
+        f64::from(bb) / 255.0,
+    );
+    Ok((color, trace_alpha_mask(&mask, w, h)))
+}
+
+/// Boundary loops of a binary mask via directed crack
+/// following (filled side on the left; left-turn preference
+/// at saddle vertices keeps diagonal touches separate).
+/// Loops come back in pixel-corner coordinates, simplified.
+fn trace_alpha_mask(mask: &[bool], w: usize, h: usize) -> Vec<Vec<(f64, f64)>> {
+    use std::collections::{HashMap, HashSet};
+    let filled = |x: i32, y: i32| -> bool {
+        x >= 0
+            && y >= 0
+            && (x as usize) < w
+            && (y as usize) < h
+            && mask[y as usize * w + x as usize]
+    };
+    let mut edges: Vec<((i32, i32), (i32, i32))> = Vec::new();
+    for y in 0..h as i32 {
+        for x in 0..w as i32 {
+            if !filled(x, y) {
+                continue;
+            }
+            if !filled(x, y - 1) {
+                edges.push(((x + 1, y), (x, y)));
+            }
+            if !filled(x, y + 1) {
+                edges.push(((x, y + 1), (x + 1, y + 1)));
+            }
+            if !filled(x - 1, y) {
+                edges.push(((x, y), (x, y + 1)));
+            }
+            if !filled(x + 1, y) {
+                edges.push(((x + 1, y + 1), (x + 1, y)));
+            }
+        }
+    }
+    let mut outgoing: HashMap<(i32, i32), Vec<((i32, i32), (i32, i32))>> = HashMap::new();
+    for edge in &edges {
+        outgoing.entry(edge.0).or_default().push(*edge);
+    }
+    // Directions: 0=E, 1=S, 2=W, 3=N (y-down screen order).
+    let step: [(i32, i32); 4] = [(1, 0), (0, 1), (-1, 0), (0, -1)];
+    let dir_of = |from: (i32, i32), to: (i32, i32)| -> usize {
+        match (to.0 - from.0, to.1 - from.1) {
+            (1, 0) => 0,
+            (0, 1) => 1,
+            (-1, 0) => 2,
+            _ => 3,
+        }
+    };
+    let mut used: HashSet<((i32, i32), (i32, i32))> = HashSet::new();
+    let mut loops: Vec<Vec<(f64, f64)>> = Vec::new();
+    for &start_edge in &edges {
+        if used.contains(&start_edge) {
+            continue;
+        }
+        let start = start_edge.0;
+        let mut pts: Vec<(i32, i32)> = vec![start];
+        let mut cur = start_edge;
+        loop {
+            used.insert(cur);
+            let v = cur.1;
+            if v == start {
+                break;
+            }
+            pts.push(v);
+            let d = dir_of(cur.0, cur.1);
+            let mut next: Option<((i32, i32), (i32, i32))> = None;
+            // Left-turn preference (filled-on-left wall follower):
+            // at saddle vertices this keeps diagonal touches as
+            // separate loops instead of one figure-eight.
+            for pdir in [(d + 3) % 4, d, (d + 1) % 4, (d + 2) % 4] {
+                let cand = (v, (v.0 + step[pdir].0, v.1 + step[pdir].1));
+                if outgoing.get(&v).is_some_and(|es| es.contains(&cand))
+                    && !used.contains(&cand)
+                {
+                    next = Some(cand);
+                    break;
+                }
+            }
+            match next {
+                Some(n) => cur = n,
+                None => break,
+            }
+        }
+        if pts.len() >= 3 {
+            let simplified = simplify_closed_loop(&pts);
+            loops.push(
+                simplified
+                    .into_iter()
+                    .map(|(x, y)| (f64::from(x), f64::from(y)))
+                    .collect(),
+            );
+        }
+    }
+    loops
+}
+
+/// Douglas-Peucker simplification of a closed pixel loop
+/// (epsilon 0.75px), keeping the traced silhouette smooth.
+fn simplify_closed_loop(pts: &[(i32, i32)]) -> Vec<(i32, i32)> {
+    if pts.len() <= 4 {
+        return pts.to_vec();
+    }
+    let eps = 0.75f64;
+    let mut chain: Vec<(i32, i32)> = pts.to_vec();
+    chain.push(pts[0]);
+    let mut keep = vec![false; chain.len()];
+    keep[0] = true;
+    keep[chain.len() - 1] = true;
+    let mut stack: Vec<(usize, usize)> = vec![(0, chain.len() - 1)];
+    while let Some((a, b)) = stack.pop() {
+        if b <= a + 1 {
+            continue;
+        }
+        let (ax, ay) = (f64::from(chain[a].0), f64::from(chain[a].1));
+        let (bx, by) = (f64::from(chain[b].0), f64::from(chain[b].1));
+        let dx = bx - ax;
+        let dy = by - ay;
+        let len = (dx * dx + dy * dy).sqrt();
+        let mut max_d = -1.0f64;
+        let mut max_i = a;
+        for i in (a + 1)..b {
+            let (px, py) = (f64::from(chain[i].0), f64::from(chain[i].1));
+            let d = if len < f64::EPSILON {
+                ((px - ax) * (px - ax) + (py - ay) * (py - ay)).sqrt()
+            } else {
+                ((px - ax) * dy - (py - ay) * dx).abs() / len
+            };
+            if d > max_d {
+                max_d = d;
+                max_i = i;
+            }
+        }
+        if max_d > eps {
+            keep[max_i] = true;
+            stack.push((a, max_i));
+            stack.push((max_i, b));
+        }
+    }
+    chain
+        .iter()
+        .zip(&keep)
+        .filter(|(_, k)| **k)
+        .map(|(pt, _)| *pt)
+        .collect()
 }
 
 /// Multi-system raster PDF (batch 548): each page stacks up
@@ -6096,7 +6230,6 @@ fn decode_vector_page_rect(
     let mut content = String::new();
     // Per image slot: (rgb stream, smask stream, width, height).
     let mut images: Vec<(Vec<u8>, Option<Vec<u8>>, u32, u32)> = Vec::new();
-    let mut image_slots: HashMap<usize, usize> = HashMap::new();
     let mut gs_alphas: Vec<u8> = Vec::new();
     let mut gs_cache: HashMap<u8, usize> = HashMap::new();
     let mut word_ix = 0usize;
@@ -6196,7 +6329,7 @@ fn decode_vector_page_rect(
                     .get(path_ix)
                     .ok_or_else(|| "vector export: path/draw mismatch".to_owned())?;
                 path_ix += 1;
-                let (patch_index, image) = enc
+                let (_patch_index, image) = enc
                     .resources
                     .patches
                     .iter()
@@ -6209,28 +6342,28 @@ fn decode_vector_page_rect(
                         _ => None,
                     })
                     .ok_or_else(|| "vector export: image patch not found".to_owned())?;
-                let slot = match image_slots.get(&patch_index) {
-                    Some(slot) => *slot,
-                    None => {
-                        let (rgb, smask) = process_vector_image(image, sample_alpha)?;
-                        images.push((rgb, smask, image.width, image.height));
-                        image_slots.insert(patch_index, images.len() - 1);
-                        images.len() - 1
+                // Batch 550: text strips become traced outline
+                // paths (even-odd fill) instead of raster images.
+                let (color, loops) = trace_image_alpha(image, sample_alpha)?;
+                if !loops.is_empty() {
+                    content.push_str(&format!(
+                        "{:.4} {:.4} {:.4} rg\n",
+                        color.0, color.1, color.2
+                    ));
+                    for lp in &loops {
+                        for (i, &(px, py)) in lp.iter().enumerate() {
+                            let p = to_page(path.transform, (px, py));
+                            content.push_str(&format!(
+                                "{:.2} {:.2} {}\n",
+                                p.0,
+                                p.1,
+                                if i == 0 { "m" } else { "l" }
+                            ));
+                        }
+                        content.push_str("h\n");
                     }
-                };
-                let (iw, ih) = (f64::from(image.width), f64::from(image.height));
-                let t = path.transform;
-                // Page-space affine A = page ∘ T (kurbo coeffs).
-                let a = [sx * t[0], -sx * t[1], sx * t[2], -sx * t[3]];
-                let e = origin_x + sx * t[4];
-                let f = page_h - origin_top - sx * t[5];
-                let (c1x, c1y) = (a[0] * iw, a[1] * iw);
-                let (c2x, c2y) = (-a[2] * ih, -a[3] * ih);
-                let (ex, ey) = (a[2] * ih + e, a[3] * ih + f);
-                content.push_str(&format!(
-                    "q\n{c1x:.2} {c1y:.2} {c2x:.2} {c2y:.2} {ex:.2} {ey:.2} cm\n/Im{} Do\nQ\n",
-                    slot + 1
-                ));
+                    content.push_str("f*\n");
+                }
             }
             0x49 => {
                 // BEGIN_CLIP: consumes the clip shape path.
@@ -7574,8 +7707,9 @@ impl HirariAmeApp {
 
     /// Exports the current notation window as a vector PDF
     /// (batch 544): the captured scene's paths become PDF path
-    /// operators; text stays raster image strips (the painter's
-    /// draw_text rasterizes — declared). Unsupported brushes
+    /// operators; text strips become traced outline paths
+    /// (batch 550 — the painter's draw_text rasterizes first).
+    /// Unsupported brushes
     /// (gradients/blur/glyphs) fail loudly.
     pub(in crate::ameui) fn export_score_pdf_vector(
         &self,
@@ -9274,7 +9408,7 @@ mod tests {
         );
         let image = vello::peniko::ImageData {
             data: vello::peniko::Blob::new(
-                std::sync::Arc::new(vec![255u8, 0, 0, 255, 0, 0, 255, 128].into_boxed_slice()),
+                std::sync::Arc::new(vec![255u8, 255, 255, 255, 255, 255, 255, 128].into_boxed_slice()),
             ),
             format: vello::peniko::ImageFormat::Rgba8,
             alpha_type: vello::peniko::ImageAlphaType::Alpha,
@@ -9294,8 +9428,12 @@ mod tests {
         assert!(contains(b"1.0000 0.0000 0.0000 rg"), "red fill: {pdf:?}");
         assert!(contains(b"0.0000 0.0000 1.0000 RG"), "blue stroke");
         assert!(contains(b"1.20 w"), "stroke width scaled by fit");
-        assert!(contains(b"/Im1 Do"), "image strip placed");
-        assert!(contains(b"/SMask"), "semi-transparent pixel needs SMask");
+        // Batch 550: the strip is traced to outline paths — no
+        // image XObject or SMask in the vector output.
+        assert!(!contains(b"/Im1 Do"), "no raster image operator");
+        assert!(!contains(b"/SMask"), "no SMask after tracing");
+        assert!(contains(b"1.0000 1.0000 1.0000 rg"), "traced strip color");
+        assert!(contains(b"f*"), "traced outline fills even-odd");
         assert!(contains(b"\nf\n"), "fill operator paints");
         assert!(contains(b"\nS\n"), "stroke operator paints");
 
@@ -9374,7 +9512,10 @@ mod tests {
                 };
                 assert!(contains(b"/MediaBox [0 0 842 595]"), "A4 landscape");
                 assert!(contains(b" rg\n"), "vector fills present");
-                assert!(contains(b"/Im1 Do"), "text strips present");
+                assert!(
+                    !contains(b"/Subtype /Image"),
+                    "text traced to outlines, no image XObjects"
+                );
                 assert!(
                     !contains(b"/Width 3840"),
                     "no full-page raster in vector export"
@@ -9659,6 +9800,40 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn alpha_mask_tracing_finds_holes_and_separates_diagonals() {
+        // Batch 550: a 5x5 ring traces outer + hole loops;
+        // diagonally-touching pixels stay separate loops.
+        let mut ring = vec![false; 25];
+        for y in 0..5 {
+            for x in 0..5 {
+                ring[y * 5 + x] = x == 0 || x == 4 || y == 0 || y == 4;
+            }
+        }
+        let loops = trace_alpha_mask(&ring, 5, 5);
+        assert_eq!(loops.len(), 2, "outer + hole: {loops:?}");
+        let areas: Vec<i32> = loops
+            .iter()
+            .map(|lp| {
+                lp.iter()
+                    .zip(lp.iter().cycle().skip(1))
+                    .map(|((x0, y0), (x1, y1))| (x0 * y1 - x1 * y0) as i32)
+                    .sum::<i32>()
+                    / 2
+            })
+            .collect();
+        assert!(
+            areas.iter().any(|a| a.abs() == 25) && areas.iter().any(|a| a.abs() == 9),
+            "loop areas 25 (outer) and 9 (hole): {areas:?}"
+        );
+
+        let mut diagonal = vec![false; 4];
+        diagonal[0] = true;
+        diagonal[3] = true;
+        let loops = trace_alpha_mask(&diagonal, 2, 2);
+        assert_eq!(loops.len(), 2, "diagonal touches stay separate: {loops:?}");
     }
 
     #[test]
