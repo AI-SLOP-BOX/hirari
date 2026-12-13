@@ -19,12 +19,13 @@ const NOTATION_WINDOW_BEATS: f64 = 64.0;
 const NOTATION_EXPORT_WIDTH: u32 = 1280;
 const NOTATION_EXPORT_HEIGHT: u32 = 520;
 const NOTATION_EXPORT_SCALE: f32 = 2.0;
-/// PDF print export (batch 540): the same painter at 3x on a
-/// 960x390pt page (the logical export aspect, 32:13), so the
-/// embedded raster is 3840x1560.
+/// PDF print export (batch 540): the same painter at 3x, so the
+/// embedded raster is 3840x1560. Batch 543 puts it on an A4
+/// landscape page (842x595pt) fitted inside 36pt margins —
+/// fixed paper for v1 (no size chooser, declared).
 const NOTATION_PDF_EXPORT_SCALE: f32 = 3.0;
-const NOTATION_PDF_PAGE_WIDTH_PT: u32 = 960;
-const NOTATION_PDF_PAGE_HEIGHT_PT: u32 = 390;
+const NOTATION_PDF_PAGE_WIDTH_PT: u32 = 842;
+const NOTATION_PDF_PAGE_HEIGHT_PT: u32 = 595;
 /// All-pages PDF cap (batch 542): 32 pages of the selected span
 /// (2048 beats at the 64-beat default) — declared v1 bound.
 const NOTATION_PDF_MAX_PAGES: usize = 32;
@@ -5405,8 +5406,19 @@ fn score_pdf_bytes_multi(images: &[(u32, u32, &[u8])]) -> Result<Vec<u8>, String
     for &(width, height, rgba) in images {
         image_objects.push(score_pdf_image_object(width, height, rgba)?);
     }
+    // Batch 543: fit the (first) page raster inside 36pt margins
+    // on the A4 landscape page, centered. All pages from one
+    // export share dimensions; the first page's aspect rules.
+    let (first_w, first_h) = (images[0].0 as f64, images[0].1 as f64);
+    let aspect = first_w / first_h.max(1.0);
+    let avail_w = NOTATION_PDF_PAGE_WIDTH_PT as f64 - 72.0;
+    let avail_h = NOTATION_PDF_PAGE_HEIGHT_PT as f64 - 72.0;
+    let disp_w = avail_w.min(avail_h * aspect);
+    let disp_h = disp_w / aspect;
+    let content_x = (NOTATION_PDF_PAGE_WIDTH_PT as f64 - disp_w) / 2.0;
+    let content_y = (NOTATION_PDF_PAGE_HEIGHT_PT as f64 - disp_h) / 2.0;
     let content = format!(
-        "q\n{NOTATION_PDF_PAGE_WIDTH_PT} 0 0 {NOTATION_PDF_PAGE_HEIGHT_PT} 0 0 cm\n/Im1 Do\nQ\n"
+        "q\n{disp_w:.2} 0 0 {disp_h:.2} {content_x:.2} {content_y:.2} cm\n/Im1 Do\nQ\n"
     );
     let kids = (0..images.len())
         .map(|i| format!("{} 0 R", 3 + i * 3))
@@ -5537,7 +5549,7 @@ impl HirariAmeApp {
     /// EXPORT PNG header button. The pinning test
     /// `score_png_export_renders_pinned_geometry_offscreen` below
     /// now renders for real. Batch 540 adds the matching PDF print
-    /// export at 3x (raster image on a 960x390pt page — declared,
+    /// export at 3x (raster image on an A4 landscape page — declared,
     /// not vector engraving).
     pub(in crate::ameui) fn draw_notation(
         &self,
@@ -6454,7 +6466,7 @@ impl HirariAmeApp {
 
     /// Exports the current notation window as a print-ready PDF
     /// (batch 540): the same offscreen painter at 3x, embedded as a
-    /// FlateDecode RGB image on a 960x390pt page. This is a raster
+    /// FlateDecode RGB image on an A4 landscape page. This is a raster
     /// print export of the current window, not vector engraving
     /// (declared).
     pub(in crate::ameui) fn export_score_pdf(&self, path: &std::path::Path) -> Result<(), String> {
@@ -7779,10 +7791,16 @@ mod tests {
                 .any(|window| window == needle)
         };
         assert!(
-            contains(b"/MediaBox [0 0 960 390]"),
-            "pinned 960x390pt page"
+            contains(b"/MediaBox [0 0 842 595]"),
+            "pinned A4 landscape page"
         );
         assert!(contains(b"/Subtype /Image"), "image XObject present");
+        // Batch 543 placement: 3x2 raster fitted to the 770pt
+        // content width, centered on the A4 landscape page.
+        assert!(
+            contains(b"770.00 0 0 513.33 36.00 40.83 cm"),
+            "A4 fit placement pinned"
+        );
 
         // Xref offsets point at each object header.
         let xref_label = pdf
@@ -7922,7 +7940,7 @@ mod tests {
     #[test]
     fn score_pdf_export_renders_pinned_page_offscreen() {
         // Batch 540: the PDF path renders the same painter at 3x
-        // (3840x1560) onto the pinned 960x390pt page. Skips only
+        // (3840x1560) onto the pinned A4 landscape page. Skips only
         // when the box has no wgpu adapter at all.
         let context = ame_ui::app::StateContext::default();
         let app = create_app(&context, None, None);
@@ -7946,7 +7964,7 @@ mod tests {
                         .windows(needle.len())
                         .any(|window| window == needle)
                 };
-                assert!(contains(b"/MediaBox [0 0 960 390]"), "pinned page");
+                assert!(contains(b"/MediaBox [0 0 842 595]"), "pinned page");
                 assert!(contains(b"/Width 3840"), "3x image width");
                 assert!(contains(b"/Height 1560"), "3x image height");
                 assert!(
