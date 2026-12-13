@@ -175,6 +175,13 @@ pub(in crate::ameui) struct SaveRequest {
     pub manual: bool,
 }
 
+/// An in-flight async project archive (batch 491): only the
+/// destination display string is needed at harvest time.
+#[derive(Clone, PartialEq)]
+pub(in crate::ameui) struct ArchiveRequest {
+    pub dir_display: String,
+}
+
 impl HirariAmeApp {
     pub(in crate::ameui) fn mark_project_clean(&self) {
         if let Some(core) = self.core.as_ref() {

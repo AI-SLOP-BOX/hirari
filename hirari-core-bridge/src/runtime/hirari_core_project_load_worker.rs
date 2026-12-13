@@ -35,6 +35,16 @@ impl HirariCore {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         anyhow::ensure!(slot.is_none(), "A project load is already in progress");
+        {
+            let archive = self
+                .project_archive_worker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            anyhow::ensure!(
+                archive.is_none(),
+                "A project archive is already in progress"
+            );
+        }
         let core_ptr = self as *const HirariCore as usize;
         let path = path.to_owned();
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -163,6 +173,16 @@ impl HirariCore {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         anyhow::ensure!(slot.is_none(), "A backup restore is already in progress");
+        {
+            let archive = self
+                .project_archive_worker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            anyhow::ensure!(
+                archive.is_none(),
+                "A project archive is already in progress"
+            );
+        }
         {
             let load = self
                 .project_load_worker
@@ -318,6 +338,16 @@ impl HirariCore {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         anyhow::ensure!(slot.is_none(), "A project save is already in progress");
+        {
+            let archive = self
+                .project_archive_worker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            anyhow::ensure!(
+                archive.is_none(),
+                "A project archive is already in progress"
+            );
+        }
         let core_ptr = self as *const HirariCore as usize;
         let path = path.to_owned();
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -419,6 +449,127 @@ impl HirariCore {
             job.thread
                 .join()
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("Project save worker stopped"))),
+        )
+    }
+}
+
+struct ProjectArchiveWorker {
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: std::thread::JoinHandle<anyhow::Result<usize>>,
+}
+
+impl HirariCore {
+    /// Queues a project archive (media collection + copy) on a
+    /// worker thread (batch 491), mirroring the save worker's
+    /// retention contract: the Core owns and joins the thread in
+    /// Drop (after cancelling) before engine shutdown. The
+    /// archive captures the project layout up front; edits made
+    /// during the copy are not included (declared). Cancellation
+    /// is boundary-checked only (before collection and before
+    /// the project-file copy); a cancelled archive may leave
+    /// collected media in the destination but never a partial
+    /// manifest decision — callers treat Err as "not archived".
+    /// Refused while a load, restore, or save is active (and
+    /// those starts refuse while an archive is active).
+    pub fn start_archive_project(
+        &self,
+        project_path: &str,
+        archive_dir: &str,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !project_path.trim().is_empty() && !archive_dir.trim().is_empty(),
+            "project and archive paths are required"
+        );
+        {
+            let load = self
+                .project_load_worker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            anyhow::ensure!(load.is_none(), "A project load is already in progress");
+        }
+        {
+            let restore = self
+                .backup_restore_worker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            anyhow::ensure!(
+                restore.is_none(),
+                "A backup restore is already in progress"
+            );
+        }
+        {
+            let save = self
+                .project_save_worker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            anyhow::ensure!(save.is_none(), "A project save is already in progress");
+        }
+        let mut slot = self
+            .project_archive_worker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        anyhow::ensure!(slot.is_none(), "A project archive is already in progress");
+        let core_ptr = self as *const HirariCore as usize;
+        let project_path = project_path.to_owned();
+        let archive_dir = archive_dir.to_owned();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let thread = std::thread::Builder::new()
+            .name("hirari-project-archive".to_owned())
+            .spawn(move || {
+                // SAFETY: same contract as the project load/save
+                // workers — retained by the owning Core and joined
+                // (after cancelling) in Drop before engine shutdown.
+                let core = unsafe { &*(core_ptr as *const HirariCore) };
+                if worker_cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    anyhow::bail!("project archive cancelled");
+                }
+                let collected = core.archive_project(&project_path, &archive_dir)?;
+                if worker_cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    anyhow::bail!("project archive cancelled");
+                }
+                Ok(collected)
+            })?;
+        *slot = Some(ProjectArchiveWorker { cancel, thread });
+        Ok(())
+    }
+
+    pub fn project_archive_active(&self) -> bool {
+        self.project_archive_worker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|worker| !worker.thread.is_finished())
+    }
+
+    pub fn cancel_project_archive(&self) -> bool {
+        self.project_archive_worker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|worker| {
+                !worker.thread.is_finished()
+                    && !worker
+                        .cancel
+                        .swap(true, std::sync::atomic::Ordering::SeqCst)
+            })
+    }
+
+    pub fn poll_project_archive(&self) -> Option<anyhow::Result<usize>> {
+        let job = {
+            let mut slot = self
+                .project_archive_worker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !slot.as_ref()?.thread.is_finished() {
+                return None;
+            }
+            slot.take()?
+        };
+        Some(
+            job.thread
+                .join()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("Project archive worker stopped"))),
         )
     }
 }
@@ -530,6 +681,57 @@ mod project_load_worker_poison_recovery_tests {
         // cancellation (or a lost race to completion) never leaves
         // a partial publication behind.
         assert_eq!(path.is_file(), result.is_ok(), "result: {result:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_archive_worker_archives_and_refuses_overlap() {
+        // Batch 491: start/poll round trip archives the saved
+        // project; a second start while active refuses.
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = crate::HirariCore::new_offline().expect("offline core must initialize");
+        let dir = std::env::temp_dir().join(format!(
+            "hirari-archive-worker-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let project_path = dir.join("session.hirari");
+        assert!(core.save_project(project_path.to_str().unwrap()));
+        let archive_dir = dir.join("out");
+        core.start_archive_project(
+            project_path.to_str().unwrap(),
+            archive_dir.to_str().unwrap(),
+        )
+        .expect("archive must start");
+        if core.project_archive_active() {
+            assert!(
+                core.start_archive_project(
+                    project_path.to_str().unwrap(),
+                    archive_dir.to_str().unwrap(),
+                )
+                .is_err(),
+                "overlapping archive start must refuse"
+            );
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let result = loop {
+            if let Some(result) = core.poll_project_archive() {
+                break result;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "archive worker never finished"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
+        result.expect("async archive must succeed");
+        assert!(archive_dir.join("session.hirari").is_file());
+        assert!(archive_dir.join("archive-manifest.tsv").is_file());
+        assert!(!core.project_archive_active());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1619,6 +1619,8 @@ pub struct HirariAmeApp {
     /// do on harvest (manual saves stamp path/clean/transition,
     /// autosaves only log).
     save_request: State<Option<crate::ameui::shell::close_guard::SaveRequest>>,
+    /// Async project archive in flight (batch 491).
+    archive_request: State<Option<crate::ameui::shell::close_guard::ArchiveRequest>>,
     project_load_progress: State<(u32, u32)>,
     project_load_cancelling: State<bool>,
     /// Backup generations of the open project, mirrored from the
@@ -2190,6 +2192,7 @@ pub fn create_app(
         freeze_cancelling: context.state(false),
         project_load_request: context.state(None),
         save_request: context.state(None),
+        archive_request: context.state(None),
         project_load_progress: context.state((0, 0)),
         project_load_cancelling: context.state(false),
         backup_generations: context.state(Vec::new()),

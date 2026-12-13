@@ -26,6 +26,37 @@ impl HirariAmeApp {
         }
     }
 
+    /// Batch 491: harvests the finished core archive worker and
+    /// reports exactly what the synchronous archive reported.
+    fn poll_project_archive_harvest(&self, core: &hirari_core_bridge::HirariCore) {
+        let Some(result) = core.poll_project_archive() else {
+            return;
+        };
+        let Some(request) = self.archive_request.get() else {
+            return;
+        };
+        self.archive_request.set(None);
+        match result {
+            Ok(count) => {
+                self.status.set(format!(
+                    "PROJECT ARCHIVED: {count} file(s) in {}",
+                    request.dir_display
+                ));
+                self.set_transport_feedback(format!(
+                    "Archived {count} file(s) to {}",
+                    request.dir_display
+                ));
+            }
+            Err(error) => {
+                self.status.set("ARCHIVE FAILED".to_owned());
+                self.set_transport_feedback(format!(
+                    "Project archive failed for {}: {error}",
+                    request.dir_display
+                ));
+            }
+        }
+    }
+
     pub(in crate::ameui) fn poll_engine(&mut self) {
         let Some(core) = self.core.clone() else {
             return;
@@ -37,6 +68,7 @@ impl HirariAmeApp {
         // Batch 490: harvest the async project save before the
         // load poll (a save and a load never run concurrently).
         self.poll_project_save_harvest(&core);
+        self.poll_project_archive_harvest(&core);
         if self.poll_project_load(&core) {
             return;
         }
@@ -800,18 +832,20 @@ impl HirariAmeApp {
                                 .filter(|path| !path.trim().is_empty());
                             match project_path {
                                 Some(project_path) => {
-                                    match core
-                                        .archive_project(&project_path, &path.to_string_lossy())
-                                    {
-                                        Ok(count) => {
-                                            self.status.set(format!(
-                                                "PROJECT ARCHIVED: {count} file(s) in {}",
-                                                path.display()
+                                    // Batch 491: collection + copy run
+                                    // on the core archive worker; the
+                                    // harvest below reports the outcome.
+                                    match core.start_archive_project(
+                                        &project_path,
+                                        &path.to_string_lossy(),
+                                    ) {
+                                        Ok(()) => {
+                                            self.archive_request.set(Some(
+                                                crate::ameui::shell::close_guard::ArchiveRequest {
+                                                    dir_display: path.display().to_string(),
+                                                },
                                             ));
-                                            self.set_transport_feedback(format!(
-                                                "Archived {count} file(s) to {}",
-                                                path.display()
-                                            ));
+                                            self.status.set("ARCHIVING PROJECT…".to_owned());
                                         }
                                         Err(error) => {
                                             // Checked failure feedback;
@@ -2068,6 +2102,15 @@ mod peak_hold_tests {
 
         app.save_dialog_open.set(false);
         app.poll_engine();
+        // Batch 491: the archive runs on the core worker now;
+        // pump polls until the harvest lands.
+        for _ in 0..500 {
+            if app.archive_request.get().is_none() && !core.project_archive_active() {
+                break;
+            }
+            app.poll_engine();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         assert!(
             archive_dir.join("Assets").join("tone.wav").is_file(),
             "archive must collect the referenced media"
