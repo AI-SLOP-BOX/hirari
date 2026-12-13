@@ -5508,7 +5508,22 @@ fn notation_pdf_system_windows(
         }
         let j = i + k;
         let span = bar_at(j) - start;
-        systems.push((start, span.max(f64::EPSILON)));
+        // Batch 565: a single bar longer than the 128-beat
+        // clamp is windowed in 128-beat continuations so its
+        // tail is not lost past the clamp.
+        if span > 128.0 {
+            let mut chunk_start = start;
+            while chunk_start < start + span
+                && chunk_start < end
+                && systems.len() < max_systems
+            {
+                let chunk_span = (start + span - chunk_start).min(128.0);
+                systems.push((chunk_start, chunk_span.max(f64::EPSILON)));
+                chunk_start += chunk_span;
+            }
+        } else {
+            systems.push((start, span.max(f64::EPSILON)));
+        }
         i = j;
     }
     if systems.is_empty() {
@@ -9445,6 +9460,18 @@ mod tests {
         assert_eq!(
             notation_pdf_system_windows(200.0, &long_bar, 64.0)[0],
             (0.0, 100.0)
+        );
+
+        // Batch 565: a 200-beat bar windows into 128-beat
+        // continuations instead of losing its tail past the
+        // clamp; chunks starting at/after the end are dropped.
+        let huge_bar = vec![
+            MeasureStart { beat: 0.0, number: 1 },
+            MeasureStart { beat: 200.0, number: 2 },
+        ];
+        assert_eq!(
+            notation_pdf_system_windows(250.0, &huge_bar, 64.0),
+            vec![(0.0, 128.0), (128.0, 72.0), (200.0, 128.0)]
         );
 
         let red = vec![255u8, 0, 0, 255];
