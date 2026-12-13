@@ -2730,6 +2730,27 @@ impl HirariAmeApp {
                                 score_vecall_status
                                     .set("CHOOSE SCORE PDF DESTINATION".to_owned());
                             });
+                    let paper_status = self.status.clone();
+                    let paper_button = ButtonView::new(
+                        crate::ameui::shell::draw_notation::notation_pdf_paper_label(
+                            crate::ameui::shell::draw_notation::notation_view_snapshot()
+                                .pdf_paper,
+                        ),
+                    )
+                    .small()
+                    .secondary()
+                    .tooltip(
+                        "Score PDF paper size (click to cycle A4 landscape / A4 portrait / Letter landscape)",
+                    )
+                    .action_id("notation.pdf_paper_cycle")
+                    .on_press(move |_| {
+                        let index =
+                            crate::ameui::shell::draw_notation::notation_view_cycle_pdf_paper();
+                        paper_status.set(format!(
+                            "SCORE PDF PAPER: {}",
+                            crate::ameui::shell::draw_notation::notation_pdf_paper_label(index)
+                        ));
+                    });
                     page_views.push(View::Card(vec![View::VStack(vec![
                         View::HStack(vec![
                             icon("note"),
@@ -2749,6 +2770,7 @@ impl HirariAmeApp {
                         // trailing buttons to unreadable stubs.
                         View::HStack(vec![
                             View::Spacer,
+                            View::from(paper_button).frame(Some(84), Some(30)),
                             View::from(score_export_button).frame(Some(84), Some(30)),
                             View::from(score_pdf_export_button).frame(Some(84), Some(30)),
                             View::from(score_all_button).frame(Some(96), Some(30)),

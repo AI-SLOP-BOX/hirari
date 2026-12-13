@@ -3843,6 +3843,10 @@ pub(in crate::ameui) struct NotationViewState {
     pub(in crate::ameui) manual_start: Option<f64>,
     /// Selected window span in beats (see [`NOTATION_WINDOW_SPANS`]).
     pub(in crate::ameui) window_beats: f64,
+    /// Score-PDF paper selection (batch 547): 0=A4 landscape,
+    /// 1=A4 portrait, 2=Letter landscape (see
+    /// [`notation_pdf_paper`]). Session-only like the span.
+    pub(in crate::ameui) pdf_paper: u8,
 }
 
 impl Default for NotationViewState {
@@ -3851,6 +3855,7 @@ impl Default for NotationViewState {
             follow: true,
             manual_start: None,
             window_beats: NOTATION_WINDOW_BEATS,
+            pdf_paper: 0,
         }
     }
 }
@@ -3861,6 +3866,7 @@ thread_local! {
             follow: true,
             manual_start: None,
             window_beats: NOTATION_WINDOW_BEATS,
+            pdf_paper: 0,
         })
     };
 }
@@ -3870,6 +3876,37 @@ thread_local! {
 /// it every frame).
 pub(in crate::ameui) fn notation_view_snapshot() -> NotationViewState {
     NOTATION_VIEW.with(|cell| *cell.borrow())
+}
+
+/// Score-PDF paper sizes in points (batch 547): 0 = A4
+/// landscape (the batch-543 default), 1 = A4 portrait,
+/// 2 = Letter landscape. Unknown indexes fall back to A4
+/// landscape. Pure so writers and tests share one table.
+pub(in crate::ameui) fn notation_pdf_paper(index: u8) -> (u32, u32) {
+    match index {
+        1 => (595, 842),
+        2 => (792, 612),
+        _ => (NOTATION_PDF_PAGE_WIDTH_PT, NOTATION_PDF_PAGE_HEIGHT_PT),
+    }
+}
+
+/// Short header label for [`notation_pdf_paper`]'s selection.
+pub(in crate::ameui) fn notation_pdf_paper_label(index: u8) -> &'static str {
+    match index {
+        1 => "A4-P",
+        2 => "LET-L",
+        _ => "A4-L",
+    }
+}
+
+/// Cycle the score-PDF paper selection (header cycler);
+/// returns the new index. Session-only, like the span.
+pub(in crate::ameui) fn notation_view_cycle_pdf_paper() -> u8 {
+    NOTATION_VIEW.with(|cell| {
+        let mut view = cell.borrow_mut();
+        view.pdf_paper = (view.pdf_paper + 1) % 3;
+        view.pdf_paper
+    })
 }
 
 /// The window start currently in effect: the manual override while
@@ -5412,6 +5449,17 @@ fn score_pdf_image_object(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8
 }
 
 fn score_pdf_bytes_multi(images: &[(u32, u32, &[u8])]) -> Result<Vec<u8>, String> {
+    score_pdf_bytes_multi_paper(
+        images,
+        (NOTATION_PDF_PAGE_WIDTH_PT, NOTATION_PDF_PAGE_HEIGHT_PT),
+    )
+}
+
+fn score_pdf_bytes_multi_paper(
+    images: &[(u32, u32, &[u8])],
+    paper: (u32, u32),
+) -> Result<Vec<u8>, String> {
+    let (page_w_pt, page_h_pt) = paper;
     if images.is_empty() {
         return Err("PDF needs at least one page".to_owned());
     }
@@ -5424,12 +5472,12 @@ fn score_pdf_bytes_multi(images: &[(u32, u32, &[u8])]) -> Result<Vec<u8>, String
     // export share dimensions; the first page's aspect rules.
     let (first_w, first_h) = (images[0].0 as f64, images[0].1 as f64);
     let aspect = first_w / first_h.max(1.0);
-    let avail_w = NOTATION_PDF_PAGE_WIDTH_PT as f64 - 72.0;
-    let avail_h = NOTATION_PDF_PAGE_HEIGHT_PT as f64 - 72.0;
+    let avail_w = f64::from(page_w_pt) - 72.0;
+    let avail_h = f64::from(page_h_pt) - 72.0;
     let disp_w = avail_w.min(avail_h * aspect);
     let disp_h = disp_w / aspect;
-    let content_x = (NOTATION_PDF_PAGE_WIDTH_PT as f64 - disp_w) / 2.0;
-    let content_y = (NOTATION_PDF_PAGE_HEIGHT_PT as f64 - disp_h) / 2.0;
+    let content_x = (f64::from(page_w_pt) - disp_w) / 2.0;
+    let content_y = (f64::from(page_h_pt) - disp_h) / 2.0;
     let content = format!(
         "q\n{disp_w:.2} 0 0 {disp_h:.2} {content_x:.2} {content_y:.2} cm\n/Im1 Do\nQ\n"
     );
@@ -5447,7 +5495,7 @@ fn score_pdf_bytes_multi(images: &[(u32, u32, &[u8])]) -> Result<Vec<u8>, String
         let contents_id = page_id + 2;
         objects.push(
             format!(
-                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {NOTATION_PDF_PAGE_WIDTH_PT} {NOTATION_PDF_PAGE_HEIGHT_PT}] \
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_w_pt} {page_h_pt}] \
 /Resources << /XObject << /Im1 {image_id} 0 R >> >> /Contents {contents_id} 0 R >>\n"
             )
             .into_bytes(),
@@ -5782,11 +5830,24 @@ fn score_pdf_vector_bytes(
     canvas_w: f64,
     canvas_h: f64,
 ) -> Result<Vec<u8>, String> {
-    Ok(assemble_vector_pdf(&[decode_vector_page(
+    score_pdf_vector_bytes_paper(
         scene,
         canvas_w,
         canvas_h,
-    )?]))
+        (NOTATION_PDF_PAGE_WIDTH_PT, NOTATION_PDF_PAGE_HEIGHT_PT),
+    )
+}
+
+fn score_pdf_vector_bytes_paper(
+    scene: &vello::Scene,
+    canvas_w: f64,
+    canvas_h: f64,
+    paper: (u32, u32),
+) -> Result<Vec<u8>, String> {
+    Ok(assemble_vector_pdf(
+        &[decode_vector_page(scene, canvas_w, canvas_h, paper)?],
+        paper,
+    ))
 }
 
 fn score_pdf_vector_bytes_multi(
@@ -5794,20 +5855,35 @@ fn score_pdf_vector_bytes_multi(
     canvas_w: f64,
     canvas_h: f64,
 ) -> Result<Vec<u8>, String> {
+    score_pdf_vector_bytes_multi_paper(
+        scenes,
+        canvas_w,
+        canvas_h,
+        (NOTATION_PDF_PAGE_WIDTH_PT, NOTATION_PDF_PAGE_HEIGHT_PT),
+    )
+}
+
+fn score_pdf_vector_bytes_multi_paper(
+    scenes: &[vello::Scene],
+    canvas_w: f64,
+    canvas_h: f64,
+    paper: (u32, u32),
+) -> Result<Vec<u8>, String> {
     if scenes.is_empty() {
         return Err("vector export: needs at least one page".to_owned());
     }
     let mut pages: Vec<VectorPageContent> = Vec::with_capacity(scenes.len());
     for scene in scenes {
-        pages.push(decode_vector_page(scene, canvas_w, canvas_h)?);
+        pages.push(decode_vector_page(scene, canvas_w, canvas_h, paper)?);
     }
-    Ok(assemble_vector_pdf(&pages))
+    Ok(assemble_vector_pdf(&pages, paper))
 }
 
 fn decode_vector_page(
     scene: &vello::Scene,
     canvas_w: f64,
     canvas_h: f64,
+    paper: (u32, u32),
 ) -> Result<VectorPageContent, String> {
     use std::collections::HashMap;
     use vello::low_level::vello_encoding::Patch;
@@ -5817,8 +5893,8 @@ fn decode_vector_page(
     if canvas_w <= 0.0 || canvas_h <= 0.0 || !canvas_w.is_finite() || !canvas_h.is_finite() {
         return Err("vector export: bad canvas size".to_owned());
     }
-    let page_w = NOTATION_PDF_PAGE_WIDTH_PT as f64;
-    let page_h = NOTATION_PDF_PAGE_HEIGHT_PT as f64;
+    let page_w = f64::from(paper.0);
+    let page_h = f64::from(paper.1);
     let sx = ((page_w - 72.0) / canvas_w).min((page_h - 72.0) / canvas_h);
     let disp_w = canvas_w * sx;
     let disp_h = canvas_h * sx;
@@ -6024,7 +6100,8 @@ fn decode_vector_page(
     })
 }
 
-fn assemble_vector_pdf(pages: &[VectorPageContent]) -> Vec<u8> {
+fn assemble_vector_pdf(pages: &[VectorPageContent], paper: (u32, u32)) -> Vec<u8> {
+    let (page_w_pt, page_h_pt) = paper;
     // Object layout: 1 catalog, 2 pages, then per page (page,
     // content, image (+smask) objects, ExtGState), info last.
     struct PageLayout {
@@ -6101,7 +6178,7 @@ fn assemble_vector_pdf(pages: &[VectorPageContent]) -> Vec<u8> {
         resources.push_str(">>");
         objects.push(
             format!(
-                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {NOTATION_PDF_PAGE_WIDTH_PT} {NOTATION_PDF_PAGE_HEIGHT_PT}] \
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_w_pt} {page_h_pt}] \
 /Resources {resources} /Contents {} 0 R >>\n",
                 layout.content_id
             )
@@ -7172,7 +7249,11 @@ impl HirariAmeApp {
     /// (declared).
     pub(in crate::ameui) fn export_score_pdf(&self, path: &std::path::Path) -> Result<(), String> {
         let image = self.render_score_image(NOTATION_PDF_EXPORT_SCALE)?;
-        let bytes = score_pdf_bytes(image.width(), image.height(), image.as_raw())?;
+        let paper = notation_pdf_paper(notation_view_snapshot().pdf_paper);
+        let bytes = score_pdf_bytes_multi_paper(
+            &[(image.width(), image.height(), image.as_raw())],
+            paper,
+        )?;
         std::fs::write(path, bytes).map_err(|error| format!("PDF write failed: {error}"))
     }
 
@@ -7216,7 +7297,8 @@ impl HirariAmeApp {
             .iter()
             .map(|(w, h, raw)| (*w, *h, raw.as_slice()))
             .collect();
-        let bytes = score_pdf_bytes_multi(&refs)?;
+        let bytes =
+            score_pdf_bytes_multi_paper(&refs, notation_pdf_paper(view.pdf_paper))?;
         std::fs::write(path, bytes).map_err(|error| format!("PDF write failed: {error}"))
     }
 
@@ -7262,10 +7344,11 @@ impl HirariAmeApp {
         path: &std::path::Path,
     ) -> Result<(), String> {
         let scene = self.capture_score_scene()?;
-        let bytes = score_pdf_vector_bytes(
+        let bytes = score_pdf_vector_bytes_paper(
             &scene,
             f64::from(NOTATION_EXPORT_WIDTH),
             f64::from(NOTATION_EXPORT_HEIGHT),
+            notation_pdf_paper(notation_view_snapshot().pdf_paper),
         )?;
         std::fs::write(path, bytes).map_err(|error| format!("PDF write failed: {error}"))
     }
@@ -7305,10 +7388,11 @@ impl HirariAmeApp {
             .collect();
         NOTATION_VIEW.with(|cell| *cell.borrow_mut() = saved);
         let scenes = collected?;
-        let bytes = score_pdf_vector_bytes_multi(
+        let bytes = score_pdf_vector_bytes_multi_paper(
             &scenes,
             f64::from(NOTATION_EXPORT_WIDTH),
             f64::from(NOTATION_EXPORT_HEIGHT),
+            notation_pdf_paper(view.pdf_paper),
         )?;
         std::fs::write(path, bytes).map_err(|error| format!("PDF write failed: {error}"))
     }
@@ -8839,6 +8923,28 @@ mod tests {
         assert!(contains(b"/Count 2"), "two pages counted");
         assert!(contains(b"/Kids [3 0 R 6 0 R]"), "page kids pinned: {pdf:?}");
         assert!(score_pdf_bytes_multi(&[]).is_err(), "empty page list rejected");
+
+        // Batch 547: paper table + portrait fit placement.
+        assert_eq!(notation_pdf_paper(0), (842, 595));
+        assert_eq!(notation_pdf_paper(1), (595, 842));
+        assert_eq!(notation_pdf_paper(2), (792, 612));
+        assert_eq!(notation_pdf_paper(99), (842, 595));
+        assert_eq!(notation_pdf_paper_label(1), "A4-P");
+        let rgba_3x2: Vec<u8> = vec![
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, //
+            0, 0, 0, 255, 255, 255, 255, 255, 10, 20, 30, 255,
+        ];
+        let portrait =
+            score_pdf_bytes_multi_paper(&[(3, 2, &rgba_3x2)], notation_pdf_paper(1))
+                .expect("portrait PDF");
+        let pcontains = |needle: &[u8]| {
+            portrait.windows(needle.len()).any(|w| w == needle)
+        };
+        assert!(pcontains(b"/MediaBox [0 0 595 842]"), "A4 portrait box");
+        assert!(
+            pcontains(b"523.00 0 0 348.67 36.00 246.67 cm"),
+            "portrait fit placement pinned"
+        );
     }
 
     #[test]
@@ -9105,6 +9211,75 @@ mod tests {
             }
             Err(error) => panic!("score PDF vector all export failed: {error}"),
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn score_pdf_paper_selection_reaches_both_writers() {
+        // Batch 547: the selected paper reaches the raster and
+        // vector writers (Letter landscape / A4 portrait boxes).
+        let rgba = vec![255u8, 0, 0, 255];
+        let raster = score_pdf_bytes_multi_paper(&[(1, 1, &rgba)], notation_pdf_paper(2))
+            .expect("letter raster PDF");
+        assert!(
+            raster
+                .windows(23)
+                .any(|w| w == b"/MediaBox [0 0 792 612]"),
+            "letter landscape box"
+        );
+        let mut scene = vello::Scene::new();
+        scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::from_rgba8(255, 0, 0, 255),
+            None,
+            &Rect::new(0.0, 0.0, 10.0, 20.0),
+        );
+        let vector = score_pdf_vector_bytes_paper(&scene, 1280.0, 520.0, notation_pdf_paper(1))
+            .expect("portrait vector PDF");
+        assert!(
+            vector
+                .windows(23)
+                .any(|w| w == b"/MediaBox [0 0 595 842]"),
+            "vector portrait box"
+        );
+    }
+
+    #[test]
+    fn score_pdf_export_honours_selected_paper() {
+        // Batch 547: with A4 portrait selected in the view
+        // state, the raster export lands on the portrait box.
+        // Skips only without a wgpu adapter; restores the view.
+        let saved = notation_view_snapshot();
+        NOTATION_VIEW.with(|cell| cell.borrow_mut().pdf_paper = 1);
+        let context = ame_ui::app::StateContext::default();
+        let app = create_app(&context, None, None);
+        let dir = std::env::temp_dir().join(format!(
+            "hirari-score-pdf-paper-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("score-portrait.pdf");
+        match app.export_score_pdf(&path) {
+            Ok(()) => {
+                let bytes = std::fs::read(&path).expect("exported PDF exists");
+                assert!(
+                    bytes
+                        .windows(23)
+                        .any(|w| w == b"/MediaBox [0 0 595 842]"),
+                    "portrait MediaBox"
+                );
+            }
+            Err(error) if error.contains("no wgpu adapter") => {
+                eprintln!("score PDF paper export skipped: {error}");
+            }
+            Err(error) => panic!("score PDF paper export failed: {error}"),
+        }
+        NOTATION_VIEW.with(|cell| *cell.borrow_mut() = saved);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9379,6 +9554,7 @@ mod tests {
             follow: false,
             manual_start: Some(128.0),
             window_beats: 64.0,
+            pdf_paper: 0,
         };
         assert_eq!(
             resolve_notation_window_start(10.0, &starts, 0.0, manual),
