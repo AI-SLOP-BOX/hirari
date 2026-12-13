@@ -23,7 +23,15 @@
 //! Batch 578 sweeps (center-mask power, bass taper, transfer
 //! curve) landed on power 6 + a 150/350 Hz bass taper: mean
 //! SDR 5.86 dB (bass 5.61, drums 2.30, vocals 9.88, other
-//! 5.64), floors updated.
+//! 5.64), floors updated. Batch 582 diagnosed the drums stem
+//! (kick capture 0.75, hat 0.99) and swept the onset-history
+//! ring lengths (1/2/3/4/8) plus a kick-tail follower
+//! (worse, reverted): shortening both rings to 2 won on the
+//! benchmark (mean 6.44 dB) but broke click concentration in
+//! the band test, so the shipped split keeps the residual
+//! ring at 4 and shortens only the bass ring to 2 — mean SDR
+//! 6.21 dB (bass 6.34, drums 2.98, vocals 9.88, other 5.64)
+//! with every legacy test green, floors updated.
 
 /// Options for [`separate_center_stems`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -313,7 +321,12 @@ pub fn separate_four_stems(
     // Bass-band magnitude ring for the low-onset transfer
     // (batch 577): kick attacks live under the bass taper, so
     // the transient part of the bass plane moves to drums.
-    let mut bass_history: Vec<Vec<f32>> = vec![vec![0.0f32; n]; 4];
+    // Batch 582: this ring stays short (2) — swept lengths
+    // 1/2/3/4/8 on the SDR benchmark; the residual ring above
+    // keeping 4 preserves click concentration.
+    let mut bass_history: Vec<Vec<f32>> = vec![vec![0.0f32; n]; 2];
+    let mut bass_hist_pos = 0usize;
+    let mut bass_filled = 0usize;
     let mut cur_bass_mag = vec![0.0f32; n];
     let mut start = 0usize;
     while start + n <= padded_len {
@@ -349,10 +362,10 @@ pub fn separate_four_stems(
                 (bass_l[k] * bass_l[k] + bass_li[k] * bass_li[k]).sqrt()
                     + (bass_r[k] * bass_r[k] + bass_ri[k] * bass_ri[k]).sqrt();
             cur_bass_mag[k] = bass_mag;
-            let bass_onset = if hist_filled == 0 {
+            let bass_onset = if bass_filled == 0 {
                 0.0
             } else {
-                let min_prev = bass_history[..hist_filled]
+                let min_prev = bass_history[..bass_filled]
                     .iter()
                     .map(|frame| frame[k])
                     .fold(f32::INFINITY, f32::min);
@@ -416,9 +429,11 @@ pub fn separate_four_stems(
             other_ri[k] = ori - vim_r[k];
         }
         rem_history[hist_pos].copy_from_slice(&cur_rem_mag);
-        bass_history[hist_pos].copy_from_slice(&cur_bass_mag);
+        bass_history[bass_hist_pos].copy_from_slice(&cur_bass_mag);
         hist_pos = (hist_pos + 1) % rem_history.len();
         hist_filled = (hist_filled + 1).min(rem_history.len());
+        bass_hist_pos = (bass_hist_pos + 1) % bass_history.len();
+        bass_filled = (bass_filled + 1).min(bass_history.len());
         // Inverse-transform every plane spectrum.
         fft_in_place(&mut vre_l, &mut vim_l, true);
         fft_in_place(&mut vre_r, &mut vim_r, true);
@@ -560,11 +575,13 @@ mod tests {
     /// (centered), detuned pad + side tone as "other".
     /// Returns `(mix, bass, drums, vocals, other)` interleaved
     /// stereo at 48 kHz.
-    fn realistic_mixture() -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+    fn realistic_mixture() -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
         let frames = 32_768usize;
         let segment = 8_192usize;
         let mut bass = vec![0.0f32; frames * 2];
         let mut drums = vec![0.0f32; frames * 2];
+        let mut kick_stem = vec![0.0f32; frames * 2];
+        let mut hat_stem = vec![0.0f32; frames * 2];
         let mut vocals = vec![0.0f32; frames * 2];
         let mut other = vec![0.0f32; frames * 2];
         let bass_roots = [2.0f64, 2.0, 3.0, 4.0];
@@ -627,6 +644,10 @@ mod tests {
             bass[2 * i + 1] = bass_v as f32;
             drums[2 * i] = drum_v as f32;
             drums[2 * i + 1] = drum_v as f32;
+            kick_stem[2 * i] = kick_v as f32;
+            kick_stem[2 * i + 1] = kick_v as f32;
+            hat_stem[2 * i] = hat_v as f32;
+            hat_stem[2 * i + 1] = hat_v as f32;
             vocals[2 * i] = vocal_v as f32;
             vocals[2 * i + 1] = vocal_v as f32;
             other[2 * i] = (pad_l + side) as f32;
@@ -636,7 +657,7 @@ mod tests {
         for i in 0..mix.len() {
             mix[i] = bass[i] + drums[i] + vocals[i] + other[i];
         }
-        (mix, bass, drums, vocals, other)
+        (mix, bass, drums, vocals, other, kick_stem, hat_stem)
     }
 
     fn stem_sdr_db(target: &[f32], estimate: &[f32]) -> f64 {
@@ -656,14 +677,40 @@ mod tests {
         // Batch 577: reproducible SDR table for the classical
         // separator on a realistic synthetic mixture. Floors in
         // the companion test below pin these numbers.
-        let (mix, bass_t, drums_t, vocals_t, other_t) = realistic_mixture();
+        let (mix, bass_t, drums_t, vocals_t, other_t, kick_t, hat_t) = realistic_mixture();
         let planes = separate_four_stems(&mix, 48_000.0, &CenterSeparationOptions::default())
             .expect("separation succeeds");
         let sdr_bass = stem_sdr_db(&bass_t, &planes.bass);
         let sdr_drums = stem_sdr_db(&drums_t, &planes.drums);
         let sdr_vocals = stem_sdr_db(&vocals_t, &planes.vocals);
         let sdr_other = stem_sdr_db(&other_t, &planes.other);
+        // Per-part capture gains: regression of (estimate minus
+        // the sibling ground truth) onto each drum part inside
+        // its own windows (kick attacks / hat bursts).
+        let capture_gain = |estimate: &[f32], sibling: &[f32], target: &[f32], windows: &[(usize, usize)]| -> f64 {
+            let mut num = 0.0f64;
+            let mut den = 0.0f64;
+            for &(lo, hi) in windows {
+                for i in lo * 2..hi * 2 {
+                    let residual = f64::from(estimate[i]) - f64::from(sibling[i]);
+                    let t = f64::from(target[i]);
+                    num += residual * t;
+                    den += t * t;
+                }
+            }
+            num / den.max(1.0e-30)
+        };
+        let frames = kick_t.len() / 2;
+        let kick_windows: Vec<(usize, usize)> = (0..frames / 4096)
+            .map(|k| (k * 4096, (k * 4096 + 1200).min(frames)))
+            .collect();
+        let hat_windows: Vec<(usize, usize)> = (0..frames / 4096)
+            .map(|k| (k * 4096 + 2048, (k * 4096 + 3248).min(frames)))
+            .collect();
+        let kick_gain = capture_gain(&planes.drums, &hat_t, &kick_t, &kick_windows);
+        let hat_gain = capture_gain(&planes.drums, &kick_t, &hat_t, &hat_windows);
         let mean = (sdr_bass + sdr_drums + sdr_vocals + sdr_other) / 4.0;
+        eprintln!("sdr-parts: kick gain {kick_gain:.3}, hat gain {hat_gain:.3}");
         eprintln!(
             "sdr-benchmark: bass {sdr_bass:.2} dB, drums {sdr_drums:.2} dB, vocals {sdr_vocals:.2} dB, other {sdr_other:.2} dB, mean {mean:.2} dB"
         );
@@ -671,11 +718,11 @@ mod tests {
 
     #[test]
     fn realistic_mixture_sdr_stays_above_the_batch577_floors() {
-        // Batch 577/578: pin the measured SDRs (bass 5.61 dB,
-        // drums 2.30 dB, vocals 9.88 dB, other 5.64 dB on the
+        // Batch 577/578/582: pin the measured SDRs (bass 6.34 dB,
+        // drums 2.98 dB, vocals 9.88 dB, other 5.64 dB on the
         // realistic mixture) with ~1 dB of margin, and pin the
         // exact-sum invariant the low-onset transfer relies on.
-        let (mix, bass_t, drums_t, vocals_t, other_t) = realistic_mixture();
+        let (mix, bass_t, drums_t, vocals_t, other_t, kick_t, hat_t) = realistic_mixture();
         let planes = separate_four_stems(&mix, 48_000.0, &CenterSeparationOptions::default())
             .expect("separation succeeds");
         let mut max_err = 0.0f32;
@@ -691,9 +738,9 @@ mod tests {
         eprintln!(
             "sdr-pin: bass {sdr_bass:.2}, drums {sdr_drums:.2}, vocals {sdr_vocals:.2}, other {sdr_other:.2}"
         );
-        assert!(sdr_bass > 4.6, "bass SDR {sdr_bass} dB");
-        assert!(sdr_drums > 1.5, "drums SDR {sdr_drums} dB");
-        assert!(sdr_vocals > 8.5, "vocals SDR {sdr_vocals} dB");
+        assert!(sdr_bass > 5.5, "bass SDR {sdr_bass} dB");
+        assert!(sdr_drums > 2.2, "drums SDR {sdr_drums} dB");
+        assert!(sdr_vocals > 9.5, "vocals SDR {sdr_vocals} dB");
         assert!(sdr_other > 4.8, "other SDR {sdr_other} dB");
     }
 
