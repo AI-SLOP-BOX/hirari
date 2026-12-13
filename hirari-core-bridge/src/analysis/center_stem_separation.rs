@@ -20,6 +20,10 @@
 //! (onset) part of the bass plane to drums (kick attacks sit
 //! under the bass taper); measured mean SDR rose 4.04 -> 5.18
 //! dB with vocals/other unchanged, pinned by test floors.
+//! Batch 578 sweeps (center-mask power, bass taper, transfer
+//! curve) landed on power 6 + a 150/350 Hz bass taper: mean
+//! SDR 5.86 dB (bass 5.61, drums 2.30, vocals 9.88, other
+//! 5.64), floors updated.
 
 /// Options for [`separate_center_stems`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -37,7 +41,10 @@ impl Default for CenterSeparationOptions {
         Self {
             fft_size: 2048,
             hop: 512,
-            power: 2.0,
+            // Batch 578: sharpened from 2.0 after SDR-benchmark
+            // sweeps (power 3/6/10 measured; 6 kept as the
+            // balance point vs. synthetic overfitting).
+            power: 6.0,
         }
     }
 }
@@ -215,7 +222,7 @@ pub struct FourStemPlanes {
 
 /// Separates interleaved stereo into four classical planes
 /// (batch 555) by sequential spectral masks over the mix:
-/// bass (<=120 Hz, tapering to 250 Hz), then drums (onset
+/// bass (<=150 Hz, tapering to 350 Hz — batch 578), then drums (onset
 /// emphasis above 500 Hz, tapering in by 2 kHz) from the
 /// residual, then vocal (center mask) from what remains,
 /// with other as the exact residual. The four planes sum
@@ -321,12 +328,12 @@ pub fn separate_four_stems(
         fft_in_place(&mut re_r, &mut im_r, false);
         for k in 0..n {
             let freq = (k.min(n - k) as f64) * sample_rate / n as f64;
-            let bass_mask = if freq <= 120.0 {
+            let bass_mask = if freq <= 150.0 {
                 1.0
-            } else if freq >= 250.0 {
+            } else if freq >= 350.0 {
                 0.0
             } else {
-                ((250.0 - freq) / 130.0) as f32
+                ((350.0 - freq) / 200.0) as f32
             };
             let (lr, li) = (re_l[k], im_l[k]);
             let (rr, ri) = (re_r[k], im_r[k]);
@@ -664,8 +671,8 @@ mod tests {
 
     #[test]
     fn realistic_mixture_sdr_stays_above_the_batch577_floors() {
-        // Batch 577: pin the measured SDRs (bass 5.27 dB,
-        // drums 2.37 dB, vocals 7.89 dB, other 5.21 dB on the
+        // Batch 577/578: pin the measured SDRs (bass 5.61 dB,
+        // drums 2.30 dB, vocals 9.88 dB, other 5.64 dB on the
         // realistic mixture) with ~1 dB of margin, and pin the
         // exact-sum invariant the low-onset transfer relies on.
         let (mix, bass_t, drums_t, vocals_t, other_t) = realistic_mixture();
@@ -684,10 +691,10 @@ mod tests {
         eprintln!(
             "sdr-pin: bass {sdr_bass:.2}, drums {sdr_drums:.2}, vocals {sdr_vocals:.2}, other {sdr_other:.2}"
         );
-        assert!(sdr_bass > 4.5, "bass SDR {sdr_bass} dB");
+        assert!(sdr_bass > 4.6, "bass SDR {sdr_bass} dB");
         assert!(sdr_drums > 1.5, "drums SDR {sdr_drums} dB");
-        assert!(sdr_vocals > 6.5, "vocals SDR {sdr_vocals} dB");
-        assert!(sdr_other > 4.2, "other SDR {sdr_other} dB");
+        assert!(sdr_vocals > 8.5, "vocals SDR {sdr_vocals} dB");
+        assert!(sdr_other > 4.8, "other SDR {sdr_other} dB");
     }
 
     #[test]
