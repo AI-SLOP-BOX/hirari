@@ -388,14 +388,17 @@ struct NotationSignatureGlyph {
 /// octave to stay inside the staff, which lands on these fixed steps
 /// per staff (treble steps run 2..=10, bass -10..=-2 — see
 /// `NotationGeometry::y_for_steps`).
-/// Mid-window key-signature reprints (batch 488): timeline
-/// events strictly inside `(window_start, window_end)` that
-/// fall on a bar start AND whose glyph run fits before the next
-/// note onset (collision-safe: crowded bars skip the reprint
-/// rather than overprinting the first head — declared). Returns
-/// `(beat, signature)` pairs in beat order; painting draws the
-/// glyphs just right of the barline, clear of the head ellipse.
-/// Pure so placement policy is testable without a scene.
+/// Mid-window key-signature reprints (batch 488, placement
+/// improved batch 508): timeline events strictly inside
+/// `(window_start, window_end)` that fall on a bar start AND
+/// whose glyph run fits before the next note onset after the
+/// bar. When a notehead sits exactly on the barline, the run
+/// shifts right past that head (batch 508) instead of skipping
+/// outright; bars still too crowded after the shift skip the
+/// reprint rather than overprinting (declared). Returns
+/// `(beat, signature, run_start_x)` triples in beat order;
+/// painting draws the glyphs from `run_start_x`. Pure so
+/// placement policy is testable without a scene.
 fn notation_signature_reprints(
     events: &[hirari_core_bridge::project_contracts::KeySignatureEventContract],
     measure_beats: &[f32],
@@ -404,7 +407,7 @@ fn notation_signature_reprints(
     window_end: f64,
     x0: f64,
     px_per_beat: f64,
-) -> Vec<(f64, KeySignatureContract)> {
+) -> Vec<(f64, KeySignatureContract, f64)> {
     if !window_start.is_finite() || !window_end.is_finite() || !px_per_beat.is_finite() || px_per_beat <= 0.0 {
         return Vec::new();
     }
@@ -415,7 +418,7 @@ fn notation_signature_reprints(
         .filter(|beat| beat.is_finite())
         .collect();
     sorted_starts.sort_by(f64::total_cmp);
-    let mut out: Vec<(f64, KeySignatureContract)> = Vec::new();
+    let mut out: Vec<(f64, KeySignatureContract, f64)> = Vec::new();
     for event in events {
         let beat = event.beat;
         if !beat.is_finite()
@@ -439,10 +442,19 @@ fn notation_signature_reprints(
             .find(|start| *start > beat + 1.0e-6)
             .map(|start| x_for_beat(start))
             .unwrap_or(f64::INFINITY);
-        if bar_x + 6.0 + 8.0 * glyph_count as f64 > next_onset_x {
+        // Batch 508: a head exactly on the barline pushes the
+        // run right by the head width instead of forcing a skip.
+        let mut run_start_x = bar_x + 6.0;
+        if sorted_starts
+            .iter()
+            .any(|start| (start - beat).abs() <= 1.0e-6)
+        {
+            run_start_x = run_start_x.max(bar_x + 12.0);
+        }
+        if run_start_x + 8.0 * glyph_count as f64 > next_onset_x {
             continue;
         }
-        out.push((beat, signature));
+        out.push((beat, signature, run_start_x));
     }
     out
 }
@@ -4428,7 +4440,7 @@ impl HirariAmeApp {
                 .map(|note| note.start_beat)
                 .collect();
             let measure_beats: Vec<f32> = measure_starts.iter().map(|m| m.beat).collect();
-            for (beat, signature) in notation_signature_reprints(
+            for (_beat, signature, run_start_x) in notation_signature_reprints(
                 &key_events,
                 &measure_beats,
                 &note_starts,
@@ -4445,7 +4457,7 @@ impl HirariAmeApp {
                             scene,
                             &bounds,
                             glyph.symbol,
-                            geometry.x_for_beat(beat) + 6.0 + index as f64 * 8.0,
+                            run_start_x + index as f64 * 8.0,
                             geometry.y_for_steps(glyph.steps) - 4.0,
                             11.0,
                             context.theme().text,
@@ -6128,10 +6140,11 @@ mod tests {
 
     #[test]
     fn signature_reprints_skip_crowded_and_offbar_events() {
-        // Batch 488 placement policy: bar-aligned events inside
-        // the window reprint only when their glyph run fits
-        // before the next note onset; crowded bars and off-bar
-        // or window-start events never reprint.
+        // Batch 488/508 placement policy: bar-aligned events
+        // inside the window reprint only when their glyph run
+        // fits before the next note onset; crowded bars and
+        // off-bar or window-start events never reprint. A head
+        // exactly on the barline shifts the run right (508).
         let ev = |beat: f64, fifths: i8| {
             hirari_core_bridge::project_contracts::KeySignatureEventContract {
                 beat,
@@ -6159,9 +6172,47 @@ mod tests {
                     -3,
                     hirari_core_bridge::project_contracts::KeySignatureMode::Major,
                 )
-                .unwrap()
+                .unwrap(),
+                266.0,
             )],
             "only the uncrowded bar-aligned change reprints: {reprints:?}"
+        );
+        // Batch 508: a head exactly on the barline shifts the run
+        // past it (bar 4 x=180 -> run at 192) instead of skipping;
+        // a following eighth still crowds it out.
+        let shifted = notation_signature_reprints(
+            &events,
+            &measures,
+            &[4.0, 12.0],
+            0.0,
+            64.0,
+            100.0,
+            20.0,
+        );
+        assert_eq!(
+            shifted
+                .iter()
+                .map(|(beat, _, x)| (*beat, *x))
+                .collect::<Vec<_>>(),
+            vec![(4.0, 192.0), (8.0, 266.0)],
+            "barline-head run shifts right: {shifted:?}"
+        );
+        let crowded = notation_signature_reprints(
+            &events,
+            &measures,
+            &[4.0, 4.5, 12.0],
+            0.0,
+            64.0,
+            100.0,
+            20.0,
+        );
+        assert_eq!(
+            crowded
+                .iter()
+                .map(|(beat, _, _)| *beat)
+                .collect::<Vec<_>>(),
+            vec![8.0],
+            "shifted run that still collides skips: {crowded:?}"
         );
         // Degenerate guards.
         assert!(notation_signature_reprints(&events, &measures, &note_starts, 0.0, 64.0, 100.0, 0.0).is_empty());
