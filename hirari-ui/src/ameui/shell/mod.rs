@@ -1,4 +1,4 @@
-mod close_guard;
+pub(in crate::ameui) mod close_guard;
 mod commit_auto_edit;
 mod committers;
 mod draw_arrange;

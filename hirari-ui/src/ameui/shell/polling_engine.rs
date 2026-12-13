@@ -34,6 +34,9 @@ impl HirariAmeApp {
         // while a load, backup restore, or freeze owns the poll's
         // early returns below (the timed autosave stays after them).
         self.poll_recovery_notice();
+        // Batch 490: harvest the async project save before the
+        // load poll (a save and a load never run concurrently).
+        self.poll_project_save_harvest(&core);
         if self.poll_project_load(&core) {
             return;
         }

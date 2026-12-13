@@ -274,6 +274,155 @@ impl HirariCore {
     }
 }
 
+struct ProjectSaveWorker {
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: std::thread::JoinHandle<anyhow::Result<()>>,
+}
+
+impl HirariCore {
+    /// Queue a project save on a worker thread (batch 490): the
+    /// document build (native layout capture + mirror clones),
+    /// finalization, serialization, and atomic publication run
+    /// off the caller's thread under the project transaction
+    /// lock, mirroring the synchronous save's semantics exactly
+    /// (including the generation check: a project changed during
+    /// the save reports failure even though bytes landed).
+    /// Cancellation is boundary-checked (before capture and
+    /// before publication); a cancelled save never publishes.
+    /// Refused while a load or backup restore is active.
+    pub fn start_project_save(
+        &self,
+        path: &str,
+        acknowledge_recordings: bool,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(!path.trim().is_empty(), "project save path is required");
+        {
+            let load = self
+                .project_load_worker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            anyhow::ensure!(load.is_none(), "A project load is already in progress");
+        }
+        {
+            let restore = self
+                .backup_restore_worker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            anyhow::ensure!(
+                restore.is_none(),
+                "A backup restore is already in progress"
+            );
+        }
+        let mut slot = self
+            .project_save_worker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        anyhow::ensure!(slot.is_none(), "A project save is already in progress");
+        let core_ptr = self as *const HirariCore as usize;
+        let path = path.to_owned();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let thread = std::thread::Builder::new()
+            .name("hirari-project-save".to_owned())
+            .spawn(move || {
+                // SAFETY: same contract as the project load worker —
+                // the owning Core retains this worker in its slot
+                // and joins it (after cancelling) in Drop before the
+                // boxed engine is shut down, so the Core reference
+                // stays valid for the worker's whole life. Hosts
+                // must not call into the Core from another thread
+                // while a save is active beyond the poll/active
+                // queries; the save holds project_transaction
+                // throughout, exactly like the synchronous save.
+                let core = unsafe { &*(core_ptr as *const HirariCore) };
+                let cancelled = || {
+                    worker_cancel.load(std::sync::atomic::Ordering::SeqCst)
+                };
+                if cancelled() {
+                    anyhow::bail!("project save cancelled");
+                }
+                let _project_transaction = core
+                    .project_transaction
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("project transaction lock poisoned"))?;
+                let save_generation = core.project_generation();
+                let name = std::path::Path::new(&path)
+                    .file_stem()
+                    .map(|stem| stem.to_string_lossy().into_owned())
+                    .filter(|stem| !stem.trim().is_empty())
+                    .unwrap_or_else(|| "Untitled".to_owned());
+                let bpm = core
+                    .engine_opt()
+                    .map(|engine| engine.get_tempo())
+                    .filter(|bpm| bpm.is_finite() && (20.0..=300.0).contains(bpm))
+                    .unwrap_or(120.0);
+                let mut document =
+                    core.build_project_document_v2_with_layout(&name, bpm, None)?;
+                if cancelled() {
+                    anyhow::bail!("project save cancelled");
+                }
+                Self::finalize_project_document_snapshot_v2(&path, &mut document)?;
+                document.save_atomic(&path)?;
+                if acknowledge_recordings {
+                    core.acknowledge_saved_recordings(&path, &document);
+                }
+                if core.project_generation() != save_generation
+                    || !std::fs::metadata(&path)
+                        .map(|meta| meta.is_file() && meta.len() > 0)
+                        .unwrap_or(false)
+                {
+                    anyhow::bail!("project changed during save");
+                }
+                Ok(())
+            })?;
+        *slot = Some(ProjectSaveWorker { cancel, thread });
+        Ok(())
+    }
+
+    pub fn project_save_active(&self) -> bool {
+        self.project_save_worker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|worker| !worker.thread.is_finished())
+    }
+
+    /// Requests cancellation of the active save. Returns true only
+    /// when this call is the one that sets the flag on a running
+    /// worker.
+    pub fn cancel_project_save(&self) -> bool {
+        self.project_save_worker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|worker| {
+                !worker.thread.is_finished()
+                    && !worker
+                        .cancel
+                        .swap(true, std::sync::atomic::Ordering::SeqCst)
+            })
+    }
+
+    /// Takes the finished save worker's result, if any.
+    pub fn poll_project_save(&self) -> Option<anyhow::Result<()>> {
+        let job = {
+            let mut slot = self
+                .project_save_worker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !slot.as_ref()?.thread.is_finished() {
+                return None;
+            }
+            slot.take()?
+        };
+        Some(
+            job.thread
+                .join()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("Project save worker stopped"))),
+        )
+    }
+}
+
 #[cfg(test)]
 mod project_load_worker_poison_recovery_tests {
     #[test]
@@ -307,4 +456,81 @@ mod project_load_worker_poison_recovery_tests {
         assert!(!core.project_load_active());
         assert_eq!(core.project_load_progress(), None);
     }
+    #[test]
+    fn project_save_worker_round_trips_and_second_start_refuses() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = crate::HirariCore::new_offline().expect("offline core must initialize");
+        let dir = std::env::temp_dir().join(format!(
+            "hirari-save-worker-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("saved.hirari");
+        core.start_project_save(path.to_str().unwrap(), true)
+            .expect("save must start");
+        // A second start while the slot is occupied refuses (the
+        // worker may already have finished on a fast machine, so
+        // only assert refusal-or-clean-state, never a race).
+        if core.project_save_active() {
+            assert!(core.start_project_save(path.to_str().unwrap(), true).is_err());
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let result = loop {
+            if let Some(result) = core.poll_project_save() {
+                break result;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "save worker never finished"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
+        result.expect("async save must succeed");
+        assert!(path.is_file() && std::fs::metadata(&path).unwrap().len() > 0);
+        let loaded = crate::project::ProjectDocument::load(path.to_str().unwrap())
+            .expect("saved document must load");
+        assert!(loaded.sample_rate > 0.0, "sample rate persists: {}", loaded.sample_rate);
+        assert!(!core.project_save_active());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_save_worker_cancel_never_publishes_partial_file() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = crate::HirariCore::new_offline().expect("offline core must initialize");
+        let dir = std::env::temp_dir().join(format!(
+            "hirari-save-cancel-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cancelled.hirari");
+        core.start_project_save(path.to_str().unwrap(), true)
+            .expect("save must start");
+        core.cancel_project_save();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let result = loop {
+            if let Some(result) = core.poll_project_save() {
+                break result;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "save worker never finished"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
+        // Atomicity invariant: success <=> a complete file exists;
+        // cancellation (or a lost race to completion) never leaves
+        // a partial publication behind.
+        assert_eq!(path.is_file(), result.is_ok(), "result: {result:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

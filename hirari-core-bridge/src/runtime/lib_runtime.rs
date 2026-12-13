@@ -265,6 +265,7 @@ pub struct HirariCore {
     project_transaction: std::sync::Arc<std::sync::Mutex<()>>,
     freeze_worker: std::sync::Mutex<Option<TrackFreezeWorker>>,
     project_load_worker: std::sync::Mutex<Option<ProjectLoadWorker>>,
+    project_save_worker: std::sync::Mutex<Option<ProjectSaveWorker>>,
     backup_restore_worker: std::sync::Mutex<Option<BackupRestoreWorker>>,
     /// Editor GUI blobs by (native track id, plugin index) preserved
     /// across loads for slots whose engine node kinds hold no GUI
@@ -798,6 +799,10 @@ include!("lib_runtime_sandbox.rs");
 
 impl Drop for HirariCore {
     fn drop(&mut self) {
+        if let Some(job) = self.project_save_worker.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+            job.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = job.thread.join();
+        }
         if let Some(job) = self.project_load_worker.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
             job.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
             let _ = job.thread.join();

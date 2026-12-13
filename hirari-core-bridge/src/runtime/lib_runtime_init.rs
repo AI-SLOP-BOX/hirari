@@ -91,6 +91,7 @@ impl HirariCore {
             project_transaction: Default::default(),
             freeze_worker: Default::default(),
             project_load_worker: Default::default(),
+            project_save_worker: Default::default(),
             backup_restore_worker: Default::default(),
             plugin_gui_state_stash: Default::default(),
             plugin_gui_state_stash_pending: Default::default(),

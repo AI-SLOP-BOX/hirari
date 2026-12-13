@@ -3053,6 +3053,15 @@ mod navigation_tests {
         let path_text = path.to_str().unwrap();
         app.project_path.replace(Some(path_text.to_owned()));
         app.request_project_save();
+        // Batch 490: saves run on the core worker now; pump the
+        // harvest until the request clears before asserting.
+        for _ in 0..500 {
+            if app.save_request.get().is_none() && !core.project_save_active() {
+                break;
+            }
+            app.poll_project_save_harvest(&core);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         assert!(!app.project_dirty());
         let reopened = HirariCore::new_offline().expect("second offline engine");
         let loaded = reopened.load_project(path_text);

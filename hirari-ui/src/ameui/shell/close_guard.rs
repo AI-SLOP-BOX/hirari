@@ -165,6 +165,16 @@ fn cached_backup_diff(
     })
 }
 
+/// An in-flight async project save (batch 490): recorded at
+/// start, harvested by the poll. Manual saves stamp the path,
+/// mark clean, and may complete a pending transition; autosaves
+/// only log.
+#[derive(Clone, PartialEq)]
+pub(in crate::ameui) struct SaveRequest {
+    pub path: String,
+    pub manual: bool,
+}
+
 impl HirariAmeApp {
     pub(in crate::ameui) fn mark_project_clean(&self) {
         if let Some(core) = self.core.as_ref() {
@@ -179,10 +189,66 @@ impl HirariAmeApp {
     }
 
     pub(in crate::ameui) fn write_autosave(&self, core: &HirariCore, path: &Path) {
-        if core.save_project_autosave(&path.to_string_lossy()) {
-            log::info!("session autosave written: {}", path.display());
-        } else {
-            log::warn!("session autosave failed: {}", path.display());
+        // Batch 490: autosaves ride the same core save worker as
+        // manual saves (off the poll thread); a busy worker skips
+        // this round and the next interval retries.
+        if core.project_save_active() {
+            return;
+        }
+        match core.start_project_save(&path.to_string_lossy(), false) {
+            Ok(()) => {
+                self.save_request.set(Some(SaveRequest {
+                    path: path.to_string_lossy().into_owned(),
+                    manual: false,
+                }));
+            }
+            Err(error) => {
+                log::warn!("session autosave failed: {}: {error}", path.display());
+            }
+        }
+    }
+
+    /// Harvests the finished core save worker (batch 490), run
+    /// from the poll before the project-load harvest. Manual
+    /// completion stamps path/clean/status and may finish a
+    /// pending transition exactly as the synchronous save did;
+    /// autosaves only log (their dirty baseline is untouched,
+    /// matching the previous synchronous autosave semantics).
+    pub(in crate::ameui) fn poll_project_save_harvest(&self, core: &HirariCore) {
+        let Some(result) = core.poll_project_save() else {
+            return;
+        };
+        let Some(request) = self.save_request.get() else {
+            return;
+        };
+        self.save_request.set(None);
+        match result {
+            Ok(()) => {
+                if request.manual {
+                    self.project_path.replace(Some(request.path.clone()));
+                    self.mark_project_clean();
+                    self.status
+                        .set(format!("SAVED {}", project_file_name(&request.path)));
+                    if self.close_confirm.get() && !self.project_work_in_progress() {
+                        self.finish_project_transition();
+                    }
+                } else {
+                    log::info!("session autosave written: {}", request.path);
+                }
+            }
+            Err(error) => {
+                if request.manual {
+                    self.status.set("SAVE FAILED".to_owned());
+                    self.set_transport_feedback(
+                        "Could not save the project. Use Save As to choose another location."
+                            .to_owned(),
+                    );
+                    self.project_transition.replace(None);
+                    self.close_confirm.set(false);
+                } else {
+                    log::warn!("session autosave failed: {}: {error}", request.path);
+                }
+            }
         }
     }
 
@@ -224,6 +290,16 @@ impl HirariAmeApp {
         if self.recording_active.get() || self.recording_processing.get() {
             self.set_transport_feedback(
                 "Finish the recording before leaving this project".to_owned(),
+            );
+            return true;
+        }
+        if self
+            .core
+            .as_ref()
+            .is_some_and(|core| core.project_save_active())
+        {
+            self.set_transport_feedback(
+                "Finish the project save before leaving this project".to_owned(),
             );
             return true;
         }
@@ -430,22 +506,27 @@ impl HirariAmeApp {
             return;
         }
         let Some(core) = &self.core else { return };
-        if !core.save_project(&path) {
-            self.status.set("SAVE FAILED".to_owned());
-            self.set_transport_feedback(
-                "Could not save the project. Use Save As to choose another location.".to_owned(),
-            );
-            // Return to the session and show the failure where its status is visible.
-            self.project_transition.replace(None);
-            self.close_confirm.set(false);
-            return;
-        }
-        self.project_path.replace(Some(path.clone()));
-        self.mark_project_clean();
-        self.status
-            .set(format!("SAVED {}", project_file_name(&path)));
-        if self.close_confirm.get() && !self.project_work_in_progress() {
-            self.finish_project_transition();
+        // Batch 490: the save runs on the core save worker; the
+        // poll harvest stamps path/clean/status and may finish a
+        // pending transition (see poll_project_save_harvest).
+        match core.start_project_save(&path, true) {
+            Ok(()) => {
+                self.save_request.set(Some(SaveRequest {
+                    path,
+                    manual: true,
+                }));
+                self.status.set("SAVING…".to_owned());
+            }
+            Err(_) => {
+                self.status.set("SAVE FAILED".to_owned());
+                self.set_transport_feedback(
+                    "Could not save the project. Use Save As to choose another location."
+                        .to_owned(),
+                );
+                // Return to the session and show the failure where its status is visible.
+                self.project_transition.replace(None);
+                self.close_confirm.set(false);
+            }
         }
     }
 
@@ -1039,6 +1120,19 @@ mod tests {
         create_app(&context, None, None)
     }
 
+    /// Batch 490: saves are async now; pump the harvest until the
+    /// request clears (bounded, so a wedged worker fails loudly).
+    fn finish_save(app: &HirariAmeApp, core: &HirariCore) {
+        for _ in 0..500 {
+            if app.save_request.get().is_none() && !core.project_save_active() {
+                return;
+            }
+            app.poll_project_save_harvest(core);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        panic!("async save never harvested");
+    }
+
     #[test]
     fn a_mutated_project_guards_close_until_saved() {
         let app = test_app();
@@ -1199,6 +1293,7 @@ mod tests {
         let mut app = test_app();
         let core = app.core.clone().unwrap();
         app.save_to_path(project.to_str().unwrap().to_owned());
+        finish_save(&app, &core);
         assert!(!app.project_dirty());
         let original = std::fs::read(&project).unwrap();
         assert!(core.set_tempo(131.0));
@@ -1208,11 +1303,13 @@ mod tests {
         );
 
         app.write_autosave(&core, &autosave);
+        finish_save(&app, &core);
         assert!(autosave.is_file());
         assert_eq!(std::fs::read(&project).unwrap(), original);
         invoke(&mut app, "window.close");
         assert!(app.close_confirm.get());
         invoke(&mut app, "close.save");
+        finish_save(&app, &core);
         assert!(app.exit_requested.get());
         assert!(!app.project_dirty());
         assert_ne!(std::fs::read(&project).unwrap(), original);
@@ -1245,6 +1342,7 @@ mod tests {
         app.save_dialog_open.set(true);
         push_dialog_outcome(&app.pending_save, DialogOutcome::Picked(save_as.clone()));
         app.poll_project_dialogs();
+        finish_save(&app, &core);
         finish_project_load(&app, &core);
         assert!(!app.close_confirm.get());
         assert!(!app.project_dirty());
@@ -1386,6 +1484,7 @@ mod tests {
         first_handle.push(DialogOutcome::Picked(first.clone()));
 
         app.poll_project_dialogs();
+        finish_save(&app, app.core.as_ref().expect("core"));
         assert!(!app.save_dialog_open.get());
         let first_saved = first.with_extension("hirari");
         assert_eq!(
@@ -1418,6 +1517,7 @@ mod tests {
         push_dialog_outcome(&app.pending_save, DialogOutcome::Picked(first.clone()));
         push_dialog_outcome(&app.pending_save, DialogOutcome::Picked(second.clone()));
         app.poll_project_dialogs();
+        finish_save(&app, app.core.as_ref().expect("core"));
         assert!(!app.save_dialog_open.get());
         let first_saved = first.with_extension("hirari");
         assert_eq!(
@@ -1508,6 +1608,7 @@ mod tests {
         invoke(&mut app, "spotlight.new project");
         assert!(app.close_confirm.get());
         invoke(&mut app, "close.save");
+        finish_save(&app, &core);
         assert!(app.project_dirty());
         assert!(!app.exit_requested.get());
         assert!(app
