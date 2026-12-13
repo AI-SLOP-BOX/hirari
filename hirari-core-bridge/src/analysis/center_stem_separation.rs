@@ -14,7 +14,12 @@
 //! (bass -> drums -> vocal -> other spectral masks, exact
 //! residual sum) and wires it into the stem-separator
 //! registry's heuristic path for stereo inputs; it is still
-//! not part of the bounce/stems UI.
+//! not part of the bounce/stems UI. Batch 577 adds a
+//! reproducible SDR benchmark on a realistic synthetic
+//! mixture (ground-truth stems) and transfers the transient
+//! (onset) part of the bass plane to drums (kick attacks sit
+//! under the bass taper); measured mean SDR rose 4.04 -> 5.18
+//! dB with vocals/other unchanged, pinned by test floors.
 
 /// Options for [`separate_center_stems`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -298,6 +303,11 @@ pub fn separate_four_stems(
     let mut hist_pos = 0usize;
     let mut hist_filled = 0usize;
     let mut cur_rem_mag = vec![0.0f32; n];
+    // Bass-band magnitude ring for the low-onset transfer
+    // (batch 577): kick attacks live under the bass taper, so
+    // the transient part of the bass plane moves to drums.
+    let mut bass_history: Vec<Vec<f32>> = vec![vec![0.0f32; n]; 4];
+    let mut cur_bass_mag = vec![0.0f32; n];
     let mut start = 0usize;
     while start + n <= padded_len {
         for i in 0..n {
@@ -324,8 +334,37 @@ pub fn separate_four_stems(
             bass_li[k] = li * bass_mask;
             bass_r[k] = rr * bass_mask;
             bass_ri[k] = ri * bass_mask;
-            let (rl, rli) = (lr - bass_l[k], li - bass_li[k]);
-            let (rr2, rri) = (rr - bass_r[k], ri - bass_ri[k]);
+            // Batch 577: transfer the onset (transient) part of
+            // the bass plane to drums — kick attacks sit under
+            // the bass taper while sustained bass tones have a
+            // near-zero onset after their first frames.
+            let bass_mag =
+                (bass_l[k] * bass_l[k] + bass_li[k] * bass_li[k]).sqrt()
+                    + (bass_r[k] * bass_r[k] + bass_ri[k] * bass_ri[k]).sqrt();
+            cur_bass_mag[k] = bass_mag;
+            let bass_onset = if hist_filled == 0 {
+                0.0
+            } else {
+                let min_prev = bass_history[..hist_filled]
+                    .iter()
+                    .map(|frame| frame[k])
+                    .fold(f32::INFINITY, f32::min);
+                ((bass_mag - min_prev) / (bass_mag + 1.0e-12)).clamp(0.0, 1.0)
+            };
+            let (mut tl, mut tli, mut tr, mut tri) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            if bass_onset > 0.0 {
+                tl = bass_l[k] * bass_onset;
+                tli = bass_li[k] * bass_onset;
+                tr = bass_r[k] * bass_onset;
+                tri = bass_ri[k] * bass_onset;
+                let keep = 1.0 - bass_onset;
+                bass_l[k] *= keep;
+                bass_li[k] *= keep;
+                bass_r[k] *= keep;
+                bass_ri[k] *= keep;
+            }
+            let (rl, rli) = (lr - bass_l[k] - tl, li - bass_li[k] - tli);
+            let (rr2, rri) = (rr - bass_r[k] - tr, ri - bass_ri[k] - tri);
             let rem_mag = (rl * rl + rli * rli).sqrt() + (rr2 * rr2 + rri * rri).sqrt();
             cur_rem_mag[k] = rem_mag;
             let onset = if hist_filled == 0 {
@@ -345,12 +384,14 @@ pub fn separate_four_stems(
                 ((freq - 500.0) / 1500.0) as f32
             };
             let drum_mask = onset * taper;
-            dre_l[k] = rl * drum_mask;
-            dim_l[k] = rli * drum_mask;
-            dre_r[k] = rr2 * drum_mask;
-            dim_r[k] = rri * drum_mask;
-            let (ol, oli) = (rl - dre_l[k], rli - dim_l[k]);
-            let (or_, ori) = (rr2 - dre_r[k], rri - dim_r[k]);
+            dre_l[k] = rl * drum_mask + tl;
+            dim_l[k] = rli * drum_mask + tli;
+            dre_r[k] = rr2 * drum_mask + tr;
+            dim_r[k] = rri * drum_mask + tri;
+            // Only the HF drum share leaves the residual here;
+            // the transferred low part was never in it.
+            let (ol, oli) = (rl - (dre_l[k] - tl), rli - (dim_l[k] - tli));
+            let (or_, ori) = (rr2 - (dre_r[k] - tr), rri - (dim_r[k] - tri));
             // Center mask on the remaining spectrum -> vocal;
             // other is whatever is left.
             let ml = (ol * ol + oli * oli).sqrt();
@@ -368,6 +409,7 @@ pub fn separate_four_stems(
             other_ri[k] = ori - vim_r[k];
         }
         rem_history[hist_pos].copy_from_slice(&cur_rem_mag);
+        bass_history[hist_pos].copy_from_slice(&cur_bass_mag);
         hist_pos = (hist_pos + 1) % rem_history.len();
         hist_filled = (hist_filled + 1).min(rem_history.len());
         // Inverse-transform every plane spectrum.
@@ -503,6 +545,149 @@ mod tests {
         );
         assert!(ev / em > 0.9, "mono belongs to vocal");
         assert!(ea / em < 0.1, "little residual for mono");
+    }
+
+    /// Builds a realistic synthetic mixture with ground-truth
+    /// stems (batch 577 SDR benchmark): harmonic bass line,
+    /// harmonic vocal melody (centered), kick+hat drums
+    /// (centered), detuned pad + side tone as "other".
+    /// Returns `(mix, bass, drums, vocals, other)` interleaved
+    /// stereo at 48 kHz.
+    fn realistic_mixture() -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+        let frames = 32_768usize;
+        let segment = 8_192usize;
+        let mut bass = vec![0.0f32; frames * 2];
+        let mut drums = vec![0.0f32; frames * 2];
+        let mut vocals = vec![0.0f32; frames * 2];
+        let mut other = vec![0.0f32; frames * 2];
+        let bass_roots = [2.0f64, 2.0, 3.0, 4.0];
+        let vocal_notes = [24.0f64, 32.0, 28.0, 36.0];
+        let pad_bins = [12.0f64, 16.0, 19.0];
+        let fade = |index: usize, seg: usize| -> f64 {
+            let local = index - seg * segment;
+            let attack = (local as f64 / 256.0).min(1.0);
+            let release = (((segment - local) as f64) / 256.0).min(1.0);
+            attack.min(release)
+        };
+        let mut noise_state = 0x2545_F491u32;
+        let mut prev_noise = 0.0f32;
+        let mut next_noise = || {
+            noise_state ^= noise_state << 13;
+            noise_state ^= noise_state >> 17;
+            noise_state ^= noise_state << 5;
+            (noise_state >> 8) as f32 / 16_777_216.0 - 1.0
+        };
+        let mut kick_phase = 0.0f64;
+        for i in 0..frames {
+            let t = i as f64;
+            let seg = i / segment;
+            let env = fade(i, seg);
+            let rb = bass_roots[seg % 4];
+            let bass_v = env
+                * (0.5 * (2.0 * std::f64::consts::PI * rb * t / 2048.0).sin()
+                    + 0.28 * (2.0 * std::f64::consts::PI * 2.0 * rb * t / 2048.0).sin()
+                    + 0.14 * (2.0 * std::f64::consts::PI * 3.0 * rb * t / 2048.0).sin());
+            let vb = vocal_notes[seg % 4];
+            let vocal_v = env
+                * (0.35 * (2.0 * std::f64::consts::PI * vb * t / 2048.0).sin()
+                    + 0.18 * (2.0 * std::f64::consts::PI * 2.0 * vb * t / 2048.0).sin()
+                    + 0.10 * (2.0 * std::f64::consts::PI * 3.0 * vb * t / 2048.0).sin()
+                    + 0.06 * (2.0 * std::f64::consts::PI * 4.0 * vb * t / 2048.0).sin());
+            // Kick every 4096 frames, hats 2048 after each kick.
+            let kick_age = i % 4096;
+            let kick_freq = 48.0 + 92.0 * (-(kick_age as f64) / 900.0).exp();
+            kick_phase += 2.0 * std::f64::consts::PI * kick_freq / 48_000.0;
+            let kick_v = 0.7 * kick_phase.sin() * (-(kick_age as f64) / 2600.0).exp();
+            let hat_age = (i + 2048) % 4096;
+            let raw = next_noise();
+            let hat_v = if hat_age < 1200 {
+                (f64::from(raw) - f64::from(prev_noise)) * 0.5
+                    * (-(hat_age as f64) / 400.0).exp()
+                    * 0.3
+            } else {
+                0.0
+            };
+            prev_noise = raw;
+            let drum_v = kick_v + hat_v;
+            let mut pad_l = 0.0f64;
+            let mut pad_r = 0.0f64;
+            for &pb in &pad_bins {
+                pad_l += 0.12 * (2.0 * std::f64::consts::PI * pb * 1.004 * t / 2048.0).sin();
+                pad_r += 0.12 * (2.0 * std::f64::consts::PI * pb * 0.996 * t / 2048.0).sin();
+            }
+            let side = 0.10 * (2.0 * std::f64::consts::PI * 48.0 * t / 2048.0).sin();
+            bass[2 * i] = bass_v as f32;
+            bass[2 * i + 1] = bass_v as f32;
+            drums[2 * i] = drum_v as f32;
+            drums[2 * i + 1] = drum_v as f32;
+            vocals[2 * i] = vocal_v as f32;
+            vocals[2 * i + 1] = vocal_v as f32;
+            other[2 * i] = (pad_l + side) as f32;
+            other[2 * i + 1] = (pad_r - side) as f32;
+        }
+        let mut mix = vec![0.0f32; frames * 2];
+        for i in 0..mix.len() {
+            mix[i] = bass[i] + drums[i] + vocals[i] + other[i];
+        }
+        (mix, bass, drums, vocals, other)
+    }
+
+    fn stem_sdr_db(target: &[f32], estimate: &[f32]) -> f64 {
+        let mut signal = 0.0f64;
+        let mut error = 0.0f64;
+        for (&t, &e) in target.iter().zip(estimate.iter()) {
+            signal += f64::from(t) * f64::from(t);
+            let diff = f64::from(t) - f64::from(e);
+            error += diff * diff;
+        }
+        10.0 * (signal / error.max(1.0e-30)).log10()
+    }
+
+    #[test]
+    #[ignore = "SDR benchmark: run explicitly with --ignored --nocapture"]
+    fn realistic_mixture_sdr_benchmark() {
+        // Batch 577: reproducible SDR table for the classical
+        // separator on a realistic synthetic mixture. Floors in
+        // the companion test below pin these numbers.
+        let (mix, bass_t, drums_t, vocals_t, other_t) = realistic_mixture();
+        let planes = separate_four_stems(&mix, 48_000.0, &CenterSeparationOptions::default())
+            .expect("separation succeeds");
+        let sdr_bass = stem_sdr_db(&bass_t, &planes.bass);
+        let sdr_drums = stem_sdr_db(&drums_t, &planes.drums);
+        let sdr_vocals = stem_sdr_db(&vocals_t, &planes.vocals);
+        let sdr_other = stem_sdr_db(&other_t, &planes.other);
+        let mean = (sdr_bass + sdr_drums + sdr_vocals + sdr_other) / 4.0;
+        eprintln!(
+            "sdr-benchmark: bass {sdr_bass:.2} dB, drums {sdr_drums:.2} dB, vocals {sdr_vocals:.2} dB, other {sdr_other:.2} dB, mean {mean:.2} dB"
+        );
+    }
+
+    #[test]
+    fn realistic_mixture_sdr_stays_above_the_batch577_floors() {
+        // Batch 577: pin the measured SDRs (bass 5.27 dB,
+        // drums 2.37 dB, vocals 7.89 dB, other 5.21 dB on the
+        // realistic mixture) with ~1 dB of margin, and pin the
+        // exact-sum invariant the low-onset transfer relies on.
+        let (mix, bass_t, drums_t, vocals_t, other_t) = realistic_mixture();
+        let planes = separate_four_stems(&mix, 48_000.0, &CenterSeparationOptions::default())
+            .expect("separation succeeds");
+        let mut max_err = 0.0f32;
+        for i in 0..mix.len() {
+            let sum = planes.bass[i] + planes.drums[i] + planes.vocals[i] + planes.other[i];
+            max_err = max_err.max((sum - mix[i]).abs());
+        }
+        assert!(max_err < 1.0e-4, "planes must sum to the mix: {max_err}");
+        let sdr_bass = stem_sdr_db(&bass_t, &planes.bass);
+        let sdr_drums = stem_sdr_db(&drums_t, &planes.drums);
+        let sdr_vocals = stem_sdr_db(&vocals_t, &planes.vocals);
+        let sdr_other = stem_sdr_db(&other_t, &planes.other);
+        eprintln!(
+            "sdr-pin: bass {sdr_bass:.2}, drums {sdr_drums:.2}, vocals {sdr_vocals:.2}, other {sdr_other:.2}"
+        );
+        assert!(sdr_bass > 4.5, "bass SDR {sdr_bass} dB");
+        assert!(sdr_drums > 1.5, "drums SDR {sdr_drums} dB");
+        assert!(sdr_vocals > 6.5, "vocals SDR {sdr_vocals} dB");
+        assert!(sdr_other > 4.2, "other SDR {sdr_other} dB");
     }
 
     #[test]
