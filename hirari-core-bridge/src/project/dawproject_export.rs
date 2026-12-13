@@ -477,8 +477,25 @@ pub(in crate::dawproject) fn build_project_xml(
     } else {
         format!("<Markers id=\"markers\" timeUnit=\"beats\">{markers}</Markers>")
     };
+    // Batch 580: authored repeat sections ride as a custom
+    // element (only when set, so plain exports stay unchanged).
+    let repeats = document
+        .repeat_sections
+        .iter()
+        .map(|section| {
+            format!(
+                "<RepeatSection id=\"repeat-{}\" start=\"{:.9}\" end=\"{:.9}\"/>",
+                section.id, section.start_beat, section.end_beat
+            )
+        })
+        .collect::<String>();
+    let repeats_xml = if repeats.is_empty() {
+        String::new()
+    } else {
+        format!("<RepeatSections id=\"repeat-sections\" timeUnit=\"beats\">{repeats}</RepeatSections>")
+    };
     let project_xml = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Project version=\"1.0\"><Application name=\"Hirari\" version=\"{}\"/><Transport><Tempo id=\"tempo-base\" name=\"Tempo\" unit=\"bpm\" min=\"20\" max=\"666\" value=\"{base_tempo:.9}\"/><TimeSignature id=\"time-signature-base\" name=\"Time Signature\" numerator=\"{numerator}\" denominator=\"{denominator}\"/></Transport><Structure>{structure}</Structure><Arrangement id=\"arrangement\"><Lanes id=\"arrangement-lanes\" timeUnit=\"beats\">{lanes}</Lanes>{markers_xml}<TempoAutomation id=\"tempo-automation\" timeUnit=\"beats\"><Target parameter=\"tempo-base\"/>{tempo_points}</TempoAutomation><TimeSignatureAutomation id=\"time-signature-automation\" timeUnit=\"beats\"><Target parameter=\"time-signature-base\"/>{signature_points}</TimeSignatureAutomation></Arrangement></Project>",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Project version=\"1.0\"><Application name=\"Hirari\" version=\"{}\"/><Transport><Tempo id=\"tempo-base\" name=\"Tempo\" unit=\"bpm\" min=\"20\" max=\"666\" value=\"{base_tempo:.9}\"/><TimeSignature id=\"time-signature-base\" name=\"Time Signature\" numerator=\"{numerator}\" denominator=\"{denominator}\"/></Transport><Structure>{structure}</Structure><Arrangement id=\"arrangement\"><Lanes id=\"arrangement-lanes\" timeUnit=\"beats\">{lanes}</Lanes>{markers_xml}{repeats_xml}<TempoAutomation id=\"tempo-automation\" timeUnit=\"beats\"><Target parameter=\"tempo-base\"/>{tempo_points}</TempoAutomation><TimeSignatureAutomation id=\"time-signature-automation\" timeUnit=\"beats\"><Target parameter=\"time-signature-base\"/>{signature_points}</TimeSignatureAutomation></Arrangement></Project>",
         env!("CARGO_PKG_VERSION")
     );
     Ok((project_xml, media))

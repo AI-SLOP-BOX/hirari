@@ -690,6 +690,19 @@ mod tests {
         // Batch 566: volta ending role on the authored note only.
         document.midi_notes[0].volta = 1;
         document.midi_notes[1].volta = 2;
+        // Batch 580: authored repeat sections ride along too.
+        document.repeat_sections = vec![
+            crate::project_contracts::RepeatSectionContract {
+                id: 3,
+                start_beat: 4.0,
+                end_beat: 12.0,
+            },
+            crate::project_contracts::RepeatSectionContract {
+                id: 7,
+                start_beat: 16.0,
+                end_beat: 32.0,
+            },
+        ];
         document.markers = vec![MarkerContract {
             id: 1,
             label: "Intro".to_string(),
@@ -781,6 +794,22 @@ mod tests {
         assert_eq!(loaded.markers.len(), 1);
         assert_eq!(loaded.markers[0].label, "Intro");
         assert_eq!(loaded.markers[0].beat, 0.0);
+        assert_eq!(
+            loaded.repeat_sections,
+            vec![
+                crate::project_contracts::RepeatSectionContract {
+                    id: 3,
+                    start_beat: 4.0,
+                    end_beat: 12.0,
+                },
+                crate::project_contracts::RepeatSectionContract {
+                    id: 7,
+                    start_beat: 16.0,
+                    end_beat: 32.0,
+                },
+            ],
+            "authored repeat sections must round-trip with ids"
+        );
 
         // Second cycle must be a fixed point: exporting the imported
         // document and importing that again changes nothing further.

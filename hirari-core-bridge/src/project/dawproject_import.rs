@@ -229,6 +229,61 @@ pub fn import_dawproject_file(
     // Canonical Hirari marker order is (beat, id); a DAWproject lists
     // markers in file order, which need not agree.
     markers.sort_by(|a, b| a.beat.total_cmp(&b.beat).then_with(|| a.id.cmp(&b.id)));
+    // Batch 580: authored repeat sections (custom element).
+    // Lenient like the note attributes: invalid rows are
+    // skipped, rows are canonicalized, and overlapping rows
+    // after the first are dropped so the document validates.
+    let mut repeat_sections: Vec<crate::project_contracts::RepeatSectionContract> = Vec::new();
+    for node in arrangement
+        .descendants()
+        .filter(|node| node.has_tag_name("RepeatSection"))
+    {
+        if repeat_sections.len() >= 1024 {
+            bail!("DAWproject contains too many repeat sections");
+        }
+        let Some(start) = optional_number(&node, "start") else {
+            continue;
+        };
+        let Some(end) = optional_number(&node, "end") else {
+            continue;
+        };
+        if !start.is_finite() || !end.is_finite() || start < 0.0 || end <= start {
+            continue;
+        }
+        let parsed_id = node
+            .attribute("id")
+            .and_then(|id| id.strip_prefix("repeat-"))
+            .and_then(|id| id.parse::<u32>().ok())
+            .filter(|id| *id > 0);
+        let id = match parsed_id {
+            Some(id) if !repeat_sections.iter().any(|s| s.id == id) => id,
+            _ => repeat_sections.iter().map(|s| s.id).max().unwrap_or(0) + 1,
+        };
+        repeat_sections.push(crate::project_contracts::RepeatSectionContract {
+            id,
+            start_beat: start,
+            end_beat: end,
+        });
+    }
+    repeat_sections.sort_by(|a, b| {
+        a.start_beat
+            .total_cmp(&b.start_beat)
+            .then_with(|| a.end_beat.total_cmp(&b.end_beat))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    {
+        let mut accepted: Vec<crate::project_contracts::RepeatSectionContract> = Vec::new();
+        for section in repeat_sections {
+            if accepted
+                .last()
+                .is_some_and(|last| section.start_beat < last.end_beat)
+            {
+                continue;
+            }
+            accepted.push(section);
+        }
+        repeat_sections = accepted;
+    }
     // Canonical Hirari region order is track document order, then start.
     // A DAWproject lists clips in file order, which need not agree, and
     // the document validator would refuse the unsorted table.
@@ -307,7 +362,7 @@ pub fn import_dawproject_file(
         track_stacks: Vec::new(),
         track_stack_base_volumes: Vec::new(),
         markers,
-        repeat_sections: Vec::new(),
+        repeat_sections,
         arranger_sections: Vec::new(),
         groove_templates: Vec::new(),
         hitpoints: Vec::new(),
