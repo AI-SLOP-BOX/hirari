@@ -617,6 +617,13 @@ let mut media_path_by_source = HashMap::<String, String>::new();
                         };
                         let hairpin = role("hairpin");
                         let ottava = role("ottava");
+                        // Batch 513: ornament clamps to 0..=5 (the
+                        // shared role closure caps at 4).
+                        let ornament = note
+                            .attribute("ornament")
+                            .and_then(|value| value.parse::<u8>().ok())
+                            .map(|value| value.min(5))
+                            .unwrap_or(0);
                         let id_velocity = (velocity * 127.0).round().clamp(1.0, 127.0) as u8;
                         midi_notes.push(MidiNoteContract {
                             region_id: 0,
@@ -645,7 +652,7 @@ let mut media_path_by_source = HashMap::<String, String>::new();
                             hairpin,
                             breath,
                             ottava,
-                            ornament: 0,
+                            ornament,
                         });
                     }
                 }

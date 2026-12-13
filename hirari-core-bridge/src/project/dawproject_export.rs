@@ -296,8 +296,13 @@ pub(in crate::dawproject) fn build_project_xml(
                 } else {
                     String::new()
                 };
+                let ornament_attr = if note.ornament > 0 {
+                    format!(" ornament=\"{}\"", note.ornament)
+                } else {
+                    String::new()
+                };
                 lanes.push_str(&format!(
-                    "<Note time=\"{:.9}\" duration=\"{:.9}\" channel=\"{}\" key=\"{}\" vel=\"{:.6}\" rel=\"0.5\"{voice_attr}{grace_attr}{fermata_attr}{breath_attr}{slur_start_attr}{slur_end_attr}{hairpin_attr}{ottava_attr}/>",
+                    "<Note time=\"{:.9}\" duration=\"{:.9}\" channel=\"{}\" key=\"{}\" vel=\"{:.6}\" rel=\"0.5\"{voice_attr}{grace_attr}{fermata_attr}{breath_attr}{slur_start_attr}{slur_end_attr}{hairpin_attr}{ottava_attr}{ornament_attr}/>",
                     start - clip_start,
                     (end - start).max(0.000_001),
                     note.midi_channel,
@@ -748,7 +753,8 @@ mod tests {
                 && !project_xml.contains("breath=")
                 && !project_xml.contains("slur-")
                 && !project_xml.contains("hairpin=")
-                && !project_xml.contains("ottava="),
+                && !project_xml.contains("ottava=")
+                && !project_xml.contains("ornament="),
             "plain notes must not serialize notation attributes: {project_xml}"
         );
         let _ = fs::remove_dir_all(root);

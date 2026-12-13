@@ -651,6 +651,9 @@ mod tests {
         document.midi_notes[1].slur_end = true;
         document.midi_notes[1].hairpin = 2;
         document.midi_notes[1].ottava = 4;
+        // Batch 513: ornament marks ride along too.
+        document.midi_notes[0].ornament = 2;
+        document.midi_notes[1].ornament = 5;
         document.markers = vec![MarkerContract {
             id: 1,
             label: "Intro".to_string(),
@@ -704,6 +707,7 @@ mod tests {
         assert!(authored.slur_start && !authored.slur_end);
         assert_eq!(authored.hairpin, 1);
         assert_eq!(authored.ottava, 1);
+        assert_eq!(authored.ornament, 2, "ornament must round-trip: {authored:?}");
         let plain = loaded
             .midi_notes
             .iter()
@@ -715,6 +719,7 @@ mod tests {
         assert!(plain.slur_end && !plain.slur_start);
         assert_eq!(plain.hairpin, 2);
         assert_eq!(plain.ottava, 4);
+        assert_eq!(plain.ornament, 5, "ornament must round-trip: {plain:?}");
         assert_eq!(loaded.markers.len(), 1);
         assert_eq!(loaded.markers[0].label, "Intro");
         assert_eq!(loaded.markers[0].beat, 0.0);
