@@ -3757,6 +3757,21 @@ fn paint_notation_breath(
 /// Paints one articulation name (batch 482) beyond the stem
 /// tip, centered on the stem — clear of the tuplet digit row,
 /// which sits closer to the tip.
+/// Conventional articulation glyph for a standard expression
+/// map entry name (batch 510): exact case-insensitive match on
+/// the trimmed name. Names outside this table keep painting as
+/// text (declared) — articulation names are free-form authoring.
+fn notation_articulation_glyph(name: &str) -> Option<&'static str> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "staccato" => Some("\u{2022}"),
+        "staccatissimo" => Some("\u{00b7}"),
+        "accent" => Some(">"),
+        "marcato" => Some("^"),
+        "tenuto" => Some("-"),
+        _ => None,
+    }
+}
+
 fn paint_notation_articulation(
     scene: &mut vello::Scene,
     context: &CanvasContext,
@@ -3774,15 +3789,23 @@ fn paint_notation_articulation(
     } else {
         note.stem_tip_y + 6.0
     };
+    // Batch 510: standard articulations paint as glyphs at a
+    // larger size; free-form names keep the batch-482 text paint.
+    let (text, size): (&str, f32) = match notation_articulation_glyph(mark) {
+        Some(glyph) => (glyph, 16.0),
+        None => (mark.as_str(), 10.0),
+    };
     context.draw_text_in_rect(
         scene,
         bounds,
-        mark,
-        note.stem_x - 32.0,
+        text,
+        // Clamp to the canvas left edge (the dynamics-row
+        // precedent) so beat-0 marks are not clipped offscreen.
+        (note.stem_x - 32.0).max(f64::from(bounds.x)),
         y,
         64.0,
-        10.0,
-        10.0,
+        f64::from(size),
+        size,
         themed(context.theme().text, 220),
         None,
         ame_ui::app::CanvasTextVAlign::Top,
@@ -6961,6 +6984,21 @@ mod tests {
             vec![Some("#"), None, Some("\u{266e}"), Some("#")],
             "carry within the bar, reprint after the barline: {accidentals:?}"
         );
+    }
+
+    #[test]
+    fn articulation_glyph_table_matches_standard_names_only() {
+        // Batch 510: standard names map (trimmed, case-folded);
+        // free-form names stay text.
+        assert_eq!(notation_articulation_glyph("staccato"), Some("\u{2022}"));
+        assert_eq!(notation_articulation_glyph("Staccatissimo"), Some("\u{00b7}"));
+        assert_eq!(notation_articulation_glyph(" accent "), Some(">"));
+        assert_eq!(notation_articulation_glyph("MARCATO"), Some("^"));
+        assert_eq!(notation_articulation_glyph("Tenuto"), Some("-"));
+        assert_eq!(notation_articulation_glyph("legato"), None);
+        assert_eq!(notation_articulation_glyph("portato"), None);
+        assert_eq!(notation_articulation_glyph(""), None);
+        assert_eq!(notation_articulation_glyph("staccato-ish"), None);
     }
 
     #[test]
