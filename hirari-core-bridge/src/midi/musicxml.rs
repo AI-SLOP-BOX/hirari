@@ -51,6 +51,10 @@ pub struct MusicXmlNote {
     /// Tremolo slash count from `<tremolo>` notations
     /// (batch 516): 0 none, 1..=3 slashes.
     pub tremolo: u8,
+    /// Glissando span start/end from `<glissando>` notations
+    /// (batch 517).
+    pub gliss_start: bool,
+    pub gliss_end: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -475,20 +479,23 @@ fn tie_types(note: Node<'_, '_>) -> (bool, bool) {
     (starts, stops)
 }
 
-/// Notation flags of a note element (batches 501/512/514/516):
+/// Notation flags of a note element (batches 501/512/514/516/517):
 /// `(fermata, breath, slur_start, slur_end, ornament,
-/// arpeggio, tremolo)` from its `<notations>` children.
-/// Breath marks live under `<articulations>`, ornaments under
-/// `<ornaments>`; slur start/stop read the `type` attribute.
-/// Placement attributes are ignored (declared); unknown
-/// ornament elements (shake, schleifer, ...) read as none
-/// (declared). Tremolo: `type="single"` reads its slash-count
-/// text (default 1), `double` reads 2, start/stop read none.
-fn notation_flags(note: Node<'_, '_>) -> (bool, bool, bool, bool, u8, bool, u8) {
-    let (mut fermata, mut breath, mut slur_start, mut slur_end, mut ornament, mut arpeggio, mut tremolo) =
-        (false, false, false, false, 0u8, false, 0u8);
+/// arpeggio, tremolo, gliss_start, gliss_end)` from its
+/// `<notations>` children. Breath marks live under
+/// `<articulations>`, ornaments under `<ornaments>`; slur and
+/// glissando start/stop read the `type` attribute. Placement
+/// attributes are ignored (declared); unknown ornament
+/// elements (shake, schleifer, ...) read as none (declared).
+/// Tremolo: `type="single"` reads its slash-count text
+/// (default 1), `double` reads 2, start/stop read none.
+fn notation_flags(
+    note: Node<'_, '_>,
+) -> (bool, bool, bool, bool, u8, bool, u8, bool, bool) {
+    let (mut fermata, mut breath, mut slur_start, mut slur_end, mut ornament, mut arpeggio, mut tremolo, mut gliss_start, mut gliss_end) =
+        (false, false, false, false, 0u8, false, 0u8, false, false);
     let Some(notations) = child(note, "notations") else {
-        return (fermata, breath, slur_start, slur_end, ornament, arpeggio, tremolo);
+        return (fermata, breath, slur_start, slur_end, ornament, arpeggio, tremolo, gliss_start, gliss_end);
     };
     for element in notations.children().filter(|node| node.is_element()) {
         match element.tag_name().name() {
@@ -496,6 +503,11 @@ fn notation_flags(note: Node<'_, '_>) -> (bool, bool, bool, bool, u8, bool, u8) 
             "slur" => match element.attribute("type") {
                 Some("start") => slur_start = true,
                 Some("stop") => slur_end = true,
+                _ => {}
+            },
+            "glissando" => match element.attribute("type") {
+                Some("start") => gliss_start = true,
+                Some("stop") => gliss_end = true,
                 _ => {}
             },
             "articulations" => {
@@ -537,7 +549,7 @@ fn notation_flags(note: Node<'_, '_>) -> (bool, bool, bool, bool, u8, bool, u8) 
             _ => {}
         }
     }
-    (fermata, breath, slur_start, slur_end, ornament, arpeggio, tremolo)
+    (fermata, breath, slur_start, slur_end, ornament, arpeggio, tremolo, gliss_start, gliss_end)
 }
 
 pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
@@ -876,7 +888,7 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
                             let voice = (voice_number - 1) as u8;
                             let start_beat = measure_start + note_start;
                             let (tie_start, tie_stop) = tie_types(element);
-                            let (fermata, breath, slur_start, slur_end, ornament, arpeggio, tremolo) =
+                            let (fermata, breath, slur_start, slur_end, ornament, arpeggio, tremolo, gliss_start, gliss_end) =
                                 notation_flags(element);
                             let key = (pitch, voice);
                             let mut merged = false;
@@ -933,6 +945,8 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
                                     ornament,
                                     arpeggio,
                                     tremolo,
+                                    gliss_start,
+                                    gliss_end,
                                 });
                                 if grace {
                                     let index = notes.len() - 1;
@@ -1168,6 +1182,9 @@ pub struct MusicXmlExportNote {
     pub arpeggio: bool,
     /// Emit `<tremolo>` (batch 516): slash count 0..=3.
     pub tremolo: u8,
+    /// Emit `<glissando>` notations (batch 517): span start/end.
+    pub gliss_start: bool,
+    pub gliss_end: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1546,6 +1563,12 @@ pub fn export_musicxml(
                     if note.slur_start {
                         inner.push_str("<slur type=\"start\"/>");
                     }
+                    if note.gliss_end {
+                        inner.push_str("<glissando type=\"stop\"/>");
+                    }
+                    if note.gliss_start {
+                        inner.push_str("<glissando type=\"start\"/>");
+                    }
                     if note.fermata {
                         inner.push_str("<fermata/>");
                     }
@@ -1738,6 +1761,8 @@ mod tests {
                     ornament: 0,
                     arpeggio: false,
                     tremolo: 0,
+                    gliss_start: false,
+                    gliss_end: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1756,6 +1781,8 @@ mod tests {
                     ornament: 0,
                     arpeggio: false,
                     tremolo: 0,
+                    gliss_start: false,
+                    gliss_end: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1774,6 +1801,8 @@ mod tests {
                     ornament: 0,
                     arpeggio: false,
                     tremolo: 0,
+                    gliss_start: false,
+                    gliss_end: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1854,6 +1883,8 @@ mod tests {
                     ornament: 0,
                     arpeggio: false,
                     tremolo: 0,
+                    gliss_start: false,
+                    gliss_end: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1872,6 +1903,8 @@ mod tests {
                     ornament: 0,
                     arpeggio: false,
                     tremolo: 0,
+                    gliss_start: false,
+                    gliss_end: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1942,6 +1975,8 @@ mod tests {
                     ornament: 0,
                     arpeggio: false,
                     tremolo: 0,
+                    gliss_start: false,
+                    gliss_end: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1960,6 +1995,8 @@ mod tests {
                     ornament: 0,
                     arpeggio: false,
                     tremolo: 0,
+                    gliss_start: false,
+                    gliss_end: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1978,6 +2015,8 @@ mod tests {
                     ornament: 0,
                     arpeggio: false,
                     tremolo: 0,
+                    gliss_start: false,
+                    gliss_end: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1996,6 +2035,8 @@ mod tests {
                     ornament: 0,
                     arpeggio: false,
                     tremolo: 0,
+                    gliss_start: false,
+                    gliss_end: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2128,6 +2169,8 @@ mod tests {
                     ornament: 0,
                     arpeggio: false,
                     tremolo: 0,
+                    gliss_start: false,
+                    gliss_end: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2146,6 +2189,8 @@ mod tests {
                     ornament: 0,
                     arpeggio: false,
                     tremolo: 0,
+                    gliss_start: false,
+                    gliss_end: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2295,6 +2340,8 @@ mod tests {
                     ornament: 0,
                     arpeggio: false,
                     tremolo: 0,
+                    gliss_start: false,
+                    gliss_end: false,
                 },
                 MusicXmlExportNote {
                     start_beat: 1.0,
@@ -2313,6 +2360,8 @@ mod tests {
                     ornament: 0,
                     arpeggio: false,
                     tremolo: 0,
+                    gliss_start: false,
+                    gliss_end: false,
                 },
             ],
         });
@@ -2498,6 +2547,8 @@ mod tests {
                     ornament: 4,
                     arpeggio: false,
                     tremolo: 0,
+                    gliss_start: false,
+                    gliss_end: false,
                 },
                 MusicXmlExportNote {
                     start_beat: 1.0,
@@ -2516,6 +2567,8 @@ mod tests {
                     ornament: 5,
                     arpeggio: false,
                     tremolo: 0,
+                    gliss_start: false,
+                    gliss_end: false,
                 },
             ],
         });
@@ -2645,6 +2698,48 @@ mod tests {
             .map(|note| note.tremolo)
             .collect();
         assert_eq!(counts, vec![2, 2, 0, 0]);
+    }
+
+    #[test]
+    fn glissando_round_trip_and_plain_export_emits_none() {
+        // Batch 517: glissando span roles export as <glissando>
+        // notations and parse back onto the same notes.
+        let mut parts = export_part();
+        parts[0].notes[0].gliss_start = true;
+        parts[0].notes[2].gliss_end = true;
+        let xml = export_musicxml(&parts, &[], &[], "Gliss", &[], &KeySignatureContract::default(), &[]).unwrap();
+        assert!(xml.contains("<glissando type=\"start\"/>"), "{xml}");
+        assert!(xml.contains("<glissando type=\"stop\"/>"), "{xml}");
+        let score = parse_musicxml(&xml).unwrap();
+        let flags: Vec<(bool, bool)> = score.parts[0]
+            .notes
+            .iter()
+            .map(|note| (note.gliss_start, note.gliss_end))
+            .collect();
+        assert_eq!(flags, vec![(true, false), (false, false), (false, true)]);
+
+        let plain = export_musicxml(&export_part(), &[], &[], "Plain", &[], &KeySignatureContract::default(), &[]).unwrap();
+        assert!(!plain.contains("glissando"), "glissando-free export:\n{plain}");
+    }
+
+    #[test]
+    fn glissando_import_maps_start_and_stop() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1"><part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+<part id="P1">
+<measure number="1"><attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><notations><glissando type="start"/></notations></note>
+<note><pitch><step>D</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice></note>
+<note><pitch><step>E</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><notations><glissando type="stop"/></notations></note>
+</measure>
+</part></score-partwise>"#;
+        let score = parse_musicxml(xml).unwrap();
+        let flags: Vec<(bool, bool)> = score.parts[0]
+            .notes
+            .iter()
+            .map(|note| (note.gliss_start, note.gliss_end))
+            .collect();
+        assert_eq!(flags, vec![(true, false), (false, false), (false, true)]);
     }
 
     #[test]

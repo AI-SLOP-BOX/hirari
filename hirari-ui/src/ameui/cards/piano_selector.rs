@@ -1318,6 +1318,36 @@ impl HirariAmeApp {
                 });
             piano_tool_buttons.push(tremolo_button.into());
         }
+        // Glissando toggle (batch 517): pairs the selection's
+        // first and last notes (press again to clear both flags).
+        {
+            let gliss_core = self.core.clone();
+            let gliss_notes = self.piano_notes.clone();
+            let gliss_selected = self.selected_note.clone();
+            let gliss_multi = self.selected_notes.clone();
+            let gliss_track = self.piano_track.clone();
+            let gliss_locked = self.arrange_locked.clone();
+            let gliss_feedback = self.transport_feedback.clone();
+            let gliss_status = self.status.clone();
+            let gliss_button = ButtonView::new("GLISS")
+                .action_id("piano.toggle_gliss")
+                .secondary()
+                .tooltip("Toggle a glissando from the first to the last selected note on this track (one undo entry)")
+                .on_press(move |_| {
+                    let Some(core) = &gliss_core else { return };
+                    crate::ameui::shell::draw_piano::toggle_gliss_on_selected_notes(
+                        core,
+                        &gliss_notes,
+                        &gliss_selected,
+                        &gliss_multi,
+                        &gliss_track,
+                        &gliss_locked,
+                        &gliss_feedback,
+                        &gliss_status,
+                    );
+                });
+            piano_tool_buttons.push(gliss_button.into());
+        }
         // Ottava toggles (batch 502): display spans from the
         // selection's first to its last note (press again to clear).
         for (label, action, above) in [
@@ -1491,6 +1521,8 @@ impl HirariAmeApp {
                         ornament: 0,
                         arpeggio: false,
                         tremolo: 0,
+                        gliss_start: false,
+                        gliss_end: false,
                     });
                 }
                 // Also record a chord-track event so progression-aware
@@ -1768,6 +1800,8 @@ impl HirariAmeApp {
                             ornament: 0,
                             arpeggio: false,
                             tremolo: 0,
+                            gliss_start: false,
+                            gliss_end: false,
                         });
                     }
                     if (0..=127).contains(&chord_root) {
@@ -3590,6 +3624,97 @@ mod tests {
                 core.undo();
                 harness.app().refresh_arrange_state(&core);
                 assert_eq!(counts_of(harness.app()), vec![(60, 1), (64, 1), (67, 1)]);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn gliss_button_pairs_selection_and_undoes() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let track = core.add_midi_track();
+                assert_ne!(track, 0);
+                for pitch in [60u8, 64, 67] {
+                    let start = core.beats_to_samples(f64::from(pitch - 60) / 4.0);
+                    core.set_midi_note(
+                        track,
+                        pitch,
+                        90,
+                        start,
+                        core.beats_to_samples(f64::from(pitch - 60) / 4.0 + 0.2) - start,
+                    );
+                }
+                app.show_genesis.set(false);
+                app.workspace_screen.set("MIDI".to_owned());
+                app.piano_track.set(track);
+                app.refresh_arrange_state(&core);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1200,
+                    },
+                )
+                .unwrap();
+                let flags_of = |app: &HirariAmeApp| {
+                    let mut flags: Vec<(u8, bool, bool)> = app
+                        .piano_notes
+                        .get()
+                        .iter()
+                        .filter(|note| note.track_id == track)
+                        .map(|note| (note.pitch, note.gliss_start, note.gliss_end))
+                        .collect();
+                    flags.sort();
+                    flags
+                };
+                let gliss_button =
+                    |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| {
+                        harness
+                            .find_button_by_action("piano.toggle_gliss")
+                            .expect("gliss button must paint")
+                    };
+                assert_eq!(
+                    flags_of(harness.app()),
+                    vec![(60, false, false), (64, false, false), (67, false, false)]
+                );
+                let indexes: Vec<usize> = harness
+                    .app()
+                    .piano_notes
+                    .get()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, note)| note.track_id == track)
+                    .map(|(index, _)| index)
+                    .collect();
+                harness.app().selected_notes.set(indexes.clone());
+                harness.app().selected_note.set(indexes.first().copied());
+
+                assert!(harness.click_button(gliss_button(&harness)).unwrap());
+                assert_eq!(harness.app().status.get(), "GLISSANDO MARKED ON 2 NOTES");
+                assert_eq!(
+                    flags_of(harness.app()),
+                    vec![(60, true, false), (64, false, false), (67, false, true)]
+                );
+                harness.refresh().unwrap();
+                assert!(harness.click_button(gliss_button(&harness)).unwrap());
+                assert_eq!(harness.app().status.get(), "GLISSANDO CLEARED FROM 2 NOTES");
+                assert_eq!(
+                    flags_of(harness.app()),
+                    vec![(60, false, false), (64, false, false), (67, false, false)]
+                );
+
+                core.undo();
+                harness.app().refresh_arrange_state(&core);
+                assert_eq!(
+                    flags_of(harness.app()),
+                    vec![(60, true, false), (64, false, false), (67, false, true)]
+                );
             })
             .unwrap()
             .join()

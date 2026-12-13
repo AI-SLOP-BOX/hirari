@@ -184,6 +184,8 @@ fn midi_contracts_from_packed(
             ornament: 0,
             arpeggio: false,
             tremolo: 0,
+            gliss_start: false,
+            gliss_end: false,
         };
         if note.validate().is_err() {
             return None;

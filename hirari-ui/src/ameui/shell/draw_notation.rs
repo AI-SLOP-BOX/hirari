@@ -949,6 +949,9 @@ struct NotationRenderNote {
     arpeggio: bool,
     /// Tremolo slash count (batch 516): 0 none, 1..=3 slashes.
     tremolo: u8,
+    /// Glissando span start/end (batch 517).
+    gliss_start: bool,
+    gliss_end: bool,
 }
 
 /// Articulation name for one note (batch 482): the trimmed
@@ -1060,6 +1063,9 @@ struct NotationLayoutNote {
     arpeggio: bool,
     /// Tremolo slash count (batch 516): 0 none, 1..=3 slashes.
     tremolo: u8,
+    /// Glissando span start/end (batch 517).
+    gliss_start: bool,
+    gliss_end: bool,
 }
 
 impl NotationLayoutNote {
@@ -1921,6 +1927,8 @@ fn notation_layout_notes(
                 ornament: note.ornament,
                 arpeggio: note.arpeggio,
                 tremolo: note.tremolo,
+                gliss_start: note.gliss_start,
+                gliss_end: note.gliss_end,
             }
         })
         .collect();
@@ -2966,6 +2974,92 @@ fn paint_notation_hairpins(
             note_color,
             None,
             &Line::new(start_bottom, end_bottom),
+        );
+    }
+}
+
+/// One painted glissando line (batch 517): straight from the
+/// start note's head to the end note's head.
+#[derive(Debug, Clone, PartialEq)]
+struct NotationGlissando {
+    from: usize,
+    to: usize,
+    start: (f64, f64),
+    end: (f64, f64),
+}
+
+/// Pairs glissando starts with the next gliss end per
+/// (staff, voice) in onset order (batch 517): a FIFO queue per
+/// line like slurs; unclosed starts and unmatched ends mint no
+/// line (declared). A same-note start+end pair is consumed but
+/// paints nothing (a glissando needs two heads — declared).
+/// Grace notes participate like any note.
+fn notation_glissandos(layout: &[NotationLayoutNote]) -> Vec<NotationGlissando> {
+    let mut out: Vec<NotationGlissando> = Vec::new();
+    for on_treble in [true, false] {
+        for voice in 0..=3u8 {
+            let mut order: Vec<usize> = (0..layout.len())
+                .filter(|&index| {
+                    (layout[index].steps >= 2) == on_treble && layout[index].voice == voice
+                })
+                .collect();
+            order.sort_by(|&a, &b| {
+                layout[a]
+                    .start_beat
+                    .total_cmp(&layout[b].start_beat)
+                    .then_with(|| layout[b].steps.cmp(&layout[a].steps))
+            });
+            let mut open: Vec<usize> = Vec::new();
+            for index in order {
+                if layout[index].gliss_start {
+                    open.push(index);
+                }
+                if layout[index].gliss_end && !open.is_empty() {
+                    let from = open.remove(0);
+                    if from == index {
+                        continue;
+                    }
+                    let a = &layout[from];
+                    let b = &layout[index];
+                    if b.x <= a.x {
+                        continue;
+                    }
+                    out.push(NotationGlissando {
+                        from,
+                        to: index,
+                        start: (a.x + 5.5, a.y),
+                        end: (b.x - 5.5, b.y),
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Strokes glissando lines (batch 517), clipped by the same
+/// x-range hull test as slurs.
+fn paint_notation_glissandos(
+    scene: &mut vello::Scene,
+    context: &CanvasContext,
+    glissandos: &[NotationGlissando],
+    x_min: f64,
+    x_max: f64,
+) {
+    let note_color = themed(context.theme().text, 235);
+    let stroke = Stroke::new(1.25);
+    for gliss in glissandos {
+        let lo = gliss.start.0.min(gliss.end.0);
+        let hi = gliss.start.0.max(gliss.end.0);
+        if hi <= x_min || lo >= x_max {
+            continue;
+        }
+        scene.stroke(
+            &stroke,
+            Affine::IDENTITY,
+            note_color,
+            None,
+            &Line::new(gliss.start, gliss.end),
         );
     }
 }
@@ -4345,6 +4439,8 @@ fn paint_notation_note(
         ornament: 0,
         arpeggio: false,
         tremolo: 0,
+        gliss_start: false,
+        gliss_end: false,
     };
     let (layout, _) = notation_layout_notes(std::slice::from_ref(&render), &[]);
     let note = &layout[0];
@@ -4724,6 +4820,8 @@ impl HirariAmeApp {
                 ornament: note.ornament,
                 arpeggio: note.arpeggio,
                 tremolo: note.tremolo,
+                gliss_start: note.gliss_start,
+                gliss_end: note.gliss_end,
             });
             render_selected.push(selected);
         }
@@ -4862,6 +4960,14 @@ impl HirariAmeApp {
             scene,
             context,
             &notation_slurs(&layout_notes),
+            geometry.x0,
+            canvas_x_max,
+        );
+        // Batch 517: glissando lines after slurs (same clipping).
+        paint_notation_glissandos(
+            scene,
+            context,
+            &notation_glissandos(&layout_notes),
             geometry.x0,
             canvas_x_max,
         );
@@ -5538,6 +5644,8 @@ mod tests {
             ornament: 0,
             arpeggio: false,
             tremolo: 0,
+            gliss_start: false,
+            gliss_end: false,
         }
     }
 
@@ -5831,6 +5939,8 @@ mod tests {
             ornament: 0,
             arpeggio: false,
             tremolo: 0,
+            gliss_start: false,
+            gliss_end: false,
         };
         let (hx, hy) = head_at(&geometry, 64, 4.0);
         let end_x = geometry.x_for_beat(5.0) - geometry.x0;
@@ -6948,6 +7058,8 @@ mod tests {
             ornament: 0,
             arpeggio: false,
             tremolo: 0,
+            gliss_start: false,
+            gliss_end: false,
         }
     }
 
@@ -7709,6 +7821,35 @@ mod tests {
         let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0]);
         assert_eq!(layout[0].tremolo, 2);
         assert_eq!(layout[1].tremolo, 0);
+    }
+
+    #[test]
+    fn glissandos_pair_fifo_and_drop_same_note_and_unmatched() {
+        // Pair (0->2); note 3 carries both flags (consumed, no
+        // line); note 4 opens a glissando nobody closes.
+        let mut start = render_test_note(64, 0.0, 1.0);
+        start.gliss_start = true;
+        let middle = render_test_note(67, 1.0, 1.0);
+        let mut end = render_test_note(71, 2.0, 1.0);
+        end.gliss_end = true;
+        let mut single = render_test_note(72, 3.0, 1.0);
+        single.gliss_start = true;
+        single.gliss_end = true;
+        let mut dangling = render_test_note(74, 4.0, 1.0);
+        dangling.gliss_start = true;
+        let notes = vec![start, middle, end, single, dangling];
+        let (layout, _) = notation_layout_notes(&notes, &[0.0, 8.0]);
+        let gliss = notation_glissandos(&layout);
+        assert_eq!(
+            gliss.iter().map(|g| (g.from, g.to)).collect::<Vec<_>>(),
+            vec![(0, 2)],
+            "FIFO pairing, same-note consumed, unclosed dropped: {gliss:?}"
+        );
+        // Straight head-to-head line following the pitch rise.
+        assert_eq!(gliss[0].start, (layout[0].x + 5.5, layout[0].y));
+        assert_eq!(gliss[0].end, (layout[2].x - 5.5, layout[2].y));
+        assert!(gliss[0].end.0 > gliss[0].start.0);
+        assert!(gliss[0].end.1 < gliss[0].start.1, "line rises with the pitch");
     }
 
     #[test]
@@ -8588,6 +8729,8 @@ mod tests {
                 ornament: 0,
                 arpeggio: false,
                 tremolo: 0,
+                gliss_start: false,
+                gliss_end: false,
             }
         };
         let notes = vec![

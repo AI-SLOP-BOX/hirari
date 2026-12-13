@@ -927,6 +927,15 @@ pub struct MidiNoteContract {
     /// documents stay byte-identical.
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub tremolo: u8,
+    /// Glissando span start (batch 517): notation authorship
+    /// only. Pairs with the next gliss_end in the same
+    /// staff/voice. Serialized only when true, so legacy
+    /// documents stay byte-identical.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub gliss_start: bool,
+    /// Glissando span end (batch 517).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub gliss_end: bool,
 }
 
 /// MIDI messages emitted for an articulation at note-on or note-off.

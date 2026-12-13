@@ -565,6 +565,8 @@ mod tests {
             ornament: 0,
             arpeggio: false,
             tremolo: 0,
+            gliss_start: false,
+            gliss_end: false,
         }
     }
 
@@ -660,6 +662,9 @@ mod tests {
         document.midi_notes[0].arpeggio = true;
         // Batch 516: tremolo slashes on the authored note only.
         document.midi_notes[0].tremolo = 2;
+        // Batch 517: glissando span across the pair.
+        document.midi_notes[0].gliss_start = true;
+        document.midi_notes[1].gliss_end = true;
         document.markers = vec![MarkerContract {
             id: 1,
             label: "Intro".to_string(),
@@ -716,6 +721,7 @@ mod tests {
         assert_eq!(authored.ornament, 2, "ornament must round-trip: {authored:?}");
         assert!(authored.arpeggio, "arpeggio must round-trip: {authored:?}");
         assert_eq!(authored.tremolo, 2, "tremolo must round-trip: {authored:?}");
+        assert!(authored.gliss_start && !authored.gliss_end);
         let plain = loaded
             .midi_notes
             .iter()
@@ -730,6 +736,7 @@ mod tests {
         assert_eq!(plain.ornament, 5, "ornament must round-trip: {plain:?}");
         assert!(!plain.arpeggio, "plain note stays arpeggio-free: {plain:?}");
         assert_eq!(plain.tremolo, 0, "plain note stays tremolo-free: {plain:?}");
+        assert!(plain.gliss_end && !plain.gliss_start);
         assert_eq!(loaded.markers.len(), 1);
         assert_eq!(loaded.markers[0].label, "Intro");
         assert_eq!(loaded.markers[0].beat, 0.0);

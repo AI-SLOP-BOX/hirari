@@ -4896,6 +4896,8 @@ mod navigation_tests {
                 ornament: 0,
                 arpeggio: false,
                 tremolo: 0,
+                gliss_start: false,
+                gliss_end: false,
             }
         };
         assert!(core.replace_midi_note_contracts(

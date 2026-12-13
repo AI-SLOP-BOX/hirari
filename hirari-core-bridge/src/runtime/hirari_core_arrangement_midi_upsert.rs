@@ -45,6 +45,8 @@ fn default_legacy_note(
         ornament: 0,
         arpeggio: false,
         tremolo: 0,
+        gliss_start: false,
+        gliss_end: false,
     }
 }
 

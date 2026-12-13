@@ -344,6 +344,8 @@ impl HirariAmeApp {
                     ornament: 0,
                     arpeggio: false,
                     tremolo: 0,
+                    gliss_start: false,
+                    gliss_end: false,
                 });
             }
             PianoEditKind::Move => {

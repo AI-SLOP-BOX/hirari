@@ -2567,6 +2567,175 @@ pub(in crate::ameui) fn cycle_tremolo_on_selected_notes(
     }
 }
 
+/// Outcome of [`toggle_gliss_on_selection`]: the new list plus
+/// the indexes whose gliss flags actually changed.
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::ameui) struct PianoGlissOutcome {
+    pub notes: Vec<PianoNote>,
+    pub changed_indexes: Vec<usize>,
+    pub marked: bool,
+}
+
+/// Toggles a glissando pair over the selection (batch 517):
+/// the first on-track selected note (onset order) gains
+/// gliss_start and the last gains gliss_end (a single selected
+/// note carries both); if that pair is already set, both flags
+/// clear. Other-track selections pass through untouched.
+/// Returns `None` when no selected note sits on `track_id`.
+pub(in crate::ameui) fn toggle_gliss_on_selection(
+    notes: &[PianoNote],
+    track_id: u32,
+    selected: &[usize],
+) -> Option<PianoGlissOutcome> {
+    if track_id == 0 || selected.is_empty() {
+        return None;
+    }
+    let mut on_track: Vec<usize> = selected
+        .iter()
+        .copied()
+        .filter(|index| notes.get(*index).is_some_and(|note| note.track_id == track_id))
+        .collect();
+    on_track.sort_by(|&a, &b| {
+        notes[a]
+            .start_beat
+            .total_cmp(&notes[b].start_beat)
+            .then_with(|| notes[b].pitch.cmp(&notes[a].pitch))
+    });
+    on_track.dedup();
+    let first = *on_track.first()?;
+    let last = *on_track.last()?;
+    let already = notes[first].gliss_start && notes[last].gliss_end;
+    let mut out: Vec<PianoNote> = notes.to_vec();
+    let mut changed_indexes: Vec<usize> = Vec::new();
+    let target_start = !already;
+    if out[first].gliss_start != target_start {
+        out[first].gliss_start = target_start;
+        changed_indexes.push(first);
+    }
+    if out[last].gliss_end != target_start {
+        out[last].gliss_end = target_start;
+        if last != first {
+            changed_indexes.push(last);
+        }
+    }
+    if changed_indexes.is_empty() {
+        None
+    } else {
+        Some(PianoGlissOutcome {
+            notes: out,
+            changed_indexes,
+            marked: target_start,
+        })
+    }
+}
+
+/// Toggles a glissando pair over the effective selection
+/// through the shared whole-list `replace_notes` commit — one
+/// undo transaction (batch 517; the slur sibling).
+#[allow(clippy::too_many_arguments)]
+pub(in crate::ameui) fn toggle_gliss_on_selected_notes(
+    core: &HirariCore,
+    notes_state: &State<Vec<PianoNote>>,
+    selected_note: &State<Option<usize>>,
+    selected_notes: &State<Vec<usize>>,
+    piano_track: &State<u32>,
+    arrange_locked: &State<bool>,
+    feedback: &State<Option<String>>,
+    status: &State<String>,
+) {
+    if arrange_locked.get() {
+        feedback.set(Some("Arrange locked: glissando toggle refused".to_owned()));
+        return;
+    }
+    let track_id = piano_track.get();
+    if track_id == 0 {
+        return;
+    }
+    let mut indexes = selected_notes.get();
+    if let Some(primary) = selected_note.get() {
+        if !indexes.contains(&primary) {
+            indexes.push(primary);
+        }
+    }
+    indexes.sort_unstable();
+    indexes.dedup();
+    if indexes.is_empty() {
+        feedback.set(Some("No note selected".to_owned()));
+        return;
+    }
+    let notes = notes_state.get();
+    let skipped_note = selected_other_track_indexes(&notes, track_id, &indexes).len();
+    let Some(outcome) = toggle_gliss_on_selection(&notes, track_id, &indexes) else {
+        feedback.set(Some(format!(
+            "No selected note on this track; \
+             {skipped_note} selected on other tracks skipped"
+        )));
+        return;
+    };
+    let marked = outcome.marked;
+    let changed_count = outcome.changed_indexes.len();
+    let primary_before = selected_note.get();
+    let retained_indexes: Vec<usize> = indexes
+        .iter()
+        .copied()
+        .filter(|index| *index < notes.len())
+        .collect();
+    let retained_expected: Vec<PianoNote> = retained_indexes
+        .iter()
+        .map(|index| outcome.notes[*index].clone())
+        .collect();
+    let feedback_before = feedback.get();
+    let applied = replace_notes(core, notes_state, outcome.notes, Some(feedback));
+    let undo_commit_failed = !applied
+        && feedback.get() != feedback_before
+        && feedback
+            .get()
+            .is_some_and(|msg| msg.contains("applied but undo commit FAILED"));
+    if !applied && !undo_commit_failed {
+        if feedback.get() == feedback_before {
+            feedback.set(Some(if skipped_note == 0 {
+                "Glissando toggle FAILED".to_owned()
+            } else {
+                format!(
+                    "Glissando toggle FAILED; \
+                     {skipped_note} selected on other tracks skipped"
+                )
+            }));
+        }
+        return;
+    }
+    let republished = notes_state.get();
+    let located = locate_notes_by_value(&republished, &retained_expected);
+    let new_primary = primary_before.and_then(|primary| {
+        retained_indexes
+            .iter()
+            .position(|index| *index == primary)
+            .and_then(|position| located[position])
+    });
+    let retained_new: Vec<usize> = located
+        .into_iter()
+        .flatten()
+        .filter(|index| Some(*index) != new_primary)
+        .collect();
+    selected_note.set(new_primary);
+    selected_notes.set(retained_new);
+    if applied {
+        let verb = if marked {
+            "GLISSANDO MARKED ON"
+        } else {
+            "GLISSANDO CLEARED FROM"
+        };
+        status.set(if skipped_note == 0 {
+            format!("{verb} {changed_count} NOTES")
+        } else {
+            format!(
+                "{verb} {changed_count} NOTES; \
+                 {skipped_note} SELECTED ON OTHER TRACKS SKIPPED"
+            )
+        });
+    }
+}
+
 /// The locator identity shared by [`locate_notes_by_value`] and the
 /// split-produced reservation below: track, pitch, velocity and
 /// articulation exactly, start and length within the 0.01-beat
@@ -3806,6 +3975,8 @@ mod tests {
             ornament: 0,
             arpeggio: false,
             tremolo: 0,
+            gliss_start: false,
+            gliss_end: false,
         }
     }
 
@@ -4762,6 +4933,39 @@ mod tests {
         assert_eq!(cycle_tremolo_on_selection(&notes, 1, &[3]), None);
         assert_eq!(cycle_tremolo_on_selection(&notes, 1, &[]), None);
         assert_eq!(cycle_tremolo_on_selection(&notes, 0, &[0]), None);
+    }
+
+    #[test]
+    fn toggle_gliss_pairs_selection_edges_and_clears() {
+        let first = piano_note(1, 60);
+        let mut middle = piano_note(1, 64);
+        middle.start_beat = 1.0;
+        let mut last = piano_note(1, 67);
+        last.start_beat = 2.0;
+        let foreign = piano_note(2, 69);
+        let notes = vec![first, middle, last, foreign];
+
+        let marked = toggle_gliss_on_selection(&notes, 1, &[0, 1, 2, 3])
+            .expect("pair sets");
+        assert_eq!(marked.changed_indexes, vec![0, 2]);
+        assert!(marked.marked);
+        assert!(marked.notes[0].gliss_start && !marked.notes[0].gliss_end);
+        assert!(!marked.notes[2].gliss_start && marked.notes[2].gliss_end);
+        assert_eq!(marked.notes[3], notes[3]);
+
+        let cleared = toggle_gliss_on_selection(&marked.notes, 1, &[0, 1, 2])
+            .expect("pair clears");
+        assert_eq!(cleared.changed_indexes, vec![0, 2]);
+        assert!(!cleared.marked);
+        assert!(!cleared.notes[0].gliss_start && !cleared.notes[2].gliss_end);
+
+        let single = toggle_gliss_on_selection(&notes, 1, &[1]).expect("single marks");
+        assert_eq!(single.changed_indexes, vec![1]);
+        assert!(single.notes[1].gliss_start && single.notes[1].gliss_end);
+
+        assert_eq!(toggle_gliss_on_selection(&notes, 1, &[3]), None);
+        assert_eq!(toggle_gliss_on_selection(&notes, 1, &[]), None);
+        assert_eq!(toggle_gliss_on_selection(&notes, 0, &[0]), None);
     }
 
     #[test]

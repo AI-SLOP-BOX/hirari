@@ -2274,6 +2274,39 @@ impl HirariAmeApp {
                                 .into(),
                         );
                     }
+                    // Glissando toggle (batch 517): same button
+                    // and semantics as the piano-roll toolbar's.
+                    {
+                        let gliss_core = self.core.clone();
+                        let gliss_notes = self.piano_notes.clone();
+                        let gliss_selected = self.selected_note.clone();
+                        let gliss_multi = self.selected_notes.clone();
+                        let gliss_track = self.piano_track.clone();
+                        let gliss_locked = self.arrange_locked.clone();
+                        let gliss_feedback = self.transport_feedback.clone();
+                        let gliss_status = self.status.clone();
+                        notation_voice_views.push(
+                            ButtonView::new("GLISS")
+                                .small()
+                                .secondary()
+                                .tooltip("Toggle a glissando from the first to the last selected note on this track (one undo entry)")
+                                .action_id("notation.toggle_gliss")
+                                .on_press(move |_| {
+                                    let Some(core) = &gliss_core else { return };
+                                    crate::ameui::shell::draw_piano::toggle_gliss_on_selected_notes(
+                                        core,
+                                        &gliss_notes,
+                                        &gliss_selected,
+                                        &gliss_multi,
+                                        &gliss_track,
+                                        &gliss_locked,
+                                        &gliss_feedback,
+                                        &gliss_status,
+                                    );
+                                })
+                                .into(),
+                        );
+                    }
                     let score_export_status = self.status.clone();
                     let score_export_slot = self.pending_score_export.clone();
                     let score_export_open = self.score_export_dialog_open.clone();
