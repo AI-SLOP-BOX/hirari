@@ -8932,6 +8932,106 @@ fn note_harmonic_persists_and_legacy_loads_unmarked() {
     assert!(!legacy_note.harmonic);
 }
 
+// Batch 520: in-environment long-session soak (ignored by
+// default; run explicitly with --ignored on a host). Repeatedly
+// bounces a small project through the offline render path and
+// pins the invariants a long session needs: every bounce
+// succeeds, output size stays identical, and RSS growth after
+// warm-up stays bounded (no per-bounce leak).
+#[test]
+#[ignore = "long-session soak: run explicitly with --ignored"]
+fn long_session_bounce_soak_is_stable() {
+    let fixture = CoreProjectLoadFixture::new("soak");
+    let core = &fixture.core;
+    let audio = core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("soak-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 48_000 * 4);
+    assert!(core.add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let midi = core.add_midi_track();
+    assert_ne!(midi, 0);
+    for beat in 0..8 {
+        let start = core.beats_to_samples(f64::from(beat));
+        core.set_midi_note(
+            midi,
+            60 + (beat % 4) as u8 * 2,
+            90,
+            start,
+            core.beats_to_samples(f64::from(beat) + 0.9) - start,
+        );
+    }
+    let rss_kb = || {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|status| {
+                status.lines().find_map(|line| {
+                    line.strip_prefix("VmRSS:")
+                        .and_then(|rest| rest.trim().strip_suffix(" kB"))
+                        .and_then(|value| value.trim().parse::<u64>().ok())
+                })
+            })
+            .unwrap_or(0)
+    };
+    let bounce_path = fixture.directory.join("soak-bounce.wav");
+    let mut expected_len: Option<u64> = None;
+    let mut warm_rss_kb = 0u64;
+    for iteration in 0..48 {
+        assert!(
+            core.bounce_project(bounce_path.to_str().unwrap(), 0),
+            "soak bounce {iteration} must succeed"
+        );
+        let len = std::fs::metadata(&bounce_path).unwrap().len();
+        assert!(len > 44, "soak bounce {iteration} wrote audio (len {len})");
+        match expected_len {
+            None => expected_len = Some(len),
+            Some(expected) => assert_eq!(len, expected, "bounce {iteration} length drifted"),
+        }
+        if iteration == 2 {
+            warm_rss_kb = rss_kb();
+        }
+    }
+    let final_rss_kb = rss_kb();
+    let growth_kb = final_rss_kb.saturating_sub(warm_rss_kb);
+    eprintln!(
+        "soak: warm_rss={warm_rss_kb} kB final_rss={final_rss_kb} kB growth={growth_kb} kB out_len={}",
+        expected_len.unwrap_or(0)
+    );
+    assert!(
+        growth_kb < 512 * 1024,
+        "RSS growth over 48 bounces must stay bounded: {growth_kb} kB"
+    );
+    let _ = std::fs::remove_file(&bounce_path);
+}
+
+// Batch 520: host audio/MIDI device enumeration probe
+// (ignored by default; run explicitly with --ignored on a host
+// with devices). Pins only the catalog contract (JSON arrays
+// with uid/name entries when devices exist) — device counts
+// are environment facts, printed for the record. Observed on
+// the Linux dev host (2026-12-13): MIDI enumerates the real
+// ALSA Midi Through endpoints; the audio catalog returns
+// empty through this backend even with a live driver core
+// (recorded honestly, not asserted around).
+#[test]
+#[ignore = "requires host audio/MIDI devices: run explicitly with --ignored"]
+fn host_devices_enumerate_on_this_machine() {
+    // Live-driver core (not the offline fixture): the audio
+    // catalog comes from the platform backend's enumeration.
+    let core = crate::HirariCore::new().expect("live core must initialize");
+    let audio_json = core.list_audio_devices_json();
+    let audio: serde_json::Value = serde_json::from_str(&audio_json).unwrap();
+    let audio_devices = audio.as_array().expect("audio catalog is an array");
+    for device in audio_devices {
+        assert!(device.get("uid").is_some(), "audio device entry: {device}");
+        assert!(device.get("name").is_some(), "audio device entry: {device}");
+    }
+    eprintln!("audio devices ({}): {audio_json}", audio_devices.len());
+    let midi_json = core.list_midi_devices_json();
+    let midi: serde_json::Value = serde_json::from_str(&midi_json).unwrap();
+    let midi_devices = midi.as_array().expect("midi catalog is an array");
+    eprintln!("midi endpoints ({}): {midi_json}", midi_devices.len());
+}
+
 // ARA2 region binding: the endpoint binds to a live engine region's
 // real metadata, and unknown regions refuse.
 #[test]
