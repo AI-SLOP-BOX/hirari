@@ -416,6 +416,10 @@ pub struct PianoNote {
     /// Breath mark mirrored from the contract (batch 499).
     /// Carried through notes_to_contracts like take_id.
     pub breath: bool,
+    /// Ottava span role mirrored from the contract (batch 502):
+    /// 0 = none, 1/2 = 8va start/end, 3/4 = 8vb start/end.
+    /// Carried through notes_to_contracts like take_id.
+    pub ottava: u8,
 }
 
 /// Formats a MIDI pitch without underflowing at note 0 (`C-1`). Values above
@@ -510,6 +514,8 @@ pub(crate) fn try_parse_midi_notes_with_onsets(
         hairpin: u8,
         #[serde(default)]
         breath: bool,
+        #[serde(default)]
+        ottava: u8,
     }
     let layouts = serde_json::from_str::<Vec<NoteLayout>>(notes_json).ok()?;
     let mut notes = layouts
@@ -548,6 +554,7 @@ pub(crate) fn try_parse_midi_notes_with_onsets(
                     slur_end: layout.slur_end,
                     hairpin: layout.hairpin,
                     breath: layout.breath,
+                    ottava: layout.ottava,
                 },
                 layout.start_sample,
             ))

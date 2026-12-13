@@ -1229,6 +1229,43 @@ impl HirariAmeApp {
                 });
             piano_tool_buttons.push(breath_button.into());
         }
+        // Ottava toggles (batch 502): display spans from the
+        // selection's first to its last note (press again to clear).
+        for (label, action, above) in [
+            ("8VA", "piano.toggle_8va", true),
+            ("8VB", "piano.toggle_8vb", false),
+        ] {
+            let ottava_core = self.core.clone();
+            let ottava_notes = self.piano_notes.clone();
+            let ottava_selected = self.selected_note.clone();
+            let ottava_multi = self.selected_notes.clone();
+            let ottava_track = self.piano_track.clone();
+            let ottava_locked = self.arrange_locked.clone();
+            let ottava_feedback = self.transport_feedback.clone();
+            let ottava_status = self.status.clone();
+            let ottava_button = ButtonView::new(label)
+                .action_id(action)
+                .secondary()
+                .tooltip(&format!(
+                    "Toggle an {} ottava display span over the selected notes on this track (one undo entry)",
+                    label.to_lowercase()
+                ))
+                .on_press(move |_| {
+                    let Some(core) = &ottava_core else { return };
+                    crate::ameui::shell::draw_piano::toggle_ottava_on_selected_notes(
+                        core,
+                        &ottava_notes,
+                        &ottava_selected,
+                        &ottava_multi,
+                        &ottava_track,
+                        &ottava_locked,
+                        &ottava_feedback,
+                        &ottava_status,
+                        above,
+                    );
+                });
+            piano_tool_buttons.push(ottava_button.into());
+        }
         // Chord controls (piano roll): root/quality/length/inversion
         // steppers plus the insert action at the playhead.
         let chord_root_state = self.chord_root.clone();
@@ -1361,6 +1398,7 @@ impl HirariAmeApp {
                         slur_end: false,
                         hairpin: 0,
                         breath: false,
+                        ottava: 0,
                     });
                 }
                 // Also record a chord-track event so progression-aware
@@ -1634,6 +1672,7 @@ impl HirariAmeApp {
                             slur_end: false,
                             hairpin: 0,
                             breath: false,
+                            ottava: 0,
                         });
                     }
                     if (0..=127).contains(&chord_root) {
@@ -3149,6 +3188,85 @@ mod tests {
                 core.undo();
                 harness.app().refresh_arrange_state(&core);
                 assert_eq!(breath_of(harness.app()), Some(true));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn ottava_button_marks_span_and_undoes() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let track = core.add_midi_track();
+                assert_ne!(track, 0);
+                for pitch in [72u8, 76, 79] {
+                    let start = core.beats_to_samples(f64::from(pitch - 72) / 4.0);
+                    core.set_midi_note(
+                        track,
+                        pitch,
+                        90,
+                        start,
+                        core.beats_to_samples(f64::from(pitch - 72) / 4.0 + 0.2) - start,
+                    );
+                }
+                app.show_genesis.set(false);
+                app.workspace_screen.set("MIDI".to_owned());
+                app.piano_track.set(track);
+                app.refresh_arrange_state(&core);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1200,
+                    },
+                )
+                .unwrap();
+                let roles_of = |app: &HirariAmeApp| {
+                    let mut roles: Vec<(u8, u8)> = app
+                        .piano_notes
+                        .get()
+                        .iter()
+                        .filter(|note| note.track_id == track)
+                        .map(|note| (note.pitch, note.ottava))
+                        .collect();
+                    roles.sort();
+                    roles
+                };
+                let ottava_button =
+                    |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| {
+                        harness
+                            .find_button_by_action("piano.toggle_8va")
+                            .expect("8va button must paint")
+                    };
+                assert_eq!(roles_of(harness.app()), vec![(72, 0), (76, 0), (79, 0)]);
+                let indexes: Vec<usize> = harness
+                    .app()
+                    .piano_notes
+                    .get()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, note)| note.track_id == track)
+                    .map(|(index, _)| index)
+                    .collect();
+                harness.app().selected_notes.set(indexes.clone());
+                harness.app().selected_note.set(indexes.first().copied());
+
+                assert!(harness.click_button(ottava_button(&harness)).unwrap());
+                assert_eq!(harness.app().status.get(), "8VA MARKED ON 2 NOTES");
+                assert_eq!(roles_of(harness.app()), vec![(72, 1), (76, 0), (79, 2)]);
+                harness.refresh().unwrap();
+                assert!(harness.click_button(ottava_button(&harness)).unwrap());
+                assert_eq!(harness.app().status.get(), "8VA CLEARED FROM 2 NOTES");
+                assert_eq!(roles_of(harness.app()), vec![(72, 0), (76, 0), (79, 0)]);
+
+                core.undo();
+                harness.app().refresh_arrange_state(&core);
+                assert_eq!(roles_of(harness.app()), vec![(72, 1), (76, 0), (79, 2)]);
             })
             .unwrap()
             .join()

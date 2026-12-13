@@ -128,6 +128,10 @@ struct ImportBeatNote {
     breath: bool,
     slur_start: bool,
     slur_end: bool,
+    /// Ottava role (batch 502): always 0 here until MusicXML
+    /// octave-change import lands (declared); carried so the
+    /// contract construction stays uniform.
+    ottava: u8,
 }
 
 struct ImportBeatTrack {
@@ -379,6 +383,7 @@ impl HirariCore {
                             hairpin: 0,
                             fermata: false,
                             breath: false,
+                            ottava: 0,
                             slur_start: false,
                             slur_end: false,
                         }
@@ -435,6 +440,7 @@ impl HirariCore {
                         hairpin: note.hairpin,
                         fermata: note.fermata,
                         breath: note.breath,
+                        ottava: 0,
                         slur_start: note.slur_start,
                         slur_end: note.slur_end,
                     })
@@ -671,6 +677,7 @@ impl HirariCore {
                     slur_end: note.slur_end,
                     hairpin: note.hairpin.min(4),
                     breath: note.breath,
+                    ottava: note.ottava.min(4),
                 };
                 if contract.validate().is_err() {
                     return Err(fail(NoteImportFailure::new(

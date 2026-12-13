@@ -863,6 +863,9 @@ struct NotationRenderNote {
     hairpin: u8,
     /// Breath mark (batch 499).
     breath: bool,
+    /// Ottava span role (batch 502): 0 none, 1/2 = 8va
+    /// start/end, 3/4 = 8vb start/end.
+    ottava: u8,
 }
 
 /// Articulation name for one note (batch 482): the trimmed
@@ -964,6 +967,9 @@ struct NotationLayoutNote {
     hairpin: u8,
     /// Breath mark (batch 499).
     breath: bool,
+    /// Ottava span role (batch 502): 0 none, 1/2 = 8va
+    /// start/end, 3/4 = 8vb start/end.
+    ottava: u8,
 }
 
 impl NotationLayoutNote {
@@ -1795,6 +1801,7 @@ fn notation_layout_notes(
                 slur_end: note.slur_end,
                 hairpin: note.hairpin,
                 breath: note.breath,
+                ottava: note.ottava,
             }
         })
         .collect();
@@ -2528,6 +2535,220 @@ fn notation_hairpin_endpoints(
     }
 }
 
+/// Minimal per-note view for ottava span analysis (batch 502):
+/// the pure pairing core shared by the render-note painter path
+/// (spelling steps) and the pointer hit-test path (diatonic
+/// steps from pitch — the two can disagree only for flat-spelled
+/// notes at the staff split, declared).
+#[derive(Debug, Clone, Copy)]
+struct NotationOttavaInput {
+    steps: i32,
+    start_beat: f64,
+    voice: u8,
+    ottava: u8,
+}
+
+/// One paired ottava span (batch 502): indexes into the input
+/// list, direction, and the staff the span was paired on
+/// (unshifted steps rule).
+#[derive(Debug, Clone, PartialEq)]
+struct NotationOttavaSpan {
+    from: usize,
+    to: usize,
+    above: bool,
+    on_treble: bool,
+}
+
+/// Pairs ottava starts with the next same-direction end per
+/// (staff, voice) in onset order (batch 502): a FIFO queue per
+/// direction; unclosed starts and unmatched ends mint no span
+/// (declared). Returns the spans plus the per-input diatonic
+/// step shift: every note from span start..=end in its line's
+/// onset order shifts by one octave (-7 steps for 8va, +7 for
+/// 8vb); overlapping spans add (declared).
+fn notation_ottava_analysis(
+    inputs: &[NotationOttavaInput],
+) -> (Vec<NotationOttavaSpan>, Vec<i32>) {
+    let mut spans: Vec<NotationOttavaSpan> = Vec::new();
+    let mut shifts = vec![0i32; inputs.len()];
+    for on_treble in [true, false] {
+        for voice in 0..=3u8 {
+            let mut order: Vec<usize> = (0..inputs.len())
+                .filter(|&index| {
+                    (inputs[index].steps >= 2) == on_treble && inputs[index].voice == voice
+                })
+                .collect();
+            order.sort_by(|&a, &b| {
+                inputs[a]
+                    .start_beat
+                    .total_cmp(&inputs[b].start_beat)
+                    .then_with(|| inputs[b].steps.cmp(&inputs[a].steps))
+            });
+            let mut open_above: Vec<usize> = Vec::new();
+            let mut open_below: Vec<usize> = Vec::new();
+            for (pos, &index) in order.iter().enumerate() {
+                let queue = match inputs[index].ottava {
+                    1 => {
+                        open_above.push(pos);
+                        continue;
+                    }
+                    3 => {
+                        open_below.push(pos);
+                        continue;
+                    }
+                    2 => &mut open_above,
+                    4 => &mut open_below,
+                    _ => continue,
+                };
+                if queue.is_empty() {
+                    continue;
+                }
+                let from_pos = queue.remove(0);
+                let above = inputs[index].ottava == 2;
+                spans.push(NotationOttavaSpan {
+                    from: order[from_pos],
+                    to: index,
+                    above,
+                    on_treble,
+                });
+                let delta = if above { -7 } else { 7 };
+                for &spanned in &order[from_pos..=pos] {
+                    shifts[spanned] += delta;
+                }
+            }
+        }
+    }
+    (spans, shifts)
+}
+
+/// Applies ottava display displacement to render notes
+/// (batch 502): spanned notes' steps shift by one octave and
+/// their y is recomputed on the shifted staff position, before
+/// layout grouping (relative chord/beam geometry is preserved;
+/// groupings then follow the displayed steps — declared).
+/// Returns the spans (indexes into `render_notes`, which layout
+/// preserves) for the line painter.
+fn apply_ottava_shifts(
+    render_notes: &mut [NotationRenderNote],
+    geometry: &NotationGeometry,
+) -> Vec<NotationOttavaSpan> {
+    let inputs: Vec<NotationOttavaInput> = render_notes
+        .iter()
+        .map(|note| NotationOttavaInput {
+            steps: note.steps,
+            start_beat: note.start_beat,
+            voice: note.voice,
+            ottava: note.ottava,
+        })
+        .collect();
+    let (spans, shifts) = notation_ottava_analysis(&inputs);
+    for (note, shift) in render_notes.iter_mut().zip(&shifts) {
+        if *shift != 0 {
+            note.steps += *shift;
+            note.y = geometry.y_for_steps(note.steps);
+        }
+    }
+    spans
+}
+
+/// Ottava line row (batch 502): 8va lines ride above their
+/// staff, 8vb lines below it (conventional placement).
+fn notation_ottava_line_y(above: bool, on_treble: bool, geometry: &NotationGeometry) -> f64 {
+    let staff_top = if on_treble {
+        geometry.treble_top
+    } else {
+        geometry.bass_top
+    };
+    let staff_bottom = staff_top + 4.0 * geometry.line_w;
+    if above {
+        staff_top - 16.0
+    } else {
+        staff_bottom + 16.0
+    }
+}
+
+/// Strokes ottava spans with their `8va`/`8vb` labels
+/// (batch 502), clipped by the same x-range test as hairpins.
+fn paint_notation_ottava_spans(
+    scene: &mut vello::Scene,
+    context: &CanvasContext,
+    bounds: &CanvasBounds,
+    geometry: &NotationGeometry,
+    layout: &[NotationLayoutNote],
+    spans: &[NotationOttavaSpan],
+    x_min: f64,
+    x_max: f64,
+) {
+    let note_color = themed(context.theme().text, 235);
+    let stroke = Stroke::new(1.25);
+    for span in spans {
+        let (Some(a), Some(b)) = (layout.get(span.from), layout.get(span.to)) else {
+            continue;
+        };
+        if b.x <= x_min || a.x >= x_max {
+            continue;
+        }
+        let y = notation_ottava_line_y(span.above, span.on_treble, geometry);
+        scene.stroke(
+            &stroke,
+            Affine::IDENTITY,
+            note_color,
+            None,
+            &Line::new((a.x, y), (b.x, y)),
+        );
+        let label_y = if span.above { y - 15.0 } else { y + 6.0 };
+        context.draw_text(
+            scene,
+            bounds,
+            if span.above { "8va" } else { "8vb" },
+            a.x.max(geometry.x0),
+            label_y,
+            9.0,
+            themed(context.theme().text, 235),
+            None,
+        );
+    }
+}
+
+/// Shift lookup for the pointer hit-tests (batch 502): the
+/// ottava step shift computed for a global piano-note index,
+/// or 0 when the note is unspanned.
+fn ottava_shift_for(shifts: &[(usize, i32)], index: usize) -> i32 {
+    shifts
+        .iter()
+        .find(|(i, _)| *i == index)
+        .map(|(_, shift)| *shift)
+        .unwrap_or(0)
+}
+
+/// Ottava shifts over the full piano-note list for one track
+/// (batch 502): feeds the pointer hit-tests, which resolve
+/// heads by displayed (shifted) steps. Steps here are diatonic
+/// from pitch; the painter pairs on spelling steps (declared
+/// in [`NotationOttavaInput`]).
+fn ottava_shifts_for_piano_notes(notes: &[PianoNote], track_id: u32) -> Vec<(usize, i32)> {
+    let mut inputs: Vec<NotationOttavaInput> = Vec::new();
+    let mut indexes: Vec<usize> = Vec::new();
+    for (index, note) in notes.iter().enumerate() {
+        if note.track_id != track_id {
+            continue;
+        }
+        indexes.push(index);
+        inputs.push(NotationOttavaInput {
+            steps: diatonic_steps(note.pitch),
+            start_beat: f64::from(note.start_beat.max(0.0)),
+            voice: note.voice.min(3),
+            ottava: note.ottava,
+        });
+    }
+    let (_, shifts) = notation_ottava_analysis(&inputs);
+    indexes
+        .into_iter()
+        .zip(shifts)
+        .filter(|(_, shift)| *shift != 0)
+        .collect()
+}
+
 /// Pairs hairpin starts with the next same-direction end per
 /// (staff, voice) in onset order (batch 498): a FIFO queue per
 /// direction — the earliest open start closes first; unclosed
@@ -3032,6 +3253,7 @@ fn notation_note_at(
     visible: &[(usize, PianoNote)],
     x: f64,
     y: f64,
+    ottava_shifts: &[(usize, i32)],
 ) -> Option<usize> {
     if !x.is_finite() || !y.is_finite() {
         return None;
@@ -3047,7 +3269,11 @@ fn notation_note_at(
             f64::from(note.start_beat.max(0.0)),
             fallback_key,
         );
-        if notation_note_spelling(note.pitch, signature).steps != click_step {
+        // Batch 502: spanned heads paint one octave displaced;
+        // the hit row follows the displayed steps.
+        let displayed_steps =
+            notation_note_spelling(note.pitch, signature).steps + ottava_shift_for(ottava_shifts, *index);
+        if displayed_steps != click_step {
             continue;
         }
         let head_x = geometry.x_for_beat(f64::from(note.start_beat.max(0.0)));
@@ -3072,6 +3298,7 @@ fn notation_resize_hit(
     key_events: &[hirari_core_bridge::project_contracts::KeySignatureEventContract],
     fallback_key: KeySignatureContract,
     note: &PianoNote,
+    shift: i32,
     x: f64,
     y: f64,
     handle_px: f64,
@@ -3085,7 +3312,9 @@ fn notation_resize_hit(
         f64::from(note.start_beat.max(0.0)),
         fallback_key,
     );
-    if geometry.steps_at_local_y(y) != notation_note_spelling(note.pitch, signature).steps {
+    if geometry.steps_at_local_y(y)
+        != notation_note_spelling(note.pitch, signature).steps + shift
+    {
         return false;
     }
     let start = f64::from(note.start_beat.max(0.0));
@@ -3116,6 +3345,7 @@ fn notation_notes_in_marquee(
     y1: f64,
     x2: f64,
     y2: f64,
+    ottava_shifts: &[(usize, i32)],
 ) -> Vec<usize> {
     if !x1.is_finite() || !y1.is_finite() || !x2.is_finite() || !y2.is_finite() {
         return Vec::new();
@@ -3134,7 +3364,8 @@ fn notation_notes_in_marquee(
                 f64::from(note.start_beat.max(0.0)),
                 fallback_key,
             );
-            let steps = notation_note_spelling(note.pitch, signature).steps;
+            let steps = notation_note_spelling(note.pitch, signature).steps
+                + ottava_shift_for(ottava_shifts, *index);
             if steps < min_step || steps > max_step {
                 return None;
             }
@@ -3701,6 +3932,7 @@ fn paint_notation_note(
         slur_end: false,
         hairpin: 0,
         breath: false,
+        ottava: 0,
     };
     let (layout, _) = notation_layout_notes(std::slice::from_ref(&render), &[]);
     let note = &layout[0];
@@ -4076,6 +4308,7 @@ impl HirariAmeApp {
                 slur_end: note.slur_end,
                 hairpin: note.hairpin,
                 breath: note.breath,
+                ottava: note.ottava,
             });
             render_selected.push(selected);
         }
@@ -4087,6 +4320,10 @@ impl HirariAmeApp {
             .iter()
             .map(|measure| f64::from(measure.beat))
             .collect();
+        // Batch 502: ottava displacement before layout grouping
+        // (spans computed on unshifted steps; indexes carry over
+        // to layout notes, which preserve render order).
+        let ottava_spans = apply_ottava_shifts(&mut render_notes, &geometry);
         let (layout_notes, beam_groups) = notation_layout_notes(&render_notes, &bar_starts);
         // Paint-side window filter over the full-list layout: a head
         // paints when its sounding interval intersects the window (a
@@ -4253,6 +4490,17 @@ impl HirariAmeApp {
             scene,
             context,
             &notation_hairpins(&layout_notes, &geometry),
+            geometry.x0,
+            geometry.x0 + geometry.width,
+        );
+        // Batch 502: ottava lines + labels over their spans.
+        paint_notation_ottava_spans(
+            scene,
+            context,
+            &bounds,
+            &geometry,
+            &layout_notes,
+            &ottava_spans,
             geometry.x0,
             geometry.x0 + geometry.width,
         );
@@ -4438,6 +4686,9 @@ impl HirariAmeApp {
                     .as_ref()
                     .map_or_else(KeySignatureContract::default, |core| core.key_signature());
                 let key_events = self.key_signature_events.get();
+                // Batch 502: ottava-displaced heads hit-test on
+                // their displayed rows.
+                let ottava_shifts = ottava_shifts_for_piano_notes(&notes, track_id);
                 // Batch 447: a press on a note's end edge must arm
                 // Resize even when it lands at/after the exclusive
                 // end beat (where `notation_note_at`'s half-open body
@@ -4453,12 +4704,13 @@ impl HirariAmeApp {
                 } else {
                     visible
                         .iter()
-                        .find(|(_, candidate)| {
+                        .find(|(index, candidate)| {
                             notation_resize_hit(
                                 &geometry,
                                 &key_events,
                                 key_signature,
                                 candidate,
+                                ottava_shift_for(&ottava_shifts, *index),
                                 event.x,
                                 event.y,
                                 8.0,
@@ -4473,6 +4725,7 @@ impl HirariAmeApp {
                     &visible,
                     event.x,
                     event.y,
+                    &ottava_shifts,
                 ) {
                     Some(global_index) => {
                         let Some(note) = notes.get(global_index).cloned() else {
@@ -4535,6 +4788,7 @@ impl HirariAmeApp {
                                 &key_events,
                                 key_signature,
                                 &note,
+                                ottava_shift_for(&ottava_shifts, global_index),
                                 event.x,
                                 event.y,
                                 8.0,
@@ -4718,6 +4972,7 @@ impl HirariAmeApp {
                         .map(|(index, note)| (index, note.clone()))
                         .collect();
                     let marquee_key_events = self.key_signature_events.get();
+                    let marquee_shifts = ottava_shifts_for_piano_notes(&notes_now, track_id);
                     let hits = notation_notes_in_marquee(
                         &geometry,
                         &marquee_key_events,
@@ -4727,6 +4982,7 @@ impl HirariAmeApp {
                         y1,
                         x2,
                         y2,
+                        &marquee_shifts,
                     );
                     let mut effective = self.selected_notes.get();
                     if let Some(primary) = self.selected_note.get() {
@@ -4809,6 +5065,7 @@ mod tests {
             slur_end: false,
             hairpin: 0,
             breath: false,
+            ottava: 0,
         }
     }
 
@@ -4885,7 +5142,7 @@ mod tests {
                 &visible,
                 head.0,
                 head.1
-            ),
+            , &[]),
             Some(7)
         );
         // Just left of the head still grabs it (painted-head tolerance).
@@ -4897,7 +5154,7 @@ mod tests {
                 &visible,
                 head.0 - 5.0,
                 head.1
-            ),
+            , &[]),
             Some(7)
         );
         // Inside the body's span on the same row.
@@ -4909,7 +5166,7 @@ mod tests {
                 &visible,
                 head.0 + 5.0,
                 head.1
-            ),
+            , &[]),
             Some(7)
         );
         // The next staff step up at the same beat is empty staff space
@@ -4923,7 +5180,7 @@ mod tests {
                 &visible,
                 head.0,
                 f_row
-            ),
+            , &[]),
             None
         );
         // Same row, well past the note and its head: empty.
@@ -4935,7 +5192,7 @@ mod tests {
                 &visible,
                 head.0 + 100.0,
                 head.1
-            ),
+            , &[]),
             None
         );
     }
@@ -5098,15 +5355,16 @@ mod tests {
             slur_end: false,
             hairpin: 0,
             breath: false,
+            ottava: 0,
         };
         let (hx, hy) = head_at(&geometry, 64, 4.0);
         let end_x = geometry.x_for_beat(5.0) - geometry.x0;
-        assert!(notation_resize_hit(&geometry, &[], key, &note, end_x, hy, 8.0));
-        assert!(notation_resize_hit(&geometry, &[], key, &note, end_x + 5.0, hy, 8.0));
-        assert!(!notation_resize_hit(&geometry, &[], key, &note, hx, hy, 8.0), "head is a Move handle");
-        assert!(!notation_resize_hit(&geometry, &[], key, &note, end_x + 30.0, hy, 8.0), "far past the end");
+        assert!(notation_resize_hit(&geometry, &[], key, &note, 0, end_x, hy, 8.0));
+        assert!(notation_resize_hit(&geometry, &[], key, &note, 0, end_x + 5.0, hy, 8.0));
+        assert!(!notation_resize_hit(&geometry, &[], key, &note, 0, hx, hy, 8.0), "head is a Move handle");
+        assert!(!notation_resize_hit(&geometry, &[], key, &note, 0, end_x + 30.0, hy, 8.0), "far past the end");
         let other_row_y = geometry.y_for_pitch(65) - geometry.y0;
-        assert!(!notation_resize_hit(&geometry, &[], key, &note, end_x, other_row_y, 8.0), "wrong row");
+        assert!(!notation_resize_hit(&geometry, &[], key, &note, 0, end_x, other_row_y, 8.0), "wrong row");
     }
 
     #[test]
@@ -5197,16 +5455,16 @@ mod tests {
             y67 - 2.0,
             x_hi,
             y64 + 2.0,
-        );
+        &[]);
         assert_eq!(hits, vec![3, 5], "E4+G4 inside, C4 below the rect");
         // Reversed corners give the same set.
-        let hits_rev = notation_notes_in_marquee(&geometry, &[], key, &visible, x_hi, y64, x_lo, y67);
+        let hits_rev = notation_notes_in_marquee(&geometry, &[], key, &visible, x_hi, y64, x_lo, y67, &[]);
         assert_eq!(hits_rev, vec![3, 5]);
         // A rect on C4's row only.
-        let hits_c = notation_notes_in_marquee(&geometry, &[], key, &visible, x_lo, y60 - 1.0, x_hi, y60 + 1.0);
+        let hits_c = notation_notes_in_marquee(&geometry, &[], key, &visible, x_lo, y60 - 1.0, x_hi, y60 + 1.0, &[]);
         assert_eq!(hits_c, vec![9]);
         // Non-finite corners never hit.
-        assert!(notation_notes_in_marquee(&geometry, &[], key, &visible, f64::NAN, y64, x_hi, y67).is_empty());
+        assert!(notation_notes_in_marquee(&geometry, &[], key, &visible, f64::NAN, y64, x_hi, y67, &[]).is_empty());
         let _ = (x64, x67, x60);
     }
 
@@ -5570,7 +5828,7 @@ mod tests {
         let visible = vec![(7usize, test_note(64, 68.0, 1.0))];
         let (hx, hy) = head_at(&geometry, 64, 68.0);
         assert_eq!(
-            notation_note_at(&geometry, &[], KeySignatureContract::default(), &visible, hx, hy),
+            notation_note_at(&geometry, &[], KeySignatureContract::default(), &visible, hx, hy, &[]),
             Some(7)
         );
         // A click at the window's left edge is beat 64, not beat 0:
@@ -5583,7 +5841,7 @@ mod tests {
                 &visible,
                 0.0,
                 hy
-            ),
+            , &[]),
             None
         );
     }
@@ -5743,19 +6001,19 @@ mod tests {
         let fallback = KeySignatureContract::default();
         let (ex, ey) = head_at(&geometry, 64, 4.0);
         assert_eq!(
-            notation_note_at(&geometry, &events, fallback, &visible, ex, ey),
+            notation_note_at(&geometry, &events, fallback, &visible, ex, ey, &[]),
             Some(0),
             "beat-4 note hits on the E row under the Eb event"
         );
         let (dx, dy) = head_at(&geometry, 62, 0.0);
         assert_eq!(
-            notation_note_at(&geometry, &events, fallback, &visible, dx, dy),
+            notation_note_at(&geometry, &events, fallback, &visible, dx, dy, &[]),
             Some(1),
             "beat-0 note still hits on the D row under the fallback"
         );
         let (dx4, dy4) = head_at(&geometry, 62, 4.0);
         assert_eq!(
-            notation_note_at(&geometry, &events, fallback, &visible, dx4, dy4),
+            notation_note_at(&geometry, &events, fallback, &visible, dx4, dy4, &[]),
             None,
             "the beat-4 note no longer lives on the D row"
         );
@@ -5833,9 +6091,9 @@ mod tests {
         let geometry = test_geometry();
         let visible = vec![(3usize, test_note(63, 4.0, 1.0))];
         let (hx, hy) = head_at(&geometry, 64, 4.0);
-        assert_eq!(notation_note_at(&geometry, &[], eb, &visible, hx, hy), Some(3));
+        assert_eq!(notation_note_at(&geometry, &[], eb, &visible, hx, hy, &[]), Some(3));
         let (dx, dy) = head_at(&geometry, 62, 4.0);
-        assert_eq!(notation_note_at(&geometry, &[], eb, &visible, dx, dy), None);
+        assert_eq!(notation_note_at(&geometry, &[], eb, &visible, dx, dy, &[]), None);
 
         // Sharp-key contrast (G major): F# is in key on the F row with
         // no glyph; F natural cancels with a natural sign.
@@ -6019,7 +6277,7 @@ mod tests {
         let visible = vec![(7usize, test_note(64, 84.0, 1.0))];
         let (hx, hy) = head_at(&geometry, 64, 84.0);
         assert_eq!(
-            notation_note_at(&geometry, &[], KeySignatureContract::default(), &visible, hx, hy),
+            notation_note_at(&geometry, &[], KeySignatureContract::default(), &visible, hx, hy, &[]),
             Some(7),
             "the head hits at its zoomed, manually offset position"
         );
@@ -6031,7 +6289,7 @@ mod tests {
                 &visible,
                 0.0,
                 hy
-            ),
+            , &[]),
             None,
             "the window left edge is beat 80, not the note's beat 84"
         );
@@ -6170,6 +6428,7 @@ mod tests {
             slur_end: false,
             hairpin: 0,
             breath: false,
+            ottava: 0,
         }
     }
 
@@ -6675,6 +6934,108 @@ mod tests {
         let plain = render_test_note(64, 1.0, 1.0);
         let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0]);
         assert!(layout[0].breath && !layout[1].breath);
+    }
+
+    #[test]
+    fn ottava_analysis_pairs_spans_and_shifts_whole_line() {
+        // Batch 502: an 8va span shifts every note in its line
+        // between start and end (onset order) by -7 steps; an
+        // 8vb span in the bass shifts +7; unmatched ends and
+        // unclosed starts mint nothing.
+        let input = |steps: i32, beat: f64, ottava: u8| NotationOttavaInput {
+            steps,
+            start_beat: beat,
+            voice: 0,
+            ottava,
+        };
+        let inputs = vec![
+            input(10, 0.0, 1),
+            input(12, 1.0, 0),
+            input(14, 2.0, 0),
+            input(16, 3.0, 2),
+            input(12, 4.0, 0),
+            input(-4, 0.0, 3),
+            input(-2, 1.0, 4),
+            input(-6, 2.0, 2),
+            input(8, 5.0, 1),
+        ];
+        let (spans, shifts) = notation_ottava_analysis(&inputs);
+        assert_eq!(
+            spans
+                .iter()
+                .map(|s| (s.from, s.to, s.above, s.on_treble))
+                .collect::<Vec<_>>(),
+            vec![(0, 3, true, true), (5, 6, false, false)],
+            "FIFO pairing per staff/direction: {spans:?}"
+        );
+        assert_eq!(shifts, vec![-7, -7, -7, -7, 0, 7, 7, 0, 0]);
+        // Line rows: 8va above its staff, 8vb below it.
+        let geometry = test_geometry();
+        assert_eq!(
+            notation_ottava_line_y(true, true, &geometry),
+            geometry.treble_top - 16.0
+        );
+        assert_eq!(
+            notation_ottava_line_y(false, false, &geometry),
+            geometry.bass_top + 4.0 * geometry.line_w + 16.0
+        );
+    }
+
+    #[test]
+    fn ottava_shifts_displace_heads_and_hit_test_follows_displayed_row() {
+        let geometry = test_geometry();
+        let mut notes: Vec<NotationRenderNote> = [76u8, 79, 81, 84]
+            .into_iter()
+            .enumerate()
+            .map(|(i, pitch)| render_test_note(pitch, i as f64, 1.0))
+            .collect();
+        notes[0].ottava = 1;
+        notes[3].ottava = 2;
+        let sounding_steps: Vec<i32> = notes.iter().map(|n| n.steps).collect();
+        let spans = apply_ottava_shifts(&mut notes, &geometry);
+        assert_eq!(spans.len(), 1);
+        assert_eq!((spans[0].from, spans[0].to, spans[0].above), (0, 3, true));
+        for (note, sounding) in notes.iter().zip(&sounding_steps) {
+            assert_eq!(note.steps, sounding - 7, "8va heads sit an octave lower");
+            assert_eq!(note.y, geometry.y_for_steps(note.steps));
+        }
+        // Layout keeps the displaced steps.
+        let (layout, _) = notation_layout_notes(&notes, &[0.0, 4.0]);
+        assert_eq!(layout[0].steps, sounding_steps[0] - 7);
+
+        // Hit-test resolves the displaced head only with shifts.
+        let visible = vec![(3usize, test_note(76, 4.0, 1.0))];
+        let displayed =
+            notation_note_spelling(76, KeySignatureContract::default()).steps - 7;
+        let (hx, hy) = (
+            geometry.x_for_beat(4.0) - geometry.x0,
+            geometry.y_for_steps(displayed) - geometry.y0,
+        );
+        assert_eq!(
+            notation_note_at(
+                &geometry,
+                &[],
+                KeySignatureContract::default(),
+                &visible,
+                hx,
+                hy,
+                &[(3, -7)]
+            ),
+            Some(3)
+        );
+        assert_eq!(
+            notation_note_at(
+                &geometry,
+                &[],
+                KeySignatureContract::default(),
+                &visible,
+                hx,
+                hy,
+                &[]
+            ),
+            None,
+            "without the shift the displayed row is empty staff space"
+        );
     }
 
     #[test]
@@ -7550,6 +7911,7 @@ mod tests {
                 slur_end: false,
                 hairpin: 0,
                 breath: false,
+                ottava: 0,
             }
         };
         let notes = vec![

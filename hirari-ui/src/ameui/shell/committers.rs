@@ -340,6 +340,7 @@ impl HirariAmeApp {
                     slur_end: false,
                     hairpin: 0,
                     breath: false,
+                    ottava: 0,
                 });
             }
             PianoEditKind::Move => {

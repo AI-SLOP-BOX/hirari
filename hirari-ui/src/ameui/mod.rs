@@ -644,6 +644,7 @@ mod undo_checked_tests {
             slur_end: false,
             hairpin: 0,
             breath: false,
+            ottava: 0,
         };
         assert!(replace_notes(
             &core,
@@ -879,6 +880,7 @@ fn notes_to_contracts(core: &HirariCore, notes: &[PianoNote]) -> Vec<MidiNoteCon
                 slur_end: note.slur_end,
                 hairpin: note.hairpin,
                 breath: note.breath,
+                ottava: note.ottava,
             }
         })
         .collect()

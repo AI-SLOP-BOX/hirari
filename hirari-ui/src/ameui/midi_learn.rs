@@ -313,6 +313,7 @@ impl MidiTake {
                 slur_end: false,
                 hairpin: 0,
                 breath: false,
+                ottava: 0,
             });
         }
     }

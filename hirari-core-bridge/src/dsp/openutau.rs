@@ -142,6 +142,7 @@ pub fn notes_as_midi(
             slur_end: false,
             hairpin: 0,
             breath: false,
+            ottava: 0,
         };
         contract.validate().map_err(|error| error.to_string())?;
         result.push(contract);

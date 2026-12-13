@@ -617,6 +617,7 @@ fn piano_geometry_fits_notes_and_inverts() {
             slur_end: false,
             hairpin: 0,
             breath: false,
+            ottava: 0,
         },
         PianoNote {
             track_id: 0,
@@ -644,6 +645,7 @@ fn piano_geometry_fits_notes_and_inverts() {
             slur_end: false,
             hairpin: 0,
             breath: false,
+            ottava: 0,
         },
     ];
     // 640px / 128 beats = 5 px/beat; pitches 58..74 = 17 rows.
@@ -691,6 +693,7 @@ fn note_at_hits_pitch_and_beat() {
             slur_end: false,
             hairpin: 0,
             breath: false,
+            ottava: 0,
         },
         PianoNote {
             track_id: 0,
@@ -718,6 +721,7 @@ fn note_at_hits_pitch_and_beat() {
             slur_end: false,
             hairpin: 0,
             breath: false,
+            ottava: 0,
         },
     ];
     let geometry = piano_roll_geometry(640.0, 170.0, 128.0, &notes);

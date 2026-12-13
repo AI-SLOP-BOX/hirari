@@ -4892,6 +4892,7 @@ mod navigation_tests {
                 slur_end: false,
                 hairpin: 0,
                 breath: false,
+                ottava: 0,
             }
         };
         assert!(core.replace_midi_note_contracts(

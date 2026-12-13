@@ -180,6 +180,7 @@ fn midi_contracts_from_packed(
             slur_end: false,
             hairpin: 0,
             breath: false,
+            ottava: 0,
         };
         if note.validate().is_err() {
             return None;

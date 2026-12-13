@@ -25,6 +25,7 @@ fn authored_transform_note(start_sample: u64) -> crate::project_contracts::MidiN
         slur_end: false,
         hairpin: 0,
         breath: false,
+        ottava: 0,
     }
 }
 

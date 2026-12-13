@@ -227,6 +227,7 @@ impl HirariCore {
                         slur_end: false,
                         hairpin: 0,
                         breath: false,
+                        ottava: 0,
                     },
                 );
             }
@@ -287,6 +288,7 @@ impl HirariCore {
                         slur_end: false,
                         hairpin: 0,
                         breath: false,
+                        ottava: 0,
                     },
                 );
             }

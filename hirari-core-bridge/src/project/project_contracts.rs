@@ -898,6 +898,14 @@ pub struct MidiNoteContract {
     /// true, so legacy documents stay byte-identical.
     #[serde(default, skip_serializing_if = "is_false")]
     pub breath: bool,
+    /// Ottava span role (batch 502): 0 = none, 1 = 8va start,
+    /// 2 = 8va end, 3 = 8vb start, 4 = 8vb end. Spanned notes
+    /// DISPLAY an octave displaced (8va heads sit 7 diatonic
+    /// steps lower; playback ignores it — it is pure notation
+    /// authorship, like `voice`). Serialized only when nonzero,
+    /// so legacy documents stay byte-identical.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub ottava: u8,
 }
 
 /// MIDI messages emitted for an articulation at note-on or note-off.
@@ -1227,6 +1235,9 @@ impl MidiNoteContract {
         }
         if self.hairpin > 4 {
             bail!("MIDI note hairpin role is outside the supported range (0..=4)");
+        }
+        if self.ottava > 4 {
+            bail!("MIDI note ottava role is outside the supported range (0..=4)");
         }
         Ok(())
     }

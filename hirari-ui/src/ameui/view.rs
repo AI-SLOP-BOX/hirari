@@ -2135,6 +2135,46 @@ impl HirariAmeApp {
                                 .into(),
                         );
                     }
+                    // Ottava toggles (batch 502): same buttons and
+                    // semantics as the piano-roll toolbar's.
+                    for (label, action, above) in [
+                        ("8VA", "notation.toggle_8va", true),
+                        ("8VB", "notation.toggle_8vb", false),
+                    ] {
+                        let ottava_core = self.core.clone();
+                        let ottava_notes = self.piano_notes.clone();
+                        let ottava_selected = self.selected_note.clone();
+                        let ottava_multi = self.selected_notes.clone();
+                        let ottava_track = self.piano_track.clone();
+                        let ottava_locked = self.arrange_locked.clone();
+                        let ottava_feedback = self.transport_feedback.clone();
+                        let ottava_status = self.status.clone();
+                        notation_voice_views.push(
+                            ButtonView::new(label)
+                                .small()
+                                .secondary()
+                                .tooltip(&format!(
+                                    "Toggle an {} ottava display span over the selected notes on this track (one undo entry)",
+                                    label.to_lowercase()
+                                ))
+                                .action_id(action)
+                                .on_press(move |_| {
+                                    let Some(core) = &ottava_core else { return };
+                                    crate::ameui::shell::draw_piano::toggle_ottava_on_selected_notes(
+                                        core,
+                                        &ottava_notes,
+                                        &ottava_selected,
+                                        &ottava_multi,
+                                        &ottava_track,
+                                        &ottava_locked,
+                                        &ottava_feedback,
+                                        &ottava_status,
+                                        above,
+                                    );
+                                })
+                                .into(),
+                        );
+                    }
                     let score_export_status = self.status.clone();
                     let score_export_slot = self.pending_score_export.clone();
                     let score_export_open = self.score_export_dialog_open.clone();

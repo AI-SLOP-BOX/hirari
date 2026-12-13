@@ -789,6 +789,7 @@ impl HirariAmeApp {
                                         slur_end: false,
                                         hairpin: 0,
                                         breath: false,
+                                        ottava: 0,
                                     });
                                     changed = true;
                                 }
@@ -903,6 +904,7 @@ mod tests {
             slur_end: false,
             hairpin: 0,
             breath: false,
+            ottava: 0,
         }
     }
 
