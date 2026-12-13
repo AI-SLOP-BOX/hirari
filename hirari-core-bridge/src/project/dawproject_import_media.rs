@@ -624,6 +624,10 @@ let mut media_path_by_source = HashMap::<String, String>::new();
                             .and_then(|value| value.parse::<u8>().ok())
                             .map(|value| value.min(5))
                             .unwrap_or(0);
+                        // Batch 515: arpeggio mark, same truthy parse.
+                        let arpeggio = note
+                            .attribute("arpeggio")
+                            .is_some_and(|value| value == "true" || value == "1");
                         let id_velocity = (velocity * 127.0).round().clamp(1.0, 127.0) as u8;
                         midi_notes.push(MidiNoteContract {
                             region_id: 0,
@@ -653,7 +657,7 @@ let mut media_path_by_source = HashMap::<String, String>::new();
                             breath,
                             ottava,
                             ornament,
-                            arpeggio: false,
+                            arpeggio,
                         });
                     }
                 }
