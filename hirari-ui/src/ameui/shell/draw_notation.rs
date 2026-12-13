@@ -1673,6 +1673,59 @@ fn notation_layout_notes(
             slot.tuplet_label = Some(tuplet.label);
         }
     }
+    // Batch 481: within-bar accidental carry (standard engraving
+    // rule): once an alteration is printed on a staff step in a
+    // bar, later notes needing the SAME alteration on that step
+    // in the same bar paint no glyph. The prevailing map resets
+    // at barlines; different alterations repaint and re-seat it.
+    {
+        let mut sorted_bars: Vec<f64> = bar_starts
+            .iter()
+            .copied()
+            .filter(|beat| beat.is_finite())
+            .collect();
+        sorted_bars.sort_by(f64::total_cmp);
+        sorted_bars.dedup_by(|a, b| (*a - *b).abs() < 1.0e-6);
+        let mut order: Vec<usize> = (0..layout.len()).collect();
+        order.sort_by(|&a, &b| {
+            layout[a]
+                .start_beat
+                .total_cmp(&layout[b].start_beat)
+                .then_with(|| layout[b].steps.cmp(&layout[a].steps))
+        });
+        let mut prevailing: std::collections::HashMap<i32, i8> =
+            std::collections::HashMap::new();
+        let mut current_bar: Option<f64> = None;
+        for index in order {
+            let start = layout[index].start_beat;
+            if !start.is_finite() {
+                continue;
+            }
+            let bar = sorted_bars
+                .iter()
+                .copied()
+                .filter(|bar| *bar <= start + 1.0e-6)
+                .next_back();
+            if bar != current_bar {
+                prevailing.clear();
+                current_bar = bar;
+            }
+            let Some(symbol) = layout[index].accidental else {
+                continue;
+            };
+            let alter = match symbol {
+                "#" => 1,
+                "b" => -1,
+                _ => 0,
+            };
+            let step = layout[index].steps;
+            if prevailing.get(&step) == Some(&alter) {
+                layout[index].accidental = None;
+            } else {
+                prevailing.insert(step, alter);
+            }
+        }
+    }
     // Batch 467: dynamic markings at level changes, per staff in
     // onset order (voices share the staff's dynamic line; grace
     // notes neither mark nor move the running level).
@@ -5552,6 +5605,30 @@ mod tests {
         assert_eq!(
             layout[0].stem_up, layout[1].stem_up,
             "beamed stems stay unified under the group rule"
+        );
+    }
+
+    #[test]
+    fn accidentals_carry_within_the_bar_only() {
+        // F#4 (66) under C major spells with `#` on the F row:
+        // the first prints, the repeat in the same bar is
+        // suppressed, the next bar prints again. A natural on the
+        // same row re-seats the prevailing alteration.
+        let mut natural = render_test_note(65, 3.0, 1.0);
+        natural.accidental = Some("\u{266e}");
+        let notes = vec![
+            render_test_note(66, 0.0, 1.0),
+            render_test_note(66, 1.0, 1.0),
+            natural,
+            render_test_note(66, 4.0, 1.0),
+        ];
+        let (layout, _) = notation_layout_notes(&notes, &[0.0, 4.0, 8.0]);
+        let accidentals: Vec<Option<&str>> =
+            layout.iter().map(|note| note.accidental).collect();
+        assert_eq!(
+            accidentals,
+            vec![Some("#"), None, Some("\u{266e}"), Some("#")],
+            "carry within the bar, reprint after the barline: {accidentals:?}"
         );
     }
 
