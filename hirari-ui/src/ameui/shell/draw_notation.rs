@@ -1215,6 +1215,10 @@ struct NotationLayoutNote {
     accidental: Option<&'static str>,
     /// Courtesy accidentals parenthesize (batch 530).
     accidental_parenthesized: bool,
+    /// Chord-accidental stagger (batch 536): extra leftward
+    /// shift in px so simultaneous accidentals on nearby steps
+    /// do not overprint.
+    accidental_stagger: f64,
     start_beat: f64,
     length_beats: f64,
     x: f64,
@@ -2132,6 +2136,7 @@ fn notation_layout_notes(
                 steps: note.steps,
                 accidental: note.accidental,
                 accidental_parenthesized: false,
+                accidental_stagger: 0.0,
                 start_beat: note.start_beat,
                 length_beats: note.length_beats,
                 x: note.x,
@@ -2343,6 +2348,25 @@ fn notation_layout_notes(
                 layout[index].accidental_parenthesized = true;
             }
             prevailing.insert(step, alter);
+        }
+    }
+    // Batch 536: chord accidental stagger — simultaneous
+    // accidentals on nearby steps shift left in descending
+    // step order (highest closest to the heads) so glyphs do
+    // not overprint. Runs after the carry/courtesy pass, so
+    // only accidentals that actually paint participate.
+    for members in notation_chord_onsets(notes).values() {
+        let mut flagged: Vec<usize> = members
+            .iter()
+            .copied()
+            .filter(|&index| layout[index].accidental.is_some())
+            .collect();
+        if flagged.len() < 2 {
+            continue;
+        }
+        flagged.sort_by(|&a, &b| layout[b].steps.cmp(&layout[a].steps));
+        for (rank, index) in flagged.into_iter().enumerate() {
+            layout[index].accidental_stagger = rank as f64 * 11.0;
         }
     }
     // Batch 467: dynamic markings at level changes, per staff in
@@ -4957,7 +4981,7 @@ fn paint_notation_note_model(
             scene,
             bounds,
             &text,
-            x - dx,
+            x - dx - note.accidental_stagger,
             y - 4.0,
             11.0,
             context.theme().text,
@@ -8992,6 +9016,23 @@ mod tests {
         assert_eq!(beats, vec![8.0, 16.0, 20.0]);
         assert!(notation_change_barline_beats(&[], &[]).is_empty());
         assert!(notation_change_barline_beats(&[(0.0, 4, 4)], &[]).is_empty());
+    }
+
+    #[test]
+    fn chord_accidentals_stagger_highest_closest() {
+        // Batch 536: simultaneous accidentals on adjacent steps
+        // stagger left in descending-step order; singles stay.
+        let notes = vec![
+            render_test_note(66, 0.0, 1.0),
+            render_test_note(68, 0.0, 1.0),
+            render_test_note(67, 2.0, 1.0),
+        ];
+        let (layout, _) = notation_layout_notes(&notes, &[0.0, 4.0]);
+        assert_eq!(layout[0].accidental, Some("#"), "F# paints");
+        assert_eq!(layout[1].accidental, Some("#"), "G# paints");
+        assert_eq!(layout[0].accidental_stagger, 11.0, "lower step shifts left");
+        assert_eq!(layout[1].accidental_stagger, 0.0, "highest stays closest");
+        assert_eq!(layout[2].accidental_stagger, 0.0, "single accidental unstaggered");
     }
 
     #[test]
