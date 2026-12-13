@@ -4181,6 +4181,99 @@ fn paint_notation_tremolos(scene: &mut vello::Scene, context: &CanvasContext, la
     }
 }
 
+/// One trill continuation span (batch 523): from the trill
+/// note to the next onset in its line.
+#[derive(Debug, Clone, PartialEq)]
+struct NotationTrillLine {
+    from: usize,
+    to: usize,
+    y: f64,
+}
+
+/// Pairs each trill-marked note with the next onset in its
+/// (staff, voice) line (batch 523): the continuation line runs
+/// from the trill head to that next head at the ornament row.
+/// A trill with no following onset paints its mark only
+/// (declared). Grace notes participate like any note.
+fn notation_trill_lines(layout: &[NotationLayoutNote]) -> Vec<NotationTrillLine> {
+    let mut out: Vec<NotationTrillLine> = Vec::new();
+    for on_treble in [true, false] {
+        for voice in 0..=3u8 {
+            let mut order: Vec<usize> = (0..layout.len())
+                .filter(|&index| {
+                    (layout[index].steps >= 2) == on_treble && layout[index].voice == voice
+                })
+                .collect();
+            order.sort_by(|&a, &b| {
+                layout[a]
+                    .start_beat
+                    .total_cmp(&layout[b].start_beat)
+                    .then_with(|| layout[b].steps.cmp(&layout[a].steps))
+            });
+            for (pos, &index) in order.iter().enumerate() {
+                if layout[index].ornament != 1 {
+                    continue;
+                }
+                let Some(&next) = order.get(pos + 1) else {
+                    continue;
+                };
+                let a = &layout[index];
+                let y = notation_ornament_center(a.x, a.y, a.stem_up).1;
+                out.push(NotationTrillLine {
+                    from: index,
+                    to: next,
+                    y,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Wavy points for one trill continuation (batch 523): from
+/// just right of the trill glyph to the next head's left
+/// edge, alternating ±2px every 6px. Pure so painter and
+/// tests share one definition.
+fn notation_trill_line_points(x0: f64, x1: f64, y: f64) -> Vec<(f64, f64)> {
+    let mut points = Vec::new();
+    let mut x = x0;
+    let mut flip = false;
+    while x < x1 {
+        points.push((x, y + if flip { 2.0 } else { -2.0 }));
+        flip = !flip;
+        x += 6.0;
+    }
+    points.push((x1, y));
+    points
+}
+
+/// Strokes trill continuation lines (batch 523) after the
+/// ornament marks so the wiggle caps the glyph row.
+fn paint_notation_trill_lines(
+    scene: &mut vello::Scene,
+    context: &CanvasContext,
+    layout: &[NotationLayoutNote],
+    lines: &[NotationTrillLine],
+) {
+    let note_color = themed(context.theme().text, 235);
+    let stroke = Stroke::new(1.25);
+    for line in lines {
+        let (Some(a), Some(b)) = (layout.get(line.from), layout.get(line.to)) else {
+            continue;
+        };
+        let points = notation_trill_line_points(a.x + 9.0, b.x - 5.5, line.y);
+        if points.len() < 2 {
+            continue;
+        }
+        let mut path = vello::kurbo::BezPath::new();
+        path.move_to(points[0]);
+        for point in &points[1..] {
+            path.line_to(*point);
+        }
+        scene.stroke(&stroke, Affine::IDENTITY, note_color, None, &path);
+    }
+}
+
 /// Fingering digit position (batch 522): centered on the
 /// head column, farther opposite the stem than the ornament
 /// row (±26px vs ±17px) so both marks can coexist. Pure so
@@ -5171,6 +5264,13 @@ impl HirariAmeApp {
                 paint_notation_ornament(scene, context, &bounds, note);
             }
         }
+        // Batch 523: trill continuation lines after the marks.
+        paint_notation_trill_lines(
+            scene,
+            context,
+            &layout_notes,
+            &notation_trill_lines(&layout_notes),
+        );
         // Batch 514: arpeggio wiggle lines (grouped over the
         // full list like ties; the canvas clips offscreen spans).
         paint_notation_arpeggios(scene, context, &notation_arpeggio_spans(&layout_notes));
@@ -8025,6 +8125,40 @@ mod tests {
         let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0]);
         assert_eq!(layout[0].fingering, 3);
         assert_eq!(layout[1].fingering, 0);
+    }
+
+    #[test]
+    fn trill_lines_pair_with_next_onset_and_wiggle_between_heads() {
+        // Batch 523: a trill continues to the next onset in its
+        // line; a trailing trill paints its mark only.
+        let mut trill = render_test_note(64, 0.0, 1.0);
+        trill.ornament = 1;
+        let next = render_test_note(67, 1.0, 1.0);
+        let mut trailing = render_test_note(69, 2.0, 1.0);
+        trailing.ornament = 1;
+        let other_voice = {
+            let mut n = render_test_note(71, 3.0, 1.0);
+            n.voice = 1;
+            n
+        };
+        let (layout, _) = notation_layout_notes(&[trill, next, trailing, other_voice], &[0.0, 8.0]);
+        let lines = notation_trill_lines(&layout);
+        assert_eq!(
+            lines.iter().map(|l| (l.from, l.to)).collect::<Vec<_>>(),
+            vec![(0, 1)],
+            "only the followed trill continues: {lines:?}"
+        );
+        // Row follows the trill note's ornament center.
+        assert_eq!(
+            lines[0].y,
+            notation_ornament_center(layout[0].x, layout[0].y, layout[0].stem_up).1
+        );
+        // Wiggle alternates ±2px and lands on the next head edge.
+        let points = notation_trill_line_points(10.0, 40.0, 50.0);
+        assert_eq!(points[0], (10.0, 48.0));
+        assert_eq!(points[1], (16.0, 52.0));
+        assert_eq!(points.last().unwrap(), &(40.0, 50.0));
+        assert!(notation_trill_line_points(40.0, 40.0, 50.0).len() >= 1);
     }
 
     #[test]
