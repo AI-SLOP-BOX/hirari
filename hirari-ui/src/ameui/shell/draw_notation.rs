@@ -390,6 +390,44 @@ fn notation_pedal_spans(
     spans
 }
 
+/// Time-signature glyphs to paint (batch 528): the prevailing
+/// meter at the window start (marked initial) plus every
+/// meter change strictly inside the window. Meters are
+/// `(beat, numerator, denominator)` triples from
+/// `valid_time_signatures`; the prevailing meter defaults to
+/// 4/4 before the first event (the `time_signature_at`
+/// convention). Pure so placement policy is testable.
+fn notation_time_signatures(
+    meters: &[(f64, u8, u8)],
+    window_start: f64,
+    window_beats: f64,
+) -> Vec<(f64, u8, u8, bool)> {
+    let window_start = if window_start.is_finite() {
+        window_start.max(0.0)
+    } else {
+        0.0
+    };
+    let window_end = window_start + sanitize_notation_window_beats(window_beats);
+    let mut prevailing: (u8, u8) = (4, 4);
+    for &(beat, num, den) in meters {
+        if beat.is_finite() && beat <= window_start + 1.0e-6 {
+            prevailing = (num, den);
+        }
+    }
+    let mut out: Vec<(f64, u8, u8, bool)> =
+        vec![(window_start, prevailing.0, prevailing.1, true)];
+    for &(beat, num, den) in meters {
+        if !beat.is_finite() || beat <= window_start + 1.0e-6 || beat >= window_end {
+            continue;
+        }
+        if (num, den) != prevailing {
+            out.push((beat, num, den, false));
+            prevailing = (num, den);
+        }
+    }
+    out
+}
+
 /// Diatonic step of a chromatic pitch, with C4 == 0 and 7 steps per
 /// octave. Black keys share the step of the white key below them
 /// (`DIATONIC` repeats each natural's step for its sharp), so the
@@ -5231,7 +5269,7 @@ impl HirariAmeApp {
                 .iter()
                 .map(|note| note.start_beat)
                 .collect();
-            for (_beat, signature, prev, run_start_x) in notation_signature_reprints(
+            let reprints = notation_signature_reprints(
                 &key_events,
                 &note_starts,
                 window_start,
@@ -5239,7 +5277,8 @@ impl HirariAmeApp {
                 geometry.x0,
                 geometry.px_per_beat,
                 key_signature,
-            ) {
+            );
+            for (_beat, signature, prev, run_start_x) in reprints.iter().copied() {
                 for treble in [true, false] {
                     // Batch 509: naturals cancelling the previous
                     // signature first, then the new glyphs.
@@ -5272,6 +5311,56 @@ impl HirariAmeApp {
                     }
                 }
             }
+        // Batch 528: time-signature glyphs — the prevailing
+        // meter after the initial key glyphs, plus every
+        // mid-window change after any key-reprint run at the
+        // same beat. Numerator over denominator per staff.
+        {
+            let meter_events = self.core.as_ref().map_or_else(Vec::new, |core| {
+                crate::ui_shared::arrange_model::valid_time_signatures(
+                    &core.get_time_signature_events(),
+                )
+            });
+            let initial_key_glyphs =
+                notation_signature_glyphs(glyph_signature, true).len() as f64;
+            for (beat, numerator, denominator, initial) in
+                notation_time_signatures(&meter_events, window_start, window_beats)
+            {
+                let mut x = geometry.x_for_beat(beat) + 6.0;
+                if initial {
+                    x = x0 + 40.0 + initial_key_glyphs * 8.0 + 6.0;
+                } else if let Some((_, new_sig, prev_sig, run_start_x)) = reprints
+                    .iter()
+                    .find(|(reprint_beat, _, _, _)| (reprint_beat - beat).abs() <= 1.0e-6)
+                {
+                    let run_glyphs = notation_signature_glyphs(*prev_sig, true).len()
+                        + notation_signature_glyphs(*new_sig, true).len();
+                    x = x.max(run_start_x + run_glyphs as f64 * 8.0 + 4.0);
+                }
+                for staff_top in [treble_top, bass_top] {
+                    context.draw_text(
+                        scene,
+                        &bounds,
+                        &numerator.to_string(),
+                        x,
+                        staff_top + 1.0,
+                        11.0,
+                        context.theme().text,
+                        None,
+                    );
+                    context.draw_text(
+                        scene,
+                        &bounds,
+                        &denominator.to_string(),
+                        x,
+                        staff_top + 13.0,
+                        11.0,
+                        context.theme().text,
+                        None,
+                    );
+                }
+            }
+        }
         }
         // Interior rests (batch 460) under the noteheads: gaps in
         // each (staff, voice) line's own timeline. Batch 485:
@@ -8490,6 +8579,49 @@ mod tests {
         let plain = render_test_note(64, 1.0, 1.0);
         let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0]);
         assert!(layout[0].let_ring && !layout[1].let_ring);
+    }
+
+    #[test]
+    fn time_signatures_resolve_prevailing_and_window_changes() {
+        // Batch 528: prevailing meter at window start (default
+        // 4/4 before any event), changes inside the window,
+        // consecutive duplicates collapsed.
+        let meters: Vec<(f64, u8, u8)> =
+            vec![(0.0, 3, 4), (4.0, 3, 4), (8.0, 6, 8), (16.0, 2, 2), (40.0, 5, 4)];
+        assert_eq!(
+            notation_time_signatures(&meters, 0.0, 64.0),
+            vec![
+                (0.0, 3, 4, true),
+                (8.0, 6, 8, false),
+                (16.0, 2, 2, false),
+                (40.0, 5, 4, false),
+            ]
+        );
+        // Window starting mid-meter: prevailing carries in.
+        assert_eq!(
+            notation_time_signatures(&meters, 6.0, 64.0),
+            vec![
+                (6.0, 3, 4, true),
+                (8.0, 6, 8, false),
+                (16.0, 2, 2, false),
+                (40.0, 5, 4, false),
+            ]
+        );
+        // No events: the 4/4 default paints at the window start.
+        assert_eq!(
+            notation_time_signatures(&[], 4.0, 64.0),
+            vec![(4.0, 4, 4, true)]
+        );
+        // Changes at/after the (sanitized) window end are out:
+        // span 32 ends at 32, so the beat-40 change is excluded.
+        assert_eq!(
+            notation_time_signatures(&meters, 0.0, 32.0),
+            vec![
+                (0.0, 3, 4, true),
+                (8.0, 6, 8, false),
+                (16.0, 2, 2, false),
+            ]
+        );
     }
 
     #[test]
