@@ -432,5 +432,89 @@ impl HirariCore {
         }
     }
 
+    /// Batch 554: explicit offline center-stem separation of a
+    /// WAV file into vocal/accompaniment WAVs via the classical
+    /// STFT center-mask prototype
+    /// (`crate::center_stem_separation`). Mono input is treated
+    /// as dual-mono; more than 2 channels are refused; outputs
+    /// are always stereo PCM16. This is a bounded DSP path —
+    /// no AI multi-stem model (declared). Returns a diagnostic
+    /// JSON document (`ok`, backend, frames, RMS levels).
+    pub fn separate_center_stems_diagnostic_json(
+        &self,
+        input_path: &str,
+        vocal_path: &str,
+        accompaniment_path: &str,
+    ) -> String {
+        let fail = |error: String| {
+            serde_json::json!({ "ok": false, "error": error }).to_string()
+        };
+        let (samples, sample_rate_f64, channels, _bits) =
+            match crate::preview_audio_runtime::decode_wav(std::path::Path::new(input_path)) {
+                Ok(decoded) => decoded,
+                Err(error) => return fail(error),
+            };
+        if channels == 0 || channels > 2 {
+            return fail(format!(
+                "center separation needs mono or stereo input, got {channels} channels"
+            ));
+        }
+        let sample_rate = sample_rate_f64.round() as u32;
+        if sample_rate == 0 {
+            return fail("center separation: invalid sample rate".to_owned());
+        }
+        let stereo: Vec<f32> = if channels == 1 {
+            samples.iter().flat_map(|s| [*s, *s]).collect()
+        } else {
+            samples
+        };
+        let (vocal, accompaniment) = match crate::center_stem_separation::separate_center_stems(
+            &stereo,
+            &crate::center_stem_separation::CenterSeparationOptions::default(),
+        ) {
+            Ok(stems) => stems,
+            Err(error) => return fail(error),
+        };
+        if let Err(error) =
+            crate::export::write_wav_pcm16(std::path::Path::new(vocal_path), &vocal, sample_rate, 2)
+        {
+            return fail(format!("vocal write failed: {error:?}"));
+        }
+        if let Err(error) = crate::export::write_wav_pcm16(
+            std::path::Path::new(accompaniment_path),
+            &accompaniment,
+            sample_rate,
+            2,
+        ) {
+            return fail(format!("accompaniment write failed: {error:?}"));
+        }
+        let rms_dbfs = |signal: &[f32]| -> f64 {
+            if signal.is_empty() {
+                return -120.0;
+            }
+            let energy = signal
+                .iter()
+                .map(|v| f64::from(*v) * f64::from(*v))
+                .sum::<f64>()
+                / signal.len() as f64;
+            if energy <= 0.0 {
+                -120.0
+            } else {
+                (10.0 * energy.log10() * 10.0).round() / 10.0
+            }
+        };
+        serde_json::json!({
+            "ok": true,
+            "backend": "classical_center_mask_v1",
+            "frames": stereo.len() / 2,
+            "sample_rate": sample_rate,
+            "vocal_path": vocal_path,
+            "accompaniment_path": accompaniment_path,
+            "vocal_rms_dbfs": rms_dbfs(&vocal),
+            "accompaniment_rms_dbfs": rms_dbfs(&accompaniment),
+        })
+        .to_string()
+    }
+
     // --- RUST-POWERED PERSISTENCE (Point 3) ---
 }

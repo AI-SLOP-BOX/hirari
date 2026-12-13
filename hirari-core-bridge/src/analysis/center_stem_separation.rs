@@ -8,8 +8,10 @@
 //! is the exact spectral residual, so vocal + accompaniment
 //! reconstructs the mix. This is a deterministic DSP
 //! prototype — NOT an AI multi-stem separator (no drums /
-//! bass / other planes, no model) — and it is not yet wired
-//! into the bounce/export UI.
+//! bass / other planes, no model). Batch 554 wires it as an
+//! explicit offline file separation
+//! (`HirariCore::separate_center_stems_diagnostic_json`);
+//! it is still not part of the bounce/stems UI.
 
 /// Options for [`separate_center_stems`].
 #[derive(Clone, Copy, Debug, PartialEq)]

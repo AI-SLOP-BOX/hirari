@@ -9180,6 +9180,99 @@ fn large_project_save_load_bounce_cycles_are_stable() {
     let _ = std::fs::remove_file(&bounce_path);
 }
 
+// Batch 554: the center-stem prototype wired as an explicit
+// offline file separation. A synthetic stereo mix (centered
+// 750 Hz tone + opposite-phase 2250 Hz tone at 48 kHz, both
+// bin-centered for a 2048 FFT) must land the center tone in
+// the vocal file and the side tone in the accompaniment,
+// with the two outputs reconstructing the mix.
+#[test]
+fn center_stem_separation_writes_vocal_and_accompaniment_wavs() {
+    let fixture = CoreProjectLoadFixture::new("center-sep");
+    let core = &fixture.core;
+    let frames = 16384usize;
+    let mut mix = vec![0.0f32; frames * 2];
+    for i in 0..frames {
+        let t = i as f64 / 48_000.0;
+        let center = 0.5 * (2.0 * std::f64::consts::PI * 750.0 * t).sin();
+        let side = 0.5 * (2.0 * std::f64::consts::PI * 2250.0 * t).sin();
+        mix[2 * i] = (center + side) as f32;
+        mix[2 * i + 1] = (center - side) as f32;
+    }
+    let input_path = fixture.directory.join("mix.wav");
+    crate::export::write_wav_pcm16(&input_path, &mix, 48_000, 2).expect("mix wav writes");
+    let vocal_path = fixture.directory.join("vocal.wav");
+    let accomp_path = fixture.directory.join("accompaniment.wav");
+    let document: serde_json::Value = serde_json::from_str(
+        &core.separate_center_stems_diagnostic_json(
+            &input_path.to_string_lossy(),
+            &vocal_path.to_string_lossy(),
+            &accomp_path.to_string_lossy(),
+        ),
+    )
+    .expect("diagnostic JSON parses");
+    assert_eq!(document["ok"], true, "separation succeeds: {document}");
+    assert_eq!(document["backend"], "classical_center_mask_v1");
+    assert_eq!(document["frames"], frames);
+
+    let decode = |path: &std::path::Path| {
+        crate::preview_audio_runtime::decode_wav(path).expect("output wav decodes")
+    };
+    let (vocal, vocal_rate, vocal_channels, _) = decode(&vocal_path);
+    let (accomp, _, accomp_channels, _) = decode(&accomp_path);
+    assert_eq!((vocal_rate.round() as u32, vocal_channels), (48_000, 2));
+    assert_eq!(accomp_channels, 2);
+    assert_eq!(vocal.len(), mix.len());
+    assert_eq!(accomp.len(), mix.len());
+
+    // Reconstruction within PCM16 quantization + DSP residue.
+    let mut max_err = 0.0f32;
+    for i in 0..mix.len() {
+        max_err = max_err.max((vocal[i] + accomp[i] - mix[i]).abs());
+    }
+    assert!(max_err < 0.01, "reconstruction error {max_err}");
+
+    let band_energy = |samples: &[f32], hz: f64| -> f64 {
+        let lo = frames / 4;
+        let hi = frames - frames / 4;
+        let mut total = 0.0f64;
+        for channel in 0..2 {
+            let (mut re, mut im) = (0.0f64, 0.0f64);
+            for i in lo..hi {
+                let phase = 2.0 * std::f64::consts::PI * hz * i as f64 / 48_000.0;
+                let v = f64::from(samples[i * 2 + channel]);
+                re += v * phase.cos();
+                im -= v * phase.sin();
+            }
+            total += re * re + im * im;
+        }
+        total
+    };
+    let center_db =
+        10.0 * (band_energy(&vocal, 750.0) / band_energy(&accomp, 750.0).max(1.0e-30)).log10();
+    let side_db =
+        10.0 * (band_energy(&accomp, 2250.0) / band_energy(&vocal, 2250.0).max(1.0e-30)).log10();
+    eprintln!(
+        "center-sep-file: center vocal/acc {center_db:.1} dB, side acc/vocal {side_db:.1} dB, max_err {max_err:e}"
+    );
+    assert!(center_db > 13.0, "center tone in vocal file: {center_db} dB");
+    assert!(
+        side_db > 13.0,
+        "side tone in accompaniment file: {side_db} dB"
+    );
+
+    // Missing input fails as a diagnostic, not a panic.
+    let failure: serde_json::Value = serde_json::from_str(
+        &core.separate_center_stems_diagnostic_json(
+            &fixture.directory.join("missing.wav").to_string_lossy(),
+            &vocal_path.to_string_lossy(),
+            &accomp_path.to_string_lossy(),
+        ),
+    )
+    .expect("failure JSON parses");
+    assert_eq!(failure["ok"], false, "missing input refused: {failure}");
+}
+
 // Batch 520/521: host audio/MIDI device enumeration probe
 // (ignored by default; run explicitly with --ignored on a host
 // with devices). Pins only the catalog contract (JSON arrays
