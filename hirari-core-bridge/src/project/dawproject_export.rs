@@ -321,8 +321,9 @@ pub(in crate::dawproject) fn build_project_xml(
                 } else {
                     ""
                 };
+                let cue_attr = if note.cue { " cue=\"true\"" } else { "" };
                 lanes.push_str(&format!(
-                    "<Note time=\"{:.9}\" duration=\"{:.9}\" channel=\"{}\" key=\"{}\" vel=\"{:.6}\" rel=\"0.5\"{voice_attr}{grace_attr}{fermata_attr}{breath_attr}{slur_start_attr}{slur_end_attr}{hairpin_attr}{ottava_attr}{ornament_attr}{arpeggio_attr}{tremolo_attr}{gliss_start_attr}{gliss_end_attr}/>",
+                    "<Note time=\"{:.9}\" duration=\"{:.9}\" channel=\"{}\" key=\"{}\" vel=\"{:.6}\" rel=\"0.5\"{voice_attr}{grace_attr}{fermata_attr}{breath_attr}{slur_start_attr}{slur_end_attr}{hairpin_attr}{ottava_attr}{ornament_attr}{arpeggio_attr}{tremolo_attr}{gliss_start_attr}{gliss_end_attr}{cue_attr}/>",
                     start - clip_start,
                     (end - start).max(0.000_001),
                     note.midi_channel,
@@ -718,6 +719,7 @@ mod tests {
             tremolo: 0,
             gliss_start: false,
             gliss_end: false,
+            cue: false,
         }
     }
 
@@ -781,7 +783,8 @@ mod tests {
                 && !project_xml.contains("ornament=")
                 && !project_xml.contains("arpeggio=")
                 && !project_xml.contains("tremolo=")
-                && !project_xml.contains("gliss-"),
+                && !project_xml.contains("gliss-")
+                && !project_xml.contains("cue="),
             "plain notes must not serialize notation attributes: {project_xml}"
         );
         let _ = fs::remove_dir_all(root);

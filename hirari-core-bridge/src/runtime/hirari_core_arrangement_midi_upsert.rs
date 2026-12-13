@@ -47,6 +47,7 @@ fn default_legacy_note(
         tremolo: 0,
         gliss_start: false,
         gliss_end: false,
+        cue: false,
     }
 }
 

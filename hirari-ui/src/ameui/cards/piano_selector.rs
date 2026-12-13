@@ -1348,6 +1348,36 @@ impl HirariAmeApp {
                 });
             piano_tool_buttons.push(gliss_button.into());
         }
+        // Cue toggle (batch 518): smaller heads on the
+        // effective selection (press again to clear).
+        {
+            let cue_core = self.core.clone();
+            let cue_notes = self.piano_notes.clone();
+            let cue_selected = self.selected_note.clone();
+            let cue_multi = self.selected_notes.clone();
+            let cue_track = self.piano_track.clone();
+            let cue_locked = self.arrange_locked.clone();
+            let cue_feedback = self.transport_feedback.clone();
+            let cue_status = self.status.clone();
+            let cue_button = ButtonView::new("CUE")
+                .action_id("piano.toggle_cue")
+                .secondary()
+                .tooltip("Mark the selected note(s) on this track as cue notes (smaller heads; press again to clear; one undo entry)")
+                .on_press(move |_| {
+                    let Some(core) = &cue_core else { return };
+                    crate::ameui::shell::draw_piano::toggle_cue_on_selected_notes(
+                        core,
+                        &cue_notes,
+                        &cue_selected,
+                        &cue_multi,
+                        &cue_track,
+                        &cue_locked,
+                        &cue_feedback,
+                        &cue_status,
+                    );
+                });
+            piano_tool_buttons.push(cue_button.into());
+        }
         // Ottava toggles (batch 502): display spans from the
         // selection's first to its last note (press again to clear).
         for (label, action, above) in [
@@ -1523,6 +1553,7 @@ impl HirariAmeApp {
                         tremolo: 0,
                         gliss_start: false,
                         gliss_end: false,
+                        cue: false,
                     });
                 }
                 // Also record a chord-track event so progression-aware
@@ -1802,6 +1833,7 @@ impl HirariAmeApp {
                             tremolo: 0,
                             gliss_start: false,
                             gliss_end: false,
+                            cue: false,
                         });
                     }
                     if (0..=127).contains(&chord_root) {
@@ -3715,6 +3747,75 @@ mod tests {
                     flags_of(harness.app()),
                     vec![(60, true, false), (64, false, false), (67, false, true)]
                 );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn cue_button_marks_and_clears_selected_notes_with_undo() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let track = core.add_midi_track();
+                assert_ne!(track, 0);
+                let start = core.beats_to_samples(0.0);
+                core.set_midi_note(
+                    track,
+                    60,
+                    90,
+                    start,
+                    core.beats_to_samples(1.0) - start,
+                );
+                app.show_genesis.set(false);
+                app.workspace_screen.set("MIDI".to_owned());
+                app.piano_track.set(track);
+                app.refresh_arrange_state(&core);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1200,
+                    },
+                )
+                .unwrap();
+                let cue_of = |app: &HirariAmeApp| {
+                    app.piano_notes
+                        .get()
+                        .iter()
+                        .find(|note| note.track_id == track)
+                        .map(|note| note.cue)
+                };
+                let cue_button = |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| {
+                    harness
+                        .find_button_by_action("piano.toggle_cue")
+                        .expect("cue button must paint")
+                };
+                assert_eq!(cue_of(harness.app()), Some(false));
+                let first = harness
+                    .app()
+                    .piano_notes
+                    .get()
+                    .iter()
+                    .position(|note| note.track_id == track)
+                    .expect("note must mirror into the roll");
+                harness.app().selected_note.set(Some(first));
+
+                assert!(harness.click_button(cue_button(&harness)).unwrap());
+                assert_eq!(harness.app().status.get(), "CUE MARKED ON 1 NOTES");
+                assert_eq!(cue_of(harness.app()), Some(true));
+                harness.refresh().unwrap();
+                assert!(harness.click_button(cue_button(&harness)).unwrap());
+                assert_eq!(harness.app().status.get(), "CUE CLEARED FROM 1 NOTES");
+                assert_eq!(cue_of(harness.app()), Some(false));
+
+                core.undo();
+                harness.app().refresh_arrange_state(&core);
+                assert_eq!(cue_of(harness.app()), Some(true));
             })
             .unwrap()
             .join()

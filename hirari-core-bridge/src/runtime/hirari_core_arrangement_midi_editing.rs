@@ -186,6 +186,7 @@ fn midi_contracts_from_packed(
             tremolo: 0,
             gliss_start: false,
             gliss_end: false,
+            cue: false,
         };
         if note.validate().is_err() {
             return None;

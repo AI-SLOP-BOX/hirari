@@ -564,6 +564,23 @@ const NOTATION_STEM_LENGTH: f64 = 22.0;
 /// roughly two-thirds size (and always filled) with a slash
 /// through the stem, the standard grace-note convention.
 const NOTATION_GRACE_HEAD_SCALE: f64 = 0.66;
+/// Cue-note head scale (batch 518): reminder heads paint at
+/// roughly three-quarter size (filled/hollow still follows
+/// the duration class, unlike grace).
+const NOTATION_CUE_HEAD_SCALE: f64 = 0.78;
+
+/// Painted head scale for a note's authorship flags
+/// (batch 518): grace wins over cue when both are set
+/// (declared). Pure so painter and tests share one definition.
+fn notation_head_scale(grace: bool, cue: bool) -> f64 {
+    if grace {
+        NOTATION_GRACE_HEAD_SCALE
+    } else if cue {
+        NOTATION_CUE_HEAD_SCALE
+    } else {
+        1.0
+    }
+}
 
 /// The diagonal slash through a grace note's stem (batch 456):
 /// a short stroke crossing the stem a quarter of the way from
@@ -952,6 +969,8 @@ struct NotationRenderNote {
     /// Glissando span start/end (batch 517).
     gliss_start: bool,
     gliss_end: bool,
+    /// Cue note (batch 518): smaller head.
+    cue: bool,
 }
 
 /// Articulation name for one note (batch 482): the trimmed
@@ -1066,6 +1085,8 @@ struct NotationLayoutNote {
     /// Glissando span start/end (batch 517).
     gliss_start: bool,
     gliss_end: bool,
+    /// Cue note (batch 518): smaller head.
+    cue: bool,
 }
 
 impl NotationLayoutNote {
@@ -1929,6 +1950,7 @@ fn notation_layout_notes(
                 tremolo: note.tremolo,
                 gliss_start: note.gliss_start,
                 gliss_end: note.gliss_end,
+                cue: note.cue,
             }
         })
         .collect();
@@ -4310,11 +4332,7 @@ fn paint_notation_note_model(
     let note_color = themed(context.theme().text, 235);
     let staff_background = themed(context.theme().background, 255);
     let note_stroke = Stroke::new(1.0);
-    let head_scale = if note.grace {
-        NOTATION_GRACE_HEAD_SCALE
-    } else {
-        1.0
-    };
+    let head_scale = notation_head_scale(note.grace, note.cue);
     let ellipse = vello::kurbo::Ellipse::new(
         (x, y),
         vello::kurbo::Vec2::new(
@@ -4441,6 +4459,7 @@ fn paint_notation_note(
         tremolo: 0,
         gliss_start: false,
         gliss_end: false,
+        cue: false,
     };
     let (layout, _) = notation_layout_notes(std::slice::from_ref(&render), &[]);
     let note = &layout[0];
@@ -4822,6 +4841,7 @@ impl HirariAmeApp {
                 tremolo: note.tremolo,
                 gliss_start: note.gliss_start,
                 gliss_end: note.gliss_end,
+                cue: note.cue,
             });
             render_selected.push(selected);
         }
@@ -5646,6 +5666,7 @@ mod tests {
             tremolo: 0,
             gliss_start: false,
             gliss_end: false,
+            cue: false,
         }
     }
 
@@ -5941,6 +5962,7 @@ mod tests {
             tremolo: 0,
             gliss_start: false,
             gliss_end: false,
+            cue: false,
         };
         let (hx, hy) = head_at(&geometry, 64, 4.0);
         let end_x = geometry.x_for_beat(5.0) - geometry.x0;
@@ -7060,6 +7082,7 @@ mod tests {
             tremolo: 0,
             gliss_start: false,
             gliss_end: false,
+            cue: false,
         }
     }
 
@@ -7850,6 +7873,23 @@ mod tests {
         assert_eq!(gliss[0].end, (layout[2].x - 5.5, layout[2].y));
         assert!(gliss[0].end.0 > gliss[0].start.0);
         assert!(gliss[0].end.1 < gliss[0].start.1, "line rises with the pitch");
+    }
+
+    #[test]
+    fn cue_head_scale_shrinks_heads_and_grace_wins() {
+        // Batch 518: cue heads scale to 0.78, grace to 0.66
+        // and wins when both marks are set (declared).
+        assert_eq!(notation_head_scale(false, false), 1.0);
+        assert_eq!(notation_head_scale(true, false), NOTATION_GRACE_HEAD_SCALE);
+        assert_eq!(notation_head_scale(false, true), NOTATION_CUE_HEAD_SCALE);
+        assert_eq!(notation_head_scale(true, true), NOTATION_GRACE_HEAD_SCALE);
+        assert!(NOTATION_CUE_HEAD_SCALE < 1.0 && NOTATION_CUE_HEAD_SCALE > NOTATION_GRACE_HEAD_SCALE);
+        // Layout carries the flag through untouched.
+        let mut marked = render_test_note(64, 0.0, 1.0);
+        marked.cue = true;
+        let plain = render_test_note(64, 1.0, 1.0);
+        let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0]);
+        assert!(layout[0].cue && !layout[1].cue);
     }
 
     #[test]
@@ -8731,6 +8771,7 @@ mod tests {
                 tremolo: 0,
                 gliss_start: false,
                 gliss_end: false,
+                cue: false,
             }
         };
         let notes = vec![

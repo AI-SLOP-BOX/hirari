@@ -55,6 +55,8 @@ pub struct MusicXmlNote {
     /// (batch 517).
     pub gliss_start: bool,
     pub gliss_end: bool,
+    /// Cue note from the `<cue/>` note element (batch 518).
+    pub cue: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -825,6 +827,7 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
                             .and_then(|value| value.parse::<u64>().ok())
                             .unwrap_or(0);
                         let grace = child(element, "grace").is_some();
+                        let cue = child(element, "cue").is_some();
                         if duration == 0 && !grace {
                             continue;
                         }
@@ -947,6 +950,7 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
                                     tremolo,
                                     gliss_start,
                                     gliss_end,
+                                    cue,
                                 });
                                 if grace {
                                     let index = notes.len() - 1;
@@ -1185,6 +1189,8 @@ pub struct MusicXmlExportNote {
     /// Emit `<glissando>` notations (batch 517): span start/end.
     pub gliss_start: bool,
     pub gliss_end: bool,
+    /// Emit `<cue/>` (batch 518).
+    pub cue: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1651,6 +1657,7 @@ pub fn export_musicxml(
                     }
                 };
                 let grace_xml = if note.grace { "<grace/>" } else { "" };
+                let cue_xml = if note.cue { "<cue/>" } else { "" };
                 let chord_xml = if note.grace && prev_grace_start == Some(start) {
                     "<chord/>"
                 } else {
@@ -1660,7 +1667,7 @@ pub fn export_musicxml(
                     prev_grace_start = Some(start);
                 }
                 xml.push_str(&format!(
-                    "{dynamic_xml}{wedge_xml}{octave_xml}<note>{grace_xml}{chord_xml}<pitch><step>{step}</step>{alter}<octave>{octave}</octave></pitch><duration>{duration}</duration>{tie_stop_xml}<voice>{voice}</voice><type>{note_type}</type>{dots}<play><other-play type=\"velocity\">{}</other-play></play>{notations}{lyric}</note>",
+                    "{dynamic_xml}{wedge_xml}{octave_xml}<note>{grace_xml}{cue_xml}{chord_xml}<pitch><step>{step}</step>{alter}<octave>{octave}</octave></pitch><duration>{duration}</duration>{tie_stop_xml}<voice>{voice}</voice><type>{note_type}</type>{dots}<play><other-play type=\"velocity\">{}</other-play></play>{notations}{lyric}</note>",
                     note.velocity,
                 ));
                 if !note.grace {
@@ -1763,6 +1770,7 @@ mod tests {
                     tremolo: 0,
                     gliss_start: false,
                     gliss_end: false,
+                    cue: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1783,6 +1791,7 @@ mod tests {
                     tremolo: 0,
                     gliss_start: false,
                     gliss_end: false,
+                    cue: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1803,6 +1812,7 @@ mod tests {
                     tremolo: 0,
                     gliss_start: false,
                     gliss_end: false,
+                    cue: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1885,6 +1895,7 @@ mod tests {
                     tremolo: 0,
                     gliss_start: false,
                     gliss_end: false,
+                    cue: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1905,6 +1916,7 @@ mod tests {
                     tremolo: 0,
                     gliss_start: false,
                     gliss_end: false,
+                    cue: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1977,6 +1989,7 @@ mod tests {
                     tremolo: 0,
                     gliss_start: false,
                     gliss_end: false,
+                    cue: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1997,6 +2010,7 @@ mod tests {
                     tremolo: 0,
                     gliss_start: false,
                     gliss_end: false,
+                    cue: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2017,6 +2031,7 @@ mod tests {
                     tremolo: 0,
                     gliss_start: false,
                     gliss_end: false,
+                    cue: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2037,6 +2052,7 @@ mod tests {
                     tremolo: 0,
                     gliss_start: false,
                     gliss_end: false,
+                    cue: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2171,6 +2187,7 @@ mod tests {
                     tremolo: 0,
                     gliss_start: false,
                     gliss_end: false,
+                    cue: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2191,6 +2208,7 @@ mod tests {
                     tremolo: 0,
                     gliss_start: false,
                     gliss_end: false,
+                    cue: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2342,6 +2360,7 @@ mod tests {
                     tremolo: 0,
                     gliss_start: false,
                     gliss_end: false,
+                    cue: false,
                 },
                 MusicXmlExportNote {
                     start_beat: 1.0,
@@ -2362,6 +2381,7 @@ mod tests {
                     tremolo: 0,
                     gliss_start: false,
                     gliss_end: false,
+                    cue: false,
                 },
             ],
         });
@@ -2549,6 +2569,7 @@ mod tests {
                     tremolo: 0,
                     gliss_start: false,
                     gliss_end: false,
+                    cue: false,
                 },
                 MusicXmlExportNote {
                     start_beat: 1.0,
@@ -2569,6 +2590,7 @@ mod tests {
                     tremolo: 0,
                     gliss_start: false,
                     gliss_end: false,
+                    cue: false,
                 },
             ],
         });
@@ -2740,6 +2762,44 @@ mod tests {
             .map(|note| (note.gliss_start, note.gliss_end))
             .collect();
         assert_eq!(flags, vec![(true, false), (false, false), (false, true)]);
+    }
+
+    #[test]
+    fn cue_round_trip_and_plain_export_emits_none() {
+        // Batch 518: cue notes export <cue/> and parse back.
+        let mut parts = export_part();
+        parts[0].notes[1].cue = true;
+        let xml = export_musicxml(&parts, &[], &[], "Cue", &[], &KeySignatureContract::default(), &[]).unwrap();
+        assert_eq!(xml.matches("<cue/>").count(), 1, "{xml}");
+        let score = parse_musicxml(&xml).unwrap();
+        let flags: Vec<bool> = score.parts[0]
+            .notes
+            .iter()
+            .map(|note| note.cue)
+            .collect();
+        assert_eq!(flags, vec![false, true, false]);
+
+        let plain = export_musicxml(&export_part(), &[], &[], "Plain", &[], &KeySignatureContract::default(), &[]).unwrap();
+        assert!(!plain.contains("<cue"), "cue-free export:\n{plain}");
+    }
+
+    #[test]
+    fn cue_import_maps_note_element() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1"><part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+<part id="P1">
+<measure number="1"><attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+<note><cue/><pitch><step>C</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice></note>
+<note><pitch><step>D</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice></note>
+</measure>
+</part></score-partwise>"#;
+        let score = parse_musicxml(xml).unwrap();
+        let flags: Vec<bool> = score.parts[0]
+            .notes
+            .iter()
+            .map(|note| note.cue)
+            .collect();
+        assert_eq!(flags, vec![true, false]);
     }
 
     #[test]

@@ -36,6 +36,7 @@ fn note(track_id: u32, start_sample: u64) -> MidiNoteContract {
         tremolo: 0,
         gliss_start: false,
         gliss_end: false,
+        cue: false,
     }
 }
 

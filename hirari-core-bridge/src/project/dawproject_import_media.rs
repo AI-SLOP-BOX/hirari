@@ -632,6 +632,7 @@ let mut media_path_by_source = HashMap::<String, String>::new();
                         let tremolo = role("tremolo").min(3);
                         let gliss_start = truthy("gliss-start");
                         let gliss_end = truthy("gliss-end");
+                        let cue = truthy("cue");
                         let id_velocity = (velocity * 127.0).round().clamp(1.0, 127.0) as u8;
                         midi_notes.push(MidiNoteContract {
                             region_id: 0,
@@ -665,6 +666,7 @@ let mut media_path_by_source = HashMap::<String, String>::new();
                             tremolo,
                             gliss_start,
                             gliss_end,
+                            cue,
                         });
                     }
                 }

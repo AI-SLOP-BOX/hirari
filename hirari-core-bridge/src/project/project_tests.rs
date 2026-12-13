@@ -1064,6 +1064,7 @@ mod tests {
             tremolo: 0,
             gliss_start: false,
             gliss_end: false,
+            cue: false,
         });
         document.midi_events = vec![
             crate::midi::MIDIEvent {

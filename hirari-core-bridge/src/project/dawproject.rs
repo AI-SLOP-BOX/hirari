@@ -567,6 +567,7 @@ mod tests {
             tremolo: 0,
             gliss_start: false,
             gliss_end: false,
+            cue: false,
         }
     }
 
@@ -665,6 +666,8 @@ mod tests {
         // Batch 517: glissando span across the pair.
         document.midi_notes[0].gliss_start = true;
         document.midi_notes[1].gliss_end = true;
+        // Batch 518: cue mark on the authored note only.
+        document.midi_notes[0].cue = true;
         document.markers = vec![MarkerContract {
             id: 1,
             label: "Intro".to_string(),
@@ -722,6 +725,7 @@ mod tests {
         assert!(authored.arpeggio, "arpeggio must round-trip: {authored:?}");
         assert_eq!(authored.tremolo, 2, "tremolo must round-trip: {authored:?}");
         assert!(authored.gliss_start && !authored.gliss_end);
+        assert!(authored.cue, "cue must round-trip: {authored:?}");
         let plain = loaded
             .midi_notes
             .iter()
@@ -737,6 +741,7 @@ mod tests {
         assert!(!plain.arpeggio, "plain note stays arpeggio-free: {plain:?}");
         assert_eq!(plain.tremolo, 0, "plain note stays tremolo-free: {plain:?}");
         assert!(plain.gliss_end && !plain.gliss_start);
+        assert!(!plain.cue, "plain note stays cue-free: {plain:?}");
         assert_eq!(loaded.markers.len(), 1);
         assert_eq!(loaded.markers[0].label, "Intro");
         assert_eq!(loaded.markers[0].beat, 0.0);

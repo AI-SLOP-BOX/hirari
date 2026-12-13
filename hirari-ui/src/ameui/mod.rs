@@ -650,6 +650,7 @@ mod undo_checked_tests {
             tremolo: 0,
             gliss_start: false,
             gliss_end: false,
+            cue: false,
         };
         assert!(replace_notes(
             &core,
@@ -891,6 +892,7 @@ fn notes_to_contracts(core: &HirariCore, notes: &[PianoNote]) -> Vec<MidiNoteCon
                 tremolo: note.tremolo,
                 gliss_start: note.gliss_start,
                 gliss_end: note.gliss_end,
+                cue: note.cue,
             }
         })
         .collect()

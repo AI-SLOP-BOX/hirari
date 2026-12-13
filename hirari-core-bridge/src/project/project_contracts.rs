@@ -936,6 +936,12 @@ pub struct MidiNoteContract {
     /// Glissando span end (batch 517).
     #[serde(default, skip_serializing_if = "is_false")]
     pub gliss_end: bool,
+    /// Cue note (batch 518): the note paints with a smaller
+    /// head, like a cue-sized reminder. Notation authorship
+    /// only (playback ignores it, like `voice`). Serialized
+    /// only when true, so legacy documents stay byte-identical.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cue: bool,
 }
 
 /// MIDI messages emitted for an articulation at note-on or note-off.
