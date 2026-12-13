@@ -9003,15 +9003,17 @@ fn long_session_bounce_soak_is_stable() {
     let _ = std::fs::remove_file(&bounce_path);
 }
 
-// Batch 520: host audio/MIDI device enumeration probe
+// Batch 520/521: host audio/MIDI device enumeration probe
 // (ignored by default; run explicitly with --ignored on a host
 // with devices). Pins only the catalog contract (JSON arrays
 // with uid/name entries when devices exist) — device counts
 // are environment facts, printed for the record. Observed on
 // the Linux dev host (2026-12-13): MIDI enumerates the real
-// ALSA Midi Through endpoints; the audio catalog returns
-// empty through this backend even with a live driver core
-// (recorded honestly, not asserted around).
+// ALSA Midi Through endpoints. The audio catalog stays empty
+// under cfg(test) by construction (engine_native.rs declines
+// the device start on Linux tests) — NOT a backend failure:
+// the ignored JACK duplex test in linux_jack_host_tests.rs
+// drives the same PipeWire/JACK graph end to end.
 #[test]
 #[ignore = "requires host audio/MIDI devices: run explicitly with --ignored"]
 fn host_devices_enumerate_on_this_machine() {
@@ -9026,6 +9028,36 @@ fn host_devices_enumerate_on_this_machine() {
         assert!(device.get("name").is_some(), "audio device entry: {device}");
     }
     eprintln!("audio devices ({}): {audio_json}", audio_devices.len());
+    // The Linux JACK catalog only answers while the realtime
+    // driver runs (view_list_devices_json gates on it), so
+    // start playback and poll briefly before reporting.
+    core.set_playing(true);
+    let mut live_json = String::new();
+    for _ in 0..50 {
+        live_json = core.list_audio_devices_json();
+        if live_json != "[]" {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    eprintln!(
+        "audio devices while playing (ready={}): {live_json}",
+        core.is_audio_device_ready()
+    );
+    eprintln!(
+        "driver diagnostic (silent_fallback={}): {}",
+        core.is_silent_audio_fallback(),
+        core.audio_driver_diagnostic_json()
+    );
+    if live_json != "[]" {
+        let live: serde_json::Value = serde_json::from_str(&live_json).unwrap();
+        let live_devices = live.as_array().expect("live audio catalog is an array");
+        for device in live_devices {
+            assert!(device.get("uid").is_some(), "live audio device entry: {device}");
+            assert!(device.get("name").is_some(), "live audio device entry: {device}");
+        }
+    }
+    core.set_playing(false);
     let midi_json = core.list_midi_devices_json();
     let midi: serde_json::Value = serde_json::from_str(&midi_json).unwrap();
     let midi_devices = midi.as_array().expect("midi catalog is an array");

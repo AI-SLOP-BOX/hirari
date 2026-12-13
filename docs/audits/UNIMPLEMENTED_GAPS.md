@@ -18,7 +18,8 @@
 
 - 長時間安定性（部分）: オフラインcoreで同一プロジェクトを48回連続バウンスし、全て成功・出力長不変・ウォームアップ後のRSS増加 8 kB（`long_session_bounce_soak_is_stable`）。
 - MIDIデバイス列挙: ALSAの実エンドポイント（Midi Through Port-0 入出力2件）を列挙できることを確認（`host_devices_enumerate_on_this_machine`）。
-- オーディオデバイス列挙: 同ホスト（HDA Intel PCH＋PipeWire存在下）でも、現バックエンド経由のオーディオカタログは空を返すことを記録（未解決の観察事項であり、成功とは主張しない）。
+- JACK実ストリーム: PipeWire上のJACK duplexテスト（再生＋録音入力をエンジン経由で搬送）が同ホストで通過（`jack_duplex_carries_engine_playback_and_recording_input`、ignored・単独実行）。
+- オーディオカタログ列挙: 上記プローブでは空を返すが、これは `cfg(test)` のLinux向けにエンジン生成が意図的にデバイス起動を抑制するため（`engine_native.rs` の `!cfg!(all(test, target_os = "linux"))`）であり、バックエンド故障ではないことを確認済み。
 
 Windows ASIO・第三者プラグイン網羅・ARAパートナー製品・実オーディオデバイスでの録音再生は引き続き未検証。
 
