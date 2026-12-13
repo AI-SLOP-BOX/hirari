@@ -1731,6 +1731,49 @@ mod import_tests {
     }
 
     #[test]
+    fn musicxml_export_uses_first_authored_repeat_without_cycle_and_cycle_wins() {
+        // Batch 581: with no cycle enabled the first authored
+        // repeat section is the written MusicXML range; an
+        // enabled cycle takes precedence over authored sections.
+        let _guard = crate::tests::native_engine_test_guard();
+        let build = |with_cycle: bool| {
+            let core = HirariCore::new_offline().expect("offline core must initialize");
+            let track = core.add_midi_track();
+            assert_ne!(track, 0);
+            for beat in 0..16 {
+                let start = core.beats_to_samples(f64::from(beat));
+                core.set_midi_note(
+                    track,
+                    60,
+                    90,
+                    start,
+                    core.beats_to_samples(f64::from(beat) + 1.0) - start,
+                );
+            }
+            assert!(core.upsert_repeat_section(1, 4.0, 12.0));
+            if with_cycle {
+                assert!(core.set_cycle_range(
+                    core.beats_to_samples(0.0),
+                    core.beats_to_samples(8.0),
+                    true,
+                ));
+            }
+            let path = temp_path("score_export_repeat_authored.musicxml");
+            core.export_musicxml(path.to_str().unwrap())
+                .expect("MusicXML export must succeed");
+            let score = crate::musicxml::read_musicxml(&path).expect("export re-reads");
+            let _ = std::fs::remove_file(&path);
+            score.repeat_range.expect("a repeat range must be exported")
+        };
+        let (start, end) = build(false);
+        assert!((start - 4.0).abs() < 1.0e-3, "authored start {start}");
+        assert!((end - 12.0).abs() < 1.0e-3, "authored end {end}");
+        let (start, end) = build(true);
+        assert!((start - 0.0).abs() < 1.0e-3, "cycle start wins: {start}");
+        assert!((end - 8.0).abs() < 1.0e-3, "cycle end wins: {end}");
+    }
+
+    #[test]
     fn musicxml_import_merges_harmony_chord_symbols() {
         // Batch 505: <harmony> symbols land on the chord lane in
         // one merge; the native undo removes the imported notes

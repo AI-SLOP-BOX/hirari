@@ -125,13 +125,24 @@ impl HirariCore {
             .unwrap_or_default();
         // Batch 571: an enabled cycle range rides along as
         // MusicXML <repeat> barlines (the same range the score
-        // painter draws repeat barlines for).
+        // painter draws repeat barlines for). Batch 581: with
+        // no cycle enabled, the first authored repeat section
+        // takes that single written range instead (declared
+        // precedence: cycle wins when both exist).
         let repeat_range = if self.is_loop_enabled() {
             let start = self.samples_to_beats(self.cycle_start_sample());
             let end = self.samples_to_beats(self.cycle_end_sample());
             (end > start).then_some((start, end))
         } else {
-            None
+            self.repeat_sections
+                .lock()
+                .ok()
+                .and_then(|sections| {
+                    sections
+                        .first()
+                        .map(|section| (section.start_beat, section.end_beat))
+                })
+                .filter(|(start, end)| end > start)
         };
         if is_mxl {
             let bytes = crate::musicxml::export_musicxml_mxl_with_repeat(
