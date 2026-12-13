@@ -1155,6 +1155,8 @@ struct NotationLayoutNote {
     pitch: u8,
     steps: i32,
     accidental: Option<&'static str>,
+    /// Courtesy accidentals parenthesize (batch 530).
+    accidental_parenthesized: bool,
     start_beat: f64,
     length_beats: f64,
     x: f64,
@@ -2065,6 +2067,7 @@ fn notation_layout_notes(
                 pitch: note.pitch,
                 steps: note.steps,
                 accidental: note.accidental,
+                accidental_parenthesized: false,
                 start_beat: note.start_beat,
                 length_beats: note.length_beats,
                 x: note.x,
@@ -2269,6 +2272,8 @@ fn notation_layout_notes(
                     -1 => "b",
                     _ => "\u{266e}",
                 });
+                // Batch 530: courtesy glyphs parenthesize.
+                layout[index].accidental_parenthesized = true;
             }
             prevailing.insert(step, alter);
         }
@@ -4801,11 +4806,18 @@ fn paint_notation_note_model(
     // nothing for an in-key pitch). Display-only: the stored pitch was
     // already chromatic before paint.
     if let Some(symbol) = note.accidental {
+        // Batch 530: courtesy accidentals parenthesize (wider
+        // text shifts left to keep the glyph clear of the head).
+        let (text, dx) = if note.accidental_parenthesized {
+            (format!("({symbol})"), 16.0)
+        } else {
+            (symbol.to_owned(), 12.0)
+        };
         context.draw_text(
             scene,
             bounds,
-            symbol,
-            x - 12.0,
+            &text,
+            x - dx,
             y - 4.0,
             11.0,
             context.theme().text,
@@ -8079,6 +8091,12 @@ mod tests {
             vec![Some("#"), None, Some("\u{266e}"), None],
             "courtesy natural only on the first in-key return: {accidentals:?}"
         );
+        // Batch 530: only the courtesy glyph parenthesizes.
+        let parenthesized: Vec<bool> = layout
+            .iter()
+            .map(|note| note.accidental_parenthesized)
+            .collect();
+        assert_eq!(parenthesized, vec![false, false, true, false]);
         // No previous-bar alteration -> no courtesy glyph.
         let plain = vec![render_test_note(65, 4.0, 1.0)];
         let (layout, _) = notation_layout_notes(&plain, &[0.0, 4.0, 8.0]);
