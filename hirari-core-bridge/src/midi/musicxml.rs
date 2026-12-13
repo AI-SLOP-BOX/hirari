@@ -390,23 +390,34 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
             let mut last_note_start = 0.0f64;
             let mut measure_extent = 0.0f64;
             // Batch 470 grace steal: grace notes are pushed with a
-            // placeholder onset and collected here; the next main
-            // onset (or backup/forward, or measure end) flushes
-            // them ending exactly at that cursor, in file order.
-            let mut pending_grace_indexes: Vec<usize> = Vec::new();
+            // placeholder onset and collected here as onset GROUPS
+            // (batch 486: a <chord/> grace joins the previous
+            // group and shares its onset); the next main onset
+            // (or backup/forward, or measure end) flushes the
+            // groups ending exactly at that cursor, in file order,
+            // each group occupying its longest member's span.
+            let mut pending_grace_groups: Vec<Vec<usize>> = Vec::new();
             macro_rules! flush_pending_graces {
                 () => {
-                    if !pending_grace_indexes.is_empty() {
-                        let total: f64 = pending_grace_indexes
+                    if !pending_grace_groups.is_empty() {
+                        let lens: Vec<f64> = pending_grace_groups
                             .iter()
-                            .map(|&index| notes[index].length_beats)
-                            .sum();
+                            .map(|group| {
+                                group
+                                    .iter()
+                                    .map(|&index| notes[index].length_beats)
+                                    .fold(0.0f64, f64::max)
+                            })
+                            .collect();
+                        let total: f64 = lens.iter().sum();
                         let mut pos = (cursor - total).max(0.0);
-                        for &index in &pending_grace_indexes {
-                            notes[index].start_beat = measure_start + pos;
-                            pos += notes[index].length_beats;
+                        for (group, len) in pending_grace_groups.iter().zip(&lens) {
+                            for &index in group {
+                                notes[index].start_beat = measure_start + pos;
+                            }
+                            pos += len;
                         }
-                        pending_grace_indexes.clear();
+                        pending_grace_groups.clear();
                     }
                 };
             }
@@ -463,7 +474,7 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
                         // pending graces ending exactly here; the
                         // onset itself sits at the un-advanced
                         // cursor (graces never moved it).
-                        let had_pending_graces = !pending_grace_indexes.is_empty();
+                        let had_pending_graces = !pending_grace_groups.is_empty();
                         if !grace {
                             flush_pending_graces!();
                         }
@@ -549,7 +560,15 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
                                     grace,
                                 });
                                 if grace {
-                                    pending_grace_indexes.push(notes.len() - 1);
+                                    let index = notes.len() - 1;
+                                    if chord {
+                                        match pending_grace_groups.last_mut() {
+                                            Some(group) => group.push(index),
+                                            None => pending_grace_groups.push(vec![index]),
+                                        }
+                                    } else {
+                                        pending_grace_groups.push(vec![index]);
+                                    }
                                 }
                                 if tie_start && !grace {
                                     tied_notes.insert(key, notes.len() - 1);
@@ -952,6 +971,10 @@ pub fn export_musicxml(
             }
             segments.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.pitch.cmp(&b.0.pitch)));
             let mut cursor = 0u64;
+            // Batch 486: consecutive grace segments sharing an
+            // onset are a grace chord — later mates carry <chord/>
+            // so steal-import regroups them onto one onset.
+            let mut prev_grace_start: Option<f64> = None;
             for (note, start, duration_beats, tie_stop, tie_start) in segments {
                 let start_tick = ((start - bar_start) * DIVISIONS as f64).round() as u64;
                 // Batch 470: grace notes write duration 0 (they
@@ -1028,8 +1051,16 @@ pub fn export_musicxml(
                     _ => String::new(),
                 };
                 let grace_xml = if note.grace { "<grace/>" } else { "" };
+                let chord_xml = if note.grace && prev_grace_start == Some(start) {
+                    "<chord/>"
+                } else {
+                    ""
+                };
+                if note.grace {
+                    prev_grace_start = Some(start);
+                }
                 xml.push_str(&format!(
-                    "{dynamic_xml}<note>{grace_xml}<pitch><step>{step}</step>{alter}<octave>{octave}</octave></pitch><duration>{duration}</duration>{tie_stop_xml}<voice>{voice}</voice><type>{note_type}</type>{dots}<play><other-play type=\"velocity\">{}</other-play></play>{notations}{lyric}</note>",
+                    "{dynamic_xml}<note>{grace_xml}{chord_xml}<pitch><step>{step}</step>{alter}<octave>{octave}</octave></pitch><duration>{duration}</duration>{tie_stop_xml}<voice>{voice}</voice><type>{note_type}</type>{dots}<play><other-play type=\"velocity\">{}</other-play></play>{notations}{lyric}</note>",
                     note.velocity,
                 ));
                 if !note.grace {
@@ -1246,7 +1277,7 @@ mod tests {
         // ending exactly at the following main onset. D carries a
         // written duration (2 ticks at divisions=4), F carries
         // none (type-derived 16th length).
-        let xml = r#"<score-partwise><part-list><score-part id="P1"><part-name>P</part-name></score-part></part-list><part id="P1"><measure number="1"><attributes><divisions>4</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes><note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><type>quarter</type></note><note><grace/><pitch><step>D</step><octave>4</octave></pitch><duration>2</duration><type>eighth</type></note><note><grace/><pitch><step>F</step><octave>4</octave></pitch><type>16th</type></note><note><pitch><step>E</step><octave>4</octave></pitch><duration>4</duration><type>quarter</type></note></measure></part></score-partwise>"#;
+        let xml = r#"<score-partwise><part-list><score-part id="P1"><part-name>P</part-name></score-part></part-list><part id="P1"><measure number="1"><attributes><divisions>4</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes><note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><type>quarter</type></note><note><grace/><pitch><step>D</step><octave>4</octave></pitch><duration>2</duration><type>eighth</type></note><note><grace/><chord/><pitch><step>E</step><octave>4</octave></pitch><duration>2</duration><type>eighth</type></note><note><grace/><pitch><step>F</step><octave>4</octave></pitch><type>16th</type></note><note><pitch><step>E</step><octave>4</octave></pitch><duration>4</duration><type>quarter</type></note></measure></part></score-partwise>"#;
         let score = parse_musicxml(xml).unwrap();
         let notes = &score.parts[0].notes;
         let spans: Vec<(u8, f64, f64, bool)> = notes
@@ -1258,10 +1289,11 @@ mod tests {
             vec![
                 (60, 0.0, 1.0, false),
                 (62, 0.25, 0.5, true),
+                (64, 0.25, 0.5, true),
                 (65, 0.75, 0.25, true),
                 (64, 1.0, 1.0, false),
             ],
-            "graces stack backwards from the main onset at beat 1: {spans:?}"
+            "chord grace shares its group onset; groups stack backwards from the main onset at beat 1: {spans:?}"
         );
     }
 
@@ -1286,6 +1318,15 @@ mod tests {
                     start_beat: 0.75,
                     length_beats: 0.25,
                     pitch: 62,
+                    velocity: 90,
+                    voice: 0,
+                    lyric: String::new(),
+                    grace: true,
+                },
+                MusicXmlExportNote {
+                    start_beat: 0.75,
+                    length_beats: 0.25,
+                    pitch: 65,
                     velocity: 90,
                     voice: 0,
                     lyric: String::new(),
@@ -1328,9 +1369,14 @@ mod tests {
             vec![
                 (64, 0.0, 1.0, false),
                 (62, 0.75, 0.25, true),
+                (65, 0.75, 0.25, true),
                 (67, 1.0, 1.0, false),
             ],
-            "grace round trip must be position-stable: {spans:?}"
+            "grace chord round trip must be position-stable: {spans:?}"
+        );
+        assert!(
+            xml.contains("<grace/><chord/>"),
+            "the second grace mate must carry <chord/>: {xml}"
         );
     }
 
