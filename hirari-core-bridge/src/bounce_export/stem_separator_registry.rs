@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use crate::center_stem_separation::{separate_four_stems, CenterSeparationOptions};
 use crate::stem_separator_validation::{backend_name, validate_model, validation_message};
 use crate::stem_splitter::{split_stems, StemPlanes};
 
@@ -178,7 +179,17 @@ impl StemSeparatorRegistry {
 
     pub fn split(&self, input: &[Vec<f32>], sample_rate: f64) -> Option<StemPlanes> {
         match self.snapshot() {
-            Provider::Heuristic => split_stems(input, sample_rate),
+            // Batch 555: stereo inputs use the classical STFT
+            // four-stem separator; anything else keeps the
+            // legacy time-domain heuristic kernel.
+            Provider::Heuristic => {
+                if input.len() == 2 && input[0].len() == input[1].len() {
+                    if let Some(planes) = heuristic_four_stems(input, sample_rate) {
+                        return Some(planes);
+                    }
+                }
+                split_stems(input, sample_rate)
+            }
             Provider::Model(provider) => {
                 if !provider.available() || !sample_rate.is_finite() || sample_rate <= 0.0 {
                     return None;
@@ -193,6 +204,37 @@ impl Default for StemSeparatorRegistry {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Stereo adapter for the classical STFT four-stem separator
+/// (batch 555): interleaves the planar input, separates, and
+/// deinterleaves back into StemPlanes. Returns None on any
+/// validation failure so the caller can fall back.
+fn heuristic_four_stems(input: &[Vec<f32>], sample_rate: f64) -> Option<StemPlanes> {
+    let frames = input[0].len();
+    let mut interleaved: Vec<f32> = Vec::with_capacity(frames * 2);
+    for i in 0..frames {
+        interleaved.push(input[0][i]);
+        interleaved.push(input[1][i]);
+    }
+    let planes = separate_four_stems(
+        &interleaved,
+        sample_rate,
+        &CenterSeparationOptions::default(),
+    )
+    .ok()?;
+    let deinterleave = |stereo: &[f32]| -> Vec<Vec<f32>> {
+        vec![
+            stereo.chunks_exact(2).map(|c| c[0]).collect(),
+            stereo.chunks_exact(2).map(|c| c[1]).collect(),
+        ]
+    };
+    Some(StemPlanes {
+        drums: deinterleave(&planes.drums),
+        bass: deinterleave(&planes.bass),
+        vocals: deinterleave(&planes.vocals),
+        other: deinterleave(&planes.other),
+    })
 }
 
 pub fn global() -> &'static StemSeparatorRegistry {
