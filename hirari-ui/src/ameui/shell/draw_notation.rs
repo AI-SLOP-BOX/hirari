@@ -29,6 +29,10 @@ const NOTATION_PDF_PAGE_HEIGHT_PT: u32 = 595;
 /// All-pages PDF cap (batch 542): 32 pages of the selected span
 /// (2048 beats at the 64-beat default) — declared v1 bound.
 const NOTATION_PDF_MAX_PAGES: usize = 32;
+/// Bars per system in all-pages exports (batch 551 engraved
+/// pagination): systems tile whole bars; a system whose bars
+/// would exceed the 128-beat span clamp takes fewer bars.
+const NOTATION_PDF_BARS_PER_SYSTEM: usize = 8;
 
 /// Selectable notation window spans, in beats. The header zoom cycler
 /// steps through these (32 -> 64 -> 128 -> 32); `px_per_beat` is always
@@ -37,22 +41,20 @@ const NOTATION_PDF_MAX_PAGES: usize = 32;
 /// arrange-wide `arrange_zoom`.
 const NOTATION_WINDOW_SPANS: [f64; 3] = [32.0, 64.0, 128.0];
 
-/// The nearest selectable span to `beats` (ties keep the smaller span;
-/// a non-finite input falls back to the 64-beat default). Span state
-/// is only ever written by [`cycle_notation_window_beats`] or this
-/// sanitizer, so an off-menu value can only come from that defensive
-/// path, never from persisted data.
+/// Sanitizes a window span: finite positive values pass
+/// through clamped to [4, 128] (batch 551: all-pages PDF
+/// system windows use bar-count spans like 24 beats; the
+/// header cycler still only ever selects 32/64/128, so live
+/// zoom behavior is unchanged). Non-finite falls back to the
+/// 64-beat default; non-positive to the smallest span.
 fn sanitize_notation_window_beats(beats: f64) -> f64 {
     if !beats.is_finite() {
         return NOTATION_WINDOW_BEATS;
     }
-    let mut best = NOTATION_WINDOW_SPANS[0];
-    for span in &NOTATION_WINDOW_SPANS[1..] {
-        if (span - beats).abs() < (best - beats).abs() {
-            best = *span;
-        }
+    if beats <= 0.0 {
+        return NOTATION_WINDOW_SPANS[0];
     }
-    best
+    beats.clamp(4.0, 128.0)
 }
 
 /// Next selectable span after `current` (sanitized first), wrapping
@@ -5420,6 +5422,94 @@ fn notation_pdf_page_starts(
     starts
 }
 
+/// Engraved system windows for all-pages exports (batch 551):
+/// `(start_beat, span_beats)` per system, tiling whole bars
+/// ([`NOTATION_PDF_BARS_PER_SYSTEM`] per system, fewer when the
+/// 128-beat span clamp would break) from the measure map, with
+/// bar starts extrapolated past the list at the last bar
+/// length. Without a measure map this falls back to the
+/// batch-546 snapped span multiples. Systems tile without
+/// overlap or gaps; coverage extends past the measure list
+/// until `end_beat` is reached. Capped so pages stay within
+/// [`NOTATION_PDF_MAX_PAGES`] at 2 systems per page. Pure so
+/// pagination is pinned in tests.
+fn notation_pdf_system_windows(
+    end_beat: f64,
+    measure_starts: &[MeasureStart],
+    fallback_span: f64,
+) -> Vec<(f64, f64)> {
+    let fallback = sanitize_notation_window_beats(fallback_span);
+    let mut bars: Vec<f64> = measure_starts
+        .iter()
+        .map(|measure| f64::from(measure.beat))
+        .filter(|beat| beat.is_finite() && *beat >= 0.0)
+        .collect();
+    bars.sort_by(f64::total_cmp);
+    bars.dedup_by(|a, b| (*a - *b).abs() < 1.0e-6);
+    if bars.is_empty() {
+        return notation_pdf_page_starts(end_beat, fallback_span, &[])
+            .into_iter()
+            .map(|start| (start, fallback))
+            .collect();
+    }
+    let end = if end_beat.is_finite() && end_beat > 0.0 {
+        end_beat
+    } else {
+        0.0
+    };
+    let last_bar_len = if bars.len() > 1 {
+        let len = bars[bars.len() - 1] - bars[bars.len() - 2];
+        if len > 0.0 && len.is_finite() {
+            len
+        } else {
+            4.0
+        }
+    } else {
+        4.0
+    };
+    let bar_at = |index: usize| -> f64 {
+        if index < bars.len() {
+            bars[index]
+        } else {
+            bars[bars.len() - 1]
+                + last_bar_len * ((index - (bars.len() - 1)) as f64)
+        }
+    };
+    let max_systems = NOTATION_PDF_MAX_PAGES * 2;
+    let mut systems: Vec<(f64, f64)> = Vec::new();
+    let mut i = 0usize;
+    while systems.len() < max_systems {
+        let start = bar_at(i);
+        if start >= end {
+            break;
+        }
+        // Take whole bars while the system span stays within
+        // the 128-beat clamp (at least one bar always).
+        let mut k = 1usize;
+        while k < NOTATION_PDF_BARS_PER_SYSTEM && bar_at(i + k + 1) - start <= 128.0 {
+            k += 1;
+        }
+        let j = i + k;
+        let span = bar_at(j) - start;
+        systems.push((start, span.max(f64::EPSILON)));
+        i = j;
+    }
+    if systems.is_empty() {
+        return vec![(0.0, fallback)];
+    }
+    // Coverage past the measure list (notes beyond the last bar).
+    while systems.len() < max_systems {
+        let (last_start, last_span) = *systems.last().unwrap();
+        let covered_end = last_start + last_span;
+        if covered_end >= end {
+            break;
+        }
+        let span = (end - covered_end).min(128.0);
+        systems.push((covered_end, span.max(f64::EPSILON)));
+    }
+    systems
+}
+
 /// Builds a PDF embedding RGBA8 raster pages (batch 540 wrote the
 /// one-page form; batch 542 adds multi-page). Alpha is discarded
 /// (the score painter fills an opaque paper background); rows use
@@ -7645,15 +7735,15 @@ impl HirariAmeApp {
             .map(|note| f64::from(note.start_beat) + f64::from(note.length_beats))
             .fold(0.0f64, |a, b| a.max(b));
         let measure_starts = self.measure_starts.get();
-        let starts = notation_pdf_page_starts(end_beat, span, &measure_starts);
+        let systems = notation_pdf_system_windows(end_beat, &measure_starts, span);
         let saved = notation_view_snapshot();
-        let mut images: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(starts.len());
-        for start in &starts {
+        let mut images: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(systems.len());
+        for (start, sys_span) in &systems {
             NOTATION_VIEW.with(|cell| {
                 let mut view = cell.borrow_mut();
                 view.follow = false;
                 view.manual_start = Some(*start);
-                view.window_beats = span;
+                view.window_beats = *sys_span;
             });
             let image = self.render_score_image(NOTATION_PDF_EXPORT_SCALE)?;
             images.push((image.width(), image.height(), image.as_raw().to_vec()));
@@ -7744,16 +7834,16 @@ impl HirariAmeApp {
             .map(|note| f64::from(note.start_beat) + f64::from(note.length_beats))
             .fold(0.0f64, |a, b| a.max(b));
         let measure_starts = self.measure_starts.get();
-        let starts = notation_pdf_page_starts(end_beat, span, &measure_starts);
+        let systems = notation_pdf_system_windows(end_beat, &measure_starts, span);
         let saved = notation_view_snapshot();
-        let collected: Result<Vec<vello::Scene>, String> = starts
+        let collected: Result<Vec<vello::Scene>, String> = systems
             .iter()
-            .map(|start| {
+            .map(|(start, sys_span)| {
                 NOTATION_VIEW.with(|cell| {
                     let mut view = cell.borrow_mut();
                     view.follow = false;
                     view.manual_start = Some(*start);
-                    view.window_beats = span;
+                    view.window_beats = *sys_span;
                 });
                 self.capture_score_scene()
             })
@@ -9305,6 +9395,23 @@ mod tests {
             [0.0, 32.0, 64.0, 96.0, 100.0]
         );
 
+        // Batch 551: engraved system windows tile whole bars
+        // (8 per system) with no overlap or gaps.
+        let windows_3_4 = notation_pdf_system_windows(100.0, &measures_3_4, 64.0);
+        assert_eq!(
+            windows_3_4[..3],
+            [(0.0, 24.0), (24.0, 24.0), (48.0, 24.0)]
+        );
+        assert_eq!(windows_3_4.len(), 5, "starts 0..96 step 24: {windows_3_4:?}");
+        let windows_4_4 = notation_pdf_system_windows(130.0, &measures_4_4, 64.0);
+        assert_eq!(windows_4_4.len(), 5);
+        assert_eq!(windows_4_4[4], (128.0, 32.0));
+        // A bar longer than the 128 clamp takes a 1-bar system.
+        assert_eq!(
+            notation_pdf_system_windows(200.0, &long_bar, 64.0)[0],
+            (0.0, 100.0)
+        );
+
         let red = vec![255u8, 0, 0, 255];
         let blue = vec![0u8, 0, 255, 255];
         let pdf = score_pdf_bytes_multi(&[(1, 1, &red), (1, 1, &blue)]).expect("2-page PDF");
@@ -9375,7 +9482,7 @@ mod tests {
                         .windows(needle.len())
                         .any(|window| window == needle)
                 };
-                assert!(contains(b"/Count 2"), "note at beat 130 needs page 2");
+                assert!(contains(b"/Count 3"), "note at beat 130 needs page 3");
                 assert!(contains(b"/Width 3840"), "3x image width");
             }
             Err(error) if error.contains("no wgpu adapter") => {
@@ -9603,7 +9710,7 @@ mod tests {
                         .windows(needle.len())
                         .any(|window| window == needle)
                 };
-                assert!(contains(b"/Count 2"), "note at beat 130 needs page 2");
+                assert!(contains(b"/Count 3"), "note at beat 130 needs page 3");
                 assert!(contains(b" rg\n"), "vector fills present");
             }
             Err(error) if error.contains("no wgpu adapter") => {
@@ -9772,8 +9879,8 @@ mod tests {
                 .unwrap_or_default()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        // 500 beats at the 64-beat span in 4/4: starts
-        // 0,64,...,448 = 8 systems -> 4 pages at 2 per page.
+        // 500 beats in 4/4 at 8 bars (32 beats) per system:
+        // starts 0,32,...,480 = 16 systems -> 8 pages at 2 per page.
         for (label, raster) in [("raster", true), ("vector", false)] {
             let path = dir.join(format!("soak-{label}.pdf"));
             let result = if raster {
@@ -9785,11 +9892,11 @@ mod tests {
                 Ok(()) => {
                     let bytes = std::fs::read(&path).expect("soak PDF exists");
                     assert!(
-                        bytes.windows(8).any(|w| w == b"/Count 4"),
-                        "{label} soak must paginate to 4 pages"
+                        bytes.windows(8).any(|w| w == b"/Count 8"),
+                        "{label} soak must paginate to 8 pages"
                     );
                     eprintln!(
-                        "pdf-soak {label}: {} bytes, 8 systems, 4 pages",
+                        "pdf-soak {label}: {} bytes, 16 systems, 8 pages",
                         bytes.len()
                     );
                 }
@@ -10192,9 +10299,13 @@ mod tests {
         assert_eq!(sanitize_notation_window_beats(f64::NAN), 64.0);
         assert_eq!(sanitize_notation_window_beats(0.0), 32.0);
         assert_eq!(sanitize_notation_window_beats(999.0), 128.0);
-        // Ties keep the smaller span (48 is equidistant 32/64, 96 too).
-        assert_eq!(sanitize_notation_window_beats(48.0), 32.0);
-        assert_eq!(sanitize_notation_window_beats(96.0), 64.0);
+        // Batch 551: off-menu positive spans pass through
+        // (PDF system windows); the cycler pins above are
+        // unaffected because it only ever yields 32/64/128.
+        assert_eq!(sanitize_notation_window_beats(48.0), 48.0);
+        assert_eq!(sanitize_notation_window_beats(96.0), 96.0);
+        assert_eq!(sanitize_notation_window_beats(24.0), 24.0);
+        assert_eq!(sanitize_notation_window_beats(1.0), 4.0);
         assert_eq!(cycle_notation_window_beats(32.0), 64.0);
         assert_eq!(cycle_notation_window_beats(64.0), 128.0);
         assert_eq!(
