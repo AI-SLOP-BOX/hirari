@@ -901,6 +901,7 @@ impl MidiRecordingSession {
                 cue: false,
                 harmonic: false,
                 fingering: 0,
+                let_ring: false,
             });
         }
     }

@@ -653,6 +653,7 @@ mod undo_checked_tests {
             cue: false,
             harmonic: false,
             fingering: 0,
+            let_ring: false,
         };
         assert!(replace_notes(
             &core,
@@ -897,6 +898,7 @@ fn notes_to_contracts(core: &HirariCore, notes: &[PianoNote]) -> Vec<MidiNoteCon
                 cue: note.cue,
                 harmonic: note.harmonic,
                 fingering: note.fingering,
+                let_ring: note.let_ring,
             }
         })
         .collect()

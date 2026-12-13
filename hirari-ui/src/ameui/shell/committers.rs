@@ -349,6 +349,7 @@ impl HirariAmeApp {
                     cue: false,
                     harmonic: false,
                     fingering: 0,
+                    let_ring: false,
                 });
             }
             PianoEditKind::Move => {

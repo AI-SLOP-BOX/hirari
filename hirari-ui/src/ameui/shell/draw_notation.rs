@@ -1033,6 +1033,8 @@ struct NotationRenderNote {
     harmonic: bool,
     /// Fingering digit (batch 522): 0 none, 1..=5 the finger.
     fingering: u8,
+    /// Laissez-vibrer mark (batch 526).
+    let_ring: bool,
 }
 
 /// Articulation name for one note (batch 482): the trimmed
@@ -1156,6 +1158,8 @@ struct NotationLayoutNote {
     harmonic: bool,
     /// Fingering digit (batch 522): 0 none, 1..=5 the finger.
     fingering: u8,
+    /// Laissez-vibrer mark (batch 526).
+    let_ring: bool,
 }
 
 impl NotationLayoutNote {
@@ -2033,6 +2037,7 @@ fn notation_layout_notes(
                 cue: note.cue,
                 harmonic: note.harmonic,
                 fingering: note.fingering,
+                let_ring: note.let_ring,
             }
         })
         .collect();
@@ -4427,6 +4432,45 @@ fn paint_notation_fingering(
     );
 }
 
+/// Laissez-vibrer arc geometry (batch 526): `(start,
+/// control, end)` for the open arc opposite the stem — below
+/// the head for stem-up notes, above for stem-down (the
+/// fermata side, closer and without the dot). Pure so painter
+/// and tests share one definition.
+fn notation_let_ring_geometry(
+    x: f64,
+    y: f64,
+    stem_up: bool,
+) -> ((f64, f64), (f64, f64), (f64, f64)) {
+    if stem_up {
+        ((x - 5.5, y + 11.0), (x, y + 17.0), (x + 5.5, y + 11.0))
+    } else {
+        ((x - 5.5, y - 11.0), (x, y - 17.0), (x + 5.5, y - 11.0))
+    }
+}
+
+/// Paints one laissez-vibrer arc (batch 526).
+fn paint_notation_let_ring(
+    scene: &mut vello::Scene,
+    context: &CanvasContext,
+    note: &NotationLayoutNote,
+) {
+    if !note.let_ring {
+        return;
+    }
+    let (start, control, end) = notation_let_ring_geometry(note.x, note.y, note.stem_up);
+    let mut path = vello::kurbo::BezPath::new();
+    path.move_to(start);
+    path.quad_to(control, end);
+    scene.stroke(
+        &Stroke::new(1.25),
+        Affine::IDENTITY,
+        themed(context.theme().text, 235),
+        None,
+        &path,
+    );
+}
+
 /// Paints one articulation name (batch 482) beyond the stem
 /// tip, centered on the stem — clear of the tuplet digit row,
 /// which sits closer to the tip.
@@ -4756,6 +4800,7 @@ fn paint_notation_note(
         cue: false,
         harmonic: false,
         fingering: 0,
+        let_ring: false,
     };
     let (layout, _) = notation_layout_notes(std::slice::from_ref(&render), &[]);
     let note = &layout[0];
@@ -5140,6 +5185,7 @@ impl HirariAmeApp {
                 cue: note.cue,
                 harmonic: note.harmonic,
                 fingering: note.fingering,
+                let_ring: note.let_ring,
             });
             render_selected.push(selected);
         }
@@ -5380,6 +5426,12 @@ impl HirariAmeApp {
         for (note, &visible) in layout_notes.iter().zip(&in_window) {
             if visible && note.breath {
                 paint_notation_breath(scene, context, &geometry, note);
+            }
+        }
+        // Batch 526: laissez-vibrer arcs opposite the stem.
+        for (note, &visible) in layout_notes.iter().zip(&in_window) {
+            if visible && note.let_ring {
+                paint_notation_let_ring(scene, context, note);
             }
         }
         // Batch 511: ornament marks opposite the stem.
@@ -6042,6 +6094,7 @@ mod tests {
             cue: false,
             harmonic: false,
             fingering: 0,
+            let_ring: false,
         }
     }
 
@@ -6340,6 +6393,7 @@ mod tests {
             cue: false,
             harmonic: false,
             fingering: 0,
+            let_ring: false,
         };
         let (hx, hy) = head_at(&geometry, 64, 4.0);
         let end_x = geometry.x_for_beat(5.0) - geometry.x0;
@@ -7462,6 +7516,7 @@ mod tests {
             cue: false,
             harmonic: false,
             fingering: 0,
+            let_ring: false,
         }
     }
 
@@ -8406,6 +8461,26 @@ mod tests {
     }
 
     #[test]
+    fn let_ring_geometry_sits_opposite_stem_and_layout_carries_flag() {
+        // Batch 526: arc opposite the stem, closer than the
+        // fermata (±11/±17 vs ±14/±21) and without its dot.
+        let (start, control, end) = notation_let_ring_geometry(100.0, 50.0, true);
+        assert_eq!(start, (94.5, 61.0));
+        assert_eq!(control, (100.0, 67.0));
+        assert_eq!(end, (105.5, 61.0));
+        let (start, control, end) = notation_let_ring_geometry(100.0, 50.0, false);
+        assert_eq!(start, (94.5, 39.0));
+        assert_eq!(control, (100.0, 33.0));
+        assert_eq!(end, (105.5, 39.0));
+        // Layout carries the flag through untouched.
+        let mut marked = render_test_note(64, 0.0, 1.0);
+        marked.let_ring = true;
+        let plain = render_test_note(64, 1.0, 1.0);
+        let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0]);
+        assert!(layout[0].let_ring && !layout[1].let_ring);
+    }
+
+    #[test]
     fn stem_direction_table_follows_the_middle_line_rule() {
         // Treble staff (steps >= 2): up below the middle line (step 6),
         // down on/above it — including ledger pitches far above.
@@ -9287,6 +9362,7 @@ mod tests {
                 cue: false,
                 harmonic: false,
                 fingering: 0,
+                let_ring: false,
             }
         };
         let notes = vec![

@@ -63,6 +63,9 @@ pub struct MusicXmlNote {
     /// Fingering digit from articulations `<fingering>`
     /// (batch 522): 0 none, 1..=5 the suggested finger.
     pub fingering: u8,
+    /// Laissez-vibrer mark from `<laissez-vibrer/>` notations
+    /// (batch 526).
+    pub let_ring: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -499,15 +502,16 @@ fn tie_types(note: Node<'_, '_>) -> (bool, bool) {
 /// (default 1), `double` reads 2, start/stop read none.
 fn notation_flags(
     note: Node<'_, '_>,
-) -> (bool, bool, bool, bool, u8, bool, u8, bool, bool, u8) {
-    let (mut fermata, mut breath, mut slur_start, mut slur_end, mut ornament, mut arpeggio, mut tremolo, mut gliss_start, mut gliss_end, mut fingering) =
-        (false, false, false, false, 0u8, false, 0u8, false, false, 0u8);
+) -> (bool, bool, bool, bool, u8, bool, u8, bool, bool, u8, bool) {
+    let (mut fermata, mut breath, mut slur_start, mut slur_end, mut ornament, mut arpeggio, mut tremolo, mut gliss_start, mut gliss_end, mut fingering, mut let_ring) =
+        (false, false, false, false, 0u8, false, 0u8, false, false, 0u8, false);
     let Some(notations) = child(note, "notations") else {
-        return (fermata, breath, slur_start, slur_end, ornament, arpeggio, tremolo, gliss_start, gliss_end, fingering);
+        return (fermata, breath, slur_start, slur_end, ornament, arpeggio, tremolo, gliss_start, gliss_end, fingering, let_ring);
     };
     for element in notations.children().filter(|node| node.is_element()) {
         match element.tag_name().name() {
             "fermata" => fermata = true,
+            "laissez-vibrer" => let_ring = true,
             "slur" => match element.attribute("type") {
                 Some("start") => slur_start = true,
                 Some("stop") => slur_end = true,
@@ -564,7 +568,7 @@ fn notation_flags(
             _ => {}
         }
     }
-    (fermata, breath, slur_start, slur_end, ornament, arpeggio, tremolo, gliss_start, gliss_end, fingering)
+    (fermata, breath, slur_start, slur_end, ornament, arpeggio, tremolo, gliss_start, gliss_end, fingering, let_ring)
 }
 
 pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
@@ -906,7 +910,7 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
                             let voice = (voice_number - 1) as u8;
                             let start_beat = measure_start + note_start;
                             let (tie_start, tie_stop) = tie_types(element);
-                            let (fermata, breath, slur_start, slur_end, ornament, arpeggio, tremolo, gliss_start, gliss_end, fingering) =
+                            let (fermata, breath, slur_start, slur_end, ornament, arpeggio, tremolo, gliss_start, gliss_end, fingering, let_ring) =
                                 notation_flags(element);
                             let key = (pitch, voice);
                             let mut merged = false;
@@ -968,6 +972,7 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
                                     cue,
                                     harmonic,
                                     fingering,
+                                    let_ring,
                                 });
                                 if grace {
                                     let index = notes.len() - 1;
@@ -1212,6 +1217,8 @@ pub struct MusicXmlExportNote {
     pub harmonic: bool,
     /// Emit articulations `<fingering>` (batch 522): 0..=5.
     pub fingering: u8,
+    /// Emit `<laissez-vibrer/>` (batch 526).
+    pub let_ring: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1599,6 +1606,9 @@ pub fn export_musicxml(
                     if note.fermata {
                         inner.push_str("<fermata/>");
                     }
+                    if note.let_ring {
+                        inner.push_str("<laissez-vibrer/>");
+                    }
                     // Batch 522: breath-mark and fingering share
                     // one articulations element (codes above the
                     // supported ranges emit nothing — declared).
@@ -1809,6 +1819,7 @@ mod tests {
                     cue: false,
                     harmonic: false,
                     fingering: 0,
+                    let_ring: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1832,6 +1843,7 @@ mod tests {
                     cue: false,
                     harmonic: false,
                     fingering: 0,
+                    let_ring: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1855,6 +1867,7 @@ mod tests {
                     cue: false,
                     harmonic: false,
                     fingering: 0,
+                    let_ring: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1940,6 +1953,7 @@ mod tests {
                     cue: false,
                     harmonic: false,
                     fingering: 0,
+                    let_ring: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -1963,6 +1977,7 @@ mod tests {
                     cue: false,
                     harmonic: false,
                     fingering: 0,
+                    let_ring: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2038,6 +2053,7 @@ mod tests {
                     cue: false,
                     harmonic: false,
                     fingering: 0,
+                    let_ring: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2061,6 +2077,7 @@ mod tests {
                     cue: false,
                     harmonic: false,
                     fingering: 0,
+                    let_ring: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2084,6 +2101,7 @@ mod tests {
                     cue: false,
                     harmonic: false,
                     fingering: 0,
+                    let_ring: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2107,6 +2125,7 @@ mod tests {
                     cue: false,
                     harmonic: false,
                     fingering: 0,
+                    let_ring: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2244,6 +2263,7 @@ mod tests {
                     cue: false,
                     harmonic: false,
                     fingering: 0,
+                    let_ring: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2267,6 +2287,7 @@ mod tests {
                     cue: false,
                     harmonic: false,
                     fingering: 0,
+                    let_ring: false,
                     fermata: false,
                     breath: false,
                     slur_start: false,
@@ -2421,6 +2442,7 @@ mod tests {
                     cue: false,
                     harmonic: false,
                     fingering: 0,
+                    let_ring: false,
                 },
                 MusicXmlExportNote {
                     start_beat: 1.0,
@@ -2444,6 +2466,7 @@ mod tests {
                     cue: false,
                     harmonic: false,
                     fingering: 0,
+                    let_ring: false,
                 },
             ],
         });
@@ -2634,6 +2657,7 @@ mod tests {
                     cue: false,
                     harmonic: false,
                     fingering: 0,
+                    let_ring: false,
                 },
                 MusicXmlExportNote {
                     start_beat: 1.0,
@@ -2657,6 +2681,7 @@ mod tests {
                     cue: false,
                     harmonic: false,
                     fingering: 0,
+                    let_ring: false,
                 },
             ],
         });
@@ -2951,6 +2976,45 @@ mod tests {
             .map(|note| note.fingering)
             .collect();
         assert_eq!(digits, vec![4, 5]);
+    }
+
+    #[test]
+    fn let_ring_round_trip_and_plain_export_emits_none() {
+        // Batch 526: let-ring marks export as <laissez-vibrer/>
+        // notations and parse back onto the same notes.
+        let mut parts = export_part();
+        parts[0].notes[1].let_ring = true;
+        let xml = export_musicxml(&parts, &[], &[], "LetRing", &[], &KeySignatureContract::default(), &[]).unwrap();
+        assert_eq!(xml.matches("<laissez-vibrer/>").count(), 1, "{xml}");
+        let score = parse_musicxml(&xml).unwrap();
+        let flags: Vec<bool> = score.parts[0]
+            .notes
+            .iter()
+            .map(|note| note.let_ring)
+            .collect();
+        assert_eq!(flags, vec![false, true, false]);
+
+        let plain = export_musicxml(&export_part(), &[], &[], "Plain", &[], &KeySignatureContract::default(), &[]).unwrap();
+        assert!(!plain.contains("laissez"), "let-ring-free export:\n{plain}");
+    }
+
+    #[test]
+    fn let_ring_import_maps_notation_element() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1"><part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+<part id="P1">
+<measure number="1"><attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><notations><laissez-vibrer/></notations></note>
+<note><pitch><step>D</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice></note>
+</measure>
+</part></score-partwise>"#;
+        let score = parse_musicxml(xml).unwrap();
+        let flags: Vec<bool> = score.parts[0]
+            .notes
+            .iter()
+            .map(|note| note.let_ring)
+            .collect();
+        assert_eq!(flags, vec![true, false]);
     }
 
     #[test]

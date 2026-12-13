@@ -54,6 +54,7 @@ impl HirariCore {
                 cue: note.cue,
                 harmonic: note.harmonic,
                 fingering: note.fingering,
+                let_ring: note.let_ring,
             });
         }
         let export_parts = grouped

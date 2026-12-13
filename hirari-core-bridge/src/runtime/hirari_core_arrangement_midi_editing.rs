@@ -189,6 +189,7 @@ fn midi_contracts_from_packed(
             cue: false,
             harmonic: false,
             fingering: 0,
+            let_ring: false,
         };
         if note.validate().is_err() {
             return None;

@@ -955,6 +955,12 @@ pub struct MidiNoteContract {
     /// byte-identical.
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub fingering: u8,
+    /// Laissez-vibrer (let-ring) mark (batch 526): an open arc
+    /// opposite the stem. Notation authorship only (playback
+    /// ignores it, like `voice`). Serialized only when true,
+    /// so legacy documents stay byte-identical.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub let_ring: bool,
 }
 
 /// MIDI messages emitted for an articulation at note-on or note-off.

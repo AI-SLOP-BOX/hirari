@@ -39,6 +39,7 @@ fn note(track_id: u32, start_sample: u64) -> MidiNoteContract {
         cue: false,
         harmonic: false,
         fingering: 0,
+        let_ring: false,
     }
 }
 

@@ -3223,6 +3223,166 @@ pub(in crate::ameui) fn cycle_fingering_on_selected_notes(
     }
 }
 
+/// Outcome of [`set_let_ring_on_selection`]: the new list plus
+/// the indexes whose let-ring flag actually changed.
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::ameui) struct PianoLetRingOutcome {
+    pub notes: Vec<PianoNote>,
+    pub changed_indexes: Vec<usize>,
+}
+
+/// Sets (or clears) the let-ring flag (batch 526) on every
+/// selected note on `track_id`. Other-track selections pass
+/// through untouched. Returns `None` when nothing would change
+/// (the fermata precedent).
+pub(in crate::ameui) fn set_let_ring_on_selection(
+    notes: &[PianoNote],
+    track_id: u32,
+    selected: &[usize],
+    let_ring: bool,
+) -> Option<PianoLetRingOutcome> {
+    if track_id == 0 || selected.is_empty() {
+        return None;
+    }
+    let mut out: Vec<PianoNote> = notes.to_vec();
+    let mut changed_indexes: Vec<usize> = Vec::new();
+    for &index in selected {
+        if let Some(note) = out.get_mut(index) {
+            if note.track_id == track_id && note.let_ring != let_ring {
+                note.let_ring = let_ring;
+                changed_indexes.push(index);
+            }
+        }
+    }
+    if changed_indexes.is_empty() {
+        None
+    } else {
+        Some(PianoLetRingOutcome {
+            notes: out,
+            changed_indexes,
+        })
+    }
+}
+
+/// Toggles the let-ring flag on the effective selection through
+/// the shared whole-list `replace_notes` commit — one undo
+/// transaction (batch 526; the fermata sibling). The target
+/// is `true` unless every selected note on this track already
+/// carries the mark, in which case it clears.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::ameui) fn toggle_let_ring_on_selected_notes(
+    core: &HirariCore,
+    notes_state: &State<Vec<PianoNote>>,
+    selected_note: &State<Option<usize>>,
+    selected_notes: &State<Vec<usize>>,
+    piano_track: &State<u32>,
+    arrange_locked: &State<bool>,
+    feedback: &State<Option<String>>,
+    status: &State<String>,
+) {
+    if arrange_locked.get() {
+        feedback.set(Some("Arrange locked: let-ring toggle refused".to_owned()));
+        return;
+    }
+    let track_id = piano_track.get();
+    if track_id == 0 {
+        return;
+    }
+    let mut indexes = selected_notes.get();
+    if let Some(primary) = selected_note.get() {
+        if !indexes.contains(&primary) {
+            indexes.push(primary);
+        }
+    }
+    indexes.sort_unstable();
+    indexes.dedup();
+    if indexes.is_empty() {
+        feedback.set(Some("No note selected".to_owned()));
+        return;
+    }
+    let notes = notes_state.get();
+    let skipped_note = selected_other_track_indexes(&notes, track_id, &indexes).len();
+    let on_track: Vec<&PianoNote> = indexes
+        .iter()
+        .filter_map(|index| notes.get(*index))
+        .filter(|note| note.track_id == track_id)
+        .collect();
+    if on_track.is_empty() {
+        feedback.set(Some(format!(
+            "No selected note on this track; \
+             {skipped_note} selected on other tracks skipped"
+        )));
+        return;
+    }
+    let target_let_ring = !on_track.iter().all(|note| note.let_ring);
+    let Some(outcome) = set_let_ring_on_selection(&notes, track_id, &indexes, target_let_ring)
+    else {
+        feedback.set(Some("Let-ring toggle FAILED".to_owned()));
+        return;
+    };
+    let changed_count = outcome.changed_indexes.len();
+    let primary_before = selected_note.get();
+    let retained_indexes: Vec<usize> = indexes
+        .iter()
+        .copied()
+        .filter(|index| *index < notes.len())
+        .collect();
+    let retained_expected: Vec<PianoNote> = retained_indexes
+        .iter()
+        .map(|index| outcome.notes[*index].clone())
+        .collect();
+    let feedback_before = feedback.get();
+    let applied = replace_notes(core, notes_state, outcome.notes, Some(feedback));
+    let undo_commit_failed = !applied
+        && feedback.get() != feedback_before
+        && feedback
+            .get()
+            .is_some_and(|msg| msg.contains("applied but undo commit FAILED"));
+    if !applied && !undo_commit_failed {
+        if feedback.get() == feedback_before {
+            feedback.set(Some(if skipped_note == 0 {
+                "Let-ring toggle FAILED".to_owned()
+            } else {
+                format!(
+                    "Let-ring toggle FAILED; \
+                     {skipped_note} selected on other tracks skipped"
+                )
+            }));
+        }
+        return;
+    }
+    let republished = notes_state.get();
+    let located = locate_notes_by_value(&republished, &retained_expected);
+    let new_primary = primary_before.and_then(|primary| {
+        retained_indexes
+            .iter()
+            .position(|index| *index == primary)
+            .and_then(|position| located[position])
+    });
+    let retained_new: Vec<usize> = located
+        .into_iter()
+        .flatten()
+        .filter(|index| Some(*index) != new_primary)
+        .collect();
+    selected_note.set(new_primary);
+    selected_notes.set(retained_new);
+    if applied {
+        let verb = if target_let_ring {
+            "LET-RING MARKED ON"
+        } else {
+            "LET-RING CLEARED FROM"
+        };
+        status.set(if skipped_note == 0 {
+            format!("{verb} {changed_count} NOTES")
+        } else {
+            format!(
+                "{verb} {changed_count} NOTES; \
+                 {skipped_note} SELECTED ON OTHER TRACKS SKIPPED"
+            )
+        });
+    }
+}
+
 /// The locator identity shared by [`locate_notes_by_value`] and the
 /// split-produced reservation below: track, pitch, velocity and
 /// articulation exactly, start and length within the 0.01-beat
@@ -4467,6 +4627,7 @@ mod tests {
             cue: false,
             harmonic: false,
             fingering: 0,
+            let_ring: false,
         }
     }
 
@@ -5547,6 +5708,35 @@ mod tests {
         assert_eq!(cycle_fingering_on_selection(&notes, 1, &[3]), None);
         assert_eq!(cycle_fingering_on_selection(&notes, 1, &[]), None);
         assert_eq!(cycle_fingering_on_selection(&notes, 0, &[0]), None);
+    }
+
+    #[test]
+    fn set_let_ring_on_selection_sets_only_selected_on_track() {
+        let first = piano_note(1, 60);
+        let foreign = piano_note(2, 64);
+        let unselected = piano_note(1, 67);
+        let mut already = piano_note(1, 69);
+        already.let_ring = true;
+        let notes = vec![first, foreign, unselected, already];
+
+        let marked = set_let_ring_on_selection(&notes, 1, &[0, 1, 3], true)
+            .expect("one selected note gains the mark");
+        assert_eq!(marked.changed_indexes, vec![0]);
+        assert!(marked.notes[0].let_ring);
+        assert_eq!(marked.notes[1], notes[1]);
+        assert_eq!(marked.notes[2], notes[2]);
+        assert_eq!(marked.notes[3], notes[3]);
+
+        let cleared = set_let_ring_on_selection(&notes, 1, &[3], false)
+            .expect("the mark clears");
+        assert_eq!(cleared.changed_indexes, vec![3]);
+        assert!(!cleared.notes[3].let_ring);
+
+        assert_eq!(set_let_ring_on_selection(&notes, 1, &[3], true), None);
+        assert_eq!(set_let_ring_on_selection(&notes, 1, &[1], true), None);
+        assert_eq!(set_let_ring_on_selection(&notes, 1, &[], true), None);
+        assert_eq!(set_let_ring_on_selection(&notes, 0, &[0], true), None);
+        assert_eq!(set_let_ring_on_selection(&notes, 1, &[9], true), None);
     }
 
     #[test]

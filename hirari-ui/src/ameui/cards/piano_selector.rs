@@ -1437,6 +1437,36 @@ impl HirariAmeApp {
                 });
             piano_tool_buttons.push(fingering_button.into());
         }
+        // Let-ring toggle (batch 526): marks the effective
+        // selection (press again to clear).
+        {
+            let let_ring_core = self.core.clone();
+            let let_ring_notes = self.piano_notes.clone();
+            let let_ring_selected = self.selected_note.clone();
+            let let_ring_multi = self.selected_notes.clone();
+            let let_ring_track = self.piano_track.clone();
+            let let_ring_locked = self.arrange_locked.clone();
+            let let_ring_feedback = self.transport_feedback.clone();
+            let let_ring_status = self.status.clone();
+            let let_ring_button = ButtonView::new("LET RING")
+                .action_id("piano.toggle_let_ring")
+                .secondary()
+                .tooltip("Mark the selected note(s) on this track with laissez-vibrer arcs (press again to clear; one undo entry)")
+                .on_press(move |_| {
+                    let Some(core) = &let_ring_core else { return };
+                    crate::ameui::shell::draw_piano::toggle_let_ring_on_selected_notes(
+                        core,
+                        &let_ring_notes,
+                        &let_ring_selected,
+                        &let_ring_multi,
+                        &let_ring_track,
+                        &let_ring_locked,
+                        &let_ring_feedback,
+                        &let_ring_status,
+                    );
+                });
+            piano_tool_buttons.push(let_ring_button.into());
+        }
         // Ottava toggles (batch 502): display spans from the
         // selection's first to its last note (press again to clear).
         for (label, action, above) in [
@@ -1615,6 +1645,7 @@ impl HirariAmeApp {
                         cue: false,
                         harmonic: false,
                         fingering: 0,
+                        let_ring: false,
                     });
                 }
                 // Also record a chord-track event so progression-aware
@@ -1897,6 +1928,7 @@ impl HirariAmeApp {
                             cue: false,
                             harmonic: false,
                             fingering: 0,
+                            let_ring: false,
                         });
                     }
                     if (0..=127).contains(&chord_root) {
@@ -4028,6 +4060,76 @@ mod tests {
                 core.undo();
                 harness.app().refresh_arrange_state(&core);
                 assert_eq!(digits_of(harness.app()), vec![(60, 1), (64, 1), (67, 1)]);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn let_ring_button_marks_and_clears_selected_notes_with_undo() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let track = core.add_midi_track();
+                assert_ne!(track, 0);
+                let start = core.beats_to_samples(0.0);
+                core.set_midi_note(
+                    track,
+                    60,
+                    90,
+                    start,
+                    core.beats_to_samples(1.0) - start,
+                );
+                app.show_genesis.set(false);
+                app.workspace_screen.set("MIDI".to_owned());
+                app.piano_track.set(track);
+                app.refresh_arrange_state(&core);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1200,
+                    },
+                )
+                .unwrap();
+                let let_ring_of = |app: &HirariAmeApp| {
+                    app.piano_notes
+                        .get()
+                        .iter()
+                        .find(|note| note.track_id == track)
+                        .map(|note| note.let_ring)
+                };
+                let let_ring_button =
+                    |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| {
+                        harness
+                            .find_button_by_action("piano.toggle_let_ring")
+                            .expect("let-ring button must paint")
+                    };
+                assert_eq!(let_ring_of(harness.app()), Some(false));
+                let first = harness
+                    .app()
+                    .piano_notes
+                    .get()
+                    .iter()
+                    .position(|note| note.track_id == track)
+                    .expect("note must mirror into the roll");
+                harness.app().selected_note.set(Some(first));
+
+                assert!(harness.click_button(let_ring_button(&harness)).unwrap());
+                assert_eq!(harness.app().status.get(), "LET-RING MARKED ON 1 NOTES");
+                assert_eq!(let_ring_of(harness.app()), Some(true));
+                harness.refresh().unwrap();
+                assert!(harness.click_button(let_ring_button(&harness)).unwrap());
+                assert_eq!(harness.app().status.get(), "LET-RING CLEARED FROM 1 NOTES");
+                assert_eq!(let_ring_of(harness.app()), Some(false));
+
+                core.undo();
+                harness.app().refresh_arrange_state(&core);
+                assert_eq!(let_ring_of(harness.app()), Some(true));
             })
             .unwrap()
             .join()

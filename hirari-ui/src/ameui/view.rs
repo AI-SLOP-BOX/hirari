@@ -2406,6 +2406,39 @@ impl HirariAmeApp {
                                 .into(),
                         );
                     }
+                    // Let-ring toggle (batch 526): same button and
+                    // semantics as the piano-roll toolbar's.
+                    {
+                        let let_ring_core = self.core.clone();
+                        let let_ring_notes = self.piano_notes.clone();
+                        let let_ring_selected = self.selected_note.clone();
+                        let let_ring_multi = self.selected_notes.clone();
+                        let let_ring_track = self.piano_track.clone();
+                        let let_ring_locked = self.arrange_locked.clone();
+                        let let_ring_feedback = self.transport_feedback.clone();
+                        let let_ring_status = self.status.clone();
+                        notation_voice_views.push(
+                            ButtonView::new("LET RING")
+                                .small()
+                                .secondary()
+                                .tooltip("Mark the selected note(s) on this track with laissez-vibrer arcs (press again to clear; one undo entry)")
+                                .action_id("notation.toggle_let_ring")
+                                .on_press(move |_| {
+                                    let Some(core) = &let_ring_core else { return };
+                                    crate::ameui::shell::draw_piano::toggle_let_ring_on_selected_notes(
+                                        core,
+                                        &let_ring_notes,
+                                        &let_ring_selected,
+                                        &let_ring_multi,
+                                        &let_ring_track,
+                                        &let_ring_locked,
+                                        &let_ring_feedback,
+                                        &let_ring_status,
+                                    );
+                                })
+                                .into(),
+                        );
+                    }
                     let score_export_status = self.status.clone();
                     let score_export_slot = self.pending_score_export.clone();
                     let score_export_open = self.score_export_dialog_open.clone();

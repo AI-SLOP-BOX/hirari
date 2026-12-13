@@ -4901,6 +4901,7 @@ mod navigation_tests {
                 cue: false,
                 harmonic: false,
                 fingering: 0,
+                let_ring: false,
             }
         };
         assert!(core.replace_midi_note_contracts(
