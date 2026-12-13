@@ -122,6 +122,47 @@ pub(in crate::ameui) fn snap_lane_pitches_to_scale(
     out
 }
 
+/// Bar boundaries inside one page (batch 475), as page-relative
+/// cell indexes (1..page_len) where a new bar starts, so the
+/// cell row can break visually at bars under the project's
+/// actual meter map instead of only at page edges. A bar start
+/// lands on the step grid when its beat converts to a near-
+/// integer step (0.01-step tolerance, the card's alignment
+/// convention); off-grid starts (triplet feels against binary
+/// meters can still land integer — 4 beats / (1/6) = 24 — but a
+/// genuinely unaligned start) simply mint no separator.
+pub(in crate::ameui) fn step_bar_boundaries(
+    measure_beats: &[f32],
+    step_beats: f64,
+    first_step: usize,
+    page_len: usize,
+) -> Vec<usize> {
+    if !step_beats.is_finite() || step_beats <= 0.0 || page_len == 0 {
+        return Vec::new();
+    }
+    let mut out: Vec<usize> = Vec::new();
+    for &beat in measure_beats {
+        let beat = f64::from(beat);
+        if !beat.is_finite() || beat < 0.0 {
+            continue;
+        }
+        let step_float = beat / step_beats;
+        let step = step_float.round();
+        if (step_float - step).abs() > 0.01 || step < 0.0 {
+            continue;
+        }
+        let step = step as usize;
+        if step > first_step {
+            let relative = step - first_step;
+            if relative < page_len && !out.contains(&relative) {
+                out.push(relative);
+            }
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
 /// Next per-lane length in the card cycler (batch 472):
 /// 4 -> 8 -> 16 -> 32 -> 64 -> 128 -> 4. Values outside the
 /// table advance to the next table step above them (or wrap).
@@ -228,6 +269,17 @@ impl HirariAmeApp {
                 let feel = pattern.feel;
                 let page = self.step_page.get().clamp(1, 8);
                 let first_step = ((page - 1) * 16) as usize;
+                // Batch 475: bar-boundary separators for this page
+                // from the project's meter map (measure starts).
+                let bar_boundaries = {
+                    let beats: Vec<f32> = self
+                        .measure_starts
+                        .get()
+                        .iter()
+                        .map(|measure| measure.beat)
+                        .collect();
+                    step_bar_boundaries(&beats, step_beats, first_step, 16)
+                };
                 let mut active = std::collections::HashSet::<(u8, usize)>::new();
                 for note in self.piano_notes.get().iter() {
                     if note.track_id != track_id || note.region_id != 0 {
@@ -740,6 +792,9 @@ impl HirariAmeApp {
                                     }
                                 }
                             });
+                        if bar_boundaries.contains(&step) {
+                            cells.push(View::Spacer.frame(Some(3), None));
+                        }
                         cells.push(cell_button.into());
                     }
                     let mut lane_row = vec![
@@ -1041,6 +1096,28 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn step_bar_boundaries_follow_the_meter_map() {
+        // 4/4 at 1/16 straight (0.25 beats/step): bars land every
+        // 16 steps, exactly on page edges — no mid-page breaks.
+        let bars4 = [0.0f32, 4.0, 8.0, 12.0];
+        assert_eq!(step_bar_boundaries(&bars4, 0.25, 0, 16), Vec::<usize>::new());
+        assert_eq!(step_bar_boundaries(&bars4, 0.25, 16, 16), Vec::<usize>::new());
+        // 3/4: bars every 12 steps; page 2 (steps 16..32) breaks
+        // at absolute step 24 -> relative 8.
+        let bars3 = [0.0f32, 3.0, 6.0, 9.0, 12.0];
+        assert_eq!(step_bar_boundaries(&bars3, 0.25, 0, 16), vec![12]);
+        assert_eq!(step_bar_boundaries(&bars3, 0.25, 16, 16), vec![8]);
+        // Triplet feel at 4/4: step = 0.25 * 2/3 beats; bars land
+        // on step 24 — page 2 breaks at relative 8.
+        assert_eq!(step_bar_boundaries(&bars4, 0.25 * 2.0 / 3.0, 16, 16), vec![8]);
+        // Degenerate guards: bad step grid, empty page.
+        assert_eq!(step_bar_boundaries(&bars4, 0.0, 0, 16), Vec::<usize>::new());
+        assert_eq!(step_bar_boundaries(&bars4, f64::NAN, 0, 16), Vec::<usize>::new());
+        assert_eq!(step_bar_boundaries(&bars4, 0.25, 0, 0), Vec::<usize>::new());
+        assert_eq!(step_bar_boundaries(&[], 0.25, 0, 16), Vec::<usize>::new());
     }
 
     #[test]
