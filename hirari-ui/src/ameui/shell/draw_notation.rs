@@ -1764,7 +1764,10 @@ fn notation_beam_groups(
     }
     let event_on_treble = |event: &BeamEvent| notes[event.members[0]].steps >= 2;
 
-    let mut groups = Vec::new();
+    // Runs stay at EVENT granularity until the cross-staff merge
+    // below (batch 541): a singleton run on the other staff can
+    // still join its neighbour, then <2-event runs drop out.
+    let mut runs: Vec<Vec<usize>> = Vec::new();
     for on_treble in [true, false] {
      for voice in 0..=3u8 {
         let mut order: Vec<usize> = (0..events.len())
@@ -1792,20 +1795,15 @@ fn notation_beam_groups(
                 })
         });
         let mut current_events: Vec<usize> = Vec::new();
-        let mut flush = |current_events: &mut Vec<usize>, groups: &mut Vec<Vec<usize>>| {
-            if current_events.len() >= 2 {
-                groups.push(
-                    current_events
-                        .iter()
-                        .flat_map(|&ei| events[ei].members.iter().copied())
-                        .collect(),
-                );
+        let mut flush = |current_events: &mut Vec<usize>, runs: &mut Vec<Vec<usize>>| {
+            if !current_events.is_empty() {
+                runs.push(current_events.clone());
             }
             current_events.clear();
         };
         for ei in order {
             if !events[ei].eligible {
-                flush(&mut current_events, &mut groups);
+                flush(&mut current_events, &mut runs);
                 continue;
             }
             let event = &events[ei];
@@ -1842,14 +1840,104 @@ fn notation_beam_groups(
                     && !crosses_subdivision
             });
             if !joins {
-                flush(&mut current_events, &mut groups);
+                flush(&mut current_events, &mut runs);
             }
             current_events.push(ei);
         }
-        flush(&mut current_events, &mut groups);
+        flush(&mut current_events, &mut runs);
      }
     }
-    groups
+    // Batch 541: cross-staff beaming (v1). A run may merge across
+    // the staff boundary when the neighbouring run abuts it
+    // (same voice, opposite staff, no bar/subdivision break) and
+    // neither boundary onset has a simultaneous event on the
+    // other staff — simultaneous two-staff onsets mean two
+    // independent lines (two hands), which keep their own beams.
+    // A merged group shares one stem direction and tip line like
+    // any single-staff group (first-member rules); cross-staff
+    // chords never merge (their onsets trip the guard).
+    let onset_keys: std::collections::HashSet<(u8, bool, i64)> = events
+        .iter()
+        .map(|event| {
+            (
+                notes[event.members[0]].voice,
+                event_on_treble(event),
+                (event.start_beat * 1000.0).round() as i64,
+            )
+        })
+        .collect();
+    let quantize = |beat: f64| (beat * 1000.0).round() as i64;
+    loop {
+        let mut order: Vec<usize> = (0..runs.len()).collect();
+        order.sort_by(|&a, &b| {
+            let first_start = |run: &[usize]| events[run[0]].start_beat;
+            first_start(&runs[a])
+                .total_cmp(&first_start(&runs[b]))
+                .then_with(|| a.cmp(&b))
+        });
+        let mut merged_any = false;
+        for pair in order.windows(2) {
+            let (a_pos, b_pos) = (pair[0], pair[1]);
+            let (a_run, b_run) = (&runs[a_pos], &runs[b_pos]);
+            let a_first = &events[a_run[0]];
+            let a_last = &events[*a_run.last().unwrap()];
+            let b_first = &events[b_run[0]];
+            let voice = notes[a_first.members[0]].voice;
+            let a_staff = event_on_treble(a_first);
+            let b_staff = event_on_treble(b_first);
+            if notes[b_first.members[0]].voice != voice || a_staff == b_staff {
+                continue;
+            }
+            if !notation_abuts(a_last.start_beat, a_last.length_beats, b_first.start_beat) {
+                continue;
+            }
+            let crosses_bar = {
+                let first_past =
+                    bars.partition_point(|&bar| bar <= a_last.start_beat + 1.0e-6);
+                bars.get(first_past)
+                    .is_some_and(|&bar| bar <= b_first.start_beat + 1.0e-6)
+            };
+            let crosses_subdivision = {
+                let sub = notation_beam_subdivision(
+                    meters,
+                    a_last.start_beat,
+                    u32::from(notation_flag_count(a_last.length_beats)),
+                );
+                let bar_start = bars
+                    .iter()
+                    .rev()
+                    .find(|&&bar| bar <= a_last.start_beat + 1.0e-6)
+                    .copied()
+                    .unwrap_or(0.0);
+                let cell = |beat: f64| ((beat - bar_start) / sub).floor();
+                cell(a_last.start_beat) != cell(b_first.start_beat)
+            };
+            if crosses_bar || crosses_subdivision {
+                continue;
+            }
+            if onset_keys.contains(&(voice, b_staff, quantize(a_last.start_beat)))
+                || onset_keys.contains(&(voice, a_staff, quantize(b_first.start_beat)))
+            {
+                continue;
+            }
+            let b_run_events = runs.remove(b_pos);
+            let target = if b_pos < a_pos { a_pos - 1 } else { a_pos };
+            runs[target].extend(b_run_events);
+            merged_any = true;
+            break;
+        }
+        if !merged_any {
+            break;
+        }
+    }
+    runs.into_iter()
+        .filter(|run| run.len() >= 2)
+        .map(|run| {
+            run.into_iter()
+                .flat_map(|ei| events[ei].members.iter().copied())
+                .collect()
+        })
+        .collect()
 }
 
 /// Stemlet tip (batch 537): 6px short of the beam line on the
@@ -1938,6 +2026,45 @@ fn notation_beam_tip_y_at(
         return y_first;
     }
     y_first + (y_last - y_first) * ((x - first_x) / (last_x - first_x))
+}
+
+/// Cross-staff beam line (batch 541): the gap anchor midway
+/// between the lowest treble head and the highest bass head,
+/// on the usual clamped first-to-last slope. Bass members stem
+/// up into it and treble members stem down into it, so neither
+/// staff's stems have to cross the whole grand staff.
+fn notation_cross_staff_beam_line(
+    group: &[usize],
+    notes: &[NotationRenderNote],
+) -> (f64, f64) {
+    let (Some(&first), Some(&last)) = (group.first(), group.last()) else {
+        return (0.0, 0.0);
+    };
+    let first_note = &notes[first];
+    let last_note = &notes[last];
+    let span_x = last_note.x - first_note.x;
+    let mut slope = 0.0;
+    if span_x.abs() > 0.0 && first_note.x.is_finite() && last_note.x.is_finite() {
+        slope = ((last_note.y - first_note.y) / span_x).clamp(-NOTATION_BEAM_MAX_SLOPE, NOTATION_BEAM_MAX_SLOPE);
+    }
+    let treble_lowest = group
+        .iter()
+        .filter(|&&index| notes[index].steps >= 2)
+        .map(|&index| notes[index].y)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let bass_highest = group
+        .iter()
+        .filter(|&&index| notes[index].steps < 2)
+        .map(|&index| notes[index].y)
+        .fold(f64::INFINITY, f64::min);
+    let anchor = (treble_lowest + bass_highest) / 2.0;
+    let mid_x = (first_note.x + last_note.x) / 2.0;
+    let raw_mid = first_note.y + slope * (mid_x - first_note.x);
+    let shift = anchor - raw_mid;
+    (
+        first_note.y + shift,
+        first_note.y + slope * span_x + shift,
+    )
 }
 
 /// Assign every note its stem: unbeamed notes keep the individual
@@ -2256,15 +2383,33 @@ fn notation_layout_notes(
         // voices 2..=4 force their direction over the middle-line
         // rule, and the first member's explicit override beats both.
         let stem_up = notation_beam_group_stem_up_for(notes, group);
-        let (y_first, y_last) = notation_beam_tip_line(group, notes, stem_up);
         let (Some(&first_index), Some(&last_index)) = (group.first(), group.last()) else {
             continue;
+        };
+        // Batch 541: a cross-staff group with no explicit override
+        // and no forced voice direction converges into the gap
+        // (bass stems up, treble stems down) instead of forcing
+        // one direction across both staves.
+        let cross_staff = group.iter().any(|&i| notes[i].steps >= 2)
+            && group.iter().any(|&i| notes[i].steps < 2);
+        let converging = cross_staff
+            && notes[first_index].stem_up.is_none()
+            && notation_voice_forces_stem_up(notes[first_index].voice).is_none();
+        let (y_first, y_last) = if converging {
+            notation_cross_staff_beam_line(group, notes)
+        } else {
+            notation_beam_tip_line(group, notes, stem_up)
         };
         let first_x = notes[first_index].x;
         let last_x = notes[last_index].x;
         for &index in group {
-            layout[index].stem_up = stem_up;
-            layout[index].stem_x = notation_stem_x(layout[index].x, stem_up);
+            let member_stem_up = if converging {
+                notes[index].steps < 2
+            } else {
+                stem_up
+            };
+            layout[index].stem_up = member_stem_up;
+            layout[index].stem_x = notation_stem_x(layout[index].x, member_stem_up);
             // Tip line is defined on head x (slope from head heights);
             // evaluate at the head x, the stem inherits that tip.
             layout[index].stem_tip_y = notation_beam_tip_y_at(
@@ -9465,6 +9610,73 @@ mod tests {
             layout[5].stem_tip_y,
             layout[5].y + NOTATION_STEM_LENGTH,
             "outside the span the full stem remains"
+        );
+    }
+
+    #[test]
+    fn beam_groups_merge_across_staves_for_a_single_line() {
+        // Batch 541: an ascending eighth line crossing middle C
+        // inside one subdivision cell beams as ONE group across
+        // both staves (bass run + treble singleton merge), with a
+        // shared stem direction/tip for every member.
+        let crossing: Vec<NotationRenderNote> = [(60u8, 0.0), (62, 0.5), (64, 1.0), (65, 1.5)]
+            .into_iter()
+            .map(|(pitch, start)| render_test_note(pitch, start, 0.5))
+            .collect();
+        let (layout, groups) = notation_layout_notes(&crossing, &[0.0, 4.0], &[]);
+        assert_eq!(groups, vec![vec![0, 1, 2, 3]], "one cross-staff group: {groups:?}");
+        assert!(layout.iter().all(|note| note.beamed), "every member beamed");
+        // Converging stems (batch 541): bass members stem up and
+        // treble members stem down into the shared gap beam, so
+        // tips sit between the boundary heads instead of beyond
+        // the outer staves.
+        assert!(
+            layout[0].stem_up && layout[1].stem_up && !layout[2].stem_up && !layout[3].stem_up,
+            "bass up / treble down: {:?}",
+            layout.iter().map(|note| note.stem_up).collect::<Vec<_>>()
+        );
+        assert!(
+            layout[1].stem_tip_y < layout[1].y && layout[2].stem_tip_y > layout[2].y,
+            "tips converge between the staves"
+        );
+        assert!(
+            layout[0].steps < 2 && layout[3].steps >= 2,
+            "the group really spans the staff boundary"
+        );
+
+        // Simultaneity guard: a treble entry sounding AT the
+        // bass run's last onset means two independent lines —
+        // the boundary join is refused and groups stay split.
+        // (The simultaneous entry is a quarter: ineligible for
+        // beaming itself, but its onset still trips the guard.)
+        let mut two_lines: Vec<NotationRenderNote> = [(60u8, 0.0), (59, 0.5)]
+            .into_iter()
+            .map(|(pitch, start)| render_test_note(pitch, start, 0.5))
+            .collect();
+        two_lines.push(render_test_note(72, 0.5, 1.0));
+        two_lines.push(render_test_note(65, 1.0, 0.5));
+        two_lines.push(render_test_note(67, 1.5, 0.5));
+        let (_, groups) = notation_layout_notes(&two_lines, &[0.0, 4.0], &[]);
+        assert!(
+            groups.iter().all(|group| {
+                group.iter().all(|&i| two_lines[i].steps < 2)
+                    || group.iter().all(|&i| two_lines[i].steps >= 2)
+            }),
+            "no cross-staff merge under simultaneity: {groups:?}"
+        );
+
+        // Subdivision guard: the same crossing at the half-bar
+        // boundary still breaks (batch 538 wins over the merge).
+        let at_half_bar: Vec<NotationRenderNote> =
+            [(60u8, 1.0), (59, 1.5), (64, 2.0), (65, 2.5)]
+                .into_iter()
+                .map(|(pitch, start)| render_test_note(pitch, start, 0.5))
+                .collect();
+        let (_, groups) = notation_layout_notes(&at_half_bar, &[0.0, 4.0], &[]);
+        assert_eq!(
+            groups,
+            vec![vec![2, 3], vec![0, 1]],
+            "half-bar break keeps the two staff runs apart: {groups:?}"
         );
     }
 

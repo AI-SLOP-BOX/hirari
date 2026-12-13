@@ -24,7 +24,7 @@
 | 録音/テイク/コンピング/入力監視 | 録音、punch/cycle、take lane、comp quick-swipe、入力監視3状態、recovery card | 実装あり・部分 | 物理デバイス録音は外部検証待ち。環境内はPipeWire JACK duplexのignoredテスト通過まで |
 | MIDI編集（ピアノロール） | note/velocity/continuous編集、quantize、humanize、groove、hitpoints、logical editor、drum mode | 画面完結（Linux検証） | drum modeは表示モードであり、GM等の名前付きドラムマップ網羅とは数えない |
 | Step Sequencer | 最大128ステップ、独立lane長、REVERSE、プリセット、スケール生成、拍子連動セパレータ、repeat再生 | 画面完結（Linux検証） | Cubase Pattern Editorとの画面・操作感の直接比較は未実施 |
-| 譜面/Score編集 | 五線譜編集、声部、休符、タイ、beam分割、tuplets、調号/拍子の再掲、各種記譜マーク、drum/grace/cue等 | 実装あり・部分 | cross-staff beam等の組版規則が残る。印刷ページ設定・ページ分割はない |
+| 譜面/Score編集 | 五線譜編集、声部、休符、タイ、beam分割、tuplets、調号/拍子の再掲、各種記譜マーク、drum/grace/cue等。第541弾でcross-staff beam（v1: 同一声部の単独ラインがスタッフ境界を跨ぐ場合のみ、両スタッフから間隙へ収束するステム） | 実装あり・部分 | 同時発音のある2ライン（両手）境界では結合しない宣言付き。印刷ページ設定・ページ分割はない |
 | 楽譜出力 | PNG exportに加え、第540弾でPDF export（現ウィンドウ、960x390pt、3倍ラスター画像）を追加。Linuxでpopplerを開いて描画確認済み | 実装あり・部分 | ベクター組版PDFではない。現行ウィンドウのみで、ページ分割・用紙設定は未実装 |
 | 音声ピッチ/時間編集 | VariAudio segment編集、warp/flex、group quantize、ARA2 endpoint契約 | 画面完結（Linux検証） | 実ARA fixtureでharvest/archive往復を確認済み。商用ARAパートナー製品との連携は外部検証待ち |
 | ミキサー/ルーティング/Control Room | mixer desk/dock、sends、VCA、direct routing、PDC、cue/control room、mix snapshots、track presets | 画面完結（Linux検証） | 実機モニター環境での信号比較は未実施 |
