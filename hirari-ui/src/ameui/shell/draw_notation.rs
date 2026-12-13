@@ -3909,6 +3909,44 @@ pub(in crate::ameui) fn notation_view_cycle_pdf_paper() -> u8 {
     })
 }
 
+/// Systems stacked per page in all-pages exports (batch 548):
+/// 2 on landscape paper, 3 on portrait. Pure so the raster
+/// and vector writers share the pagination geometry.
+fn notation_pdf_systems_per_page(paper: (u32, u32)) -> usize {
+    if paper.1 > paper.0 {
+        3
+    } else {
+        2
+    }
+}
+
+/// One system slot on a page as `(x, y_bottom, w, h)` in PDF
+/// points (origin bottom-left): the page's 36pt-margin content
+/// box split into [`notation_pdf_systems_per_page`] slots with
+/// 12pt gaps; each slot aspect-fits the given image aspect
+/// (width-capped, centered horizontally). Slot 0 is the TOP
+/// system. Pure so both writers and tests share the layout.
+fn notation_pdf_system_slot(
+    paper: (u32, u32),
+    aspect: f64,
+    index: usize,
+) -> (f64, f64, f64, f64) {
+    let (page_w, page_h) = (f64::from(paper.0), f64::from(paper.1));
+    let avail_w = page_w - 72.0;
+    let avail_h = page_h - 72.0;
+    let gap = 12.0;
+    let n = notation_pdf_systems_per_page(paper) as f64;
+    let mut disp_h = (avail_h - (n - 1.0) * gap) / n;
+    let mut disp_w = disp_h * aspect;
+    if disp_w > avail_w {
+        disp_w = avail_w;
+        disp_h = disp_w / aspect;
+    }
+    let x = (page_w - disp_w) / 2.0;
+    let y_bottom = page_h - 36.0 - (index as f64) * (disp_h + gap) - disp_h;
+    (x, y_bottom, disp_w, disp_h)
+}
+
 /// The window start currently in effect: the manual override while
 /// follow is off, else the last painted window start from the
 /// geometry stash (0.0 before the first paint). The header uses it
@@ -5819,6 +5857,132 @@ fn process_vector_image(
     ))
 }
 
+/// Multi-system raster PDF (batch 548): each page stacks up
+/// to [`notation_pdf_systems_per_page`] window images in the
+/// shared slot geometry. Object layout mirrors the vector
+/// assembler (per page: page, content, images; info last).
+fn score_pdf_bytes_systems_paper(
+    pages: &[Vec<(u32, u32, &[u8])>],
+    paper: (u32, u32),
+) -> Result<Vec<u8>, String> {
+    if pages.is_empty() {
+        return Err("PDF needs at least one page".to_owned());
+    }
+    let (page_w_pt, page_h_pt) = paper;
+    // Compress/validate every system image up front.
+    let mut page_images: Vec<Vec<Vec<u8>>> = Vec::with_capacity(pages.len());
+    for page in pages {
+        if page.is_empty() {
+            return Err("PDF page needs at least one system".to_owned());
+        }
+        let mut objs = Vec::with_capacity(page.len());
+        for &(w, h, rgba) in page {
+            objs.push(score_pdf_image_object(w, h, rgba)?);
+        }
+        page_images.push(objs);
+    }
+    // Object ids: per page (page, content, image...), info last.
+    struct PageLayout {
+        page_id: usize,
+        content_id: usize,
+        image_ids: Vec<usize>,
+    }
+    let mut layouts: Vec<PageLayout> = Vec::with_capacity(pages.len());
+    let mut next_id = 3usize;
+    for page in pages {
+        let page_id = next_id;
+        next_id += 1;
+        let content_id = next_id;
+        next_id += 1;
+        let mut image_ids = Vec::with_capacity(page.len());
+        for _ in page {
+            image_ids.push(next_id);
+            next_id += 1;
+        }
+        layouts.push(PageLayout {
+            page_id,
+            content_id,
+            image_ids,
+        });
+    }
+    let info_id = next_id;
+    let kids = layouts
+        .iter()
+        .map(|layout| format!("{} 0 R", layout.page_id))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut objects: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>\n".to_vec(),
+        format!("<< /Type /Pages /Kids [{kids}] /Count {} >>\n", pages.len()).into_bytes(),
+    ];
+    for (page_index, (page, layout)) in pages.iter().zip(&layouts).enumerate() {
+        let xobject_dict = layout
+            .image_ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| format!("/Im{} {id} 0 R", i + 1))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut content = String::new();
+        for (slot, &(w, h, _)) in page.iter().enumerate() {
+            let aspect = f64::from(w) / f64::from(h).max(1.0);
+            let (x, y, disp_w, disp_h) = notation_pdf_system_slot(paper, aspect, slot);
+            content.push_str(&format!(
+                "q\n{disp_w:.2} 0 0 {disp_h:.2} {x:.2} {y:.2} cm\n/Im{} Do\nQ\n",
+                slot + 1
+            ));
+        }
+        objects.push(
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_w_pt} {page_h_pt}] \
+/Resources << /XObject << {xobject_dict} >> >> /Contents {} 0 R >>\n",
+                layout.content_id
+            )
+            .into_bytes(),
+        );
+        objects.push(
+            format!(
+                "<< /Length {} >>\nstream\n{content}endstream\n",
+                content.len()
+            )
+            .into_bytes(),
+        );
+        for image_object in &page_images[page_index] {
+            objects.push(image_object.clone());
+        }
+    }
+    objects.push(b"<< /Producer (Hirari) /Title (Hirari score) >>\n".to_vec());
+    debug_assert_eq!(objects.len(), info_id);
+
+    let mut pdf = b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n".to_vec();
+    let mut offsets = Vec::with_capacity(objects.len());
+    for (index, object) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n", index + 1).as_bytes());
+        pdf.extend_from_slice(object);
+        if !object.ends_with(b"\n") {
+            pdf.push(b'\n');
+        }
+        pdf.extend_from_slice(b"endobj\n");
+    }
+    let xref_pos = pdf.len();
+    pdf.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+    );
+    for offset in offsets {
+        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R /Info {info_id} 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    Ok(pdf)
+}
+
+#[derive(Clone)]
 struct VectorPageContent {
     content: String,
     images: Vec<(Vec<u8>, Option<Vec<u8>>, u32, u32)>,
@@ -5885,6 +6049,30 @@ fn decode_vector_page(
     canvas_h: f64,
     paper: (u32, u32),
 ) -> Result<VectorPageContent, String> {
+    decode_vector_page_rect(
+        scene,
+        canvas_w,
+        canvas_h,
+        (
+            36.0,
+            36.0,
+            f64::from(paper.0) - 72.0,
+            f64::from(paper.1) - 72.0,
+        ),
+        f64::from(paper.1),
+    )
+}
+
+/// Decodes one scene into a page region `(x, y_bottom, w, h)`
+/// in PDF points (batch 548 system slots; the single-page
+/// wrapper above passes the full margin box).
+fn decode_vector_page_rect(
+    scene: &vello::Scene,
+    canvas_w: f64,
+    canvas_h: f64,
+    rect: (f64, f64, f64, f64),
+    page_h: f64,
+) -> Result<VectorPageContent, String> {
     use std::collections::HashMap;
     use vello::low_level::vello_encoding::Patch;
 
@@ -5893,13 +6081,12 @@ fn decode_vector_page(
     if canvas_w <= 0.0 || canvas_h <= 0.0 || !canvas_w.is_finite() || !canvas_h.is_finite() {
         return Err("vector export: bad canvas size".to_owned());
     }
-    let page_w = f64::from(paper.0);
-    let page_h = f64::from(paper.1);
-    let sx = ((page_w - 72.0) / canvas_w).min((page_h - 72.0) / canvas_h);
+    let (rect_x, rect_y_bottom, rect_w, rect_h) = rect;
+    let sx = (rect_w / canvas_w).min(rect_h / canvas_h);
     let disp_w = canvas_w * sx;
     let disp_h = canvas_h * sx;
-    let origin_x = (page_w - disp_w) / 2.0;
-    let origin_top = (page_h - disp_h) / 2.0;
+    let origin_x = rect_x + (rect_w - disp_w) / 2.0;
+    let origin_top = (page_h - (rect_y_bottom + rect_h)) + (rect_h - disp_h) / 2.0;
     let to_page = |t: [f64; 6], p: (f64, f64)| {
         let dx = t[0] * p.0 + t[2] * p.1 + t[4];
         let dy = t[1] * p.0 + t[3] * p.1 + t[5];
@@ -6101,6 +6288,16 @@ fn decode_vector_page(
 }
 
 fn assemble_vector_pdf(pages: &[VectorPageContent], paper: (u32, u32)) -> Vec<u8> {
+    assemble_vector_pdf_pages(
+        &pages.iter().map(|page| vec![page.clone()]).collect::<Vec<_>>(),
+        paper,
+    )
+}
+
+/// Multi-system assembly (batch 548): each page stacks several
+/// decoded systems; per-system content is concatenated with
+/// image/ExtGState names rebased onto the page namespace.
+fn assemble_vector_pdf_pages(pages: &[Vec<VectorPageContent>], paper: (u32, u32)) -> Vec<u8> {
     let (page_w_pt, page_h_pt) = paper;
     // Object layout: 1 catalog, 2 pages, then per page (page,
     // content, image (+smask) objects, ExtGState), info last.
@@ -6117,23 +6314,27 @@ fn assemble_vector_pdf(pages: &[VectorPageContent], paper: (u32, u32)) -> Vec<u8
         next_id += 1;
         let content_id = next_id;
         next_id += 1;
-        let mut image_ids: Vec<(usize, Option<usize>)> = Vec::with_capacity(page.images.len());
-        for (_, smask, _, _) in &page.images {
-            let id = next_id;
-            next_id += 1;
-            let smask_id = if smask.is_some() {
-                let s = next_id;
+        let mut image_ids: Vec<(usize, Option<usize>)> = Vec::new();
+        for system in page {
+            for (_, smask, _, _) in &system.images {
+                let id = next_id;
                 next_id += 1;
-                Some(s)
-            } else {
-                None
-            };
-            image_ids.push((id, smask_id));
+                let smask_id = if smask.is_some() {
+                    let s = next_id;
+                    next_id += 1;
+                    Some(s)
+                } else {
+                    None
+                };
+                image_ids.push((id, smask_id));
+            }
         }
-        let mut gs_ids: Vec<usize> = Vec::with_capacity(page.gs_alphas.len());
-        for _ in &page.gs_alphas {
-            gs_ids.push(next_id);
-            next_id += 1;
+        let mut gs_ids: Vec<usize> = Vec::new();
+        for system in page {
+            for _ in &system.gs_alphas {
+                gs_ids.push(next_id);
+                next_id += 1;
+            }
         }
         layouts.push(PageLayout {
             page_id,
@@ -6184,15 +6385,43 @@ fn assemble_vector_pdf(pages: &[VectorPageContent], paper: (u32, u32)) -> Vec<u8
             )
             .into_bytes(),
         );
+        // Concatenate this page's systems, rebasing their
+        // /Im and /GS names onto the page namespace (descending
+        // slot order so replacements cannot cascade).
+        let mut merged_content = String::new();
+        {
+            let mut image_base = 0usize;
+            let mut gs_base = 0usize;
+            for system in page {
+                let mut sys_content = system.content.clone();
+                for slot in (0..system.images.len()).rev() {
+                    sys_content = sys_content.replace(
+                        &format!("/Im{} ", slot + 1),
+                        &format!("/Im{} ", image_base + slot + 1),
+                    );
+                }
+                for gi in (0..system.gs_alphas.len()).rev() {
+                    sys_content = sys_content.replace(
+                        &format!("/GS{} ", gi + 1),
+                        &format!("/GS{} ", gs_base + gi + 1),
+                    );
+                }
+                merged_content.push_str(&sys_content);
+                image_base += system.images.len();
+                gs_base += system.gs_alphas.len();
+            }
+        }
         objects.push(
             format!(
                 "<< /Length {} >>\nstream\n{}endstream\n",
-                page.content.len(),
-                page.content
+                merged_content.len(),
+                merged_content
             )
             .into_bytes(),
         );
-        for (slot, (rgb, smask, w, h)) in page.images.iter().enumerate() {
+        let mut slot = 0usize;
+        for system in page {
+        for (rgb, smask, w, h) in system.images.iter() {
             let (_, smask_id) = layout.image_ids[slot];
             let mut dict = format!(
                 "<< /Type /XObject /Subtype /Image /Width {w} /Height {h} \
@@ -6218,12 +6447,16 @@ fn assemble_vector_pdf(pages: &[VectorPageContent], paper: (u32, u32)) -> Vec<u8
                 sobj.extend_from_slice(b"\nendstream\n");
                 objects.push(sobj);
             }
+            slot += 1;
         }
-        for alpha in &page.gs_alphas {
-            let a = f64::from(*alpha) / 255.0;
-            objects.push(
-                format!("<< /Type /ExtGState /CA {a:.4} /ca {a:.4} >>\n").into_bytes(),
-            );
+        }
+        for system in page {
+            for alpha in &system.gs_alphas {
+                let a = f64::from(*alpha) / 255.0;
+                objects.push(
+                    format!("<< /Type /ExtGState /CA {a:.4} /ca {a:.4} >>\n").into_bytes(),
+                );
+            }
         }
     }
     objects.push(b"<< /Producer (Hirari) /Title (Hirari score vector) >>\n".to_vec());
@@ -7297,8 +7530,13 @@ impl HirariAmeApp {
             .iter()
             .map(|(w, h, raw)| (*w, *h, raw.as_slice()))
             .collect();
-        let bytes =
-            score_pdf_bytes_multi_paper(&refs, notation_pdf_paper(view.pdf_paper))?;
+        // Batch 548: stack systems per page (2 landscape / 3
+        // portrait) instead of one window per page.
+        let paper = notation_pdf_paper(view.pdf_paper);
+        let per_page = notation_pdf_systems_per_page(paper);
+        let pages: Vec<Vec<(u32, u32, &[u8])>> =
+            refs.chunks(per_page).map(|chunk| chunk.to_vec()).collect();
+        let bytes = score_pdf_bytes_systems_paper(&pages, paper)?;
         std::fs::write(path, bytes).map_err(|error| format!("PDF write failed: {error}"))
     }
 
@@ -7388,12 +7626,32 @@ impl HirariAmeApp {
             .collect();
         NOTATION_VIEW.with(|cell| *cell.borrow_mut() = saved);
         let scenes = collected?;
-        let bytes = score_pdf_vector_bytes_multi_paper(
-            &scenes,
-            f64::from(NOTATION_EXPORT_WIDTH),
-            f64::from(NOTATION_EXPORT_HEIGHT),
-            notation_pdf_paper(view.pdf_paper),
-        )?;
+        // Batch 548: decode each system into its page slot
+        // (2 per landscape page / 3 per portrait) and assemble
+        // multi-system pages.
+        let paper = notation_pdf_paper(view.pdf_paper);
+        let per_page = notation_pdf_systems_per_page(paper);
+        let aspect =
+            f64::from(NOTATION_EXPORT_WIDTH) / f64::from(NOTATION_EXPORT_HEIGHT);
+        let mut pages: Vec<Vec<VectorPageContent>> = Vec::new();
+        for (i, scene) in scenes.iter().enumerate() {
+            let slot_in_page = i % per_page;
+            if slot_in_page == 0 {
+                pages.push(Vec::new());
+            }
+            let rect = notation_pdf_system_slot(paper, aspect, slot_in_page);
+            pages
+                .last_mut()
+                .expect("page just pushed")
+                .push(decode_vector_page_rect(
+                    scene,
+                    f64::from(NOTATION_EXPORT_WIDTH),
+                    f64::from(NOTATION_EXPORT_HEIGHT),
+                    rect,
+                    f64::from(paper.1),
+                )?);
+        }
+        let bytes = assemble_vector_pdf_pages(&pages, paper);
         std::fs::write(path, bytes).map_err(|error| format!("PDF write failed: {error}"))
     }
 
@@ -8949,9 +9207,10 @@ mod tests {
 
     #[test]
     fn score_pdf_all_export_renders_every_window() {
-        // Batch 542: a note past the first 64-beat window makes
-        // the all-pages export produce a 2-page PDF. Skips only
-        // when the box has no wgpu adapter at all.
+        // Batch 542 + 548: a note in the third window makes the
+        // multi-system all-pages export produce 2 pages
+        // (2 systems per landscape page). Skips only when the
+        // box has no wgpu adapter at all.
         let context = ame_ui::app::StateContext::default();
         let mut app = create_app(&context, None, None);
         let dir = std::env::temp_dir().join(format!(
@@ -8969,8 +9228,8 @@ mod tests {
             return;
         };
         let track = core.add_midi_track();
-        let s = core.beats_to_samples(70.0);
-        core.set_midi_note(track, 64, 90, s, core.beats_to_samples(71.0) - s);
+        let s = core.beats_to_samples(130.0);
+        core.set_midi_note(track, 64, 90, s, core.beats_to_samples(131.0) - s);
         app.piano_track.set(track);
         app.refresh_arrange_state(&core);
         match app.export_score_pdf_all(&path) {
@@ -8982,7 +9241,7 @@ mod tests {
                         .windows(needle.len())
                         .any(|window| window == needle)
                 };
-                assert!(contains(b"/Count 2"), "note at beat 70 needs page 2");
+                assert!(contains(b"/Count 2"), "note at beat 130 needs page 2");
                 assert!(contains(b"/Width 3840"), "3x image width");
             }
             Err(error) if error.contains("no wgpu adapter") => {
@@ -9191,8 +9450,8 @@ mod tests {
             return;
         };
         let track = core.add_midi_track();
-        let s = core.beats_to_samples(70.0);
-        core.set_midi_note(track, 64, 90, s, core.beats_to_samples(71.0) - s);
+        let s = core.beats_to_samples(130.0);
+        core.set_midi_note(track, 64, 90, s, core.beats_to_samples(131.0) - s);
         app.piano_track.set(track);
         app.refresh_arrange_state(&core);
         match app.export_score_pdf_vector_all(&path) {
@@ -9203,7 +9462,7 @@ mod tests {
                         .windows(needle.len())
                         .any(|window| window == needle)
                 };
-                assert!(contains(b"/Count 2"), "note at beat 70 needs page 2");
+                assert!(contains(b"/Count 2"), "note at beat 130 needs page 2");
                 assert!(contains(b" rg\n"), "vector fills present");
             }
             Err(error) if error.contains("no wgpu adapter") => {
@@ -9281,6 +9540,53 @@ mod tests {
         }
         NOTATION_VIEW.with(|cell| *cell.borrow_mut() = saved);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn score_pdf_vector_systems_stack_on_one_page() {
+        // Batch 548: two decoded systems assemble onto ONE page
+        // (Count 1) with both colors present; slot geometry
+        // splits the landscape content box in two.
+        let aspect = 1280.0 / 520.0;
+        let (x0, y0, w0, h0) = notation_pdf_system_slot((842, 595), aspect, 0);
+        let (x1, y1, w1, h1) = notation_pdf_system_slot((842, 595), aspect, 1);
+        assert!((h0 - 255.5).abs() < 1.0e-9 && (w0 - 255.5 * aspect).abs() < 1.0e-9);
+        assert!((x0 - x1).abs() < 1.0e-9 && (w0 - w1).abs() < 1.0e-9);
+        assert!(y0 > y1 + h0 - 1.0e-9, "slot 1 sits below slot 0 with a gap");
+        assert_eq!(notation_pdf_systems_per_page((842, 595)), 2);
+        assert_eq!(notation_pdf_systems_per_page((595, 842)), 3);
+        assert_eq!(notation_pdf_systems_per_page((792, 612)), 2);
+
+        let rect = |slot: usize| notation_pdf_system_slot((842, 595), aspect, slot);
+        let mut top = vello::Scene::new();
+        top.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::from_rgba8(255, 0, 0, 255),
+            None,
+            &Rect::new(0.0, 0.0, 10.0, 20.0),
+        );
+        let mut bottom = vello::Scene::new();
+        bottom.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::from_rgba8(0, 0, 255, 255),
+            None,
+            &Rect::new(0.0, 0.0, 10.0, 20.0),
+        );
+        let page_top =
+            decode_vector_page_rect(&top, 1280.0, 520.0, rect(0), 595.0).expect("decode top");
+        let page_bottom =
+            decode_vector_page_rect(&bottom, 1280.0, 520.0, rect(1), 595.0)
+                .expect("decode bottom");
+        let pdf = assemble_vector_pdf_pages(&[vec![page_top, page_bottom]], (842, 595));
+        let contains = |needle: &[u8]| {
+            pdf.windows(needle.len()).any(|window| window == needle)
+        };
+        assert!(contains(b"/Count 1"), "both systems on one page");
+        assert!(contains(b"/Kids [3 0 R]"), "single kid pinned");
+        assert!(contains(b"1.0000 0.0000 0.0000 rg"), "top system fill");
+        assert!(contains(b"0.0000 0.0000 1.0000 rg"), "bottom system fill");
     }
 
     #[test]
