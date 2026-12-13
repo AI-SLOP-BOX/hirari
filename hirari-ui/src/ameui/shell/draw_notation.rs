@@ -3926,7 +3926,7 @@ fn notation_pdf_systems_per_page(paper: (u32, u32)) -> usize {
 /// points (origin bottom-left): the page's 36pt-margin content
 /// box split into [`notation_pdf_systems_per_page`] slots with
 /// 12pt gaps; each slot aspect-fits the given image aspect
-/// (width-capped, centered horizontally). Slot 0 is the TOP
+/// (width-capped, left-aligned at the margin). Slot 0 is the TOP
 /// system. Pure so both writers and tests share the layout.
 fn notation_pdf_system_slot(
     paper: (u32, u32),
@@ -3944,9 +3944,26 @@ fn notation_pdf_system_slot(
         disp_w = avail_w;
         disp_h = disp_w / aspect;
     }
-    let x = (page_w - disp_w) / 2.0;
+    // Batch 552: systems left-align at the margin (engraved
+    // convention) instead of centering — with per-system
+    // natural widths narrower systems end short at the right.
+    let x = 36.0;
     let y_bottom = page_h - 36.0 - (index as f64) * (disp_h + gap) - disp_h;
     (x, y_bottom, disp_w, disp_h)
+}
+
+/// Logical px-per-beat for all-pages systems (batch 552):
+/// the 1280px/64-beat export reference, held constant across
+/// systems by sizing each system canvas proportionally to
+/// its span. Pure so writers and tests share the rule.
+const NOTATION_PDF_PX_PER_BEAT: f64 = 20.0;
+
+fn notation_pdf_system_canvas_width(span_beats: f64) -> u32 {
+    if !span_beats.is_finite() || span_beats <= 0.0 {
+        return NOTATION_EXPORT_WIDTH;
+    }
+    let w = (span_beats * NOTATION_PDF_PX_PER_BEAT).round();
+    w.clamp(200.0, 4096.0) as u32
 }
 
 /// The window start currently in effect: the manual override while
@@ -7674,9 +7691,17 @@ impl HirariAmeApp {
     /// logical geometry and the requested scale. Theme comes from
     /// the last live paint's stash (default before first paint).
     fn render_score_image(&self, scale: f32) -> Result<ame_ui::RgbaImage, String> {
+        self.render_score_image_at(NOTATION_EXPORT_WIDTH, scale)
+    }
+
+    fn render_score_image_at(
+        &self,
+        width: u32,
+        scale: f32,
+    ) -> Result<ame_ui::RgbaImage, String> {
         let theme = notation_last_theme();
         ame_ui::render_canvas_offscreen(
-            NOTATION_EXPORT_WIDTH,
+            width,
             NOTATION_EXPORT_HEIGHT,
             scale,
             theme.background,
@@ -7745,7 +7770,10 @@ impl HirariAmeApp {
                 view.manual_start = Some(*start);
                 view.window_beats = *sys_span;
             });
-            let image = self.render_score_image(NOTATION_PDF_EXPORT_SCALE)?;
+            let image = self.render_score_image_at(
+                notation_pdf_system_canvas_width(*sys_span),
+                NOTATION_PDF_EXPORT_SCALE,
+            )?;
             images.push((image.width(), image.height(), image.as_raw().to_vec()));
         }
         NOTATION_VIEW.with(|cell| *cell.borrow_mut() = saved);
@@ -7769,6 +7797,10 @@ impl HirariAmeApp {
     /// via public APIs), painted at logical size with a 3x text
     /// scale factor, so the vector decoder sees logical coords.
     fn capture_score_scene(&self) -> Result<vello::Scene, String> {
+        self.capture_score_scene_at(NOTATION_EXPORT_WIDTH)
+    }
+
+    fn capture_score_scene_at(&self, width: u32) -> Result<vello::Scene, String> {
         let theme = notation_last_theme();
         let mut context = vello::util::RenderContext::new();
         let device_id = pollster::block_on(context.device(None))
@@ -7782,11 +7814,11 @@ impl HirariAmeApp {
         let bounds = ame_ui::app::CanvasBounds {
             x: 0.0,
             y: 0.0,
-            width: NOTATION_EXPORT_WIDTH as f32,
+            width: width as f32,
             height: NOTATION_EXPORT_HEIGHT as f32,
             clip_x: 0.0,
             clip_y: 0.0,
-            clip_width: NOTATION_EXPORT_WIDTH as f32,
+            clip_width: width as f32,
             clip_height: NOTATION_EXPORT_HEIGHT as f32,
             scale_factor: NOTATION_PDF_EXPORT_SCALE,
         };
@@ -7845,7 +7877,7 @@ impl HirariAmeApp {
                     view.manual_start = Some(*start);
                     view.window_beats = *sys_span;
                 });
-                self.capture_score_scene()
+                self.capture_score_scene_at(notation_pdf_system_canvas_width(*sys_span))
             })
             .collect();
         NOTATION_VIEW.with(|cell| *cell.borrow_mut() = saved);
@@ -7855,21 +7887,24 @@ impl HirariAmeApp {
         // multi-system pages.
         let paper = notation_pdf_paper(view.pdf_paper);
         let per_page = notation_pdf_systems_per_page(paper);
-        let aspect =
-            f64::from(NOTATION_EXPORT_WIDTH) / f64::from(NOTATION_EXPORT_HEIGHT);
         let mut pages: Vec<Vec<VectorPageContent>> = Vec::new();
         for (i, scene) in scenes.iter().enumerate() {
             let slot_in_page = i % per_page;
             if slot_in_page == 0 {
                 pages.push(Vec::new());
             }
+            // Batch 552: per-system natural width (constant
+            // logical px-per-beat across systems).
+            let canvas_w =
+                f64::from(notation_pdf_system_canvas_width(systems[i].1));
+            let aspect = canvas_w / f64::from(NOTATION_EXPORT_HEIGHT);
             let rect = notation_pdf_system_slot(paper, aspect, slot_in_page);
             pages
                 .last_mut()
                 .expect("page just pushed")
                 .push(decode_vector_page_rect(
                     scene,
-                    f64::from(NOTATION_EXPORT_WIDTH),
+                    canvas_w,
                     f64::from(NOTATION_EXPORT_HEIGHT),
                     rect,
                     f64::from(paper.1),
@@ -9483,7 +9518,10 @@ mod tests {
                         .any(|window| window == needle)
                 };
                 assert!(contains(b"/Count 3"), "note at beat 130 needs page 3");
-                assert!(contains(b"/Width 3840"), "3x image width");
+                assert!(
+                    contains(b"/Width 1920"),
+                    "3x of the 640px natural system width"
+                );
             }
             Err(error) if error.contains("no wgpu adapter") => {
                 eprintln!("score PDF all export skipped: {error}");
@@ -9800,6 +9838,18 @@ mod tests {
         let (x1, y1, w1, h1) = notation_pdf_system_slot((842, 595), aspect, 1);
         assert!((h0 - 255.5).abs() < 1.0e-9 && (w0 - 255.5 * aspect).abs() < 1.0e-9);
         assert!((x0 - x1).abs() < 1.0e-9 && (w0 - w1).abs() < 1.0e-9);
+        // Batch 552: slots left-align at the 36pt margin, and
+        // system canvases size proportionally to their span
+        // (constant 20 logical px per beat, clamped [200, 4096]).
+        assert_eq!(x0, 36.0);
+        assert_eq!(notation_pdf_system_canvas_width(32.0), 640);
+        assert_eq!(notation_pdf_system_canvas_width(24.0), 480);
+        assert_eq!(notation_pdf_system_canvas_width(128.0), 2560);
+        assert_eq!(notation_pdf_system_canvas_width(4.0), 200);
+        assert_eq!(
+            notation_pdf_system_canvas_width(f64::NAN),
+            NOTATION_EXPORT_WIDTH
+        );
         assert!(y0 > y1 + h0 - 1.0e-9, "slot 1 sits below slot 0 with a gap");
         assert_eq!(notation_pdf_systems_per_page((842, 595)), 2);
         assert_eq!(notation_pdf_systems_per_page((595, 842)), 3);
