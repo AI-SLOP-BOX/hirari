@@ -1132,6 +1132,40 @@ impl HirariAmeApp {
                 });
             piano_tool_buttons.push(fermata_button.into());
         }
+        // Volta ending toggles (batch 566): mark the selected
+        // note(s) as the start of the 1st/2nd ending.
+        for (volta_ending, volta_label, volta_action) in [
+            (1u8, "1ST END", "piano.toggle_volta1"),
+            (2u8, "2ND END", "piano.toggle_volta2"),
+        ] {
+            let volta_core = self.core.clone();
+            let volta_notes = self.piano_notes.clone();
+            let volta_selected = self.selected_note.clone();
+            let volta_multi = self.selected_notes.clone();
+            let volta_track = self.piano_track.clone();
+            let volta_locked = self.arrange_locked.clone();
+            let volta_feedback = self.transport_feedback.clone();
+            let volta_status = self.status.clone();
+            let volta_button = ButtonView::new(volta_label)
+                .action_id(volta_action)
+                .secondary()
+                .tooltip("Mark the selected note(s) on this track as the start of this numbered ending (press again to clear; one undo entry)")
+                .on_press(move |_| {
+                    let Some(core) = &volta_core else { return };
+                    crate::ameui::shell::draw_piano::toggle_volta_on_selected_notes(
+                        core,
+                        &volta_notes,
+                        &volta_selected,
+                        &volta_multi,
+                        &volta_track,
+                        &volta_locked,
+                        &volta_feedback,
+                        &volta_status,
+                        volta_ending,
+                    );
+                });
+            piano_tool_buttons.push(volta_button.into());
+        }
         // Slur toggle (batch 496): pairs the selection's first
         // and last notes (press again to clear both flags).
         {
@@ -1721,6 +1755,7 @@ impl HirariAmeApp {
                         grace: false,
                         stem_up: None,
                         fermata: false,
+                        volta: 0,
                         slur_start: false,
                         slur_end: false,
                         hairpin: 0,
@@ -2007,6 +2042,7 @@ impl HirariAmeApp {
                             grace: false,
                             stem_up: None,
                             fermata: false,
+                            volta: 0,
                             slur_start: false,
                             slur_end: false,
                             hairpin: 0,
@@ -3287,6 +3323,76 @@ mod tests {
                 core.undo();
                 harness.app().refresh_arrange_state(&core);
                 assert_eq!(fermata_of(harness.app()), Some(true));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn volta_button_marks_and_clears_selected_notes_with_undo() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let track = core.add_midi_track();
+                assert_ne!(track, 0);
+                let start = core.beats_to_samples(0.0);
+                core.set_midi_note(
+                    track,
+                    60,
+                    90,
+                    start,
+                    core.beats_to_samples(1.0) - start,
+                );
+                app.show_genesis.set(false);
+                app.workspace_screen.set("MIDI".to_owned());
+                app.piano_track.set(track);
+                app.refresh_arrange_state(&core);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1200,
+                    },
+                )
+                .unwrap();
+                let volta_of = |app: &HirariAmeApp| {
+                    app.piano_notes
+                        .get()
+                        .iter()
+                        .find(|note| note.track_id == track)
+                        .map(|note| note.volta)
+                };
+                let volta_button =
+                    |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| {
+                        harness
+                            .find_button_by_action("piano.toggle_volta1")
+                            .expect("volta button must paint")
+                    };
+                assert_eq!(volta_of(harness.app()), Some(0));
+                let first = harness
+                    .app()
+                    .piano_notes
+                    .get()
+                    .iter()
+                    .position(|note| note.track_id == track)
+                    .expect("note must mirror into the roll");
+                harness.app().selected_note.set(Some(first));
+
+                assert!(harness.click_button(volta_button(&harness)).unwrap());
+                assert_eq!(harness.app().status.get(), "1ST ENDING MARKED ON 1 NOTES");
+                assert_eq!(volta_of(harness.app()), Some(1));
+                harness.refresh().unwrap();
+                assert!(harness.click_button(volta_button(&harness)).unwrap());
+                assert_eq!(harness.app().status.get(), "1ST ENDING CLEARED FROM 1 NOTES");
+                assert_eq!(volta_of(harness.app()), Some(0));
+
+                core.undo();
+                harness.app().refresh_arrange_state(&core);
+                assert_eq!(volta_of(harness.app()), Some(1));
             })
             .unwrap()
             .join()

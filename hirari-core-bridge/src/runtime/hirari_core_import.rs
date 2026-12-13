@@ -744,6 +744,7 @@ impl HirariCore {
                     grace: note.grace,
                     stem_up: None,
                     fermata: note.fermata,
+                    volta: 0,
                     slur_start: note.slur_start,
                     slur_end: note.slur_end,
                     hairpin: note.hairpin.min(4),

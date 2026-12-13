@@ -26,6 +26,7 @@ fn note(track_id: u32, start_sample: u64) -> MidiNoteContract {
         grace: false,
         stem_up: None,
         fermata: false,
+        volta: 0,
         slur_start: false,
         slur_end: false,
         hairpin: 0,

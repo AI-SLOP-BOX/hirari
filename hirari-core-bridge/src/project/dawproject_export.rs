@@ -271,6 +271,11 @@ pub(in crate::dawproject) fn build_project_xml(
                 } else {
                     ""
                 };
+                let volta_attr = if note.volta > 0 {
+                    format!(" volta=\"{}\"", note.volta)
+                } else {
+                    String::new()
+                };
                 let breath_attr = if note.breath {
                     " breath=\"true\""
                 } else {
@@ -353,7 +358,7 @@ pub(in crate::dawproject) fn build_project_xml(
                     ""
                 };
                 lanes.push_str(&format!(
-                    "<Note time=\"{:.9}\" duration=\"{:.9}\" channel=\"{}\" key=\"{}\" vel=\"{:.6}\" rel=\"0.5\"{voice_attr}{grace_attr}{fermata_attr}{breath_attr}{slur_start_attr}{slur_end_attr}{hairpin_attr}{ottava_attr}{ornament_attr}{arpeggio_attr}{tremolo_attr}{gliss_start_attr}{gliss_end_attr}{cue_attr}{harmonic_attr}{fingering_attr}{let_ring_attr}{slash_head_attr}{string_number_attr}{parenthesized_attr}/>",
+                    "<Note time=\"{:.9}\" duration=\"{:.9}\" channel=\"{}\" key=\"{}\" vel=\"{:.6}\" rel=\"0.5\"{voice_attr}{grace_attr}{fermata_attr}{volta_attr}{breath_attr}{slur_start_attr}{slur_end_attr}{hairpin_attr}{ottava_attr}{ornament_attr}{arpeggio_attr}{tremolo_attr}{gliss_start_attr}{gliss_end_attr}{cue_attr}{harmonic_attr}{fingering_attr}{let_ring_attr}{slash_head_attr}{string_number_attr}{parenthesized_attr}/>",
                     start - clip_start,
                     (end - start).max(0.000_001),
                     note.midi_channel,
@@ -739,6 +744,7 @@ mod tests {
             grace: false,
             stem_up: None,
             fermata: false,
+            volta: 0,
             slur_start: false,
             slur_end: false,
             hairpin: 0,

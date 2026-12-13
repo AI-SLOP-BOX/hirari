@@ -2029,6 +2029,43 @@ impl HirariAmeApp {
                                 .into(),
                         );
                     }
+                    // Volta ending toggles (batch 566): same
+                    // buttons and semantics as the piano roll.
+                    for (volta_ending, volta_label, volta_action) in [
+                        (1u8, "1ST END", "notation.toggle_volta1"),
+                        (2u8, "2ND END", "notation.toggle_volta2"),
+                    ] {
+                        let volta_core = self.core.clone();
+                        let volta_notes = self.piano_notes.clone();
+                        let volta_selected = self.selected_note.clone();
+                        let volta_multi = self.selected_notes.clone();
+                        let volta_track = self.piano_track.clone();
+                        let volta_locked = self.arrange_locked.clone();
+                        let volta_feedback = self.transport_feedback.clone();
+                        let volta_status = self.status.clone();
+                        notation_voice_views.push(
+                            ButtonView::new(volta_label)
+                                .small()
+                                .secondary()
+                                .tooltip("Mark the selected note(s) on this track as the start of this numbered ending (press again to clear; one undo entry)")
+                                .action_id(volta_action)
+                                .on_press(move |_| {
+                                    let Some(core) = &volta_core else { return };
+                                    crate::ameui::shell::draw_piano::toggle_volta_on_selected_notes(
+                                        core,
+                                        &volta_notes,
+                                        &volta_selected,
+                                        &volta_multi,
+                                        &volta_track,
+                                        &volta_locked,
+                                        &volta_feedback,
+                                        &volta_status,
+                                        volta_ending,
+                                    );
+                                })
+                                .into(),
+                        );
+                    }
                     // Slur toggle (batch 496): same button and
                     // semantics as the piano-roll toolbar's.
                     {

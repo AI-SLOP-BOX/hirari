@@ -405,6 +405,9 @@ pub struct PianoNote {
     /// Fermata (hold) mark mirrored from the contract (batch 495).
     /// Carried through notes_to_contracts like take_id.
     pub fermata: bool,
+    /// Volta ending role mirrored from the contract (batch 566):
+    /// 0 = none, 1 = first ending, 2 = second ending.
+    pub volta: u8,
     /// Slur phrase start/end mirrored from the contract (batch 496).
     /// Carried through notes_to_contracts like take_id.
     pub slur_start: bool,
@@ -552,6 +555,8 @@ pub(crate) fn try_parse_midi_notes_with_onsets(
         #[serde(default)]
         fermata: bool,
         #[serde(default)]
+        volta: u8,
+        #[serde(default)]
         slur_start: bool,
         #[serde(default)]
         slur_end: bool,
@@ -619,6 +624,7 @@ pub(crate) fn try_parse_midi_notes_with_onsets(
                     grace: layout.grace,
                     stem_up: layout.stem_up,
                     fermata: layout.fermata,
+                    volta: layout.volta,
                     slur_start: layout.slur_start,
                     slur_end: layout.slur_end,
                     hairpin: layout.hairpin,

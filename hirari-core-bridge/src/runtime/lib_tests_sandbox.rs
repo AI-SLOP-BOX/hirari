@@ -493,6 +493,7 @@ fn midi_contract(
         grace: false,
         stem_up: None,
         fermata: false,
+        volta: 0,
         slur_start: false,
         slur_end: false,
         hairpin: 0,

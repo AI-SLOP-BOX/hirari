@@ -878,6 +878,13 @@ pub struct MidiNoteContract {
     /// true, so legacy documents stay byte-identical.
     #[serde(default, skip_serializing_if = "is_false")]
     pub fermata: bool,
+    /// Volta (first/second ending) role (batch 566): 0 = none,
+    /// 1 = first ending starts here, 2 = second ending starts
+    /// here. Notation authorship only (playback ignores it);
+    /// serialized only when nonzero, so legacy documents stay
+    /// byte-identical.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub volta: u8,
     /// Slur phrase start (batch 496): notation authorship only.
     /// Pairs with the next slur_end in the same staff/voice.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -1324,6 +1331,9 @@ impl MidiNoteContract {
         }
         if self.string_number > 6 {
             bail!("MIDI note string number is outside the supported range (0..=6)");
+        }
+        if self.volta > 2 {
+            bail!("MIDI note volta role is outside the supported range (0..=2)");
         }
         Ok(())
     }

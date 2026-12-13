@@ -1326,6 +1326,172 @@ pub(in crate::ameui) fn toggle_fermata_on_selected_notes(
     }
 }
 
+/// Outcome of [`set_volta_on_selection`]: the new list plus
+/// the indexes whose volta role actually changed.
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::ameui) struct PianoVoltaOutcome {
+    pub notes: Vec<PianoNote>,
+    pub changed_indexes: Vec<usize>,
+}
+
+/// Sets (or clears) the volta ending role (batch 566) on
+/// every selected note on `track_id`. Other-track selections
+/// pass through untouched. Returns `None` when nothing would
+/// change (the fermata precedent).
+pub(in crate::ameui) fn set_volta_on_selection(
+    notes: &[PianoNote],
+    track_id: u32,
+    selected: &[usize],
+    volta: u8,
+) -> Option<PianoVoltaOutcome> {
+    if track_id == 0 || selected.is_empty() {
+        return None;
+    }
+    let mut out: Vec<PianoNote> = notes.to_vec();
+    let mut changed_indexes: Vec<usize> = Vec::new();
+    for &index in selected {
+        if let Some(note) = out.get_mut(index) {
+            if note.track_id == track_id && note.volta != volta {
+                note.volta = volta;
+                changed_indexes.push(index);
+            }
+        }
+    }
+    if changed_indexes.is_empty() {
+        None
+    } else {
+        Some(PianoVoltaOutcome {
+            notes: out,
+            changed_indexes,
+        })
+    }
+}
+
+/// Toggles one volta ending (1 = first, 2 = second) on the
+/// effective selection through the shared whole-list
+/// `replace_notes` commit — one undo transaction (batch 566;
+/// the fermata-toggle sibling). The target is `ending`
+/// unless every selected note on this track already carries
+/// it, in which case it clears to 0.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::ameui) fn toggle_volta_on_selected_notes(
+    core: &HirariCore,
+    notes_state: &State<Vec<PianoNote>>,
+    selected_note: &State<Option<usize>>,
+    selected_notes: &State<Vec<usize>>,
+    piano_track: &State<u32>,
+    arrange_locked: &State<bool>,
+    feedback: &State<Option<String>>,
+    status: &State<String>,
+    ending: u8,
+) {
+    if arrange_locked.get() {
+        feedback.set(Some("Arrange locked: volta toggle refused".to_owned()));
+        return;
+    }
+    let track_id = piano_track.get();
+    if track_id == 0 {
+        return;
+    }
+    let mut indexes = selected_notes.get();
+    if let Some(primary) = selected_note.get() {
+        if !indexes.contains(&primary) {
+            indexes.push(primary);
+        }
+    }
+    indexes.sort_unstable();
+    indexes.dedup();
+    if indexes.is_empty() {
+        feedback.set(Some("No note selected".to_owned()));
+        return;
+    }
+    let notes = notes_state.get();
+    let skipped_note = selected_other_track_indexes(&notes, track_id, &indexes).len();
+    let on_track: Vec<&PianoNote> = indexes
+        .iter()
+        .filter_map(|index| notes.get(*index))
+        .filter(|note| note.track_id == track_id)
+        .collect();
+    if on_track.is_empty() {
+        feedback.set(Some(format!(
+            "No selected note on this track; \
+             {skipped_note} selected on other tracks skipped"
+        )));
+        return;
+    }
+    let target_volta = if on_track.iter().all(|note| note.volta == ending) {
+        0
+    } else {
+        ending
+    };
+    let Some(outcome) = set_volta_on_selection(&notes, track_id, &indexes, target_volta) else {
+        feedback.set(Some("Volta toggle FAILED".to_owned()));
+        return;
+    };
+    let changed_count = outcome.changed_indexes.len();
+    let primary_before = selected_note.get();
+    let retained_indexes: Vec<usize> = indexes
+        .iter()
+        .copied()
+        .filter(|index| *index < notes.len())
+        .collect();
+    let retained_expected: Vec<PianoNote> = retained_indexes
+        .iter()
+        .map(|index| outcome.notes[*index].clone())
+        .collect();
+    let feedback_before = feedback.get();
+    let applied = replace_notes(core, notes_state, outcome.notes, Some(feedback));
+    let undo_commit_failed = !applied
+        && feedback.get() != feedback_before
+        && feedback
+            .get()
+            .is_some_and(|msg| msg.contains("applied but undo commit FAILED"));
+    if !applied && !undo_commit_failed {
+        if feedback.get() == feedback_before {
+            feedback.set(Some(if skipped_note == 0 {
+                "Volta toggle FAILED".to_owned()
+            } else {
+                format!(
+                    "Volta toggle FAILED; \
+                     {skipped_note} selected on other tracks skipped"
+                )
+            }));
+        }
+        return;
+    }
+    let republished = notes_state.get();
+    let located = locate_notes_by_value(&republished, &retained_expected);
+    let new_primary = primary_before.and_then(|primary| {
+        retained_indexes
+            .iter()
+            .position(|index| *index == primary)
+            .and_then(|position| located[position])
+    });
+    let retained_new: Vec<usize> = located
+        .into_iter()
+        .flatten()
+        .filter(|index| Some(*index) != new_primary)
+        .collect();
+    selected_note.set(new_primary);
+    selected_notes.set(retained_new);
+    if applied {
+        let verb = match (target_volta, ending) {
+            (0, 1) => "1ST ENDING CLEARED FROM",
+            (0, _) => "2ND ENDING CLEARED FROM",
+            (_, 1) => "1ST ENDING MARKED ON",
+            _ => "2ND ENDING MARKED ON",
+        };
+        status.set(if skipped_note == 0 {
+            format!("{verb} {changed_count} NOTES")
+        } else {
+            format!(
+                "{verb} {changed_count} NOTES; \
+                 {skipped_note} SELECTED ON OTHER TRACKS SKIPPED"
+            )
+        });
+    }
+}
+
 /// Outcome of [`toggle_slur_on_selection`]: the new list plus
 /// the indexes whose slur flags actually changed. `marked`
 /// reports the pair's new state regardless of which edge
@@ -5102,6 +5268,7 @@ mod tests {
             grace: false,
             stem_up: None,
             fermata: false,
+            volta: 0,
             slur_start: false,
             slur_end: false,
             hairpin: 0,

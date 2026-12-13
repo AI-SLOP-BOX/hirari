@@ -606,6 +606,12 @@ let mut media_path_by_source = HashMap::<String, String>::new();
                                 .is_some_and(|value| value == "true" || value == "1")
                         };
                         let fermata = truthy("fermata");
+                        // Batch 566: volta ending role 0..=2.
+                        let volta = note
+                            .attribute("volta")
+                            .and_then(|value| value.parse::<u8>().ok())
+                            .map(|value| value.min(2))
+                            .unwrap_or(0);
                         let breath = truthy("breath");
                         let slur_start = truthy("slur-start");
                         let slur_end = truthy("slur-end");
@@ -670,6 +676,7 @@ let mut media_path_by_source = HashMap::<String, String>::new();
                             grace,
                             stem_up: None,
                             fermata,
+                            volta,
                             slur_start,
                             slur_end,
                             hairpin,

@@ -474,6 +474,67 @@ fn notation_repeat_barlines(
         .collect()
 }
 
+/// Volta brackets to paint (batch 566): one span per volta
+/// start, per (staff, voice), ending at the earliest of the
+/// next volta start, the cycle end, or the end of the start
+/// note's own measure. Returns `(start_beat, end_beat,
+/// ending)` with ending 1/2. Pure so span policy is testable.
+fn notation_volta_brackets(
+    layout: &[NotationLayoutNote],
+    measures: &[MeasureStart],
+    cycle_end: f64,
+) -> Vec<(f64, f64, u8)> {
+    let measure_end_after = |beat: f64| -> f64 {
+        let mut beats: Vec<f64> = measures
+            .iter()
+            .map(|measure| f64::from(measure.beat))
+            .filter(|b| b.is_finite())
+            .collect();
+        beats.sort_by(f64::total_cmp);
+        beats.dedup_by(|a, b| (*a - *b).abs() < 1.0e-6);
+        if let Some(&next) = beats.iter().find(|&&b| b > beat + 1.0e-6) {
+            return next;
+        }
+        let bar_len = if beats.len() > 1 {
+            let last = beats[beats.len() - 1] - beats[beats.len() - 2];
+            if last > 0.0 && last.is_finite() {
+                last
+            } else {
+                4.0
+            }
+        } else {
+            4.0
+        };
+        beat + bar_len
+    };
+    // Dedupe chord tones sharing (staff, voice, start).
+    let mut starts: Vec<(bool, u8, f64, u8)> = layout
+        .iter()
+        .filter(|note| note.volta > 0)
+        .map(|note| (note.steps >= 2, note.voice, note.start_beat, note.volta))
+        .collect();
+    starts.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.total_cmp(&b.2)));
+    starts.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1 && (a.2 - b.2).abs() <= 1.0e-6);
+    let mut out: Vec<(f64, f64, u8)> = Vec::new();
+    for (i, (on_treble, voice, start, ending)) in starts.iter().enumerate() {
+        let mut end = measure_end_after(*start);
+        if let Some(next) = starts
+            .iter()
+            .skip(i + 1)
+            .find(|candidate| candidate.0 == *on_treble && candidate.1 == *voice)
+        {
+            end = end.min(next.2);
+        }
+        if cycle_end > *start {
+            end = end.min(cycle_end);
+        }
+        if end > *start {
+            out.push((*start, end, *ending));
+        }
+    }
+    out
+}
+
 /// Measure numbers to paint (batch 529): every measure start
 /// inside `[window_start, window_end)` with its project
 /// number. Pure so placement policy is testable.
@@ -1155,6 +1216,8 @@ struct NotationRenderNote {
     key_alter: i8,
     /// Fermata (hold) mark (batch 495).
     fermata: bool,
+    /// Volta ending role (batch 566): 0 none, 1 first, 2 second.
+    volta: u8,
     /// Slur phrase start/end (batch 496).
     slur_start: bool,
     slur_end: bool,
@@ -1292,6 +1355,8 @@ struct NotationLayoutNote {
     key_alter: i8,
     /// Fermata (hold) mark (batch 495).
     fermata: bool,
+    /// Volta ending role (batch 566): 0 none, 1 first, 2 second.
+    volta: u8,
     /// Slur phrase start/end (batch 496).
     slur_start: bool,
     slur_end: bool,
@@ -2384,6 +2449,7 @@ fn notation_layout_notes(
                 alter: note.alter,
                 key_alter: note.key_alter,
                 fermata: note.fermata,
+                volta: note.volta,
                 slur_start: note.slur_start,
                 slur_end: note.slur_end,
                 hairpin: note.hairpin,
@@ -5402,6 +5468,7 @@ fn paint_notation_note(
         alter: spelling.alter,
         key_alter: spelling.key_alter,
         fermata: false,
+        volta: 0,
         slur_start: false,
         slur_end: false,
         hairpin: 0,
@@ -7258,6 +7325,7 @@ impl HirariAmeApp {
                 alter: spelling.alter,
                 key_alter: spelling.key_alter,
                 fermata: note.fermata,
+                volta: note.volta,
                 slur_start: note.slur_start,
                 slur_end: note.slur_end,
                 hairpin: note.hairpin,
@@ -7452,6 +7520,47 @@ impl HirariAmeApp {
             }
         }
         let canvas_x_max = geometry.x0 + geometry.width;
+        // Batch 566: volta brackets above the treble staff
+        // (shared row for both staves' endings, declared v1).
+        {
+            let cycle_end = f64::from(self.cycle_end_beats.get());
+            let y = treble_top - 47.0;
+            for (start_beat, end_beat, ending) in notation_volta_brackets(
+                &layout_notes,
+                &measure_starts,
+                cycle_end,
+            ) {
+                if end_beat <= window_start || start_beat >= window_start + window_beats {
+                    continue;
+                }
+                let x0 = geometry.x_for_beat(start_beat);
+                let x1 = geometry.x_for_beat(end_beat);
+                scene.stroke(
+                    &bar_s,
+                    Affine::IDENTITY,
+                    bar_color,
+                    None,
+                    &Line::new((x0, y), (x1, y)),
+                );
+                scene.stroke(
+                    &bar_s,
+                    Affine::IDENTITY,
+                    bar_color,
+                    None,
+                    &Line::new((x1, y), (x1, y + 7.0)),
+                );
+                context.draw_text(
+                    scene,
+                    &bounds,
+                    &ending.to_string(),
+                    x0 + 2.0,
+                    y - 11.0,
+                    11.0,
+                    themed(context.theme().text, 235),
+                    None,
+                );
+            }
+        }
         paint_notation_beams(
             scene,
             context,
@@ -8438,6 +8547,7 @@ mod tests {
             grace: false,
             stem_up: None,
             fermata: false,
+            volta: 0,
             slur_start: false,
             slur_end: false,
             hairpin: 0,
@@ -8740,6 +8850,7 @@ mod tests {
             grace: false,
             stem_up: None,
             fermata: false,
+            volta: 0,
             slur_start: false,
             slur_end: false,
             hairpin: 0,
@@ -10652,6 +10763,7 @@ mod tests {
             alter: spelling.alter,
             key_alter: spelling.key_alter,
             fermata: false,
+            volta: 0,
             slur_start: false,
             slur_end: false,
             hairpin: 0,
@@ -11771,6 +11883,38 @@ mod tests {
     }
 
     #[test]
+    fn volta_brackets_span_to_next_ending_or_measure_end() {
+        // Batch 566: bracket spans end at the next volta start,
+        // the cycle end, or the start note's measure end —
+        // whichever comes first; chord tones dedupe.
+        let measure = |beat: f32, number: i32| MeasureStart { beat, number };
+        let measures = vec![
+            measure(0.0, 1),
+            measure(4.0, 2),
+            measure(8.0, 3),
+            measure(12.0, 4),
+        ];
+        let mut first = render_test_note(64, 4.0, 4.0);
+        first.volta = 1;
+        let mut chord_mate = render_test_note(67, 4.0, 4.0);
+        chord_mate.volta = 1;
+        let mut second = render_test_note(64, 8.0, 4.0);
+        second.volta = 2;
+        let plain = render_test_note(60, 0.0, 4.0);
+        let (layout, _) =
+            notation_layout_notes(&[plain, first, chord_mate, second], &[0.0, 4.0, 8.0, 12.0], &[]);
+        assert_eq!(
+            notation_volta_brackets(&layout, &measures, 0.0),
+            vec![(4.0, 8.0, 1), (8.0, 12.0, 2)]
+        );
+        assert_eq!(
+            notation_volta_brackets(&layout, &measures, 10.0),
+            vec![(4.0, 8.0, 1), (8.0, 10.0, 2)],
+            "cycle end caps the span"
+        );
+    }
+
+    #[test]
     fn final_barline_ends_last_measure_inside_window() {
         // Batch 534: end = last measure start + prevailing
         // meter length; outside the window it does not paint.
@@ -12833,6 +12977,7 @@ mod tests {
                 alter: spelling.alter,
                 key_alter: spelling.key_alter,
                 fermata: false,
+                volta: 0,
                 slur_start: false,
                 slur_end: false,
                 hairpin: 0,
