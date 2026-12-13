@@ -248,6 +248,53 @@ fn notation_tempo_marks_span(
         .collect()
 }
 
+/// One rehearsal mark (batch 497): an arrange marker's label at
+/// its beat, painted above the treble staff like a score rehearsal
+/// letter. Labels paint verbatim (trimmed); markers with empty
+/// labels or non-finite beats are skipped, as are markers outside
+/// the painted window.
+#[derive(Debug, Clone, PartialEq)]
+struct NotationRehearsalMark {
+    beat: f64,
+    label: String,
+}
+
+fn notation_rehearsal_marks(
+    markers: &[ArrangeMarker],
+    window_start: f64,
+    window_beats: f64,
+) -> Vec<NotationRehearsalMark> {
+    let window_start = if window_start.is_finite() {
+        window_start.max(0.0)
+    } else {
+        0.0
+    };
+    let window_end = window_start + sanitize_notation_window_beats(window_beats);
+    let mut marks: Vec<NotationRehearsalMark> = markers
+        .iter()
+        .filter_map(|marker| {
+            let label = marker.label.trim();
+            if !marker.beat.is_finite()
+                || marker.beat < window_start
+                || marker.beat >= window_end
+                || label.is_empty()
+            {
+                return None;
+            }
+            Some(NotationRehearsalMark {
+                beat: marker.beat,
+                label: label.to_owned(),
+            })
+        })
+        .collect();
+    marks.sort_by(|a, b| {
+        a.beat
+            .total_cmp(&b.beat)
+            .then_with(|| a.label.cmp(&b.label))
+    });
+    marks
+}
+
 /// Diatonic step of a chromatic pitch, with C4 == 0 and 7 steps per
 /// octave. Black keys share the step of the white key below them
 /// (`DIATONIC` repeats each natural's step for its sharp), so the
@@ -4053,6 +4100,31 @@ impl HirariAmeApp {
                 None,
             );
         }
+        // Batch 497: arrange markers as rehearsal marks — the
+        // full-strength label row above the tempo row (tempo
+        // labels use the dimmer secondary color), with a tick
+        // reaching from the label toward the staff top.
+        let rehearsal_color = themed(context.theme().text, 235);
+        for mark in notation_rehearsal_marks(&self.markers.get(), window_start, window_beats) {
+            let x = geometry.x_for_beat(mark.beat);
+            scene.stroke(
+                &bar_s,
+                Affine::IDENTITY,
+                rehearsal_color,
+                None,
+                &Line::new((x, treble_top - 32.0), (x, treble_top - 20.0)),
+            );
+            context.draw_text(
+                scene,
+                &bounds,
+                &mark.label,
+                x,
+                treble_top - 36.0,
+                10.0,
+                themed(context.theme().text, 235),
+                None,
+            );
+        }
     }
 
     /// Notation gestures, mirroring `on_piano_pointer` arm for arm but
@@ -5777,6 +5849,49 @@ mod tests {
             vec![80.0, 111.0, 112.0, 207.0],
             "the 128-beat window reaches beat 208"
         );
+    }
+
+    #[test]
+    fn rehearsal_marks_filter_window_sort_and_trim() {
+        // Batch 497: arrange markers become score rehearsal marks
+        // inside the painted window only.
+        let marker = |id: u32, label: &str, beat: f64| ArrangeMarker {
+            id,
+            label: label.to_owned(),
+            beat,
+            color: [100, 100, 150],
+            end_beat: None,
+        };
+        let markers = vec![
+            marker(3, "  Chorus  ", 16.0),
+            marker(1, "Intro", 0.0),
+            marker(2, "Verse", 8.0),
+            marker(4, "   ", 4.0),
+            marker(5, "Far", 40.0),
+            marker(6, "Nowhere", f64::NAN),
+            marker(7, "Bridge", 16.0),
+        ];
+        let marks = notation_rehearsal_marks(&markers, 0.0, 32.0);
+        assert_eq!(
+            marks
+                .iter()
+                .map(|mark| (mark.beat, mark.label.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (0.0, "Intro"),
+                (8.0, "Verse"),
+                (16.0, "Bridge"),
+                (16.0, "Chorus"),
+            ],
+            "window-filtered, trimmed, beat+label sorted: {marks:?}"
+        );
+        // The zoom span widens the painted window like tempo marks.
+        let wide = notation_rehearsal_marks(&markers, 0.0, 128.0);
+        assert_eq!(wide.len(), 5);
+        assert_eq!(wide.last().unwrap().label, "Far");
+        // A later window drops everything before it.
+        assert!(notation_rehearsal_marks(&markers, 64.0, 64.0).is_empty());
+        assert!(notation_rehearsal_marks(&[], 0.0, 64.0).is_empty());
     }
 
     #[test]
