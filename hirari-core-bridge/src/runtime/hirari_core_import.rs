@@ -119,6 +119,9 @@ struct ImportBeatNote {
     midi_channel: u8,
     lyric: String,
     grace: bool,
+    /// Hairpin span role (batch 500; MusicXML wedges only —
+    /// MIDI import leaves 0).
+    hairpin: u8,
 }
 
 struct ImportBeatTrack {
@@ -367,6 +370,7 @@ impl HirariCore {
                             midi_channel: note.midi_channel.min(15),
                             lyric: note.lyric,
                             grace: false,
+                            hairpin: 0,
                         }
                     })
                     .collect(),
@@ -418,6 +422,7 @@ impl HirariCore {
                         midi_channel: note.voice.min(15),
                         lyric: note.lyric,
                         grace: note.grace,
+                        hairpin: note.hairpin,
                     })
                     .collect(),
             })
@@ -650,7 +655,7 @@ impl HirariCore {
                     fermata: false,
                     slur_start: false,
                     slur_end: false,
-                    hairpin: 0,
+                    hairpin: note.hairpin.min(4),
                     breath: false,
                 };
                 if contract.validate().is_err() {
@@ -1496,6 +1501,7 @@ mod import_tests {
                 voice: 0,
                 lyric: String::new(),
                 grace: false,
+                hairpin: 0,
             }],
         }];
         let bytes = crate::musicxml::export_musicxml_mxl(

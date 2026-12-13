@@ -40,6 +40,7 @@ impl HirariCore {
                 voice: note.midi_channel,
                 lyric: note.lyric.clone(),
                 grace: note.grace,
+                hairpin: note.hairpin,
             });
         }
         let export_parts = grouped

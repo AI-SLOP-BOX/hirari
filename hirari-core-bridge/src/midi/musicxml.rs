@@ -26,6 +26,10 @@ pub struct MusicXmlNote {
     /// grace+main positions round-trip through export (which
     /// writes grace duration 0) unchanged.
     pub grace: bool,
+    /// Hairpin span role from `<wedge>` directions (batch 500):
+    /// 0 = none, 1/2 = crescendo start/end, 3/4 = decrescendo
+    /// start/end (the contract's codes).
+    pub hairpin: u8,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -199,6 +203,13 @@ fn velocity_dynamic(velocity: u8) -> Option<&'static str> {
         .map(|(name, _)| *name)
 }
 
+/// The `<wedge>` type of a direction, if any (batch 500):
+/// `crescendo` / `decrescendo` / `stop`.
+fn direction_wedge_type<'input>(direction: Node<'input, '_>) -> Option<&'input str> {
+    let wedge = child(child(direction, "direction-type")?, "wedge")?;
+    wedge.attribute("type")
+}
+
 fn direction_dynamic_velocity(direction: Node<'_, '_>) -> Option<u8> {
     let dynamics = child(child(direction, "direction-type")?, "dynamics")?;
     dynamics
@@ -316,6 +327,16 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
         // Prevailing dynamic marking (persists across measures until
         // the next <dynamics> direction in this part).
         let mut current_dynamic: Option<u8> = None;
+        // Batch 500 wedge state (per part, persists across
+        // measures): `hairpin_open` is the start code (1/3) of
+        // the currently open span; `pending_hairpin_start` /
+        // `pending_hairpin_stop` are consumed by the next pushed
+        // note (file-order semantics like dynamics; a stop and a
+        // start landing on the same note resolve to the stop —
+        // declared, one role per note).
+        let mut hairpin_open: Option<u8> = None;
+        let mut pending_hairpin_start: Option<u8> = None;
+        let mut pending_hairpin_stop: Option<u8> = None;
         let mut part_time_signatures = Vec::new();
         let mut part_tempo_events = Vec::new();
         for measure in part
@@ -426,6 +447,24 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
                     "direction" => {
                         if let Some(velocity) = direction_dynamic_velocity(element) {
                             current_dynamic = Some(velocity);
+                        }
+                        match direction_wedge_type(element) {
+                            Some("crescendo") => {
+                                hairpin_open = Some(1);
+                                pending_hairpin_start = Some(1);
+                            }
+                            Some("decrescendo") => {
+                                hairpin_open = Some(3);
+                                pending_hairpin_start = Some(3);
+                            }
+                            Some("stop") => {
+                                // An unmatched stop (nothing open)
+                                // is ignored (declared).
+                                pending_hairpin_stop =
+                                    hairpin_open.map(|start| if start == 1 { 2 } else { 4 });
+                                hairpin_open = None;
+                            }
+                            _ => {}
                         }
                         if let Some(sound) = child(element, "sound") {
                             if let Some(bpm) = sound
@@ -550,6 +589,17 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
                                 if notes.len() >= MAX_NOTES {
                                     return Err("MusicXML note count exceeds 1,000,000".into());
                                 }
+                                // Batch 500: consume pending wedge
+                                // roles (stop wins over start when
+                                // both land here). Tie-merged notes
+                                // never reach this branch, so they
+                                // do not consume wedges (declared).
+                                let hairpin = if let Some(end) = pending_hairpin_stop.take() {
+                                    pending_hairpin_start = None;
+                                    end
+                                } else {
+                                    pending_hairpin_start.take().unwrap_or(0)
+                                };
                                 notes.push(MusicXmlNote {
                                     start_beat,
                                     length_beats: length,
@@ -558,6 +608,7 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
                                     voice,
                                     lyric: read_note_text(element),
                                     grace,
+                                    hairpin,
                                 });
                                 if grace {
                                     let index = notes.len() - 1;
@@ -771,6 +822,9 @@ pub struct MusicXmlExportNote {
     pub lyric: String,
     /// Emit `<grace/>` (batch 456).
     pub grace: bool,
+    /// Emit a `<wedge>` direction (batch 500): 0 = none,
+    /// 1/2 = crescendo start/stop, 3/4 = decrescendo start/stop.
+    pub hairpin: u8,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1050,6 +1104,20 @@ pub fn export_musicxml(
                     }
                     _ => String::new(),
                 };
+                // Batch 500: hairpin wedge direction for the
+                // note's span role (skipped on tie continuations
+                // like dynamics — they merge on re-import).
+                let wedge_xml = if tie_stop {
+                    String::new()
+                } else {
+                    match note.hairpin {
+                        1 => "<direction><direction-type><wedge type=\"crescendo\"/></direction-type></direction>".to_owned(),
+                        2 => "<direction><direction-type><wedge type=\"stop\"/></direction-type></direction>".to_owned(),
+                        3 => "<direction><direction-type><wedge type=\"decrescendo\"/></direction-type></direction>".to_owned(),
+                        4 => "<direction><direction-type><wedge type=\"stop\"/></direction-type></direction>".to_owned(),
+                        _ => String::new(),
+                    }
+                };
                 let grace_xml = if note.grace { "<grace/>" } else { "" };
                 let chord_xml = if note.grace && prev_grace_start == Some(start) {
                     "<chord/>"
@@ -1060,7 +1128,7 @@ pub fn export_musicxml(
                     prev_grace_start = Some(start);
                 }
                 xml.push_str(&format!(
-                    "{dynamic_xml}<note>{grace_xml}{chord_xml}<pitch><step>{step}</step>{alter}<octave>{octave}</octave></pitch><duration>{duration}</duration>{tie_stop_xml}<voice>{voice}</voice><type>{note_type}</type>{dots}<play><other-play type=\"velocity\">{}</other-play></play>{notations}{lyric}</note>",
+                    "{dynamic_xml}{wedge_xml}<note>{grace_xml}{chord_xml}<pitch><step>{step}</step>{alter}<octave>{octave}</octave></pitch><duration>{duration}</duration>{tie_stop_xml}<voice>{voice}</voice><type>{note_type}</type>{dots}<play><other-play type=\"velocity\">{}</other-play></play>{notations}{lyric}</note>",
                     note.velocity,
                 ));
                 if !note.grace {
@@ -1154,6 +1222,7 @@ mod tests {
                     voice: 0,
                     lyric: "la".to_owned(),
                     grace: false,
+                    hairpin: 0,
                 },
                 MusicXmlExportNote {
                     start_beat: 1.0,
@@ -1163,6 +1232,7 @@ mod tests {
                     voice: 0,
                     lyric: String::new(),
                     grace: false,
+                    hairpin: 0,
                 },
                 MusicXmlExportNote {
                     start_beat: 2.0,
@@ -1172,6 +1242,7 @@ mod tests {
                     voice: 0,
                     lyric: String::new(),
                     grace: false,
+                    hairpin: 0,
                 },
             ],
         }]
@@ -1243,6 +1314,7 @@ mod tests {
                     voice: 0,
                     lyric: String::new(),
                     grace: false,
+                    hairpin: 0,
                 },
                 MusicXmlExportNote {
                     start_beat: 5.0,
@@ -1252,6 +1324,7 @@ mod tests {
                     voice: 0,
                     lyric: String::new(),
                     grace: false,
+                    hairpin: 0,
                 },
             ],
         }];
@@ -1313,6 +1386,7 @@ mod tests {
                     voice: 0,
                     lyric: String::new(),
                     grace: false,
+                    hairpin: 0,
                 },
                 MusicXmlExportNote {
                     start_beat: 0.75,
@@ -1322,6 +1396,7 @@ mod tests {
                     voice: 0,
                     lyric: String::new(),
                     grace: true,
+                    hairpin: 0,
                 },
                 MusicXmlExportNote {
                     start_beat: 0.75,
@@ -1331,6 +1406,7 @@ mod tests {
                     voice: 0,
                     lyric: String::new(),
                     grace: true,
+                    hairpin: 0,
                 },
                 MusicXmlExportNote {
                     start_beat: 1.0,
@@ -1340,6 +1416,7 @@ mod tests {
                     voice: 0,
                     lyric: String::new(),
                     grace: false,
+                    hairpin: 0,
                 },
             ],
         }];
@@ -1442,6 +1519,89 @@ mod tests {
         // mf, then p=52 from the second direction, persisting into
         // measure 2 (F is still in measure 1 after E; G opens measure 2).
         assert_eq!(velocities, vec![84, 50, 52, 52, 52]);
+    }
+
+    #[test]
+    fn hairpin_wedges_round_trip_and_plain_notes_emit_none() {
+        // Batch 500: crescendo/decrescendo span roles export as
+        // <wedge> directions and parse back onto the same notes;
+        // role-free parts emit no wedge at all.
+        let mut parts = export_part();
+        parts[0].notes[0].hairpin = 1;
+        parts[0].notes[2].hairpin = 2;
+        parts.push(MusicXmlExportPart {
+            name: "Bass".to_owned(),
+            notes: vec![
+                MusicXmlExportNote {
+                    start_beat: 0.0,
+                    length_beats: 1.0,
+                    pitch: 48,
+                    velocity: 84,
+                    voice: 0,
+                    lyric: String::new(),
+                    grace: false,
+                    hairpin: 3,
+                },
+                MusicXmlExportNote {
+                    start_beat: 1.0,
+                    length_beats: 1.0,
+                    pitch: 50,
+                    velocity: 84,
+                    voice: 0,
+                    lyric: String::new(),
+                    grace: false,
+                    hairpin: 4,
+                },
+            ],
+        });
+        let xml = export_musicxml(&parts, &[], &[], "Wedges", &[], &KeySignatureContract::default()).unwrap();
+        assert!(xml.contains("<wedge type=\"crescendo\"/>"), "{xml}");
+        assert!(xml.contains("<wedge type=\"decrescendo\"/>"), "{xml}");
+        assert_eq!(xml.matches("<wedge type=\"stop\"/>").count(), 2, "{xml}");
+        let score = parse_musicxml(&xml).unwrap();
+        let roles = |part: usize| {
+            score.parts[part]
+                .notes
+                .iter()
+                .map(|note| note.hairpin)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(roles(0), vec![1, 0, 2]);
+        assert_eq!(roles(1), vec![3, 4]);
+
+        let plain = export_musicxml(&export_part(), &[], &[], "Plain", &[], &KeySignatureContract::default()).unwrap();
+        assert!(!plain.contains("wedge"), "hairpin-free export:\n{plain}");
+    }
+
+    #[test]
+    fn wedge_import_maps_spans_and_stop_wins_shared_boundary() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1"><part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+<part id="P1">
+<measure number="1"><attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+<direction><direction-type><wedge type="stop"/></direction-type></direction>
+<direction><direction-type><wedge type="crescendo"/></direction-type></direction>
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice></note>
+<note><pitch><step>D</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice></note>
+<direction><direction-type><wedge type="stop"/></direction-type></direction>
+<note><pitch><step>E</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice></note>
+<note><pitch><step>F</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice></note>
+<direction><direction-type><wedge type="decrescendo"/></direction-type></direction>
+<direction><direction-type><wedge type="stop"/></direction-type></direction>
+<note><pitch><step>G</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice></note>
+<note><pitch><step>A</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice></note>
+</measure>
+</part></score-partwise>"#;
+        let score = parse_musicxml(xml).unwrap();
+        let roles: Vec<u8> = score.parts[0]
+            .notes
+            .iter()
+            .map(|note| note.hairpin)
+            .collect();
+        // Unmatched leading stop ignored; crescendo 1->2 over
+        // C..E; decrescendo start + stop both land on G, and the
+        // stop wins the shared boundary (one role per note).
+        assert_eq!(roles, vec![1, 0, 2, 0, 4, 0]);
     }
 
     #[test]
