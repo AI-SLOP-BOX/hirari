@@ -57,7 +57,7 @@ pub fn analyze_vocal_quality(
     frames: &[VocalPitchFrame],
     sample_rate: f32,
 ) -> VocalQualityReport {
-    let sr = if sample_rate.is_finite() && sample_rate >= 8_000.0 {
+    let sr = if crate::dsp_limits::is_supported_sample_rate(f64::from(sample_rate)) {
         sample_rate
     } else {
         44_100.0
@@ -185,5 +185,17 @@ mod tests {
             .issues
             .iter()
             .any(|issue| issue == "late_onset"));
+    }
+
+    #[test]
+    fn unsupported_sample_rates_fall_back_to_the_module_default() {
+        for rejected in [0.0, 7_999.0, 384_001.0, 1_000_000.0, f32::NAN, f32::INFINITY] {
+            let report = analyze_vocal_quality(&[], &[], rejected);
+            assert_eq!(report.sample_rate, 44_100.0, "{rejected} must fall back");
+        }
+        for accepted in [8_000.0, 48_000.0, 384_000.0] {
+            let report = analyze_vocal_quality(&[], &[], accepted);
+            assert_eq!(report.sample_rate, accepted, "{accepted} must be kept");
+        }
     }
 }
