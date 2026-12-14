@@ -32,7 +32,7 @@
 | オートメーション/MIDI Learn/マクロ | automation lanes、MIDI learn、macro mapping、plugin parameter automation | 画面完結（Linux検証） | 実コントローラでの長時間操作は未検証 |
 | 外部同期/ビデオ | MIDI clock、SPP、MMC、MTC、video clip/sync | 実装あり・部分 | 同期先実機・タイムコード機器は外部検証待ち |
 | 書き出し/納品 | bounce、stems、export queue、loudness preset/settle、score PNG/PDF。第564弾で単一書き出しのAIFF/AAC往復も固定（FLAC/MP3/キュー経路は既存） | 画面完結（Linux検証） | 納品先での再生確認は外部検証待ちの部分が残る |
-| 交換形式 | MIDI、MusicXML（grace/調号/wedge/notations/harmony/ending/repeat等）、DAWproject、archive、Moufu snapshot公開 | 実装あり・部分 | Cubase等外部DAWでの実ファイル往復は未検証。Moufuは一方向スナップショット公開が中心 |
+| 交換形式 | MIDI、MusicXML（grace/調号/wedge/notations/harmony/ending/repeat/transpose等。第599弾で読み込み時にtransposeのchromaticシフトを鳴音ピッチへ反映）、DAWproject、archive、Moufu snapshot公開 | 実装あり・部分 | Cubase等外部DAWでの実ファイル往復は未検証。Moufuは一方向スナップショット公開が中心 |
 | 空間音響 | speaker arrangement契約、HRTF kernel結線点 | エンジン契約のみ | Dolby Atmos等の外部レンダラー連携は未実装/外部検証待ち |
 | OS/実機バックエンド | Linux JACK/ALSA環境内プローブ、soakテスト | 外部検証待ち | Windows ASIO実機、物理デバイス録音再生、第三者プラグイン網羅は未実施 |
 | 配布/アクセシビリティ/長期運用 | diagnostics、recovery、history、署名・配布に向けた基盤作業。第559弾でPROJECT画面のアクセシビリティ監査（未ラベル44件→0件）を常設化し、第560弾で全画面（ARRANGE/MIXER/MIDI/AUDIO/PLUGINS/PROJECT）へ拡張して0件 | 実装あり・部分 | 第561弾でトラック／リージョンをシードしたデータ依存監査を追加（ARRANGEインスペクタの未ラベル2件を修正）。第562弾でネイティブコントロール表示＋トラックシードによりミキサーデスクも監査対象化し0件を確認。長時間・大規模セッションの実測は未完 |

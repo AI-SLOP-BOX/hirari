@@ -698,6 +698,12 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
         // measures): the currently open ending number, applied
         // to every note until a stop ending clears it.
         let mut volta_open: u8 = 0;
+        // Batch 599: prevailing transposition (per part): the
+        // chromatic shift written pitch -> sounding pitch.
+        // Diatonic-only transpositions keep their written
+        // spelling pitch class (chromatic is what MIDI needs;
+        // spelling is re-derived from sounding pitch + key).
+        let mut transpose_chromatic: i32 = 0;
         // Batch 571: pending forward-repeat beat for this part.
         let mut pending_repeat_forward: Option<f64> = None;
         let mut part_time_signatures = Vec::new();
@@ -717,6 +723,16 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
                         return Err("MusicXML divisions are out of range".into());
                     }
                     divisions = value;
+                }
+                // Batch 599: <transpose> (every part): prevailing
+                // chromatic shift for following pitched notes.
+                // Unparseable values leave the shift unchanged.
+                if let Some(transpose) = child(attributes, "transpose") {
+                    if let Some(value) = child_text(transpose, "chromatic")
+                        .and_then(|value| value.trim().parse::<i32>().ok())
+                    {
+                        transpose_chromatic = value.clamp(-24, 24);
+                    }
                 }
                 // Batches 465/478: part 0's <key> stream becomes
                 // the timeline — one event per actual change at
@@ -985,18 +1001,27 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
                             last_note_start = note_start;
                         }
                         if child(element, "rest").is_none() {
+                            let pitched =
+                                child(element, "pitch").and_then(pitch_from_node);
                             let pitch =
-                                child(element, "pitch")
-                                    .and_then(pitch_from_node)
-                                    .or_else(|| {
-                                        child(element, "unpitched")
-                                            .and_then(unpitched_display_pitch)
-                                    });
+                                pitched.or_else(|| {
+                                    child(element, "unpitched")
+                                        .and_then(unpitched_display_pitch)
+                                });
                             let Some(pitch) = pitch else {
                                 if !chord && !grace {
                                     cursor += length;
                                 }
                                 continue;
+                            };
+                            // Batch 599: written -> sounding pitch
+                            // for pitched notes (unpitched display
+                            // pitches are staff positions, not
+                            // transposed — declared).
+                            let pitch = if pitched.is_some() {
+                                (i32::from(pitch) + transpose_chromatic).clamp(0, 127) as u8
+                            } else {
+                                pitch
                             };
                             let voice_number = child_text(element, "voice")
                                 .and_then(|value| value.parse::<u16>().ok())
@@ -2882,6 +2907,31 @@ mod tests {
             vec![(0.0, 8.0), (8.0, 16.0)],
             "multi-range export round-trips"
         );
+    }
+
+    #[test]
+    fn transpose_shifts_written_pitches_to_sounding() {
+        // Batch 599: <transpose><chromatic> shifts following
+        // pitched notes (per part, changeable mid-part);
+        // unpitched display pitches are not shifted.
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1"><part-list><score-part id="P1"><part-name>Clarinet</part-name></score-part></part-list>
+<part id="P1">
+<measure number="1"><attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time><transpose><diatonic>-1</diatonic><chromatic>-2</chromatic></transpose></attributes>
+<note><pitch><step>D</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice></note>
+<unpitched><display-step>B</display-step><display-octave>4</display-octave></unpitched>
+<note><unpitched><display-step>B</display-step><display-octave>4</display-octave></unpitched><duration>4</duration><voice>1</voice></note>
+</measure>
+<measure number="2"><attributes><transpose><chromatic>3</chromatic></transpose></attributes>
+<note><pitch><step>D</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice></note>
+</measure>
+</part></score-partwise>"#;
+        let score = parse_musicxml(xml).unwrap();
+        let pitches: Vec<u8> = score.parts[0].notes.iter().map(|note| note.pitch).collect();
+        assert_eq!(pitches.len(), 3, "notes: {:?}", score.parts[0].notes);
+        assert_eq!(pitches[0], 60, "written D4 sounds C4 under chromatic -2");
+        assert_eq!(pitches[2], 65, "written D4 sounds F4 after the +3 change");
+        assert_ne!(pitches[1], 60, "unpitched display pitch is not transposed");
     }
 
     #[test]
