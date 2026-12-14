@@ -263,8 +263,11 @@ impl OfflineOrchestrator {
         if output_dir.as_os_str().is_empty() || !output_dir.is_dir() {
             return Err(WavExportError::InvalidPath);
         }
+        // The WAV writer behind publication admits 8_000..=384_000
+        // only, so refuse below-floor rates here instead of running
+        // the renderer for output no writer can publish.
         if self.jobs.is_empty()
-            || !(1..=384_000).contains(&sample_rate)
+            || !(8_000..=384_000).contains(&sample_rate)
             || !(1..=32).contains(&channels)
         {
             return Err(WavExportError::InvalidTask);
@@ -340,8 +343,9 @@ impl OfflineOrchestrator {
         if output_dir.as_os_str().is_empty() || !output_dir.is_dir() {
             return Err(WavExportError::InvalidPath);
         }
-        if !(1..=384_000).contains(&sample_rate) || !(1..=32).contains(&channels) {
-            return Err(if !(1..=384_000).contains(&sample_rate) {
+        // Same writer floor as above: 8_000..=384_000 only.
+        if !(8_000..=384_000).contains(&sample_rate) || !(1..=32).contains(&channels) {
+            return Err(if !(8_000..=384_000).contains(&sample_rate) {
                 WavExportError::InvalidSampleRate
             } else {
                 WavExportError::InvalidChannelCount
@@ -612,6 +616,74 @@ mod tests {
         assert_eq!(result, Err(WavExportError::NonFiniteSample));
         assert!(!output_dir.join("0011_Lead.wav").exists());
         assert!(offline.completed_output(11).is_none());
+        let _ = fs::remove_dir_all(output_dir);
+    }
+
+    #[test]
+    fn batch_entrances_reject_rates_below_the_writer_floor() {
+        let output_dir =
+            std::env::temp_dir().join(format!("hirari-offline-rate-floor-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&output_dir);
+        fs::create_dir_all(&output_dir).unwrap();
+
+        // The publication writer admits 8_000..=384_000 only, so a
+        // below-floor rate is refused at the entrance: the renderer
+        // never runs and no file is published.
+        for rate in [1_u32, 7_999] {
+            let mut offline = OfflineOrchestrator::new();
+            offline.submit_job(21, "Lead", vec!["render".to_owned()]);
+            let mut render_calls = 0_usize;
+            let result = offline.orchestrate_render_with_renderer(
+                &output_dir,
+                rate,
+                1,
+                |_job: &OfflineProcessJob| -> Result<Vec<f32>, String> {
+                    render_calls += 1;
+                    Ok(vec![0.0])
+                },
+            );
+            assert_eq!(result, Err(WavExportError::InvalidTask), "rate {rate}");
+            assert_eq!(render_calls, 0, "rate {rate} must not reach the renderer");
+            assert!(!output_dir.join("0021_Lead.wav").exists());
+        }
+        // The lowest writer-admitted rate renders and publishes normally.
+        let mut offline = OfflineOrchestrator::new();
+        offline.submit_job(21, "Lead", vec!["render".to_owned()]);
+        let mut render_calls = 0_usize;
+        assert_eq!(
+            offline.orchestrate_render_with_renderer(
+                &output_dir,
+                8_000,
+                1,
+                |_job: &OfflineProcessJob| -> Result<Vec<f32>, String> {
+                    render_calls += 1;
+                    Ok(vec![0.0])
+                },
+            ),
+            Ok(1)
+        );
+        assert_eq!(render_calls, 1);
+        assert!(output_dir.join("0021_Lead.wav").is_file());
+        let _ = fs::remove_file(output_dir.join("0021_Lead.wav"));
+
+        for rate in [1_u32, 7_999, 384_001] {
+            let mut offline = OfflineOrchestrator::new();
+            offline.submit_job(22, "Lead", vec!["render".to_owned()]);
+            assert_eq!(
+                offline.execute_render_with_buffers(&output_dir, &[(22, vec![0.0])], rate, 1),
+                Err(WavExportError::InvalidSampleRate),
+                "rate {rate}"
+            );
+            assert!(!output_dir.join("0022_Lead.wav").exists());
+        }
+        let mut offline = OfflineOrchestrator::new();
+        offline.submit_job(22, "Lead", vec!["render".to_owned()]);
+        assert_eq!(
+            offline.execute_render_with_buffers(&output_dir, &[(22, vec![0.0])], 8_000, 1),
+            Ok(1)
+        );
+        assert!(output_dir.join("0022_Lead.wav").is_file());
+
         let _ = fs::remove_dir_all(output_dir);
     }
 }
