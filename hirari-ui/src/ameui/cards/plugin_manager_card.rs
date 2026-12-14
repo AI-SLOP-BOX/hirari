@@ -921,14 +921,19 @@ fn blocklist_row_label(row: &BlocklistRow) -> String {
     elide_plugin_label(&format!("{name}{metadata} · {} · {reason}", row.path), 88)
 }
 
-fn missing_footer(missing: &Option<Vec<MissingPluginRow>>) -> String {
+fn missing_footer(
+    missing: &Option<Vec<MissingPluginRow>>,
+    page_start: usize,
+    page_end: usize,
+) -> String {
     match missing {
         None => "Missing plugins unavailable — engine not ready.".to_owned(),
         Some(rows) if rows.is_empty() => "No missing plugins.".to_owned(),
         Some(rows) if rows.len() > MISSING_VISIBLE_ROWS => format!(
-            "Showing the first {MISSING_VISIBLE_ROWS} of {} missing plugin(s) — \
+            "Showing missing plugins {}–{page_end} of {} — \
              RELINK searches by stored binary hash, then portable \
              name+format identity (cross-OS builds).",
+            page_start + 1,
             rows.len()
         ),
         Some(rows) => format!(
@@ -961,13 +966,18 @@ fn changed_footer(
     }
 }
 
-fn quarantine_footer(quarantined: &Option<Vec<QuarantinedPluginRow>>) -> String {
+fn quarantine_footer(
+    quarantined: &Option<Vec<QuarantinedPluginRow>>,
+    page_start: usize,
+    page_end: usize,
+) -> String {
     match quarantined {
         None => "Quarantined plugins unavailable — engine not ready.".to_owned(),
         Some(rows) if rows.is_empty() => "No quarantined plugins.".to_owned(),
         Some(rows) if rows.len() > QUARANTINE_VISIBLE_ROWS => format!(
-            "Showing the first {QUARANTINE_VISIBLE_ROWS} of {} quarantined \
-             plugin(s) — CLEAR re-admits the installed binary.",
+            "Showing quarantined plugins {}–{page_end} of {} — CLEAR \
+             re-admits the installed binary.",
+            page_start + 1,
             rows.len()
         ),
         Some(rows) => format!(
@@ -1408,6 +1418,71 @@ fn changed_plugins_previous_page_start(page_start: usize, total: usize) -> Optio
 }
 
 /// The page the fixed slots paint: `[start, end)` global indexes into
+/// the quarantined-plugin listing, at most one page long. An unaligned
+/// or stale `page_start` aligns down and clamps to the last page, so a
+/// stored page can never point past the end of the listing (a CLEAR on
+/// the last page, or a later scan reporting fewer quarantined plugins,
+/// shrinks the listing under the stored page the same way).
+fn quarantined_plugins_page_range(page_start: usize, total: usize) -> (usize, usize) {
+    if total == 0 {
+        return (0, 0);
+    }
+    let last_start = (total - 1) / QUARANTINE_VISIBLE_ROWS * QUARANTINE_VISIBLE_ROWS;
+    let start =
+        (page_start / QUARANTINE_VISIBLE_ROWS * QUARANTINE_VISIBLE_ROWS).min(last_start);
+    (start, (start + QUARANTINE_VISIBLE_ROWS).min(total))
+}
+
+/// Page start for the NEXT button: the page after the current one in
+/// the listed order, or `None` when already on the last page (the
+/// button stays disabled).
+fn quarantined_plugins_next_page_start(page_start: usize, total: usize) -> Option<usize> {
+    let (start, _) = quarantined_plugins_page_range(page_start, total);
+    let next = start + QUARANTINE_VISIBLE_ROWS;
+    (next < total).then_some(next)
+}
+
+/// Page start for the PREVIOUS button: the page before the current
+/// one, or `None` when already on the first page (disabled then).
+fn quarantined_plugins_previous_page_start(page_start: usize, total: usize) -> Option<usize> {
+    let (start, _) = quarantined_plugins_page_range(page_start, total);
+    (start > 0).then(|| start - QUARANTINE_VISIBLE_ROWS)
+}
+
+/// The page the fixed slots paint: `[start, end)` global indexes into
+/// the missing-plugin listing, at most one page long. An unaligned or
+/// stale `page_start` aligns down and clamps to the last page, so a
+/// stored page can never point past the end of the listing (a RELINK on
+/// the painted page removing its last row, or a later load reporting
+/// fewer missing plugins, shrinks the listing under the stored page
+/// the same way).
+fn missing_plugins_page_range(page_start: usize, total: usize) -> (usize, usize) {
+    if total == 0 {
+        return (0, 0);
+    }
+    let last_start = (total - 1) / MISSING_VISIBLE_ROWS * MISSING_VISIBLE_ROWS;
+    let start =
+        (page_start / MISSING_VISIBLE_ROWS * MISSING_VISIBLE_ROWS).min(last_start);
+    (start, (start + MISSING_VISIBLE_ROWS).min(total))
+}
+
+/// Page start for the NEXT button: the page after the current one in
+/// the listed order, or `None` when already on the last page (the
+/// button stays disabled).
+fn missing_plugins_next_page_start(page_start: usize, total: usize) -> Option<usize> {
+    let (start, _) = missing_plugins_page_range(page_start, total);
+    let next = start + MISSING_VISIBLE_ROWS;
+    (next < total).then_some(next)
+}
+
+/// Page start for the PREVIOUS button: the page before the current
+/// one, or `None` when already on the first page (disabled then).
+fn missing_plugins_previous_page_start(page_start: usize, total: usize) -> Option<usize> {
+    let (start, _) = missing_plugins_page_range(page_start, total);
+    (start > 0).then(|| start - MISSING_VISIBLE_ROWS)
+}
+
+/// The page the fixed slots paint: `[start, end)` global indexes into
 /// the persisted scan-folder listing, at most one page long. An
 /// unaligned or stale `page_start` aligns down and clamps to the
 /// last page, so a stored page can never point past the end of the
@@ -1474,6 +1549,46 @@ fn changed_plugin_page_start() -> usize {
 
 fn set_changed_plugin_page_start(page_start: usize) {
     CHANGED_PLUGIN_PAGE_START.with(|slot| *slot.borrow_mut() = page_start);
+}
+
+// First index of the missing-plugin page the fixed slots paint. Like
+// the changed-plugin page above, the card has no app-owned state slot
+// for this, so the page lives in a thread-local side table and
+// survives view rebuilds; NEXT / PREVIOUS move it by one page.
+// [`missing_plugins_page_range`] clamps a stale start (a RELINK
+// removing the painted page's last row, or a later load reporting
+// fewer missing plugins) to the last page.
+thread_local! {
+    static MISSING_PLUGIN_PAGE_START: std::cell::RefCell<usize> =
+        std::cell::RefCell::new(0);
+}
+
+fn missing_plugin_page_start() -> usize {
+    MISSING_PLUGIN_PAGE_START.with(|page_start| *page_start.borrow())
+}
+
+fn set_missing_plugin_page_start(page_start: usize) {
+    MISSING_PLUGIN_PAGE_START.with(|slot| *slot.borrow_mut() = page_start);
+}
+
+// First index of the quarantined-plugin page the fixed slots paint.
+// Like the changed-plugin page above, the card has no app-owned state
+// slot for this, so the page lives in a thread-local side table and
+// survives view rebuilds; NEXT / PREVIOUS move it by one page.
+// [`quarantined_plugins_page_range`] clamps a stale start (a CLEAR
+// removing the painted page's last row, or a later scan reporting
+// fewer quarantined plugins) to the last page.
+thread_local! {
+    static QUARANTINED_PLUGIN_PAGE_START: std::cell::RefCell<usize> =
+        std::cell::RefCell::new(0);
+}
+
+fn quarantined_plugin_page_start() -> usize {
+    QUARANTINED_PLUGIN_PAGE_START.with(|page_start| *page_start.borrow())
+}
+
+fn set_quarantined_plugin_page_start(page_start: usize) {
+    QUARANTINED_PLUGIN_PAGE_START.with(|slot| *slot.borrow_mut() = page_start);
 }
 
 // First index of the scan-failure page the fixed slots paint. Like
@@ -1579,7 +1694,10 @@ fn scan_paths_footer(paths: &[String], page_start: usize, page_end: usize) -> St
 /// counts change between frames (a relink removes a row, a load adds
 /// one), and a mid-rebuild insertion is exactly what the retained
 /// layout cannot absorb — with fixed slots a change only alters slot
-/// contents, never the node census.
+/// contents, never the node census. The slots paint one page of
+/// missing plugins at a time (see [`missing_plugins_page_range`]), so
+/// entries past the first page stay reachable through the NEXT /
+/// PREVIOUS buttons instead of being cut off below the first page.
 const MISSING_VISIBLE_ROWS: usize = 4;
 
 /// Changed-hash slots, fixed for the same reason as
@@ -1590,7 +1708,10 @@ const MISSING_VISIBLE_ROWS: usize = 4;
 const CHANGED_VISIBLE_ROWS: usize = 4;
 
 /// Quarantined-plugin slots, fixed for the same reason as
-/// [`MISSING_VISIBLE_ROWS`].
+/// [`MISSING_VISIBLE_ROWS`]. The slots paint one page of quarantined
+/// plugins at a time (see [`quarantined_plugins_page_range`]), so
+/// entries past the first page stay reachable through the NEXT /
+/// PREVIOUS buttons instead of being cut off below the first page.
 const QUARANTINE_VISIBLE_ROWS: usize = 4;
 
 /// Blocklist slots (registry-blocked plug-ins + orphan quarantine
@@ -2042,8 +2163,12 @@ impl HirariAmeApp {
             .frame(None, Some(PLUGIN_MANAGER_ROW_HEIGHT)),
         );
         let missing_rows: &[MissingPluginRow] = missing.as_deref().unwrap_or(&[]);
+        let (page_start, page_end) = missing_plugins_page_range(
+            missing_plugin_page_start(),
+            missing_rows.len(),
+        );
         for slot in 0..MISSING_VISIBLE_ROWS {
-            match missing_rows.get(slot) {
+            match missing_rows.get(page_start + slot) {
                 Some(entry) => {
                     let track_name = plugin_track_label(&tracks, entry.track_id);
                     let label = missing_row_label(entry, &track_name);
@@ -2109,7 +2234,67 @@ impl HirariAmeApp {
                 }
             }
         }
-        rows.push(View::Caption(missing_footer(&missing)));
+        rows.push(View::Caption(missing_footer(
+            &missing,
+            page_start,
+            page_end,
+        )));
+
+        // Page navigation over the fixed slots. The row always paints
+        // (each button disabled at its end of the listing), so paging
+        // changes only slot contents, never the node census. A page
+        // turn cannot retarget a RELINK: every paint rebuilds each
+        // slot's closure from the row that slot paints in that frame
+        // (`missing_rows.get(page_start + slot)` above, capturing that
+        // row's exact track_id/slot copies) and the action_id stays
+        // identity-based (`relink.{track_id}.{slot}`), so pressing
+        // RELINK on page two paints and invokes the overflow row's
+        // identity — never a track/slot recomputed from the slot index
+        // at press time, and never the first page's row kept from an
+        // earlier frame (which would repaint the first page's
+        // identity action_id in the slot). A successful relink
+        // removes its captured row at paint, and
+        // [`missing_plugins_page_range`] clamps the stored page when
+        // that shrink leaves it past the end.
+        let page_tooltip = if missing_rows.is_empty() {
+            "No missing plugins".to_owned()
+        } else {
+            format!(
+                "Showing missing plugins {}–{} of {} (in listed order)",
+                page_start + 1,
+                page_end,
+                missing_rows.len()
+            )
+        };
+        let previous_target =
+            missing_plugins_previous_page_start(page_start, missing_rows.len());
+        let previous_button = ButtonView::new("PREVIOUS MISSING")
+            .small()
+            .secondary()
+            .action_id("plugin_manager.missing_plugins_previous")
+            .tooltip(page_tooltip.clone())
+            .disabled(previous_target.is_none())
+            .on_press(move |_| {
+                if let Some(target) = previous_target {
+                    set_missing_plugin_page_start(target);
+                }
+            });
+        let next_target = missing_plugins_next_page_start(page_start, missing_rows.len());
+        let next_button = ButtonView::new("NEXT MISSING")
+            .small()
+            .secondary()
+            .action_id("plugin_manager.missing_plugins_next")
+            .tooltip(page_tooltip)
+            .disabled(next_target.is_none())
+            .on_press(move |_| {
+                if let Some(target) = next_target {
+                    set_missing_plugin_page_start(target);
+                }
+            });
+        rows.push(View::HStack(vec![
+            previous_button.into(),
+            next_button.into(),
+        ]));
 
         rows.push(View::Caption("CHANGED PLUGINS".to_owned()));
         let changed_rows: &[ChangedPluginRow] = changed.as_deref().unwrap_or(&[]);
@@ -2186,8 +2371,12 @@ impl HirariAmeApp {
 
         rows.push(View::Caption("QUARANTINED PLUGINS".to_owned()));
         let quarantined_rows: &[QuarantinedPluginRow] = quarantined.as_deref().unwrap_or(&[]);
+        let (page_start, page_end) = quarantined_plugins_page_range(
+            quarantined_plugin_page_start(),
+            quarantined_rows.len(),
+        );
         for slot in 0..QUARANTINE_VISIBLE_ROWS {
-            match quarantined_rows.get(slot) {
+            match quarantined_rows.get(page_start + slot) {
                 Some(entry) => {
                     let label = quarantine_row_label(entry);
                     let clear_core = self.core.clone();
@@ -2241,14 +2430,73 @@ impl HirariAmeApp {
                         View::HStack(vec![
                             View::Caption(String::new()),
                             View::Spacer,
-                            View::from(ButtonView::new("").ghost().disabled(true)).with_accessibility_name("Empty changed-plugin slot"),
+                            View::from(ButtonView::new("").ghost().disabled(true)).with_accessibility_name("Empty quarantined-plugin slot"),
                         ])
                         .frame(None, Some(PLUGIN_MANAGER_ROW_HEIGHT)),
                     );
                 }
             }
         }
-        rows.push(View::Caption(quarantine_footer(&quarantined)));
+        rows.push(View::Caption(quarantine_footer(
+            &quarantined,
+            page_start,
+            page_end,
+        )));
+
+        // Page navigation over the fixed slots. The row always paints
+        // (each button disabled at its end of the listing), so paging
+        // changes only slot contents, never the node census. A page
+        // turn cannot retarget a CLEAR: every paint rebuilds each
+        // slot's closure from the row that slot paints in that frame
+        // (`quarantined_rows.get(page_start + slot)` above, capturing
+        // that row's exact path) while the action_id stays slot-based,
+        // so pressing CLEAR clears the painted row's captured path —
+        // never a path recomputed from the slot index at press time,
+        // and never the first page's row kept from an earlier frame.
+        // The TTL-cached listing above follows the same rule: a clear
+        // removes its captured path from the cache in place, and
+        // [`quarantined_plugins_page_range`] clamps the stored page
+        // when that shrink leaves it past the end.
+        let page_tooltip = if quarantined_rows.is_empty() {
+            "No quarantined plugins".to_owned()
+        } else {
+            format!(
+                "Showing quarantined plugins {}–{} of {} (in listed order)",
+                page_start + 1,
+                page_end,
+                quarantined_rows.len()
+            )
+        };
+        let previous_target =
+            quarantined_plugins_previous_page_start(page_start, quarantined_rows.len());
+        let previous_button = ButtonView::new("PREVIOUS QUARANTINED")
+            .small()
+            .secondary()
+            .action_id("plugin_manager.quarantined_plugins_previous")
+            .tooltip(page_tooltip.clone())
+            .disabled(previous_target.is_none())
+            .on_press(move |_| {
+                if let Some(target) = previous_target {
+                    set_quarantined_plugin_page_start(target);
+                }
+            });
+        let next_target =
+            quarantined_plugins_next_page_start(page_start, quarantined_rows.len());
+        let next_button = ButtonView::new("NEXT QUARANTINED")
+            .small()
+            .secondary()
+            .action_id("plugin_manager.quarantined_plugins_next")
+            .tooltip(page_tooltip)
+            .disabled(next_target.is_none())
+            .on_press(move |_| {
+                if let Some(target) = next_target {
+                    set_quarantined_plugin_page_start(target);
+                }
+            });
+        rows.push(View::HStack(vec![
+            previous_button.into(),
+            next_button.into(),
+        ]));
 
         // BLOCKLIST: Plugin Manager registry entries blocked with a
         // reason (clear by path across quarantine + scan-cache +
@@ -2697,16 +2945,19 @@ mod tests {
     #[test]
     fn footers_are_honest_about_empty_unavailable_and_overflow() {
         assert_eq!(
-            missing_footer(&None),
+            missing_footer(&None, 0, 0),
             "Missing plugins unavailable — engine not ready."
         );
-        assert_eq!(missing_footer(&Some(Vec::new())), "No missing plugins.");
+        assert_eq!(
+            missing_footer(&Some(Vec::new()), 0, 0),
+            "No missing plugins."
+        );
         assert_eq!(
             changed_footer(&Some(Vec::new()), 0, 0),
             "No changed plugins."
         );
         assert_eq!(
-            quarantine_footer(&Some(Vec::new())),
+            quarantine_footer(&Some(Vec::new()), 0, 0),
             "No quarantined plugins."
         );
 
@@ -2718,9 +2969,20 @@ mod tests {
             binary_hash: String::new(),
             reason: "gone".to_owned(),
         };
-        let overflow = missing_footer(&Some(vec![row; MISSING_VISIBLE_ROWS + 1]));
+        let (overflow_start, overflow_end) =
+            missing_plugins_page_range(0, MISSING_VISIBLE_ROWS + 1);
+        let overflow = missing_footer(
+            &Some(vec![row; MISSING_VISIBLE_ROWS + 1]),
+            overflow_start,
+            overflow_end,
+        );
         assert!(
-            overflow.contains(&format!("of {}", MISSING_VISIBLE_ROWS + 1)),
+            overflow.contains(&format!(
+                "Showing missing plugins {}–{} of {}",
+                overflow_start + 1,
+                overflow_end,
+                MISSING_VISIBLE_ROWS + 1
+            )),
             "{overflow}"
         );
     }
@@ -2943,9 +3205,26 @@ mod tests {
         audio: u32,
         slots: Vec<MissingSlotSpec>,
     ) -> hirari_core_bridge::project::ProjectDocument {
-        let mut document = core
-            .project_document_snapshot_v2("candidate", core.get_tempo())
-            .expect("project document snapshot must succeed");
+        // A just-added sandbox plugin settles asynchronously (worker
+        // state updates bump the project revision mid-serialize), so
+        // the snapshot can transiently reject; retry until it settles.
+        let mut document = None;
+        let mut last_error = None;
+        for _ in 0..50 {
+            match core.project_document_snapshot_v2("candidate", core.get_tempo()) {
+                Ok(snapshot) => {
+                    document = Some(snapshot);
+                    break;
+                }
+                Err(error) => {
+                    last_error = Some(error);
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+        }
+        let mut document = document.unwrap_or_else(|| {
+            panic!("project document snapshot must succeed: {last_error:?}")
+        });
         let schema = hirari_core_bridge::project::PLUGIN_STATE_SCHEMA_VERSION;
         let track = document
             .tracks
@@ -3389,6 +3668,503 @@ mod tests {
             .unwrap();
     }
 
+    /// Paging reaches the quarantined plugin past the first page and
+    /// the CLEAR on that page targets the row painted beside it: NEXT
+    /// moves the slot window, PREVIOUS returns it, NEXT again paints
+    /// the overflow entry in slot 0 (action_id stays slot-based), and
+    /// clicking that slot's CLEAR clears exactly that entry — a
+    /// closure that recomputed its target from the slot index at
+    /// press time, or kept the first page's captured row, would have
+    /// cleared the first page's slot-0 entry instead. The paging row
+    /// paints on every page (stable node census), as does the
+    /// fixed-slot listing after the clear shrinks it to one page.
+    #[test]
+    fn quarantine_paging_reaches_overflow_and_clear_targets_painted_row() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let _env_guard = plugin_manager_env_lock();
+                let context = ame_ui::app::StateContext::default();
+                let app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let directory = unique_temp_dir("quarantine-paging");
+                // Fake installed plugins like the single-clear test
+                // above: the catalog scan only needs `.vst3` paths
+                // with readable bytes under HIRARI_PLUGIN_PATHS.
+                let mut fake_texts: Vec<String> = Vec::new();
+                for index in 0..QUARANTINE_VISIBLE_ROWS + 1 {
+                    let fake = directory.join(format!("PagingQuarantined{index}.vst3"));
+                    std::fs::write(
+                        &fake,
+                        format!(
+                            "hirari fake quarantined plugin paging {index} {}\n",
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_nanos()
+                        ),
+                    )
+                    .expect("fake plugin must write");
+                    // The catalog stores canonical paths, so key every
+                    // comparison on the canonical form of the fake file.
+                    fake_texts.push(
+                        std::fs::canonicalize(&fake)
+                            .expect("fake plugin must canonicalize")
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                }
+                let previous_paths = std::env::var_os("HIRARI_PLUGIN_PATHS");
+                let previous_quarantine = std::env::var_os("HIRARI_PLUGIN_QUARANTINE_FILE");
+                std::env::set_var("HIRARI_PLUGIN_PATHS", directory.to_string_lossy().as_ref());
+                std::env::set_var(
+                    "HIRARI_PLUGIN_QUARANTINE_FILE",
+                    directory
+                        .join("quarantined-plugins.txt")
+                        .to_string_lossy()
+                        .as_ref(),
+                );
+                set_quarantined_plugin_page_start(0);
+
+                for fake_text in &fake_texts {
+                    let quarantined = core.quarantine_plugin_diagnostic_json(fake_text);
+                    assert!(
+                        diagnostic_ok(&quarantined),
+                        "seeding the quarantine must be accepted: {quarantined}"
+                    );
+                }
+                // Derive the targets from the listing itself (catalog
+                // order), not from fixture file names: slot 0 of page
+                // two paints the entry at global index
+                // QUARANTINE_VISIBLE_ROWS, and the first page's slot-0
+                // entry is the row a stale slot-based target would hit.
+                let seeded = parse_quarantined_plugins(&core.installed_plugin_catalog_json());
+                assert!(
+                    seeded.len() > QUARANTINE_VISIBLE_ROWS,
+                    "seeded fakes must overflow one page: {seeded:?}"
+                );
+                let target = seeded[QUARANTINE_VISIBLE_ROWS].clone();
+                let first_page_path = seeded[0].path.clone();
+                let expected_name = if target.name.trim().is_empty() {
+                    target.path.clone()
+                } else {
+                    target.name.clone()
+                };
+
+                app.workspace_screen.set("PLUGINS".to_owned());
+                app.show_genesis.set(false);
+                app.transport_feedback.set(None);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 4000,
+                    },
+                )
+                .unwrap();
+                assert_eq!(quarantined_plugin_page_start(), 0, "paging starts on the first page");
+
+                let next = harness
+                    .find_button_by_action("plugin_manager.quarantined_plugins_next")
+                    .expect("NEXT QUARANTINED must paint");
+                let bounds = harness.button_bounds(next);
+                assert!(
+                    matches!(harness.click_button(next), Ok(true)),
+                    "NEXT click must land (bounds={bounds:?})"
+                );
+                assert_eq!(
+                    quarantined_plugin_page_start(),
+                    QUARANTINE_VISIBLE_ROWS,
+                    "NEXT must move the slot window to the second page"
+                );
+
+                let _ = harness.refresh();
+                let previous = harness
+                    .find_button_by_action("plugin_manager.quarantined_plugins_previous")
+                    .expect("PREVIOUS QUARANTINED must paint on page two");
+                let bounds = harness.button_bounds(previous);
+                assert!(
+                    matches!(harness.click_button(previous), Ok(true)),
+                    "PREVIOUS click must land (bounds={bounds:?})"
+                );
+                assert_eq!(
+                    quarantined_plugin_page_start(),
+                    0,
+                    "PREVIOUS must move the slot window back to the first page"
+                );
+
+                let _ = harness.refresh();
+                let next = harness
+                    .find_button_by_action("plugin_manager.quarantined_plugins_next")
+                    .expect("NEXT QUARANTINED must still paint on the first page (stable census)");
+                let bounds = harness.button_bounds(next);
+                assert!(
+                    matches!(harness.click_button(next), Ok(true)),
+                    "NEXT click must land again (bounds={bounds:?})"
+                );
+                assert_eq!(quarantined_plugin_page_start(), QUARANTINE_VISIBLE_ROWS);
+
+                // Slot 0 now paints the overflow entry. Its CLEAR
+                // keeps the slot-based action_id, but the closure
+                // captured that painted row's path at paint time.
+                let _ = harness.refresh();
+                let clear = harness
+                    .find_button_by_action("plugin_manager.quarantine_clear.0")
+                    .expect("CLEAR must paint in slot 0 on the second page");
+                let bounds = harness.button_bounds(clear);
+                assert!(
+                    matches!(harness.click_button(clear), Ok(true)),
+                    "CLEAR click must land (bounds={bounds:?})"
+                );
+                assert_eq!(
+                    harness.app().status.get(),
+                    format!("PLUGIN QUARANTINE CLEARED · {expected_name}"),
+                    "CLEAR must name the entry painted beside it on page two"
+                );
+                assert_eq!(harness.app().transport_feedback.get(), None);
+                let after = parse_quarantined_plugins(&core.installed_plugin_catalog_json());
+                assert!(
+                    !after.iter().any(|entry| entry.path == target.path),
+                    "only the painted overflow entry is cleared: {after:?}"
+                );
+                assert!(
+                    after.iter().any(|entry| entry.path == first_page_path),
+                    "the first page's slot-0 entry stays quarantined \
+                     (a slot-index or stale first-page target would \
+                     have cleared it): {after:?}"
+                );
+
+                let _ = harness.refresh();
+                assert!(
+                    harness
+                        .find_button_by_action("plugin_manager.quarantined_plugins_next")
+                        .is_some(),
+                    "NEXT QUARANTINED must still paint after the clear (stable census)"
+                );
+                assert!(
+                    harness
+                        .find_button_by_action("plugin_manager.quarantined_plugins_previous")
+                        .is_some(),
+                    "PREVIOUS QUARANTINED must still paint after the clear (stable census)"
+                );
+
+                set_quarantined_plugin_page_start(0);
+                restore_env_var("HIRARI_PLUGIN_PATHS", previous_paths);
+                restore_env_var("HIRARI_PLUGIN_QUARANTINE_FILE", previous_quarantine);
+                let _ = std::fs::remove_dir_all(&directory);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// Paging reaches the missing placeholder past the first page and
+    /// the RELINK on that page targets the row painted beside it: NEXT
+    /// moves the slot window, PREVIOUS returns it, NEXT again paints
+    /// the overflow placeholder in slot 0, and clicking that slot's
+    /// RELINK relinks exactly that placeholder — a closure that
+    /// recomputed its target from the slot index at press time, or
+    /// kept the first page's captured row, would have relinked (and
+    /// refused, for lack of a catalog match) the first page's slot 0
+    /// instead. Seeding mirrors the core relink-by-hash fixture: the
+    /// real fixture binary is copied to an isolated moved folder, its
+    /// catalog hash is read back, the first page's slots store a
+    /// nowhere hash, and the overflow slot stores the moved copy's
+    /// hash under a bogus path, so only the overflow slot can relink.
+    /// Gates on the sandbox fixture + worker like the core relink
+    /// test and skips when either is absent.
+    #[test]
+    fn missing_paging_reaches_overflow_and_relink_targets_painted_row() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                if !ensure_plugin_worker_env() {
+                    eprintln!(
+                        "plugin manager missing-paging test skipped: no \
+                         hirari-plugin-host-worker (build it via \
+                         scripts/build_plugin_worker.sh or set \
+                         HIRARI_PLUGIN_HOST_BIN)"
+                    );
+                    return;
+                }
+                let Some(fixture_path) = std::env::var_os("HIRARI_CLAP_FIXTURE")
+                    .or_else(|| std::env::var_os("HIRARI_VST3_FIXTURE"))
+                    .map(std::path::PathBuf::from)
+                    .filter(|path| path.is_file())
+                else {
+                    eprintln!(
+                        "plugin manager missing-paging test skipped: no \
+                         HIRARI_CLAP_FIXTURE/HIRARI_VST3_FIXTURE"
+                    );
+                    return;
+                };
+                let _env_guard = plugin_manager_env_lock();
+                let context = ame_ui::app::StateContext::default();
+                let app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let directory = unique_temp_dir("missing-paging");
+                let path = directory.join("candidate.hirari");
+                let path_text = path.to_string_lossy().into_owned();
+                let extension = fixture_path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .unwrap_or("clap")
+                    .to_owned();
+                let is_minimal_gain_clap = extension.eq_ignore_ascii_case("clap");
+
+                let audio = core.add_audio_track();
+                assert_ne!(audio, 0);
+                assert!(core.set_track_name(audio, "Plugin Manager Missing Track"));
+
+                // The core relink-by-hash fixture: a copy of the real
+                // binary under an isolated moved folder, found by the
+                // catalog under HIRARI_PLUGIN_PATHS.
+                let moved_dir = directory.join("moved-plugins");
+                std::fs::create_dir_all(&moved_dir).expect("moved plugin dir must create");
+                let moved_path = moved_dir.join(format!("RenamedGain.{extension}"));
+                std::fs::copy(&fixture_path, &moved_path)
+                    .expect("fixture plugin must copy to the moved path");
+                let moved_string = moved_path.to_string_lossy().into_owned();
+                let expected_new_path = std::fs::canonicalize(&moved_path)
+                    .expect("moved fixture must canonicalize")
+                    .to_string_lossy()
+                    .into_owned();
+                let previous_paths = std::env::var_os("HIRARI_PLUGIN_PATHS");
+                std::env::set_var("HIRARI_PLUGIN_PATHS", moved_dir.to_string_lossy().as_ref());
+                if !core.add_sandboxed_plugin(audio, &moved_string) {
+                    eprintln!(
+                        "plugin manager missing-paging test skipped: \
+                         fixture not admittable in this environment"
+                    );
+                    restore_env_var("HIRARI_PLUGIN_PATHS", previous_paths);
+                    let _ = std::fs::remove_dir_all(&directory);
+                    return;
+                }
+                if is_minimal_gain_clap {
+                    let _ = core.set_plugin_parameter(audio, 0, 401, 0.75);
+                }
+                let captured_state = core.sandbox_plugin_state(audio, 0);
+
+                // The moved copy's catalog hash is the overflow slot's
+                // stored identity; the first page's slots store a
+                // nowhere hash with no catalog match.
+                let catalog: serde_json::Value =
+                    serde_json::from_str(&core.installed_plugin_catalog_json())
+                        .expect("catalog must parse");
+                let moved_hash = catalog
+                    .get("plugins")
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|plugins| {
+                        plugins.iter().find(|plugin| {
+                            plugin
+                                .get("path")
+                                .and_then(serde_json::Value::as_str)
+                                .is_some_and(|path| {
+                                    path == expected_new_path || path == moved_string
+                                })
+                        })
+                    })
+                    .and_then(|plugin| {
+                        plugin
+                            .get("binary_hash")
+                            .and_then(serde_json::Value::as_str)
+                    })
+                    .filter(|hash| !hash.is_empty())
+                    .unwrap_or_else(|| {
+                        panic!("moved fixture must list in the catalog with a hash: {catalog}")
+                    })
+                    .to_owned();
+
+                let mut specs: Vec<MissingSlotSpec> = (0..MISSING_VISIBLE_ROWS)
+                    .map(|index| MissingSlotSpec {
+                        path: format!("/nonexistent-hirari/NowherePlugin{index}.{extension}"),
+                        plugin_id: "nowhere-plugin".to_owned(),
+                        binary_hash: "cd".repeat(32),
+                        state_blob: vec![1, 2, 3],
+                        gui_state: Vec::new(),
+                        parameter_values: vec![0.5],
+                        bypassed: true,
+                    })
+                    .collect();
+                specs.push(MissingSlotSpec {
+                    path: format!("/nonexistent-hirari/OldPluginLocation.{extension}"),
+                    plugin_id: "old-plugin".to_owned(),
+                    binary_hash: moved_hash.clone(),
+                    state_blob: captured_state.clone(),
+                    gui_state: Vec::new(),
+                    parameter_values: if is_minimal_gain_clap {
+                        vec![0.75]
+                    } else {
+                        Vec::new()
+                    },
+                    bypassed: false,
+                });
+                let document = document_with_sandbox_slots(&core, audio, specs);
+                document
+                    .save_atomic(&path_text)
+                    .expect("the missing-slot document must save");
+                core.load_project_v2(&path_text)
+                    .expect("a project with vanished plugins must still load");
+
+                // Derive the targets from the listing itself, not from
+                // fixture order assumptions: slot 0 of page two paints
+                // the entry at global index MISSING_VISIBLE_ROWS, and
+                // the first page's slot-0 entry is the row a stale
+                // slot-based target would hit.
+                let missing =
+                    parse_missing_plugins(&core.missing_plugins_json()).expect("missing parses");
+                assert_eq!(
+                    missing.len(),
+                    MISSING_VISIBLE_ROWS + 1,
+                    "seeded placeholders must overflow one page: {missing:?}"
+                );
+                let target = missing[MISSING_VISIBLE_ROWS].clone();
+                assert_eq!(
+                    target.slot,
+                    MISSING_VISIBLE_ROWS as u32,
+                    "the overflow row must be the seeded overflow slot: {target:?}"
+                );
+                assert_eq!(target.binary_hash, moved_hash);
+                let first_page_path = missing[0].path.clone();
+                let first_page_action = format!(
+                    "plugin_manager.relink.{}.{}",
+                    missing[0].track_id, missing[0].slot
+                );
+                let target_action = format!(
+                    "plugin_manager.relink.{}.{}",
+                    target.track_id, target.slot
+                );
+                set_missing_plugin_page_start(0);
+
+                app.workspace_screen.set("PLUGINS".to_owned());
+                app.show_genesis.set(false);
+                app.tracks.set(HirariAmeApp::read_arrange_tracks(&core));
+                app.transport_feedback.set(None);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 4000,
+                    },
+                )
+                .unwrap();
+                assert_eq!(missing_plugin_page_start(), 0, "paging starts on the first page");
+
+                let next = harness
+                    .find_button_by_action("plugin_manager.missing_plugins_next")
+                    .expect("NEXT MISSING must paint");
+                let bounds = harness.button_bounds(next);
+                assert!(
+                    matches!(harness.click_button(next), Ok(true)),
+                    "NEXT click must land (bounds={bounds:?})"
+                );
+                assert_eq!(
+                    missing_plugin_page_start(),
+                    MISSING_VISIBLE_ROWS,
+                    "NEXT must move the slot window to the second page"
+                );
+
+                let _ = harness.refresh();
+                let previous = harness
+                    .find_button_by_action("plugin_manager.missing_plugins_previous")
+                    .expect("PREVIOUS MISSING must paint on page two");
+                let bounds = harness.button_bounds(previous);
+                assert!(
+                    matches!(harness.click_button(previous), Ok(true)),
+                    "PREVIOUS click must land (bounds={bounds:?})"
+                );
+                assert_eq!(
+                    missing_plugin_page_start(),
+                    0,
+                    "PREVIOUS must move the slot window back to the first page"
+                );
+
+                let _ = harness.refresh();
+                let next = harness
+                    .find_button_by_action("plugin_manager.missing_plugins_next")
+                    .expect("NEXT MISSING must still paint on the first page (stable census)");
+                let bounds = harness.button_bounds(next);
+                assert!(
+                    matches!(harness.click_button(next), Ok(true)),
+                    "NEXT click must land again (bounds={bounds:?})"
+                );
+                assert_eq!(missing_plugin_page_start(), MISSING_VISIBLE_ROWS);
+
+                // Slot 0 now paints the overflow placeholder. Its
+                // RELINK keeps the identity-based action_id, but the
+                // closure captured that painted row's track_id/slot at
+                // paint time; the first page's identity must not
+                // repaint in the slot.
+                let _ = harness.refresh();
+                let relink = harness
+                    .find_button_by_action(&target_action)
+                    .expect("RELINK must paint for the overflow row on page two");
+                assert!(
+                    harness.find_button_by_action(&first_page_action).is_none(),
+                    "the first page's RELINK identity must not paint on page two"
+                );
+                let bounds = harness.button_bounds(relink);
+                assert!(
+                    matches!(harness.click_button(relink), Ok(true)),
+                    "RELINK click must land (bounds={bounds:?})"
+                );
+                assert_eq!(
+                    harness.app().status.get(),
+                    format!("PLUGIN RELINKED · {expected_new_path}"),
+                    "RELINK must name the catalog binary swapped into the painted overflow slot"
+                );
+                let feedback = harness.app().transport_feedback.get();
+                assert!(
+                    feedback.is_none()
+                        || feedback
+                            .as_deref()
+                            .is_some_and(|text| text.contains("state was rejected")),
+                    "a clean or state-rejected relink feedback is honest: {feedback:?}"
+                );
+                let after =
+                    parse_missing_plugins(&core.missing_plugins_json()).expect("missing parses");
+                assert_eq!(
+                    after.len(),
+                    MISSING_VISIBLE_ROWS,
+                    "only the painted overflow placeholder is relinked: {after:?}"
+                );
+                assert!(
+                    !after
+                        .iter()
+                        .any(|entry| entry.track_id == target.track_id
+                            && entry.slot == target.slot),
+                    "the overflow placeholder must leave the missing list: {after:?}"
+                );
+                assert!(
+                    after.iter().any(|entry| entry.path == first_page_path),
+                    "the first page's slot-0 placeholder stays missing \
+                     (a slot-index or stale first-page target would \
+                     have refused against it): {after:?}"
+                );
+
+                let _ = harness.refresh();
+                assert!(
+                    harness
+                        .find_button_by_action("plugin_manager.missing_plugins_next")
+                        .is_some(),
+                    "NEXT MISSING must still paint after the relink (stable census)"
+                );
+                assert!(
+                    harness
+                        .find_button_by_action("plugin_manager.missing_plugins_previous")
+                        .is_some(),
+                    "PREVIOUS MISSING must still paint after the relink (stable census)"
+                );
+
+                set_missing_plugin_page_start(0);
+                restore_env_var("HIRARI_PLUGIN_PATHS", previous_paths);
+                let _ = std::fs::remove_dir_all(&directory);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
     #[test]
     fn empty_manager_paints_no_relink_or_clear_actions() {
         std::thread::Builder::new()
@@ -3790,6 +4566,197 @@ mod tests {
         assert!(
             last_footer.contains(&format!(
                 "Showing changed plugins {}–{total} of {total}",
+                last + 1
+            )),
+            "{last_footer}"
+        );
+    }
+
+    #[test]
+    fn missing_plugins_page_navigation_matrix() {
+        let total = 2 * MISSING_VISIBLE_ROWS + 3;
+        // First page by default: NEXT reaches page two, PREVIOUS stays
+        // disabled.
+        assert_eq!(
+            missing_plugins_page_range(0, total),
+            (0, MISSING_VISIBLE_ROWS)
+        );
+        assert_eq!(
+            missing_plugins_next_page_start(0, total),
+            Some(MISSING_VISIBLE_ROWS)
+        );
+        assert_eq!(missing_plugins_previous_page_start(0, total), None);
+        // An unaligned stored start aligns down to its page.
+        assert_eq!(
+            missing_plugins_page_range(MISSING_VISIBLE_ROWS + 2, total),
+            (MISSING_VISIBLE_ROWS, 2 * MISSING_VISIBLE_ROWS)
+        );
+        // The last page clamps its end to the total and PREVIOUS
+        // re-enables back to the previous page start.
+        let last = 2 * MISSING_VISIBLE_ROWS;
+        assert_eq!(missing_plugins_page_range(last, total), (last, total));
+        assert_eq!(missing_plugins_next_page_start(last, total), None);
+        assert_eq!(
+            missing_plugins_previous_page_start(last, total),
+            Some(MISSING_VISIBLE_ROWS)
+        );
+        // A stale start past the end falls back to the last page
+        // instead of paging into the void.
+        assert_eq!(missing_plugins_page_range(usize::MAX, total), (last, total));
+        assert_eq!(missing_plugins_page_range(total, total), (last, total));
+        // A stale start one page past a shrink-to-one-page listing (a
+        // RELINK removing the painted page's last row) falls back to
+        // the only page.
+        assert_eq!(
+            missing_plugins_page_range(MISSING_VISIBLE_ROWS, MISSING_VISIBLE_ROWS),
+            (0, MISSING_VISIBLE_ROWS)
+        );
+        // Empty listing: empty range and no navigation either way.
+        assert_eq!(missing_plugins_page_range(0, 0), (0, 0));
+        assert_eq!(missing_plugins_next_page_start(0, 0), None);
+        assert_eq!(missing_plugins_previous_page_start(0, 0), None);
+        // A single page holds everything: navigation stays disabled.
+        assert_eq!(missing_plugins_page_range(0, 3), (0, 3));
+        assert_eq!(missing_plugins_next_page_start(0, 3), None);
+        assert_eq!(missing_plugins_previous_page_start(0, 3), None);
+        // Unavailable reads as empty through the footer.
+        assert_eq!(
+            missing_footer(&None, 0, 0),
+            "Missing plugins unavailable — engine not ready."
+        );
+        // The slot a RELINK paints on page two is the page's first
+        // global row: slot index plus painted page start, which is the
+        // identity the closure captures at paint time (the painted
+        // row's exact track_id/slot copies), never a slot-index
+        // recomputation at press time. The identity-based action_id
+        // names that same row, so page two cannot repaint page one's
+        // slot-0 identity.
+        let rows: Vec<MissingPluginRow> = (0..total)
+            .map(|index| MissingPluginRow {
+                track_id: 40 + index as u32,
+                slot: index as u32,
+                path: format!("/gone/Missing{index}.vst3"),
+                plugin_id: format!("missing-{index}"),
+                binary_hash: String::new(),
+                reason: "binary not found".to_owned(),
+            })
+            .collect();
+        let (page_start, _) = missing_plugins_page_range(MISSING_VISIBLE_ROWS, total);
+        assert_eq!(rows[page_start].slot, MISSING_VISIBLE_ROWS as u32);
+        assert_eq!(
+            format!(
+                "plugin_manager.relink.{}.{}",
+                rows[page_start].track_id, rows[page_start].slot
+            ),
+            format!(
+                "plugin_manager.relink.{}.{}",
+                40 + MISSING_VISIBLE_ROWS as u32,
+                MISSING_VISIBLE_ROWS
+            )
+        );
+        assert_ne!(
+            format!(
+                "plugin_manager.relink.{}.{}",
+                rows[page_start].track_id, rows[page_start].slot
+            ),
+            format!(
+                "plugin_manager.relink.{}.{}",
+                rows[0].track_id, rows[0].slot
+            ),
+            "page two must not repaint the first page's slot-0 identity"
+        );
+        // The overflow footer names the painted page, not the first
+        // page alone, on later pages too.
+        let last_footer = missing_footer(&Some(rows), last, total);
+        assert!(
+            last_footer.contains(&format!(
+                "Showing missing plugins {}–{total} of {total}",
+                last + 1
+            )),
+            "{last_footer}"
+        );
+    }
+
+    #[test]
+    fn quarantined_plugins_page_navigation_matrix() {
+        let total = 2 * QUARANTINE_VISIBLE_ROWS + 3;
+        // First page by default: NEXT reaches page two, PREVIOUS stays
+        // disabled.
+        assert_eq!(
+            quarantined_plugins_page_range(0, total),
+            (0, QUARANTINE_VISIBLE_ROWS)
+        );
+        assert_eq!(
+            quarantined_plugins_next_page_start(0, total),
+            Some(QUARANTINE_VISIBLE_ROWS)
+        );
+        assert_eq!(quarantined_plugins_previous_page_start(0, total), None);
+        // An unaligned stored start aligns down to its page.
+        assert_eq!(
+            quarantined_plugins_page_range(QUARANTINE_VISIBLE_ROWS + 2, total),
+            (QUARANTINE_VISIBLE_ROWS, 2 * QUARANTINE_VISIBLE_ROWS)
+        );
+        // The last page clamps its end to the total and PREVIOUS
+        // re-enables back to the previous page start.
+        let last = 2 * QUARANTINE_VISIBLE_ROWS;
+        assert_eq!(quarantined_plugins_page_range(last, total), (last, total));
+        assert_eq!(quarantined_plugins_next_page_start(last, total), None);
+        assert_eq!(
+            quarantined_plugins_previous_page_start(last, total),
+            Some(QUARANTINE_VISIBLE_ROWS)
+        );
+        // A stale start past the end falls back to the last page
+        // instead of paging into the void.
+        assert_eq!(quarantined_plugins_page_range(usize::MAX, total), (last, total));
+        assert_eq!(quarantined_plugins_page_range(total, total), (last, total));
+        // A stale start one page past a listing shrunk to a single
+        // page (the painted page's last row was CLEARed while it was
+        // painted) falls back to the only page.
+        assert_eq!(
+            quarantined_plugins_page_range(QUARANTINE_VISIBLE_ROWS, QUARANTINE_VISIBLE_ROWS),
+            (0, QUARANTINE_VISIBLE_ROWS)
+        );
+        // Empty listing: empty range and no navigation either way.
+        assert_eq!(quarantined_plugins_page_range(0, 0), (0, 0));
+        assert_eq!(quarantined_plugins_next_page_start(0, 0), None);
+        assert_eq!(quarantined_plugins_previous_page_start(0, 0), None);
+        // A single page holds everything: navigation stays disabled.
+        assert_eq!(quarantined_plugins_page_range(0, 3), (0, 3));
+        assert_eq!(quarantined_plugins_next_page_start(0, 3), None);
+        assert_eq!(quarantined_plugins_previous_page_start(0, 3), None);
+        // Unavailable reads as empty through the footer.
+        assert_eq!(
+            quarantine_footer(&None, 0, 0),
+            "Quarantined plugins unavailable — engine not ready."
+        );
+        // The slot a CLEAR paints on page two is the page's first
+        // global row: slot index plus painted page start, which is
+        // the identity the closure captures at paint time (the
+        // painted row's exact path), never a slot-index recomputation
+        // at press time.
+        let rows: Vec<QuarantinedPluginRow> = (0..total)
+            .map(|index| QuarantinedPluginRow {
+                name: format!("Bad{index}"),
+                format: "vst3".to_owned(),
+                path: format!("/bin/Quarantined{index}.vst3"),
+                binary_hash: String::new(),
+                vendor: String::new(),
+                version: String::new(),
+                architecture: String::new(),
+                bitness: 0,
+            })
+            .collect();
+        let (page_start, _) = quarantined_plugins_page_range(QUARANTINE_VISIBLE_ROWS, total);
+        assert_eq!(
+            rows[page_start].path,
+            format!("/bin/Quarantined{QUARANTINE_VISIBLE_ROWS}.vst3")
+        );
+        // The overflow footer names the painted page, not the first
+        // page alone, on later pages too.
+        let last_footer = quarantine_footer(&Some(rows), last, total);
+        assert!(
+            last_footer.contains(&format!(
+                "Showing quarantined plugins {}–{total} of {total}",
                 last + 1
             )),
             "{last_footer}"
@@ -4442,9 +5409,51 @@ mod tests {
                 }
                 let captured_state = core.sandbox_plugin_state(audio, 0);
                 let tampered_hash = "00".repeat(32);
+                // Identical sandbox paths collapse into one loaded slot,
+                // so seed each slot from its own copy of the fixture
+                // binary (same content, hence the same current hash).
+                fn copy_fixture(source: &std::path::Path, dest: &std::path::Path) {
+                    if source.is_dir() {
+                        std::fs::create_dir_all(dest).unwrap();
+                        for entry in std::fs::read_dir(source).unwrap() {
+                            let entry = entry.unwrap();
+                            copy_fixture(&entry.path(), &dest.join(entry.file_name()));
+                        }
+                    } else {
+                        std::fs::copy(source, dest).unwrap();
+                    }
+                }
+                let slot_paths: Vec<String> = (0..CHANGED_VISIBLE_ROWS + 1)
+                    .map(|index| {
+                        let stem = fixture_path
+                            .file_stem()
+                            .map(|stem| stem.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "fixture".to_owned());
+                        let extension = fixture_path
+                            .extension()
+                            .map(|ext| ext.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        let copy_name = if extension.is_empty() {
+                            format!("{stem}-{index}")
+                        } else {
+                            format!("{stem}-{index}.{extension}")
+                        };
+                        let copy_path = directory.join(copy_name);
+                        copy_fixture(&fixture_path, &copy_path);
+                        copy_path.to_string_lossy().into_owned()
+                    })
+                    .collect();
+                // The copies must be inside a scanned root for the
+                // loader to rate them changed instead of missing.
+                let scan_roots = std::env::join_paths([
+                    directory.as_path(),
+                    std::path::Path::new(&fixture_parent),
+                ])
+                .unwrap_or_default();
+                std::env::set_var("HIRARI_PLUGIN_PATHS", scan_roots);
                 let specs: Vec<MissingSlotSpec> = (0..CHANGED_VISIBLE_ROWS + 1)
-                    .map(|_| MissingSlotSpec {
-                        path: fixture_string.clone(),
+                    .map(|index| MissingSlotSpec {
+                        path: slot_paths[index].clone(),
                         plugin_id: "gain".to_owned(),
                         binary_hash: tampered_hash.clone(),
                         state_blob: captured_state.clone(),
