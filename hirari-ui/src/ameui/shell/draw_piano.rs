@@ -2238,13 +2238,34 @@ pub(in crate::ameui) struct PianoOrnamentOutcome {
     pub target: u8,
 }
 
-/// Cycles the ornament (batch 511) over the on-track selection:
-/// the target is one past the first on-track selected note's
-/// current ornament in onset order (0 none -> 1 trill -> 2 turn
-/// -> 3 inverted turn -> 4 mordent -> 5 inverted mordent ->
-/// back to none), applied to every selected note on the track.
-/// Other-track selections pass through untouched. Returns
-/// `None` when no selected note sits on `track_id`.
+/// Feedback display name for an ornament code (0 none and any
+/// out-of-range code resolve to "" — the cleared path words its
+/// status separately).
+pub(in crate::ameui) fn ornament_display_name(code: u8) -> &'static str {
+    match code {
+        1 => "TRILL",
+        2 => "TURN",
+        3 => "INVERTED TURN",
+        4 => "MORDENT",
+        5 => "INVERTED MORDENT",
+        6 => "SHAKE",
+        7 => "SCHLEIFER",
+        _ => "",
+    }
+}
+
+/// Cycles the ornament (batch 511, extended to codes 6 shake /
+/// 7 schleifer) over the on-track selection: the target is one
+/// past the first on-track selected note's current ornament in
+/// onset order (0 none -> 1 trill -> 2 turn -> 3 inverted turn
+/// -> 4 mordent -> 5 inverted mordent -> 6 shake -> 7 schleifer
+/// -> back to none), applied to every selected note on the
+/// track. Other-track selections pass through untouched.
+/// Returns `None` when no selected note sits on `track_id`.
+/// Until the notation painter grows glyphs for codes 6/7 (its
+/// ornament cap is still `> 5` in `draw_notation.rs`), shake /
+/// schleifer notes paint unmarked there; cycling and feedback
+/// already apply them.
 pub(in crate::ameui) fn cycle_ornament_on_selection(
     notes: &[PianoNote],
     track_id: u32,
@@ -2266,7 +2287,7 @@ pub(in crate::ameui) fn cycle_ornament_on_selection(
     });
     on_track.dedup();
     let first = *on_track.first()?;
-    let target = (notes[first].ornament % 6 + 1) % 6;
+    let target = (notes[first].ornament % 8 + 1) % 8;
     let mut out: Vec<PianoNote> = notes.to_vec();
     let mut changed_indexes: Vec<usize> = Vec::new();
     for index in on_track {
@@ -2377,14 +2398,7 @@ pub(in crate::ameui) fn cycle_ornament_on_selected_notes(
     selected_note.set(new_primary);
     selected_notes.set(retained_new);
     if applied {
-        let name = match target {
-            1 => "TRILL",
-            2 => "TURN",
-            3 => "INVERTED TURN",
-            4 => "MORDENT",
-            5 => "INVERTED MORDENT",
-            _ => "",
-        };
+        let name = ornament_display_name(target);
         status.set(if target == 0 {
             if skipped_note == 0 {
                 format!("ORNAMENT CLEARED FROM {changed_count} NOTES")
@@ -6169,15 +6183,50 @@ mod tests {
 
         // Mixed selection: the FIRST note's value drives the
         // cycle; notes already at target are untouched.
+        // 5 (inverted mordent) -> 6 (shake) — no longer wraps.
         let mut mixed = notes.clone();
         mixed[0].ornament = 5;
-        mixed[1].ornament = 0;
+        mixed[1].ornament = 6;
         mixed[2].ornament = 3;
-        let cleared = cycle_ornament_on_selection(&mixed, 1, &[0, 1, 2])
+        let shake = cycle_ornament_on_selection(&mixed, 1, &[0, 1, 2])
+            .expect("cycle advances to shake");
+        assert_eq!(shake.target, 6);
+        assert_eq!(shake.changed_indexes, vec![0, 2]);
+        assert_eq!(shake.notes[0].ornament, 6);
+        assert_eq!(shake.notes[1].ornament, 6);
+        assert_eq!(shake.notes[2].ornament, 6);
+        assert_eq!(shake.notes[3], mixed[3]);
+
+        // 6 (shake) -> 7 (schleifer).
+        let schleifer = cycle_ornament_on_selection(&shake.notes, 1, &[0, 1, 2])
+            .expect("cycle advances to schleifer");
+        assert_eq!(schleifer.target, 7);
+        assert_eq!(schleifer.changed_indexes, vec![0, 1, 2]);
+        assert_eq!(schleifer.notes[0].ornament, 7);
+        assert_eq!(schleifer.notes[1].ornament, 7);
+        assert_eq!(schleifer.notes[2].ornament, 7);
+
+        // 7 (schleifer) -> 0 (none): the new wrap point.
+        let cleared = cycle_ornament_on_selection(&schleifer.notes, 1, &[0, 1, 2])
             .expect("cycle wraps to none");
         assert_eq!(cleared.target, 0);
-        assert_eq!(cleared.changed_indexes, vec![0, 2]);
+        assert_eq!(cleared.changed_indexes, vec![0, 1, 2]);
+        assert_eq!(cleared.notes[0].ornament, 0);
         assert_eq!(cleared.notes[1].ornament, 0);
+        assert_eq!(cleared.notes[2].ornament, 0);
+        assert_eq!(cleared.notes[3], mixed[3]);
+
+        // Name resolution for the full 0..=7 table (codes 6/7
+        // included; none / out-of-range resolve to "").
+        assert_eq!(ornament_display_name(0), "");
+        assert_eq!(ornament_display_name(1), "TRILL");
+        assert_eq!(ornament_display_name(2), "TURN");
+        assert_eq!(ornament_display_name(3), "INVERTED TURN");
+        assert_eq!(ornament_display_name(4), "MORDENT");
+        assert_eq!(ornament_display_name(5), "INVERTED MORDENT");
+        assert_eq!(ornament_display_name(6), "SHAKE");
+        assert_eq!(ornament_display_name(7), "SCHLEIFER");
+        assert_eq!(ornament_display_name(8), "");
 
         assert_eq!(cycle_ornament_on_selection(&notes, 1, &[3]), None);
         assert_eq!(cycle_ornament_on_selection(&notes, 1, &[]), None);
