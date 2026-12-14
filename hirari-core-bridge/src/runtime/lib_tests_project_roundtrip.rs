@@ -6577,6 +6577,47 @@ fn groove_restore_canonicalizes_id_order() {
 }
 
 #[test]
+fn groove_upsert_enforces_the_aggregate_point_limit() {
+    let fixture = CoreProjectLoadFixture::new("groove-upsert-total");
+    let big = |id: u32, count: u64| crate::project_contracts::GrooveMapContract {
+        id,
+        name: format!("Big {id}"),
+        points: (0..count)
+            .map(|source_tick| crate::project_contracts::GroovePointContract {
+                source_tick,
+                tick_offset: 0,
+                velocity_mult: 1.0,
+            })
+            .collect(),
+        length_ticks: 0,
+    };
+    assert!(fixture.core.upsert_groove(big(1, 600_000)));
+    assert!(
+        !fixture.core.upsert_groove(big(2, 400_001)),
+        "a second template pushing the table past 1M points must be refused"
+    );
+    assert!(
+        fixture.core.groove_template(2).is_none(),
+        "the refused template must not be stored"
+    );
+    // Replacing frees the old template's points first.
+    assert!(fixture.core.upsert_groove(big(1, 400_000)));
+    assert!(
+        fixture.core.upsert_groove(big(2, 600_000)),
+        "exactly 1M total points is admitted"
+    );
+    assert!(
+        !fixture.core.upsert_groove(big(2, 600_001)),
+        "growing a stored template past the aggregate limit must be refused"
+    );
+    assert_eq!(
+        fixture.core.groove_template(2).unwrap().points.len(),
+        600_000,
+        "a refused replace leaves the stored template untouched"
+    );
+}
+
+#[test]
 fn invalid_groove_templates_are_refused_before_the_write() {
     let fixture = CoreProjectLoadFixture::new("groove-invalid");
     let mut duplicate_tick = groove_contract(1);

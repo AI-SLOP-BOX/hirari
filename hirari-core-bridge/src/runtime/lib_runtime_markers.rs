@@ -1407,6 +1407,19 @@ impl HirariCore {
         let Ok(mut current) = self.groove_templates.lock() else {
             return false;
         };
+        // Mirror the aggregate cap `restore_grooves_json` (and document
+        // admission) applies: one template may validate with up to 1M
+        // points, but the whole table must stay within 1M points or a
+        // saved document would fail to reload. A same-id replace frees
+        // the old template's points before counting the new one.
+        let others_points = current
+            .iter()
+            .filter(|item| item.id != id)
+            .map(|item| item.points.len())
+            .sum::<usize>();
+        if others_points.saturating_add(groove.points.len()) > 1_000_000 {
+            return false;
+        }
         if let Some(existing) = current.iter_mut().find(|item| item.id == id) {
             *existing = groove;
         } else if current.len() >= 4096 {
