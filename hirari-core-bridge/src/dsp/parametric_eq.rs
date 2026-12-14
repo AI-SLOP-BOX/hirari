@@ -515,8 +515,7 @@ pub fn magnitude_response_db(
 }
 
 fn usable_sample_rate(sample_rate: f64) -> Option<f32> {
-    let sample_rate = sample_rate as f32;
-    (sample_rate.is_finite() && sample_rate > 0.0).then_some(sample_rate)
+    crate::dsp_limits::is_supported_sample_rate(sample_rate).then_some(sample_rate as f32)
 }
 
 fn high_pass(cutoff: f32, sr: f32) -> Biquad {
@@ -928,6 +927,77 @@ mod tests {
             rig.run(&state);
             let gain = measure_gain_db(rig.tail(), 0.4 / 2.0_f32.sqrt());
             assert!((gain - 12.0).abs() < 0.8, "sr {sr}: measured {gain} dB");
+        }
+    }
+
+    #[test]
+    fn unsupported_rates_fall_back_at_construction_and_prepare() {
+        for rejected in [
+            0.0,
+            -1.0,
+            100.0,
+            1_000.0,
+            7_999.9,
+            384_000.1,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let state = ParametricEqState::new(rejected);
+            assert_eq!(
+                state.runtime().sample_rate,
+                48_000.0,
+                "{rejected} must fall back at construction"
+            );
+            state.prepare(rejected);
+            assert_eq!(
+                state.runtime().sample_rate,
+                48_000.0,
+                "{rejected} must fall back at prepare"
+            );
+        }
+        for accepted in [8_000.0, 48_000.0, 384_000.0] {
+            let state = ParametricEqState::new(accepted);
+            assert_eq!(
+                state.runtime().sample_rate,
+                accepted as f32,
+                "{accepted} must be kept at construction"
+            );
+            state.prepare(accepted);
+            assert_eq!(
+                state.runtime().sample_rate,
+                accepted as f32,
+                "{accepted} must be kept at prepare"
+            );
+        }
+    }
+
+    #[test]
+    fn analytic_response_refuses_unsupported_rates() {
+        let mut raw = [0.0_f32; PARAM_COUNT];
+        for (id, value) in raw.iter_mut().enumerate() {
+            *value = default_parameter(id);
+        }
+        raw[ID_BAND_BASE] = BAND_PEAK;
+        raw[ID_BAND_BASE + 1] = 40.0;
+        raw[ID_BAND_BASE + 2] = 12.0;
+        raw[ID_BAND_BASE + 3] = 1.0;
+        let mut normalized = [0.0_f32; PARAM_COUNT];
+        for (id, value) in raw.iter().enumerate() {
+            normalized[id] = to_normalized_parameter(id, *value).unwrap_or(0.0);
+        }
+        // A 40 Hz peak reads ~12 dB at its center wherever it can be
+        // evaluated, so a flat 0.0 here can only be the refusal fallback.
+        for rejected in [100.0, 1_000.0, 384_000.1, f64::NAN] {
+            assert_eq!(
+                magnitude_response_db(rejected, &normalized, 40.0),
+                0.0,
+                "{rejected} must refuse"
+            );
+        }
+        for accepted in [8_000.0, 384_000.0] {
+            let gain = magnitude_response_db(accepted, &normalized, 40.0);
+            assert!(gain > 6.0, "{accepted} must evaluate the peak: {gain} dB");
         }
     }
 }
