@@ -351,6 +351,22 @@ let mut media_path_by_source = HashMap::<String, String>::new();
                             &tempo_events,
                             base_bpm,
                         )?;
+                        // Batch 610: fade-curve shapes ride as
+                        // custom clip attributes (only when
+                        // non-default on export); absent or
+                        // unparseable reads as the default Linear
+                        // shape, out-of-range clamps to 0..=3 like
+                        // the note roles.
+                        let fade_in_shape = clip
+                            .attribute("fadeInShape")
+                            .and_then(|value| value.parse::<u8>().ok())
+                            .map(|value| value.min(3))
+                            .unwrap_or(0);
+                        let fade_out_shape = clip
+                            .attribute("fadeOutShape")
+                            .and_then(|value| value.parse::<u8>().ok())
+                            .map(|value| value.min(3))
+                            .unwrap_or(0);
                         let source_offset_seconds =
                             optional_number(&clip, "playStart").unwrap_or(0.0).max(0.0);
                         let source_offset =
@@ -507,10 +523,11 @@ let mut media_path_by_source = HashMap::<String, String>::new();
                                 .unwrap_or(1.0),
                             fade_in_samples,
                             fade_out_samples,
-                            // DAWproject carries no fade-curve shape; imported
-                            // clips start at the default Linear shape.
-                            fade_in_shape: 0,
-                            fade_out_shape: 0,
+                            // Batch 610: shapes from the custom
+                            // clip attributes above (0 = Linear
+                            // when the file carries none).
+                            fade_in_shape,
+                            fade_out_shape,
                             warp_ratio: 1.0,
                             pitch_preserve_warp,
                             pitch_semitones: parse_clip_expression_value(

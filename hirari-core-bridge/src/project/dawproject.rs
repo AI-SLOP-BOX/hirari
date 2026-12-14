@@ -609,10 +609,12 @@ mod tests {
             muted: false,
             locked: false,
             clip_gain: 0.5,
-            fade_in_samples: 0,
-            fade_out_samples: 0,
-            fade_in_shape: 0,
-            fade_out_shape: 0,
+            // Batch 610: non-default fade shapes (+ lengths)
+            // must survive the DAWproject round trip.
+            fade_in_samples: 1_200,
+            fade_out_samples: 2_400,
+            fade_in_shape: 3,
+            fade_out_shape: 1,
             warp_ratio: 1.0,
             pitch_preserve_warp: true,
             pitch_semitones: 0.0,
@@ -742,6 +744,10 @@ mod tests {
         assert_eq!(region.start, 0);
         assert_eq!(region.length, 4_800);
         assert!((region.clip_gain - 0.5).abs() < 1e-6);
+        assert_eq!(region.fade_in_samples, 1_200);
+        assert_eq!(region.fade_out_samples, 2_400);
+        assert_eq!(region.fade_in_shape, 3, "fade-in shape must round-trip: {region:?}");
+        assert_eq!(region.fade_out_shape, 1, "fade-out shape must round-trip: {region:?}");
         assert_eq!(loaded.warp_markers.len(), 2);
         assert!(loaded
             .warp_markers

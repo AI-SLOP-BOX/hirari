@@ -161,10 +161,23 @@ pub(in crate::dawproject) fn build_project_xml(
             let clip_duration = (clip_end - clip_start).max(0.000_001);
             let source_offset = region.source_offset as f64 / f64::from(sample_rate);
             let source_duration = source_frames as f64 / f64::from(sample_rate);
-            // DAWproject v1 carries fade lengths but no fade-curve shape;
-            // shapes are dropped on export (re-import defaults to Linear).
+            // DAWproject v1 carries fade lengths but no standard
+            // fade-curve shape (batch 610): non-default shapes ride
+            // as custom fadeInShape/fadeOutShape clip attributes
+            // (only when set, so plain clips keep the historical
+            // byte shape; re-import defaults to Linear when absent).
             let fade_in = region.fade_in_samples as f64 / document.sample_rate;
             let fade_out = region.fade_out_samples as f64 / document.sample_rate;
+            let fade_in_shape_attr = if region.fade_in_shape != 0 {
+                format!(" fadeInShape=\"{}\"", region.fade_in_shape.min(3))
+            } else {
+                String::new()
+            };
+            let fade_out_shape_attr = if region.fade_out_shape != 0 {
+                format!(" fadeOutShape=\"{}\"", region.fade_out_shape.min(3))
+            } else {
+                String::new()
+            };
             let mut region_warps = document
                 .warp_markers
                 .iter()
@@ -204,7 +217,7 @@ pub(in crate::dawproject) fn build_project_xml(
                 ));
             }
             lanes.push_str(&format!(
-                "<Clips id=\"clips-{}-{}\" timeUnit=\"beats\"><Clip name=\"{}\" time=\"{clip_start:.9}\" duration=\"{clip_duration:.9}\" contentTimeUnit=\"seconds\" playStart=\"{source_offset:.9}\" enable=\"{}\" fadeTimeUnit=\"seconds\" fadeInTime=\"{fade_in:.9}\" fadeOutTime=\"{fade_out:.9}\">{audio_warps}<Lanes id=\"clip-lanes-{}-{}\" timeUnit=\"beats\">{clip_lanes}</Lanes></Clip></Clips>",
+                "<Clips id=\"clips-{}-{}\" timeUnit=\"beats\"><Clip name=\"{}\" time=\"{clip_start:.9}\" duration=\"{clip_duration:.9}\" contentTimeUnit=\"seconds\" playStart=\"{source_offset:.9}\" enable=\"{}\" fadeTimeUnit=\"seconds\" fadeInTime=\"{fade_in:.9}\" fadeOutTime=\"{fade_out:.9}\"{fade_in_shape_attr}{fade_out_shape_attr}>{audio_warps}<Lanes id=\"clip-lanes-{}-{}\" timeUnit=\"beats\">{clip_lanes}</Lanes></Clip></Clips>",
                 track.id,
                 region.id,
                 escape_xml(&region.name),
