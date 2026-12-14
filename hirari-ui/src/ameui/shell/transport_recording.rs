@@ -60,6 +60,32 @@ fn should_auto_enable_metronome(precount_bars: u32, metronome_enabled: bool) -> 
     precount_bars > 0 && !metronome_enabled
 }
 
+/// Makes the count-in click available for one record start: with a
+/// count-in requested and the click off, enables the (void,
+/// engine-owned) metronome setter and verifies by re-reading — the
+/// same checked pattern the transport metronome button uses. The
+/// click stays on afterwards; the start feedback names it. Returns
+/// `(auto_enabled, click_available)`; either record path (audio
+/// capture or MIDI-only) consumes the pair identically.
+fn ensure_count_in_click(
+    core: &HirariCore,
+    metronome_mirror: &State<bool>,
+    precount_bars: u32,
+) -> (bool, bool) {
+    let mut metronome_auto_enabled = false;
+    if should_auto_enable_metronome(precount_bars, core.is_metronome_enabled()) {
+        core.set_metronome_enabled(true);
+        metronome_auto_enabled = core.is_metronome_enabled();
+        if metronome_auto_enabled {
+            metronome_mirror.set(true);
+        } else {
+            log::warn!("count-in requested but the metronome could not be enabled");
+        }
+    }
+    let click_available = precount_bars == 0 || core.is_metronome_enabled();
+    (metronome_auto_enabled, click_available)
+}
+
 /// Combined record leader for one capture anchor (the punch-in when
 /// punching, otherwise the record position): how far before the anchor
 /// the transport must start rolling so the player hears context, and
@@ -317,6 +343,28 @@ impl HirariAmeApp {
         self.transport_feedback.set(Some(message));
     }
 
+    /// Session count-in length in bars, adopting the persisted
+    /// preference over the untouched launch default (1) at the
+    /// record-start sites that consume it: the session State resets
+    /// each launch, so the stored preference (written by the
+    /// audio-settings selector) wins over that default. A selector
+    /// change persists immediately and moves the state off the
+    /// default, so within a session this is a no-op after the first
+    /// start and an explicit choice is never overridden.
+    fn adopted_precount_bars(&self) -> u32 {
+        let mut precount_bars = self.precount_bars.get().min(4);
+        if precount_bars == 1 {
+            if let Some(stored) = crate::settings::load_audio() {
+                let stored_bars = stored.precount_bars.min(4);
+                if stored_bars != precount_bars {
+                    self.precount_bars.set(stored_bars);
+                    precount_bars = stored_bars;
+                }
+            }
+        }
+        precount_bars
+    }
+
     /// Records a poll-mirror parse failure and surfaces it once per
     /// distinct error: the caller keeps its last good state and the
     /// same error is not re-logged or re-shown every tick. A different
@@ -484,13 +532,13 @@ impl HirariAmeApp {
 
     /// MIDI-only record start (no audio routes): opens the core MIDI
     /// recording session on the armed MIDI/Instrument tracks. The
-    /// count-in rewind is an audio-transport path and is skipped here
-    /// in v1 (so a combined count-in + pre-roll start gets only the
-    /// pre-roll span on this path); independent punch and the loop
-    /// cycle both apply (punch per pass, passes folding onto the cycle
-    /// span). With pre-roll armed the transport rolls from the leader
-    /// start so context plays, the session origin sits there, and the
-    /// punch-in at the capture anchor drops every note before it.
+    /// shared record leader applies exactly as on the audio path —
+    /// count-in clicks first (auto-enabling the metronome when the
+    /// click is off), then pre-roll context, then capture — with the
+    /// transport rolling from the leader start, the session origin
+    /// there, and the punch-in at the capture anchor dropping every
+    /// note before it. Independent punch and the loop cycle both
+    /// apply (punch per pass, passes folding onto the cycle span).
     fn start_midi_only_transport_recording(
         &mut self,
         core: &HirariCore,
@@ -510,23 +558,39 @@ impl HirariAmeApp {
             None
         };
         let anchor = punch_pair.map(|(start, _)| start).unwrap_or(playhead);
+        // Count-in for a MIDI-only start rides the same adoption and
+        // click-availability rules as the audio capture path (see
+        // `start_transport_recording`): the persisted length wins
+        // over the launch default, and a requested count-in with the
+        // click off turns the metronome on instead of silently
+        // recording without one.
+        let precount_bars = self.adopted_precount_bars();
+        let (metronome_auto_enabled, click_available) =
+            ensure_count_in_click(core, &self.metronome_enabled, precount_bars);
         let anchor_beat = core.samples_to_beats(anchor);
         let playhead_beat = core.samples_to_beats(playhead);
         let measure_starts = arrangement_measure_starts(
             &core.get_time_signature_events(),
-            (anchor_beat.max(playhead_beat) + f64::from(preroll_bars) * 8.0 + 8.0).max(0.0) as f32,
+            (anchor_beat.max(playhead_beat) + f64::from(precount_bars + preroll_bars) * 8.0 + 8.0)
+                .max(0.0) as f32,
         );
         let start_beats: Vec<f32> = measure_starts.iter().map(|start| start.beat).collect();
         let leader = record_leader(
             &start_beats,
             anchor,
             preroll_bars,
-            0,
-            false,
+            precount_bars,
+            click_available,
             |sample| core.samples_to_beats(sample),
             |beats| core.beats_to_samples(beats),
         );
-        let (punch_in, punch_out) = if preroll_bars > 0 {
+        // Any leader segment (count-in clicks, then pre-roll context)
+        // rolls the transport from the leader start with the session
+        // origin there and capture opening at the anchor; with no
+        // leader the historical playhead/punch derivation is
+        // byte-identical.
+        let has_leader = preroll_bars > 0 || leader.precount_frames > 0;
+        let (punch_in, punch_out) = if has_leader {
             match punch_pair {
                 Some((start, end)) => (Some(start), Some(end)),
                 None => (Some(anchor), None),
@@ -535,7 +599,7 @@ impl HirariAmeApp {
             midi_transport_punch(core, playhead)
         };
         let cycle = midi_transport_cycle(core, playhead);
-        let session_start = if preroll_bars > 0 {
+        let session_start = if has_leader {
             leader.playback_start
         } else {
             playhead
@@ -566,6 +630,21 @@ impl HirariAmeApp {
             track_count,
             if track_count == 1 { "track" } else { "tracks" },
         );
+        if metronome_auto_enabled {
+            feedback.push_str(" · count-in click on (metronome was off)");
+        } else if precount_bars > 0 && !click_available {
+            feedback.push_str(" · no count-in (metronome unavailable)");
+        }
+        if leader.precount_frames > 0 {
+            if leader.precount_truncated {
+                feedback.push_str(" · count-in shortened (playhead near start)");
+            } else {
+                feedback.push_str(&format!(
+                    " · count-in {precount_bars} bar{}",
+                    if precount_bars == 1 { "" } else { "s" }
+                ));
+            }
+        }
         if preroll_bars > 0 {
             if leader.preroll_truncated {
                 feedback.push_str(" · pre-roll shortened (start near timeline start)");
@@ -664,40 +743,12 @@ impl HirariAmeApp {
             && cycle_start < cycle_end
             && playhead < cycle_start;
         let punching = independent_punch.is_some() || cycle_punching;
-        // Adopt the persisted count-in length over the untouched
-        // launch default (1): the session State resets each launch,
-        // so the stored preference (written by the audio-settings
-        // selector) wins over that default here, at the one site that
-        // consumes it. A selector change persists immediately and
-        // moves the state off the default, so within a session this
-        // is a no-op and an explicit choice is never overridden.
-        let mut precount_bars = self.precount_bars.get().min(4);
-        if precount_bars == 1 {
-            if let Some(stored) = crate::settings::load_audio() {
-                let stored_bars = stored.precount_bars.min(4);
-                if stored_bars != precount_bars {
-                    self.precount_bars.set(stored_bars);
-                    precount_bars = stored_bars;
-                }
-            }
-        }
-        // Count-in with the click off used to silently become zero
-        // frames. The metronome toggle is engine-owned (and persisted
-        // with the project), so enable it for the count-in and verify
-        // by re-reading — `set_metronome_enabled` is void, the same
-        // checked pattern the transport metronome button uses. The
-        // click stays on afterwards; the start feedback names it.
-        let mut metronome_auto_enabled = false;
-        if should_auto_enable_metronome(precount_bars, core.is_metronome_enabled()) {
-            core.set_metronome_enabled(true);
-            metronome_auto_enabled = core.is_metronome_enabled();
-            if metronome_auto_enabled {
-                self.metronome_enabled.set(true);
-            } else {
-                log::warn!("count-in requested but the metronome could not be enabled");
-            }
-        }
-        let click_available = precount_bars == 0 || core.is_metronome_enabled();
+        // Adopted count-in length and click availability, shared
+        // with the MIDI-only start (see `adopted_precount_bars` and
+        // `ensure_count_in_click`).
+        let precount_bars = self.adopted_precount_bars();
+        let (metronome_auto_enabled, click_available) =
+            ensure_count_in_click(core, &self.metronome_enabled, precount_bars);
         // Session pre-roll length (adopted from the persisted
         // preference by the audio-settings card; see
         // `session_preroll_bars`). Zero is the historical behavior:
@@ -2123,6 +2174,116 @@ mod tests {
             core.append_midi_recording_input_json(&preroll_midi_packets(&core)),
             4
         );
+        app.finish_transport_recording(&core, None);
+        assert!(!core.midi_recording_active());
+        assert_only_anchor_note_committed(&core, midi);
+        app.set_session_preroll_bars(0);
+    }
+
+    #[test]
+    fn midi_only_count_in_drops_notes_before_the_record_anchor() {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().unwrap();
+        let midi = core.add_midi_track();
+        assert_ne!(midi, 0);
+        assert!(core.set_track_armed(midi, true));
+        app.show_genesis.set(false);
+        app.refresh_arrange_state(&core);
+        // Count-in only, click off: the start must auto-enable the
+        // metronome and roll one bar early, exactly like pre-roll.
+        app.precount_bars.set(1);
+        app.set_session_preroll_bars(0);
+        assert!(!core.is_metronome_enabled());
+        core.set_playhead(core.beats_to_samples(8.0));
+
+        app.start_transport_recording(&core, 0)
+            .expect("MIDI-only count-in recording must start");
+        assert!(core.midi_recording_active());
+        assert!(
+            core.is_metronome_enabled(),
+            "a requested count-in must switch the click on"
+        );
+        assert!(
+            app.metronome_enabled.get(),
+            "the auto-enable must move the mirror like the audio path"
+        );
+        assert_eq!(
+            core.get_playhead(),
+            core.beats_to_samples(4.0),
+            "transport must roll from one count-in bar before the record position"
+        );
+        let feedback = app.transport_feedback.get().unwrap_or_default();
+        assert!(
+            feedback.contains("count-in 1 bar"),
+            "feedback must name the count-in: {feedback}"
+        );
+        assert!(
+            feedback.contains("count-in click on (metronome was off)"),
+            "feedback must name the auto-enabled click: {feedback}"
+        );
+
+        assert_eq!(
+            core.append_midi_recording_input_json(&preroll_midi_packets(&core)),
+            4
+        );
+        app.finish_transport_recording(&core, None);
+        assert!(!core.midi_recording_active());
+        assert_only_anchor_note_committed(&core, midi);
+    }
+
+    #[test]
+    fn midi_only_count_in_and_preroll_combine_count_in_first() {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().unwrap();
+        let midi = core.add_midi_track();
+        assert_ne!(midi, 0);
+        assert!(core.set_track_armed(midi, true));
+        app.show_genesis.set(false);
+        app.refresh_arrange_state(&core);
+        // Count-in bar, then pre-roll bar: the transport starts two
+        // bars before the anchor at beat 8 (the audio-path order).
+        app.precount_bars.set(1);
+        app.set_session_preroll_bars(1);
+        core.set_metronome_enabled(true);
+        core.set_playhead(core.beats_to_samples(8.0));
+
+        app.start_transport_recording(&core, 0)
+            .expect("MIDI-only count-in + pre-roll recording must start");
+        assert!(core.midi_recording_active());
+        assert_eq!(
+            core.get_playhead(),
+            core.beats_to_samples(0.0),
+            "transport must roll from count-in, then pre-roll, before the anchor"
+        );
+        let feedback = app.transport_feedback.get().unwrap_or_default();
+        assert!(
+            feedback.contains("count-in 1 bar"),
+            "feedback must name the count-in: {feedback}"
+        );
+        assert!(
+            feedback.contains("pre-roll 1 bar"),
+            "feedback must name the pre-roll: {feedback}"
+        );
+
+        // Session origin at beat 0: a dropped note one beat in
+        // (inside the count-in bar) and a kept note one beat after
+        // the anchor at beat 8.
+        let rate = core.get_sample_rate();
+        let beat = core.beats_to_samples(1.0);
+        let host_at = |offset: u64| {
+            1_000_000_000_u64 + (offset as f64 * 1_000_000_000.0 / rate).round() as u64
+        };
+        let packets = serde_json::json!([
+            {"source_unique_id": 7, "host_time": host_at(0), "data_hex": "b00100"},
+            {"source_unique_id": 7, "host_time": host_at(beat), "data_hex": "903c5a"},
+            {"source_unique_id": 7, "host_time": host_at(2 * beat), "data_hex": "803c00"},
+            {"source_unique_id": 7, "host_time": host_at(9 * beat), "data_hex": "903e46"},
+            {"source_unique_id": 7, "host_time": host_at(10 * beat), "data_hex": "803e00"},
+        ])
+        .to_string();
+        assert_eq!(core.append_midi_recording_input_json(&packets), 4);
         app.finish_transport_recording(&core, None);
         assert!(!core.midi_recording_active());
         assert_only_anchor_note_committed(&core, midi);
