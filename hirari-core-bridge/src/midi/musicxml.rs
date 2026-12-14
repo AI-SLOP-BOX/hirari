@@ -115,6 +115,9 @@ pub struct MusicXmlScore {
     /// without a forward reads from beat 0. `None` when the
     /// file declares no complete pair.
     pub repeat_range: Option<(f64, f64)>,
+    /// Every complete repeat pair from part 0 (batch 589), in
+    /// file order; `repeat_range` is the first of these.
+    pub repeat_ranges: Vec<(f64, f64)>,
 }
 
 /// One chord symbol (batch 505): `root` is a pitch class
@@ -657,7 +660,9 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
         crate::project_contracts::KeySignatureEventContract,
     > = Vec::new();
     // Batch 571: first complete repeat pair from part 0.
+    // Batch 589: every complete pair is collected.
     let mut score_repeat_range: Option<(f64, f64)> = None;
+    let mut score_repeat_ranges: Vec<(f64, f64)> = Vec::new();
     for (part_index, part) in xml_parts.into_iter().enumerate() {
         let part_name = names
             .get(part.attribute("id").unwrap_or_default())
@@ -884,7 +889,7 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
                         }
                         // Batch 571: repeat barlines (part 0
                         // only, first complete pair wins).
-                        if part_index == 0 && score_repeat_range.is_none() {
+                        if part_index == 0 {
                             if let Some(repeat) = child(element, "repeat") {
                                 match repeat.attribute("direction") {
                                     Some("forward") => {
@@ -1103,11 +1108,14 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
             // Batch 571: close the repeat range at this
             // measure's end barline (from beat 0 when no
             // forward repeat preceded it).
-            if pending_repeat_backward && score_repeat_range.is_none() {
+            if pending_repeat_backward {
                 let start = pending_repeat_forward.unwrap_or(0.0);
                 let end = measure_start + measure_length;
                 if end > start {
-                    score_repeat_range = Some((start, end));
+                    if score_repeat_range.is_none() {
+                        score_repeat_range = Some((start, end));
+                    }
+                    score_repeat_ranges.push((start, end));
                 }
                 pending_repeat_forward = None;
             }
@@ -1144,6 +1152,7 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
         key_signature_events: score_key_signature_events,
         chord_events: score_chord_events,
         repeat_range: score_repeat_range,
+        repeat_ranges: score_repeat_ranges,
     })
 }
 
@@ -2816,6 +2825,34 @@ mod tests {
             parse_musicxml(hand).unwrap().repeat_range,
             Some((0.0, 4.0)),
             "backward-only repeats from the top"
+        );
+
+        // Batch 589: every complete pair is collected in order.
+        let two_pairs = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1"><part-list><score-part id="P1"><part-name>P</part-name></score-part></part-list>
+<part id="P1">
+<measure number="1"><attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+<barline location="left"><repeat direction="forward"/></barline>
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice></note>
+</measure>
+<measure number="2">
+<note><pitch><step>D</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice></note>
+<barline location="right"><repeat direction="backward"/></barline>
+</measure>
+<measure number="3"><barline location="left"><repeat direction="forward"/></barline>
+<note><pitch><step>E</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice></note>
+</measure>
+<measure number="4">
+<note><pitch><step>F</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice></note>
+<barline location="right"><repeat direction="backward"/></barline>
+</measure>
+</part></score-partwise>"#;
+        let two = parse_musicxml(two_pairs).unwrap();
+        assert_eq!(two.repeat_range, Some((0.0, 8.0)), "first pair drives the cycle range");
+        assert_eq!(
+            two.repeat_ranges,
+            vec![(0.0, 8.0), (8.0, 16.0)],
+            "all complete pairs collected in order"
         );
     }
 

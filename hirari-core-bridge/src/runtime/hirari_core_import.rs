@@ -472,6 +472,9 @@ impl HirariCore {
         // transaction succeeds (below), so a refused import
         // leaves the current cycle untouched.
         let repeat_range = score.repeat_range;
+        // Batch 589: every complete repeat pair, for authored
+        // section import below (first pair also drives the cycle).
+        let repeat_ranges = score.repeat_ranges.clone();
         let tracks = score
             .parts
             .into_iter()
@@ -576,20 +579,27 @@ impl HirariCore {
                 // Batch 573: bulk-restore path — the import's own
                 // undo transaction owns this change, so no repeat
                 // history entry is recorded for it.
+                // Batch 589: every later pair lands the same way.
                 let mut sections: Vec<crate::project_contracts::RepeatSectionContract> =
                     serde_json::from_str(&self.repeat_sections_json()).unwrap_or_default();
-                if !sections.iter().any(|existing| {
-                    existing.start_beat < end_beat && start_beat < existing.end_beat
-                }) {
+                for &(range_start, range_end) in &repeat_ranges {
+                    if range_end <= range_start {
+                        continue;
+                    }
+                    if sections.iter().any(|existing| {
+                        existing.start_beat < range_end && range_start < existing.end_beat
+                    }) {
+                        continue;
+                    }
                     sections.push(crate::project_contracts::RepeatSectionContract {
-                        id: self.next_repeat_section_id(),
-                        start_beat,
-                        end_beat,
+                        id: sections.iter().map(|s| s.id).max().unwrap_or(0) + 1,
+                        start_beat: range_start,
+                        end_beat: range_end,
                     });
-                    let _ = self.restore_repeat_sections_json(
-                        &serde_json::to_string(&sections).unwrap_or_default(),
-                    );
                 }
+                let _ = self.restore_repeat_sections_json(
+                    &serde_json::to_string(&sections).unwrap_or_default(),
+                );
             }
         }
         Ok(report)
@@ -1692,6 +1702,49 @@ mod import_tests {
         assert_eq!(sections.len(), 1, "imported repeat becomes a section: {sections:?}");
         assert_eq!(sections[0]["start_beat"].as_f64(), Some(4.0));
         assert_eq!(sections[0]["end_beat"].as_f64(), Some(12.0));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn musicxml_import_collects_all_repeat_pairs_as_sections() {
+        // Batch 589: every complete repeat pair lands as an
+        // authored section; the cycle follows the first pair.
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1"><part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+<part id="P1">
+<measure number="1"><attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+<barline location="left"><repeat direction="forward"/></barline>
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice></note>
+</measure>
+<measure number="2">
+<note><pitch><step>D</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice></note>
+<barline location="right"><repeat direction="backward"/></barline>
+</measure>
+<measure number="3"><barline location="left"><repeat direction="forward"/></barline>
+<note><pitch><step>E</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice></note>
+</measure>
+<measure number="4">
+<note><pitch><step>F</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice></note>
+<barline location="right"><repeat direction="backward"/></barline>
+</measure>
+</part></score-partwise>"#;
+        let path = temp_path("score_repeats.musicxml");
+        std::fs::write(&path, xml).expect("fixture must write");
+        let report = core
+            .import_musicxml_file(path.to_str().unwrap())
+            .expect("MusicXML import must succeed");
+        assert_eq!(report.notes, 4);
+        assert_eq!(core.cycle_start_sample(), core.beats_to_samples(0.0));
+        assert_eq!(core.cycle_end_sample(), core.beats_to_samples(8.0));
+        let sections: Vec<serde_json::Value> =
+            serde_json::from_str(&core.repeat_sections_json()).unwrap();
+        assert_eq!(sections.len(), 2, "both pairs authored: {sections:?}");
+        assert_eq!(sections[0]["start_beat"].as_f64(), Some(0.0));
+        assert_eq!(sections[0]["end_beat"].as_f64(), Some(8.0));
+        assert_eq!(sections[1]["start_beat"].as_f64(), Some(8.0));
+        assert_eq!(sections[1]["end_beat"].as_f64(), Some(16.0));
         let _ = std::fs::remove_file(&path);
     }
 
