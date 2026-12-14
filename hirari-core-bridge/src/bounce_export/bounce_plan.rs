@@ -69,7 +69,10 @@ fn arrangement_end(regions: &[RegionSpan], midi_note_ends: &[u64]) -> u64 {
 }
 
 pub(crate) fn plan_extent(input: &BouncePlanInput) -> Result<HirariBouncePlan, i32> {
-    if !input.sample_rate.is_finite() || input.sample_rate <= 0.0 || input.sample_rate > 384_000.0 {
+    // The stream writers admit 8_000..=384_000 only, so the plan
+    // refuses the same rates instead of promising a render they
+    // cannot write.
+    if !(8_000.0..=384_000.0).contains(&input.sample_rate) {
         return Err(BOUNCE_PLAN_INVALID_RATE);
     }
     let output_rate = input.sample_rate as u32;
@@ -301,11 +304,16 @@ mod tests {
 
     #[test]
     fn rate_must_be_finite_and_supported() {
-        for rate in [0.0, -1.0, f64::NAN, f64::INFINITY, 384_001.0] {
+        for rate in [0.0, -1.0, 1.0, 7_999.0, f64::NAN, f64::INFINITY, 384_001.0] {
             let mut values = input(&[], &[]);
             values.sample_rate = rate;
-            assert_eq!(plan_extent(&values), Err(BOUNCE_PLAN_INVALID_RATE));
+            assert_eq!(plan_extent(&values), Err(BOUNCE_PLAN_INVALID_RATE), "{rate}");
         }
+        // The lowest rate every stream writer admits plans normally.
+        let mut values = input(&[], &[]);
+        values.sample_rate = 8_000.0;
+        let plan = plan_extent(&values).expect("lowest writer rate");
+        assert_eq!(plan.output_rate, 8_000);
     }
 
     #[test]
