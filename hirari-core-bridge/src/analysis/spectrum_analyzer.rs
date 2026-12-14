@@ -56,9 +56,13 @@ impl SpectrumDsp {
         data: &[f32],
         sample_rate: f64,
     ) {
+        // Admission mirrors the shared supported-rate range
+        // (8_000..=384_000 Hz, finite) instead of the former
+        // 1..=768_000 Hz span, so bands are only ever computed for
+        // rates the rest of the engine admits. Out-of-range rates
+        // leave the bands untouched, as non-finite rates already did.
         if data.len() < FFT_SIZE
-            || !sample_rate.is_finite()
-            || !(1.0..=768_000.0).contains(&sample_rate)
+            || !crate::dsp_limits::is_supported_sample_rate(sample_rate)
         {
             return;
         }
@@ -160,5 +164,68 @@ impl SpectrumState {
             return 0.0;
         }
         f32::from_bits(self.bands[band].load(Ordering::Relaxed))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SpectrumDsp, BAND_COUNT, FFT_SIZE};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn sine_data() -> Vec<f32> {
+        (0..FFT_SIZE)
+            .map(|index| {
+                (2.0 * std::f64::consts::PI * 440.0 * index as f64 / 48_000.0).sin() as f32
+            })
+            .collect()
+    }
+
+    fn seeded_bands() -> [AtomicU32; BAND_COUNT] {
+        std::array::from_fn(|_| AtomicU32::new(0.5_f32.to_bits()))
+    }
+
+    #[test]
+    fn unsupported_sample_rates_leave_the_bands_untouched() {
+        for rejected in [
+            0.0,
+            -1.0,
+            1.0,
+            100.0,
+            4_000.0,
+            7_999.9,
+            384_000.1,
+            768_000.0,
+            1.0e9,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let mut dsp = SpectrumDsp::new();
+            let bands = seeded_bands();
+            dsp.process(&bands, &sine_data(), rejected);
+            assert!(
+                bands
+                    .iter()
+                    .all(|band| band.load(Ordering::Relaxed) == 0.5_f32.to_bits()),
+                "rate {rejected} must leave the bands untouched"
+            );
+        }
+    }
+
+    #[test]
+    fn supported_sample_rates_still_fill_the_bands() {
+        for accepted in [8_000.0, 44_100.0, 48_000.0, 384_000.0] {
+            let mut dsp = SpectrumDsp::new();
+            let bands: [AtomicU32; BAND_COUNT] =
+                std::array::from_fn(|_| AtomicU32::new(0.0_f32.to_bits()));
+            dsp.process(&bands, &sine_data(), accepted);
+            assert!(
+                bands.iter().any(|band| {
+                    let value = f32::from_bits(band.load(Ordering::Relaxed));
+                    value.is_finite() && value > 0.0
+                }),
+                "rate {accepted} must produce a non-zero band"
+            );
+        }
     }
 }
