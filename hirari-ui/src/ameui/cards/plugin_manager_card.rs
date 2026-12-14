@@ -1284,7 +1284,10 @@ fn scan_path_row_label(path: &str) -> String {
 const EFFECTIVE_SCAN_ROOT_VISIBLE_ROWS: usize = 8;
 
 /// Scan-failure slots from the most recent scan, fixed like
-/// [`MISSING_VISIBLE_ROWS`].
+/// [`MISSING_VISIBLE_ROWS`]. The slots paint one page of failures
+/// at a time (see [`scan_failures_page_range`]), so failures past
+/// the first page stay reachable through the NEXT / PREVIOUS
+/// buttons instead of being cut off below the first page.
 const SCAN_FAILURE_VISIBLE_ROWS: usize = 4;
 
 /// Row label for one effective scan root: source, then path (elided
@@ -1336,6 +1339,55 @@ fn effective_roots_previous_page_start(page_start: usize, total: usize) -> Optio
     (start > 0).then(|| start - EFFECTIVE_SCAN_ROOT_VISIBLE_ROWS)
 }
 
+/// The page the fixed slots paint: `[start, end)` global indexes into
+/// the scan-failure listing, at most one page long. An unaligned or
+/// stale `page_start` aligns down and clamps to the last page, so a
+/// stored page can never point past the end of the listing.
+fn scan_failures_page_range(page_start: usize, total: usize) -> (usize, usize) {
+    if total == 0 {
+        return (0, 0);
+    }
+    let last_start = (total - 1) / SCAN_FAILURE_VISIBLE_ROWS * SCAN_FAILURE_VISIBLE_ROWS;
+    let start =
+        (page_start / SCAN_FAILURE_VISIBLE_ROWS * SCAN_FAILURE_VISIBLE_ROWS).min(last_start);
+    (start, (start + SCAN_FAILURE_VISIBLE_ROWS).min(total))
+}
+
+/// Page start for the NEXT button: the page after the current one in
+/// the listed order, or `None` when already on the last page (the
+/// button stays disabled).
+fn scan_failures_next_page_start(page_start: usize, total: usize) -> Option<usize> {
+    let (start, _) = scan_failures_page_range(page_start, total);
+    let next = start + SCAN_FAILURE_VISIBLE_ROWS;
+    (next < total).then_some(next)
+}
+
+/// Page start for the PREVIOUS button: the page before the current
+/// one, or `None` when already on the first page (disabled then).
+fn scan_failures_previous_page_start(page_start: usize, total: usize) -> Option<usize> {
+    let (start, _) = scan_failures_page_range(page_start, total);
+    (start > 0).then(|| start - SCAN_FAILURE_VISIBLE_ROWS)
+}
+
+// First index of the scan-failure page the fixed slots paint. Like
+// the effective-root page below, the card has no app-owned state
+// slot for this, so the page lives in a thread-local side table and
+// survives view rebuilds; NEXT / PREVIOUS move it by one page.
+// [`scan_failures_page_range`] clamps a stale start (a later scan
+// reporting fewer failures) to the last page.
+thread_local! {
+    static SCAN_FAILURE_PAGE_START: std::cell::RefCell<usize> =
+        std::cell::RefCell::new(0);
+}
+
+fn scan_failure_page_start() -> usize {
+    SCAN_FAILURE_PAGE_START.with(|page_start| *page_start.borrow())
+}
+
+fn set_scan_failure_page_start(page_start: usize) {
+    SCAN_FAILURE_PAGE_START.with(|slot| *slot.borrow_mut() = page_start);
+}
+
 // First index of the effective-root page the fixed slots paint. Like
 // the scan-path draft above, the card has no app-owned state slot for
 // this, so the page lives in a thread-local side table and survives
@@ -1377,15 +1429,20 @@ fn effective_roots_footer(
     }
 }
 
-fn scan_failures_footer(failures: &Option<Vec<ScanFailureRow>>) -> String {
+fn scan_failures_footer(
+    failures: &Option<Vec<ScanFailureRow>>,
+    page_start: usize,
+    page_end: usize,
+) -> String {
     match failures {
         None => "Scan failures unavailable — engine not ready.".to_owned(),
         Some(rows) if rows.is_empty() => {
             "No scan failures in the last scan — every root was readable.".to_owned()
         }
         Some(rows) if rows.len() > SCAN_FAILURE_VISIBLE_ROWS => format!(
-            "Showing the first {SCAN_FAILURE_VISIBLE_ROWS} of {} scan failure(s) \
-             from the last scan — path and reason.",
+            "Showing scan failures {}–{page_end} of {} from the last scan — \
+             path and reason.",
+            page_start + 1,
             rows.len()
         ),
         Some(rows) => format!(
@@ -1718,8 +1775,12 @@ impl HirariAmeApp {
         // empty candidates from the most recent scan, with reasons.
         rows.push(View::Caption("SCAN FAILURES".to_owned()));
         let scan_failure_rows: &[ScanFailureRow] = scan_failures.as_deref().unwrap_or(&[]);
+        let (page_start, page_end) = scan_failures_page_range(
+            scan_failure_page_start(),
+            scan_failure_rows.len(),
+        );
         for slot in 0..SCAN_FAILURE_VISIBLE_ROWS {
-            let label = match scan_failure_rows.get(slot) {
+            let label = match scan_failure_rows.get(page_start + slot) {
                 Some(entry) => scan_failure_row_label(entry),
                 None => String::new(),
             };
@@ -1728,7 +1789,57 @@ impl HirariAmeApp {
                     .frame(None, Some(PLUGIN_MANAGER_ROW_HEIGHT)),
             );
         }
-        rows.push(View::Caption(scan_failures_footer(&scan_failures)));
+        rows.push(View::Caption(scan_failures_footer(
+            &scan_failures,
+            page_start,
+            page_end,
+        )));
+
+        // Page navigation over the fixed slots. The row always paints
+        // (each button disabled at its end of the listing), so paging
+        // changes only slot contents, never the node census. Paging is
+        // view-only: the listing is read-only captions with no per-row
+        // action, selection, or closure, so no row target can be
+        // retargeted by a page turn.
+        let page_tooltip = if scan_failure_rows.is_empty() {
+            "No scan failures".to_owned()
+        } else {
+            format!(
+                "Showing scan failures {}–{} of {} (in listed order)",
+                page_start + 1,
+                page_end,
+                scan_failure_rows.len()
+            )
+        };
+        let previous_target =
+            scan_failures_previous_page_start(page_start, scan_failure_rows.len());
+        let previous_button = ButtonView::new("PREVIOUS FAILURES")
+            .small()
+            .secondary()
+            .action_id("plugin_manager.scan_failures_previous")
+            .tooltip(page_tooltip.clone())
+            .disabled(previous_target.is_none())
+            .on_press(move |_| {
+                if let Some(target) = previous_target {
+                    set_scan_failure_page_start(target);
+                }
+            });
+        let next_target = scan_failures_next_page_start(page_start, scan_failure_rows.len());
+        let next_button = ButtonView::new("NEXT FAILURES")
+            .small()
+            .secondary()
+            .action_id("plugin_manager.scan_failures_next")
+            .tooltip(page_tooltip)
+            .disabled(next_target.is_none())
+            .on_press(move |_| {
+                if let Some(target) = next_target {
+                    set_scan_failure_page_start(target);
+                }
+            });
+        rows.push(View::HStack(vec![
+            previous_button.into(),
+            next_button.into(),
+        ]));
 
         // RELINK ALL paints permanently (like RESCAN above) so the
         // node census never changes between frames; it is disabled
@@ -3219,22 +3330,29 @@ mod tests {
         );
 
         assert_eq!(
-            scan_failures_footer(&None),
+            scan_failures_footer(&None, 0, 0),
             "Scan failures unavailable — engine not ready."
         );
         assert!(
-            scan_failures_footer(&Some(Vec::new())).contains("No scan failures"),
+            scan_failures_footer(&Some(Vec::new()), 0, 0).contains("No scan failures"),
             "empty failures read as a clean last scan"
         );
-        let failure_overflow = scan_failures_footer(&Some(vec![
+        let failure_rows = vec![
             ScanFailureRow {
                 path: "/locked".to_owned(),
                 reason: "denied".to_owned(),
             };
             SCAN_FAILURE_VISIBLE_ROWS + 1
-        ]));
+        ];
+        let failure_total = failure_rows.len();
+        let (failure_page_start, failure_page_end) =
+            scan_failures_page_range(0, failure_total);
+        let failure_overflow =
+            scan_failures_footer(&Some(failure_rows), failure_page_start, failure_page_end);
         assert!(
-            failure_overflow.contains("Showing the first"),
+            failure_overflow.contains(&format!(
+                "Showing scan failures 1–{failure_page_end} of {failure_total}"
+            )),
             "{failure_overflow}"
         );
     }
@@ -3298,6 +3416,71 @@ mod tests {
         assert!(
             last_footer.contains(&format!(
                 "Showing effective scan roots {}–{total} of {total}",
+                last + 1
+            )),
+            "{last_footer}"
+        );
+    }
+
+    #[test]
+    fn scan_failures_page_navigation_matrix() {
+        let total = 2 * SCAN_FAILURE_VISIBLE_ROWS + 3;
+        // First page by default: NEXT reaches page two, PREVIOUS stays
+        // disabled.
+        assert_eq!(
+            scan_failures_page_range(0, total),
+            (0, SCAN_FAILURE_VISIBLE_ROWS)
+        );
+        assert_eq!(
+            scan_failures_next_page_start(0, total),
+            Some(SCAN_FAILURE_VISIBLE_ROWS)
+        );
+        assert_eq!(scan_failures_previous_page_start(0, total), None);
+        // An unaligned stored start aligns down to its page.
+        assert_eq!(
+            scan_failures_page_range(SCAN_FAILURE_VISIBLE_ROWS + 2, total),
+            (
+                SCAN_FAILURE_VISIBLE_ROWS,
+                2 * SCAN_FAILURE_VISIBLE_ROWS
+            )
+        );
+        // The last page clamps its end to the total and PREVIOUS
+        // re-enables back to the previous page start.
+        let last = 2 * SCAN_FAILURE_VISIBLE_ROWS;
+        assert_eq!(scan_failures_page_range(last, total), (last, total));
+        assert_eq!(scan_failures_next_page_start(last, total), None);
+        assert_eq!(
+            scan_failures_previous_page_start(last, total),
+            Some(SCAN_FAILURE_VISIBLE_ROWS)
+        );
+        // A stale start past the end falls back to the last page
+        // instead of paging into the void.
+        assert_eq!(scan_failures_page_range(usize::MAX, total), (last, total));
+        assert_eq!(scan_failures_page_range(total, total), (last, total));
+        // Empty listing: empty range and no navigation either way.
+        assert_eq!(scan_failures_page_range(0, 0), (0, 0));
+        assert_eq!(scan_failures_next_page_start(0, 0), None);
+        assert_eq!(scan_failures_previous_page_start(0, 0), None);
+        // A single page holds everything: navigation stays disabled.
+        assert_eq!(scan_failures_page_range(0, 3), (0, 3));
+        assert_eq!(scan_failures_next_page_start(0, 3), None);
+        assert_eq!(scan_failures_previous_page_start(0, 3), None);
+        // The overflow footer names the painted page, not the first
+        // page alone, on later pages too.
+        let last_footer = scan_failures_footer(
+            &Some(vec![
+                ScanFailureRow {
+                    path: "/locked".to_owned(),
+                    reason: "denied".to_owned(),
+                };
+                total
+            ]),
+            last,
+            total,
+        );
+        assert!(
+            last_footer.contains(&format!(
+                "Showing scan failures {}–{total} of {total}",
                 last + 1
             )),
             "{last_footer}"
@@ -3554,6 +3737,106 @@ mod tests {
                         .find_button_by_action("plugin_manager.rescan")
                         .is_some(),
                     "the card must still paint after the failure refresh"
+                );
+
+                restore_env_var("HIRARI_PLUGIN_PATHS", previous_paths);
+                restore_env_var("HIRARI_CONFIG_DIR", previous_config);
+                let _ = std::fs::remove_dir_all(&directory);
+                let _ = std::fs::remove_dir_all(&config_dir);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// Paging reaches the scan failure past the first page: NEXT
+    /// moves the slot window, PREVIOUS returns it, and the paging
+    /// row paints on both pages (stable node census). The listing
+    /// is view-only captions with no per-row action, so a page turn
+    /// has no row target to retarget.
+    #[test]
+    fn scan_failures_paging_reaches_failures_beyond_the_first_page() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let _env_guard = plugin_manager_env_lock();
+                let directory = unique_temp_dir("scan-failure-paging");
+                for index in 0..SCAN_FAILURE_VISIBLE_ROWS + 1 {
+                    std::fs::write(
+                        directory.join(format!("PagingEmpty{index}.vst3")),
+                        b"",
+                    )
+                    .expect("empty fixture must write");
+                }
+                let config_dir = unique_temp_dir("scan-failure-paging-config");
+                let previous_paths = std::env::var_os("HIRARI_PLUGIN_PATHS");
+                let previous_config = std::env::var_os("HIRARI_CONFIG_DIR");
+                std::env::set_var("HIRARI_PLUGIN_PATHS", directory.to_string_lossy().as_ref());
+                std::env::set_var("HIRARI_CONFIG_DIR", &config_dir);
+                set_scan_failure_page_start(0);
+
+                let context = ame_ui::app::StateContext::default();
+                let app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                app.workspace_screen.set("PLUGINS".to_owned());
+                app.show_genesis.set(false);
+                app.transport_feedback.set(None);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 4000,
+                    },
+                )
+                .unwrap();
+
+                // The paint-time catalog scan records every empty
+                // candidate as a failure (the rescan-failure
+                // precedent above), so the listing overflows one
+                // page and NEXT is enabled.
+                let failures =
+                    parse_scan_failures(&core.registry_snapshot_json()).expect("snapshot parses");
+                assert!(
+                    failures.len() > SCAN_FAILURE_VISIBLE_ROWS,
+                    "empty fixtures must overflow one page: {failures:?}"
+                );
+                assert_eq!(scan_failure_page_start(), 0, "paging starts on the first page");
+
+                let next = harness
+                    .find_button_by_action("plugin_manager.scan_failures_next")
+                    .expect("NEXT FAILURES must paint");
+                let bounds = harness.button_bounds(next);
+                assert!(
+                    matches!(harness.click_button(next), Ok(true)),
+                    "NEXT click must land (bounds={bounds:?})"
+                );
+                assert_eq!(
+                    scan_failure_page_start(),
+                    SCAN_FAILURE_VISIBLE_ROWS,
+                    "NEXT must move the slot window to the second page"
+                );
+
+                let _ = harness.refresh();
+                let previous = harness
+                    .find_button_by_action("plugin_manager.scan_failures_previous")
+                    .expect("PREVIOUS FAILURES must paint on page two");
+                let bounds = harness.button_bounds(previous);
+                assert!(
+                    matches!(harness.click_button(previous), Ok(true)),
+                    "PREVIOUS click must land (bounds={bounds:?})"
+                );
+                assert_eq!(
+                    scan_failure_page_start(),
+                    0,
+                    "PREVIOUS must move the slot window back to the first page"
+                );
+
+                let _ = harness.refresh();
+                assert!(
+                    harness
+                        .find_button_by_action("plugin_manager.scan_failures_next")
+                        .is_some(),
+                    "NEXT FAILURES must still paint on the first page (stable census)"
                 );
 
                 restore_env_var("HIRARI_PLUGIN_PATHS", previous_paths);
