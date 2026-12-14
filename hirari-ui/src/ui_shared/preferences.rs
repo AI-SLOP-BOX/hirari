@@ -63,6 +63,12 @@ struct Preferences {
     /// historical default index 2 (2s, the old `FREEZE_TAIL_SECONDS`).
     #[serde(default)]
     freeze_tail_index: Option<u64>,
+    /// Freeze wet/dry capture choice (`true` = WET post-fader baked,
+    /// `false` = DRY pre-fader). Missing means DRY, matching the
+    /// freeze wet/dry thread-local default in
+    /// `shell/render_in_place.rs`.
+    #[serde(default)]
+    freeze_wet: bool,
 }
 
 impl Default for Preferences {
@@ -76,6 +82,7 @@ impl Default for Preferences {
             autosave_interval_secs: None,
             rip_tail_index: None,
             freeze_tail_index: None,
+            freeze_wet: false,
         }
     }
 }
@@ -298,6 +305,10 @@ fn store_freeze_tail_index_at(path: &Path, index: u32) -> std::io::Result<u32> {
     Ok(clamped)
 }
 
+fn store_freeze_wet_at(path: &Path, freeze_wet: bool) -> std::io::Result<()> {
+    merge_key(path, "freeze_wet", &serde_json::Value::Bool(freeze_wet))
+}
+
 /// Full-snapshot writer kept as the seam for the pre-existing
 /// round-trip tests below: it writes every `Preferences` key (values
 /// clamped/normalized by the per-key writers) from the given snapshot.
@@ -326,6 +337,7 @@ fn store_at(path: &Path, preferences: &Preferences) -> std::io::Result<()> {
         path,
         clamp_tail_index(preferences.freeze_tail_index, FREEZE_TAIL_INDEX_DEFAULT),
     )?;
+    store_freeze_wet_at(path, preferences.freeze_wet)?;
     Ok(())
 }
 
@@ -436,12 +448,24 @@ pub(crate) fn load_freeze_tail_index() -> u32 {
     clamp_tail_index(load().freeze_tail_index, FREEZE_TAIL_INDEX_DEFAULT)
 }
 
+/// Persisted freeze wet/dry choice (missing → DRY, the historical
+/// pre-strip capture). The freeze thread-local selection seeds from
+/// this on first use per core and persists best-effort on cycle,
+/// like the freeze tail above.
+pub(crate) fn load_freeze_wet() -> bool {
+    load().freeze_wet
+}
+
 pub(crate) fn store_rip_tail_index(index: u32) -> std::io::Result<u32> {
     store_rip_tail_index_at(&settings_path_required()?, index)
 }
 
 pub(crate) fn store_freeze_tail_index(index: u32) -> std::io::Result<u32> {
     store_freeze_tail_index_at(&settings_path_required()?, index)
+}
+
+pub(crate) fn store_freeze_wet(freeze_wet: bool) -> std::io::Result<()> {
+    store_freeze_wet_at(&settings_path_required()?, freeze_wet)
 }
 
 #[cfg(test)]
@@ -487,6 +511,7 @@ mod tests {
                 autosave_interval_secs: None,
                 rip_tail_index: None,
                 freeze_tail_index: None,
+                freeze_wet: false,
             },
         )
         .unwrap();
@@ -535,6 +560,7 @@ mod tests {
                 autosave_interval_secs: None,
                 rip_tail_index: None,
                 freeze_tail_index: None,
+                freeze_wet: false,
             },
         )
         .unwrap_err();
@@ -561,6 +587,7 @@ mod tests {
                 autosave_interval_secs: None,
                 rip_tail_index: None,
                 freeze_tail_index: None,
+                freeze_wet: false,
             }
         );
 
@@ -578,6 +605,7 @@ mod tests {
                 autosave_interval_secs: None,
                 rip_tail_index: None,
                 freeze_tail_index: None,
+                freeze_wet: false,
             },
         )
         .unwrap();
@@ -595,6 +623,7 @@ mod tests {
                 autosave_interval_secs: Some(300),
                 rip_tail_index: Some(1),
                 freeze_tail_index: Some(2),
+                freeze_wet: false,
             }
         );
 
@@ -612,6 +641,7 @@ mod tests {
                 autosave_interval_secs: Some(300),
                 rip_tail_index: Some(1),
                 freeze_tail_index: Some(2),
+                freeze_wet: false,
             }
         );
         fs::remove_dir_all(root).unwrap();
@@ -639,6 +669,36 @@ mod tests {
         assert_eq!(stored.rip_tail_index, Some(5));
         assert_eq!(stored.freeze_tail_index, Some(0));
         assert_eq!(clamp_tail_index(stored.rip_tail_index, 1), 5);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn freeze_wet_round_trips_without_clobbering_other_keys() {
+        let root = test_directory("freeze-wet");
+        let path = root.join("hirari-ui").join("project-path.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // Missing key reads back as DRY (false).
+        assert!(!load_at(&path).freeze_wet);
+        // The per-key writer stores only its own key.
+        store_freeze_wet_at(&path, true).unwrap();
+        assert!(load_at(&path).freeze_wet);
+        let stored: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(stored["freeze_wet"], true);
+        assert!(stored.get("rip_tail_index").is_none());
+        assert!(stored.get("freeze_tail_index").is_none());
+        store_freeze_wet_at(&path, false).unwrap();
+        assert!(!load_at(&path).freeze_wet);
+        // The full-snapshot writer carries the key too.
+        store_at(
+            &path,
+            &Preferences {
+                freeze_wet: true,
+                ..Preferences::default()
+            },
+        )
+        .unwrap();
+        assert!(load_at(&path).freeze_wet);
         fs::remove_dir_all(root).unwrap();
     }
 

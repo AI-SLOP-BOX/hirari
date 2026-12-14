@@ -160,9 +160,11 @@ thread_local! {
     /// and has no field for them; the app is `Rc`-bound to its creating
     /// UI thread, so a thread-local is equivalent here — the
     /// export-queue-run precedent in `shell/polling_render.rs`.
-    /// Session-only: nothing is persisted to the project or to
-    /// preferences, and an entry keyed by a different (or no) core
-    /// reads back as [`RIP_DEFAULT_OPTIONS`].
+    /// Only the tail choice is persisted (it seeds from the
+    /// preference on first use and persists on cycle; see
+    /// `store_rip_options`); the dry/wet and range choices are
+    /// session-only. An entry keyed by a different (or no) core
+    /// reads back as [`RIP_DEFAULT_OPTIONS`] with the persisted tail.
     static RIP_OPTIONS: std::cell::RefCell<Option<(usize, RenderInPlaceOptions)>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -170,7 +172,9 @@ thread_local! {
 /// Freeze tail choice (seconds beyond the project end captured into
 /// the frozen snapshot), keyed by core identity like the RIP options.
 /// Default index 2 = 2 s, the historical `FREEZE_TAIL_SECONDS`, so
-/// untouched freezes render exactly as before. Session-only.
+/// untouched freezes render exactly as before. Seeded from the
+/// persisted preference on first use per core; cycles persist
+/// best-effort (see `cycle_freeze_tail_for`).
 thread_local! {
     static FREEZE_TAIL_INDEX: std::cell::RefCell<Option<(usize, u32)>> =
         const { std::cell::RefCell::new(None) };
@@ -203,8 +207,9 @@ fn cycle_freeze_tail_for(core_key: usize) -> u32 {
 
 /// Freeze wet/dry choice, keyed by core like the freeze tail. Default
 /// `false` (DRY): the historical pre-strip capture, byte-identical to
-/// freezes made before this cycler existed. Session-only: the choice
-/// applies to the next freeze start; the snapshot's wet-ness itself is
+/// freezes made before this cycler existed. Seeded from the persisted
+/// preference on first use per core and persisted best-effort on
+/// cycle, like the freeze tail; the snapshot's wet-ness itself is
 /// carried by the frozen store and its on-disk artifact marker.
 /// Freeze naming differs from RIP naming (see `track_freeze_host`):
 /// freeze DRY captures pre-fader (live strip applies on playback),
@@ -216,15 +221,21 @@ thread_local! {
 }
 
 fn freeze_wet_for(core_key: usize) -> bool {
-    FREEZE_WET.with(|slot| match slot.borrow().as_ref() {
-        Some((key, wet)) if *key == core_key => *wet,
-        _ => false,
+    let hit = FREEZE_WET.with(|slot| match slot.borrow().as_ref() {
+        Some((key, wet)) if *key == core_key => Some(*wet),
+        _ => None,
+    });
+    hit.unwrap_or_else(|| {
+        let wet = crate::ui_shared::preferences::load_freeze_wet();
+        FREEZE_WET.with(|slot| *slot.borrow_mut() = Some((core_key, wet)));
+        wet
     })
 }
 
 fn cycle_freeze_wet_for(core_key: usize) -> bool {
     let next = !freeze_wet_for(core_key);
     FREEZE_WET.with(|slot| *slot.borrow_mut() = Some((core_key, next)));
+    let _ = crate::ui_shared::preferences::store_freeze_wet(next);
     next
 }
 
