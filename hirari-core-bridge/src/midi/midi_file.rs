@@ -7,8 +7,10 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
 
-use crate::project_contracts::MidiNoteContract;
-use crate::project_contracts::{TempoEventContract, TimeSignatureEventContract};
+use crate::project_contracts::{
+    ClipControllerEventContract, ClipControllerKind, MidiNoteContract, TempoEventContract,
+    TimeSignatureEventContract,
+};
 
 const PPQ: u32 = 480;
 const MAX_NOTES: usize = 1_000_000;
@@ -25,6 +27,19 @@ pub struct MidiExportNote {
     pub note: MidiNoteContract,
     pub start_beat: f64,
     pub end_beat: f64,
+}
+
+/// One clip-controller event positioned for SMF export, mirroring
+/// [`MidiExportNote`]. Clip-controller lanes are channel-less (the SMF
+/// importer merges channels per kind), so the export channel travels
+/// alongside the event instead of living in the contract; callers with
+/// no per-event channel use channel 0, which the importer merges back
+/// onto the same lane.
+#[derive(Debug, Clone)]
+pub struct MidiExportController {
+    pub event: ClipControllerEventContract,
+    pub start_beat: f64,
+    pub channel: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -470,6 +485,7 @@ fn parse_midi_track(
 enum EventKind {
     NoteOff,
     Lyric(String),
+    Controller(ImportedMidiControllerKind, i32),
     NoteOn,
 }
 
@@ -701,7 +717,35 @@ pub fn write_standard_midi_with_maps(
     tempo_map: &[TempoEventContract],
     time_signature_map: &[TimeSignatureEventContract],
 ) -> Result<usize, String> {
-    if path.as_os_str().is_empty() || notes.len() > MAX_NOTES {
+    write_standard_midi_with_maps_and_controllers(
+        path,
+        notes,
+        &[],
+        tempo_map,
+        time_signature_map,
+    )
+}
+
+/// Exports notes, clip-controller events, tempo changes, and time
+/// signatures in one SMF transaction. Controllers land in the track
+/// chunk of their `track_id` (a controllers-only track still gets a
+/// chunk), encoded as pitch-bend/CC channel events on each event's
+/// export channel, so an imported SMF's bend/CC lanes survive export
+/// instead of being dropped with the notes-only path (and, on tracks
+/// carrying notes, re-import onto the same lanes). Returns the number
+/// of exported notes, matching
+/// [`write_standard_midi_with_maps`].
+pub fn write_standard_midi_with_maps_and_controllers(
+    path: &Path,
+    notes: &[MidiExportNote],
+    controllers: &[MidiExportController],
+    tempo_map: &[TempoEventContract],
+    time_signature_map: &[TimeSignatureEventContract],
+) -> Result<usize, String> {
+    if path.as_os_str().is_empty()
+        || notes.len() > MAX_NOTES
+        || controllers.len() > crate::project::MAX_PROJECT_CLIP_CONTROLLER_EVENTS
+    {
         return Err("invalid MIDI export path or note count".into());
     }
     let mut grouped = BTreeMap::<u32, Vec<MidiEvent>>::new();
@@ -746,6 +790,32 @@ pub fn write_standard_midi_with_maps(
             velocity: 0,
         });
     }
+    for positioned in controllers {
+        let event = &positioned.event;
+        event.validate().map_err(|error| error.to_string())?;
+        if !positioned.start_beat.is_finite()
+            || positioned.start_beat < 0.0
+            || positioned.channel > 15
+        {
+            return Err("invalid MIDI controller beat position".into());
+        }
+        let tick = beat_to_tick(positioned.start_beat)
+            .ok_or_else(|| "MIDI controller position is out of range".to_owned())?;
+        let kind = match event.kind {
+            ClipControllerKind::PitchBend => ImportedMidiControllerKind::PitchBend,
+            ClipControllerKind::Cc { number } => ImportedMidiControllerKind::Cc { number },
+        };
+        grouped
+            .entry(event.track_id)
+            .or_default()
+            .push(MidiEvent {
+                tick,
+                kind: EventKind::Controller(kind, event.value),
+                channel: positioned.channel,
+                pitch: 0,
+                velocity: 0,
+            });
+    }
 
     let track_count = grouped.len().saturating_add(1);
     if track_count > usize::from(u16::MAX) {
@@ -766,7 +836,8 @@ pub fn write_standard_midi_with_maps(
             let order = match &event.kind {
                 EventKind::NoteOff => 0u8,
                 EventKind::Lyric(_) => 1,
-                EventKind::NoteOn => 2,
+                EventKind::Controller(..) => 2,
+                EventKind::NoteOn => 3,
             };
             (event.tick, order)
         });
@@ -790,6 +861,21 @@ pub fn write_standard_midi_with_maps(
                     push_vlq(&mut encoded, text.len() as u32);
                     encoded.extend_from_slice(text.as_bytes());
                 }
+                EventKind::Controller(kind, value) => match kind {
+                    ImportedMidiControllerKind::PitchBend => {
+                        // Validation bounds value to -8192..=8191, so the
+                        // unsigned 14-bit pair always fits without clamping.
+                        let raw = (value + 8192) as u32;
+                        encoded.push(0xe0 | event.channel);
+                        encoded.push((raw & 0x7f) as u8);
+                        encoded.push(((raw >> 7) & 0x7f) as u8);
+                    }
+                    ImportedMidiControllerKind::Cc { number } => {
+                        encoded.push(0xb0 | event.channel);
+                        encoded.push(number);
+                        encoded.push(value as u8);
+                    }
+                },
             }
             cursor = event.tick;
         }
@@ -831,7 +917,13 @@ mod tests;
 
 #[cfg(test)]
 mod controller_tests {
-    use super::{parse_standard_midi, ImportedMidiController, ImportedMidiControllerKind};
+    use super::{
+        parse_standard_midi, write_standard_midi_with_maps_and_controllers, ImportedMidiController,
+        ImportedMidiControllerKind, MidiExportController,
+    };
+    use crate::project_contracts::{
+        ClipControllerEventContract, ClipControllerKind, TempoEventContract,
+    };
 
     fn vlq(mut value: u32) -> Vec<u8> {
         let mut bytes = vec![(value & 0x7f) as u8];
@@ -937,6 +1029,109 @@ mod controller_tests {
             "bend/CC events (incl. running status) retained in file order; \
              the programme change has no lane kind and stays discarded"
         );
+    }
+
+    fn export_controller(
+        beat: f64,
+        kind: ClipControllerKind,
+        value: i32,
+        channel: u8,
+    ) -> MidiExportController {
+        MidiExportController {
+            event: ClipControllerEventContract {
+                track_id: 7,
+                region_id: 0,
+                kind,
+                sample: 0,
+                value,
+            },
+            start_beat: beat,
+            channel,
+        }
+    }
+
+    #[test]
+    fn exported_controllers_round_trip_through_the_parser() {
+        let path = std::env::temp_dir()
+            .join(format!("hirari-smf-export-controllers-{}.mid", std::process::id()));
+        let controllers = [
+            export_controller(0.0, ClipControllerKind::PitchBend, -8192, 0),
+            export_controller(0.0, ClipControllerKind::Cc { number: 11 }, 99, 0),
+            export_controller(0.5, ClipControllerKind::Cc { number: 1 }, 42, 5),
+            export_controller(1.5, ClipControllerKind::PitchBend, 8191, 0),
+        ];
+        let count = write_standard_midi_with_maps_and_controllers(
+            &path,
+            &[],
+            &controllers,
+            &[TempoEventContract {
+                beat: 0.0,
+                bpm: 120.0,
+                ramp: false,
+            }],
+            &[],
+        )
+        .expect("SMF export with controllers must succeed");
+        assert_eq!(count, 0, "the export count stays the note count");
+        let bytes = std::fs::read(&path).expect("read back exported SMF");
+        let parsed = parse_standard_midi(&bytes).expect("exported SMF must parse");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(parsed.tracks.len(), 2, "conductor plus the controller track");
+        assert_eq!(
+            parsed.tracks[1].controllers,
+            vec![
+                ImportedMidiController {
+                    tick: 0,
+                    kind: ImportedMidiControllerKind::PitchBend,
+                    value: -8192,
+                    midi_channel: 0,
+                },
+                ImportedMidiController {
+                    tick: 0,
+                    kind: ImportedMidiControllerKind::Cc { number: 11 },
+                    value: 99,
+                    midi_channel: 0,
+                },
+                ImportedMidiController {
+                    tick: 240,
+                    kind: ImportedMidiControllerKind::Cc { number: 1 },
+                    value: 42,
+                    midi_channel: 5,
+                },
+                ImportedMidiController {
+                    tick: 720,
+                    kind: ImportedMidiControllerKind::PitchBend,
+                    value: 8191,
+                    midi_channel: 0,
+                },
+            ],
+            "bend/CC events must survive export -> parse with ticks, values and channels"
+        );
+    }
+
+    #[test]
+    fn an_out_of_range_export_channel_is_refused_without_publishing() {
+        let path = std::env::temp_dir()
+            .join(format!("hirari-smf-export-bad-channel-{}.mid", std::process::id()));
+        let controllers = [export_controller(
+            0.0,
+            ClipControllerKind::Cc { number: 1 },
+            42,
+            16,
+        )];
+        assert!(write_standard_midi_with_maps_and_controllers(
+            &path,
+            &[],
+            &controllers,
+            &[TempoEventContract {
+                beat: 0.0,
+                bpm: 120.0,
+                ramp: false,
+            }],
+            &[],
+        )
+        .is_err());
+        assert!(!path.exists(), "a refused export must not publish a file");
     }
 
     #[test]

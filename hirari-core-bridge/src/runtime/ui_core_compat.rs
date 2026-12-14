@@ -1580,6 +1580,11 @@ impl HirariCore {
             .lock()
             .map_err(|_| "MIDI note state unavailable".to_owned())?
             .clone();
+        let controllers = self
+            .clip_controller_events
+            .lock()
+            .map_err(|_| "MIDI controller state unavailable".to_owned())?
+            .clone();
         let Some(engine) = self.engine_opt() else {
             return Err("audio engine unavailable".into());
         };
@@ -1644,9 +1649,21 @@ impl HirariCore {
                 note,
             });
         }
-        crate::midi_file::write_standard_midi_with_maps(
+        // Clip-controller lanes are channel-less storage (the SMF
+        // importer merges channels per kind), so events export on
+        // channel 0 and re-import onto the same lanes.
+        let positioned_controllers = controllers
+            .iter()
+            .map(|event| crate::midi_file::MidiExportController {
+                start_beat: engine.samples_to_beats(event.sample),
+                channel: 0,
+                event: event.clone(),
+            })
+            .collect::<Vec<_>>();
+        crate::midi_file::write_standard_midi_with_maps_and_controllers(
             std::path::Path::new(path),
             &positioned,
+            &positioned_controllers,
             &tempo_map,
             &time_signature_map,
         )
