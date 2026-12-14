@@ -211,6 +211,16 @@ impl Default for CompingOrchestrator {
 impl CompingOrchestrator {
     const MAX_RENDER_FRAMES: usize = 64 * 1024 * 1024;
 
+    /// Aggregate admission caps mirrored from the project document
+    /// (`MAX_PROJECT_COMP_TAKES` / `MAX_PROJECT_COMP_SEGMENTS` in
+    /// `project.rs`): document validation refuses a comp table past
+    /// these counts, so every in-memory mutation and the audit that
+    /// snapshot restore gates on must refuse past them too — otherwise
+    /// a comp could be built or restored live that no save could ever
+    /// write back.
+    const MAX_TAKES: usize = crate::project::MAX_PROJECT_COMP_TAKES;
+    const MAX_SEGMENTS: usize = crate::project::MAX_PROJECT_COMP_SEGMENTS;
+
     fn segment_fits_take(&self, segment: &CompSegment) -> bool {
         let Some(take) = self.takes.iter().find(|take| take.id == segment.take_id) else {
             return false;
@@ -270,6 +280,9 @@ impl CompingOrchestrator {
                 len: next - pos,
                 crossfade_samples: crossfade_samples.min((next - pos) as u32),
             });
+            if segments.len() > Self::MAX_SEGMENTS {
+                return false;
+            }
             if next == end {
                 break;
             }
@@ -328,6 +341,7 @@ impl CompingOrchestrator {
         // absolute bit-accuracy and zero-latency.
         // Rust's ArrangementEngine ensures bit-accurate arrangement synchronization.
         if take.id == 0
+            || self.takes.len() >= Self::MAX_TAKES
             || take.name.trim().is_empty()
             || take.start_sample >= take.end_sample
             || !take_regions_valid(&take)
@@ -416,6 +430,9 @@ impl CompingOrchestrator {
     pub fn set_segments(&mut self, mut segments: Vec<CompSegment>) {
         // INDUSTRIAL: Implementation of high-performance segment management.
         // Rust's SegmentEngine ensures bit-accurate arrangement distribution.
+        if segments.len() > Self::MAX_SEGMENTS {
+            return;
+        }
         segments.sort_by_key(|s| s.start);
         if segments.iter().any(|segment| {
             segment.len == 0
@@ -457,6 +474,9 @@ impl CompingOrchestrator {
             let existing_end = existing.start.saturating_add(existing.len);
             segment.start < existing_end && existing.start < end
         }) {
+            return false;
+        }
+        if self.current_comp.len() >= Self::MAX_SEGMENTS {
             return false;
         }
         self.current_comp.push(segment);
@@ -511,7 +531,7 @@ impl CompingOrchestrator {
             len: end - start,
             crossfade_samples: crossfade_samples.min((end - start).min(u32::MAX as u64) as u32),
         });
-        if candidate.len() > 1_000_000 {
+        if candidate.len() > Self::MAX_SEGMENTS {
             return false;
         }
         candidate.sort_by_key(|segment| segment.start);
@@ -530,7 +550,12 @@ impl CompingOrchestrator {
 
     /// INDUSTRIAL: Performs a forensic audit of the project-wide arrangement synchronization graph.
     pub fn audit_comping(&self) -> bool {
-        self.takes.iter().all(|take| {
+        // Caps first: an oversized table fails here without paying the
+        // pairwise take scan below, and every restore/save gate that
+        // audits before admitting a snapshot refuses it wholesale.
+        self.takes.len() <= Self::MAX_TAKES
+            && self.current_comp.len() <= Self::MAX_SEGMENTS
+            && self.takes.iter().all(|take| {
             take.id != 0
                 && !take.name.trim().is_empty()
                 && take.start_sample < take.end_sample
@@ -1020,6 +1045,103 @@ mod tests {
             None
         );
         assert_eq!(comp.current_comp, before);
+    }
+
+    #[test]
+    fn aggregate_caps_mirror_project_admission_and_refuse_overflow() {
+        // Project document admission refuses more than
+        // `MAX_PROJECT_COMP_TAKES` takes or `MAX_PROJECT_COMP_SEGMENTS`
+        // segments, so building or auditing past either cap here would
+        // strand a live comp no save could write back. Every mutation
+        // path and the audit restore gates on must refuse at the cap.
+        let max_takes = crate::project::MAX_PROJECT_COMP_TAKES;
+        let max_segments = crate::project::MAX_PROJECT_COMP_SEGMENTS;
+        let take = |id: u32| Take {
+            id,
+            name: format!("Take {id}"),
+            start_sample: 0,
+            end_sample: 1000,
+            regions: Vec::new(),
+            lane: false,
+        };
+        let segments = |count: usize, len: u64| {
+            (0..count)
+                .map(|index| CompSegment {
+                    take_id: 1,
+                    start: index as u64 * len,
+                    len,
+                    crossfade_samples: 0,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // Takes: a full table refuses one more (built directly so the
+        // test does not pay add_take's duplicate scan per row), and an
+        // oversized table fails the audit snapshot restore gates on.
+        let mut comp = CompingOrchestrator {
+            takes: (1..=max_takes as u32).map(|id| take(id)).collect(),
+            current_comp: Vec::new(),
+        };
+        comp.add_take(take(max_takes as u32 + 1));
+        assert_eq!(comp.takes.len(), max_takes, "add_take must refuse past the cap");
+        comp.takes.push(take(max_takes as u32 + 1));
+        assert!(!comp.audit_comping(), "oversized take table must fail audit");
+
+        // Segments: set_segments refuses past the cap and keeps the
+        // prior comp; the audit refuses an oversized table outright.
+        let mut comp = CompingOrchestrator::new();
+        comp.add_take(Take {
+            id: 1,
+            name: "Wide".into(),
+            start_sample: 0,
+            end_sample: (max_segments as u64 + 2) * 10,
+            regions: Vec::new(),
+            lane: false,
+        });
+        comp.set_segments(vec![CompSegment {
+            take_id: 1,
+            start: 0,
+            len: 10,
+            crossfade_samples: 0,
+        }]);
+        comp.set_segments(segments(max_segments + 1, 10));
+        assert_eq!(comp.current_comp.len(), 1, "oversized set_segments must not install");
+        let oversized = CompingOrchestrator {
+            takes: comp.takes.clone(),
+            current_comp: segments(max_segments + 1, 10),
+        };
+        assert!(!oversized.audit_comping(), "oversized segment table must fail audit");
+
+        // At the cap exactly: the table audits clean, replacing an
+        // existing interval still works, but growing it refuses, and a
+        // swipe whose split fragments would exceed the cap refuses
+        // without mutating.
+        comp.current_comp = segments(max_segments, 10);
+        assert!(comp.audit_comping(), "a table at the cap must audit clean");
+        assert!(comp.add_segment(CompSegment {
+            take_id: 1,
+            start: 0,
+            len: 10,
+            crossfade_samples: 4,
+        }));
+        assert!(!comp.add_segment(CompSegment {
+            take_id: 1,
+            start: (max_segments as u64 + 1) * 10,
+            len: 10,
+            crossfade_samples: 0,
+        }));
+        assert_eq!(comp.current_comp.len(), max_segments);
+        comp.add_take(Take {
+            id: 2,
+            name: "Wide 2".into(),
+            start_sample: 0,
+            end_sample: (max_segments as u64 + 2) * 10,
+            regions: Vec::new(),
+            lane: false,
+        });
+        let before = comp.current_comp.clone();
+        assert!(!comp.swipe_take_region(2, 15, 25, 0));
+        assert_eq!(comp.current_comp, before, "an overflowing swipe must not mutate");
     }
 }
 

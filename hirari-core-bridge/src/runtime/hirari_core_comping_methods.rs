@@ -366,7 +366,12 @@ impl HirariCore {
             return false;
         };
         segments.sort_by_key(|segment| segment.start);
-        let valid = segments.iter().all(|segment| {
+        // Mirror the document admission cap (and the orchestrator's own
+        // refusal in `set_segments`): past it the bulk replace would
+        // silently keep the old comp while reporting success instead
+        // of refusing the oversized request outright.
+        let valid = segments.len() <= crate::project::MAX_PROJECT_COMP_SEGMENTS
+            && segments.iter().all(|segment| {
             segment.len > 0
                 && segment.crossfade_samples as u64 <= segment.len
                 && segment.start <= u64::MAX - segment.len
@@ -465,9 +470,15 @@ impl HirariCore {
             crossfade_samples,
         });
         next.sort_by_key(|segment| segment.start);
-        if next.windows(2).any(|pair| {
-            pair[0].start.saturating_add(pair[0].len) > pair[1].start
-        }) {
+        // Same admission mirror as `set_comp_segments`: `set_segments`
+        // below refuses an oversized candidate by keeping the old comp,
+        // which would otherwise audit clean and report a swipe that
+        // never landed.
+        if next.len() > crate::project::MAX_PROJECT_COMP_SEGMENTS
+            || next.windows(2).any(|pair| {
+                pair[0].start.saturating_add(pair[0].len) > pair[1].start
+            })
+        {
             return false;
         }
         let mut candidate = comp.clone();
@@ -1392,6 +1403,76 @@ mod comp_flatten_tests {
             "undo must restore the lane take: {restored}"
         );
         assert_eq!(restored["takes"][0]["lane"], true);
+    }
+
+    #[test]
+    fn comp_snapshot_and_bulk_replace_refuse_past_the_admission_caps() {
+        // Document admission caps the comp table at
+        // `MAX_PROJECT_COMP_SEGMENTS` segments; a snapshot restore or a
+        // bulk segment replace past that cap must refuse wholesale
+        // (leaving the live comp untouched) instead of admitting a
+        // state no save could write back. The lane take keeps the
+        // audio-mask path out of the picture.
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let track = core.add_midi_track();
+        assert_ne!(track, 0);
+        let snapshot = serde_json::json!({
+            "takes": [{
+                "id": 5, "name": "MIDI Pass 1", "start_sample": 0,
+                "end_sample": 48000, "lane": true,
+                "regions": [{"track_id": track, "region_id": 0}]
+            }],
+            "current_comp": []
+        })
+        .to_string();
+        assert!(core.restore_comping_snapshot_json(&snapshot));
+        let before = core.comping_snapshot_json();
+
+        let oversized = comping::CompingOrchestrator {
+            takes: vec![comping::Take {
+                id: 5,
+                name: "MIDI Pass 1".into(),
+                start_sample: 0,
+                end_sample: 4_800_000,
+                regions: vec![comping::TakeRegion {
+                    track_id: track,
+                    region_id: 0,
+                }],
+                lane: true,
+            }],
+            current_comp: (0..=crate::project::MAX_PROJECT_COMP_SEGMENTS)
+                .map(|index| comping::CompSegment {
+                    take_id: 5,
+                    start: index as u64,
+                    len: 1,
+                    crossfade_samples: 0,
+                })
+                .collect(),
+        };
+        let oversized_json = serde_json::to_string(&oversized).expect("oversized snapshot");
+        assert!(
+            !core.restore_comping_snapshot_json(&oversized_json),
+            "a snapshot past the segment cap must be refused"
+        );
+        assert_eq!(
+            core.comping_snapshot_json(),
+            before,
+            "a refused restore must leave the live comp untouched"
+        );
+
+        let bulk: Vec<(u32, u64, u64, u32)> = (0..=crate::project::MAX_PROJECT_COMP_SEGMENTS)
+            .map(|index| (5, index as u64, 1, 0))
+            .collect();
+        assert!(
+            !core.set_comp_segments(&bulk),
+            "a bulk replace past the segment cap must be refused"
+        );
+        assert_eq!(
+            core.comping_snapshot_json(),
+            before,
+            "a refused bulk replace must leave the live comp untouched"
+        );
     }
 
     #[test]
