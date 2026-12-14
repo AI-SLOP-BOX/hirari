@@ -1886,6 +1886,13 @@ fn notation_onset_bucket(beat: f64) -> i64 {
 /// keyed by the group's first index (input order), members in input
 /// order. Voice separation (batch 453): tones from different voices
 /// at one onset are independent lines, never one chord stem.
+/// Grace tones chord only among themselves: the grace pass below
+/// runs the same grouping over grace notes alone, so a grace and
+/// a plain tone at one onset never join one chord (the batch 539
+/// pin), while same-onset graces form one chord whose non-owner
+/// tones share the owner's stem — and its slash, since the
+/// painter draws stem+slash only when `chord_stem_shared` is
+/// `None`.
 /// Pure detection shared by the beam grouper and the layout's
 /// shared-stem assignment. Non-finite onsets never chord.
 fn notation_chord_onsets(
@@ -1893,47 +1900,51 @@ fn notation_chord_onsets(
 ) -> std::collections::HashMap<usize, Vec<usize>> {
     let mut out: std::collections::HashMap<usize, Vec<usize>> =
         std::collections::HashMap::new();
-    for on_treble in [true, false] {
-        for voice in 0..=3u8 {
-            let mut order: Vec<usize> = (0..notes.len())
-                .filter(|&index| {
-                    (notes[index].steps >= 2) == on_treble && notes[index].voice == voice && !notes[index].grace
-                })
-                .collect();
-        order.sort_by(|&a, &b| {
-            notes[a]
-                .start_beat
-                .total_cmp(&notes[b].start_beat)
-                .then_with(|| notes[b].steps.cmp(&notes[a].steps))
-        });
-        let mut i = 0;
-        while i < order.len() {
-            let first = order[i];
-            if !notes[first].start_beat.is_finite() {
-                i += 1;
-                continue;
-            }
-            let mut members = vec![first];
-            let mut j = i + 1;
-            while j < order.len() {
-                let cur = order[j];
-                if !notes[cur].start_beat.is_finite() {
-                    break;
+    for grace in [false, true] {
+        for on_treble in [true, false] {
+            for voice in 0..=3u8 {
+                let mut order: Vec<usize> = (0..notes.len())
+                    .filter(|&index| {
+                        (notes[index].steps >= 2) == on_treble
+                            && notes[index].voice == voice
+                            && notes[index].grace == grace
+                    })
+                    .collect();
+                order.sort_by(|&a, &b| {
+                    notes[a]
+                        .start_beat
+                        .total_cmp(&notes[b].start_beat)
+                        .then_with(|| notes[b].steps.cmp(&notes[a].steps))
+                });
+                let mut i = 0;
+                while i < order.len() {
+                    let first = order[i];
+                    if !notes[first].start_beat.is_finite() {
+                        i += 1;
+                        continue;
+                    }
+                    let mut members = vec![first];
+                    let mut j = i + 1;
+                    while j < order.len() {
+                        let cur = order[j];
+                        if !notes[cur].start_beat.is_finite() {
+                            break;
+                        }
+                        if (notes[cur].start_beat - notes[first].start_beat).abs()
+                            > NOTATION_JOIN_TOLERANCE_BEATS
+                        {
+                            break;
+                        }
+                        members.push(cur);
+                        j += 1;
+                    }
+                    if members.len() >= 2 {
+                        out.insert(first, members);
+                        i = j;
+                    } else {
+                        i += 1;
+                    }
                 }
-                if (notes[cur].start_beat - notes[first].start_beat).abs()
-                    > NOTATION_JOIN_TOLERANCE_BEATS
-                {
-                    break;
-                }
-                members.push(cur);
-                j += 1;
-            }
-            if members.len() >= 2 {
-                out.insert(first, members);
-                i = j;
-            } else {
-                i += 1;
-            }
             }
         }
     }
@@ -2035,8 +2046,8 @@ fn notation_beam_groups(
             // Batch 539: grace notes beam into the following
             // abutting run (the conventional grace-to-main beam);
             // an isolated grace still drops out as a singleton
-            // flush. Grace CHORDS (same-onset graces) beam only
-            // from their last tone — declared v1 limit.
+            // flush. Grace chords never reach this branch: they
+            // are chord events above and beam as one shared stem.
             eligible: notation_flag_count(note.length_beats) > 0,
         });
     }
@@ -12707,6 +12718,76 @@ mod tests {
         let (from, to) = notation_grace_slash(100.0, 50.0, 28.0);
         assert_eq!(from, (97.0, 36.5));
         assert_eq!(to, (103.0, 30.5));
+    }
+
+    #[test]
+    fn grace_chords_share_one_owner_stem_into_the_main_run() {
+        // Same-onset grace tones form their own chord (never with
+        // a plain tone): the tone farthest from the middle line
+        // owns the shared stem, exactly like a plain chord, and
+        // the grace chord beams as one event into the abutting
+        // mains. The grace+plain mix pin stays in
+        // `grace_notes_stand_alone_from_beams_chords_and_tuplets`.
+        let mut grace_low = render_test_note(64, 0.0, 0.5); // E4, step 2
+        grace_low.grace = true;
+        let mut grace_high = render_test_note(67, 0.0, 0.5); // G4, step 4
+        grace_high.grace = true;
+        let notes = vec![
+            grace_low,
+            grace_high,
+            render_test_note(69, 0.5, 0.5), // A4 main
+            render_test_note(71, 1.0, 0.5), // B4 main
+        ];
+        let (layout, groups) = notation_layout_notes(&notes, &[0.0, 4.0], &[]);
+        // Chord tones ride in onset order (steps descending: G4
+        // before E4), matching plain-chord ordering.
+        assert_eq!(
+            groups,
+            vec![vec![1, 0, 2, 3]],
+            "grace chord beams as one event: {groups:?}"
+        );
+        assert!(layout.iter().all(|note| note.beamed));
+        // Owner: E4 (step 2, dist 4 from the treble middle step 6)
+        // vs G4 (step 4, dist 2) -> E4 owns; the painter draws the
+        // stem+slash only for the owner (shared tones skip both).
+        assert_eq!(
+            layout[0].chord_stem_shared, None,
+            "E4 grace owns the chord stem"
+        );
+        assert_eq!(
+            layout[1].chord_stem_shared,
+            Some(0),
+            "G4 grace shares E4's stem"
+        );
+        assert_eq!(
+            layout[2].chord_stem_shared, None,
+            "main tones keep their own stems"
+        );
+        assert_eq!(layout[3].chord_stem_shared, None);
+        assert_eq!(layout[1].stem_x, layout[0].stem_x);
+        assert_eq!(layout[1].stem_tip_y, layout[0].stem_tip_y);
+
+        // Unbeamed grace chord: still one shared stem, no beam.
+        let mut lone_low = render_test_note(64, 0.0, 0.5);
+        lone_low.grace = true;
+        let mut lone_high = render_test_note(67, 0.0, 0.5);
+        lone_high.grace = true;
+        let (pair_layout, pair_groups) =
+            notation_layout_notes(&[lone_low, lone_high], &[0.0, 4.0], &[]);
+        assert!(
+            pair_groups.is_empty(),
+            "unbeamed grace chord: {pair_groups:?}"
+        );
+        assert_eq!(
+            pair_layout[0].chord_stem_shared, None,
+            "E4 grace owns the unbeamed stem"
+        );
+        assert_eq!(
+            pair_layout[1].chord_stem_shared,
+            Some(0),
+            "G4 grace shares it"
+        );
+        assert!(!pair_layout[0].beamed && !pair_layout[1].beamed);
     }
 
     #[test]
