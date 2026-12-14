@@ -9,6 +9,14 @@ pub struct PitchCorrectorEngine {
 
 impl PitchCorrectorEngine {
     pub fn new(sr: f64) -> Self {
+        // Acceptance mirrors the audit/process gate: an out-of-range rate
+        // falls back instead of building an engine that can never pass
+        // its own audit (and so silently no-ops in `process`).
+        let sr = if crate::dsp_limits::is_supported_sample_rate(sr) {
+            sr
+        } else {
+            48_000.0
+        };
         Self {
             sample_rate: sr,
             prev_sample: 0.0,
@@ -149,6 +157,43 @@ mod tests {
         assert!(!engine.audit_pitch_corrector());
         engine.current_ratio = 1.0;
         engine.active_scale_degrees = [false; 12];
+        assert!(!engine.audit_pitch_corrector());
+    }
+
+    #[test]
+    fn constructor_uses_the_shared_sample_rate_gate_like_the_audit() {
+        for rejected in [
+            0.0,
+            -48_000.0,
+            1.0,
+            100.0,
+            7_999.9,
+            384_000.1,
+            1.0e9,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let engine = PitchCorrectorEngine::new(rejected);
+            assert_eq!(engine.sample_rate, 48_000.0, "{rejected} must fall back");
+            assert!(engine.audit_pitch_corrector(), "{rejected}");
+        }
+        for accepted in [
+            crate::dsp_limits::MIN_SAMPLE_RATE,
+            44_100.0,
+            48_000.0,
+            crate::dsp_limits::MAX_SAMPLE_RATE,
+        ] {
+            let engine = PitchCorrectorEngine::new(accepted);
+            assert_eq!(engine.sample_rate, accepted);
+            assert!(engine.audit_pitch_corrector(), "{accepted}");
+        }
+        // The audit itself stays on the shared gate for rates assigned
+        // directly to the public field after construction.
+        let mut engine = PitchCorrectorEngine::new(48_000.0);
+        engine.sample_rate = 100.0;
+        assert!(!engine.audit_pitch_corrector());
+        engine.sample_rate = 384_000.1;
         assert!(!engine.audit_pitch_corrector());
     }
 
