@@ -272,7 +272,7 @@ pub(crate) unsafe extern "C" fn hirari_native_delay_prepare(
         return;
     };
     let runtime = unsafe { &mut *state.runtime.get() };
-    runtime.sample_rate = if sample_rate.is_finite() && sample_rate > 0.0 {
+    runtime.sample_rate = if crate::dsp_limits::is_supported_sample_rate(sample_rate) {
         sample_rate
     } else {
         44_100.0
@@ -673,3 +673,40 @@ pub(crate) unsafe extern "C" fn hirari_native_stereo_width_process(
 // plumbing. The kind table below lets one C++ adapter cover them all, and the
 // per-effect differences (prepare, tail length, parameter accessor, display
 // name) stay in Rust next to the processors themselves.
+
+#[cfg(test)]
+mod delay_prepare_tests {
+    fn prepared_rate(sample_rate: f64) -> f64 {
+        let raw = super::hirari_native_delay_create();
+        assert!(!raw.is_null());
+        unsafe { super::hirari_native_delay_prepare(raw, sample_rate) };
+        let state = unsafe { &*raw.cast::<super::super::DelayState>() };
+        let rate = unsafe { (*state.runtime.get()).sample_rate };
+        unsafe { super::hirari_native_delay_destroy(raw) };
+        rate
+    }
+
+    #[test]
+    fn unsupported_rates_fall_back_to_the_module_default() {
+        for rejected in [
+            0.0,
+            -1.0,
+            100.0,
+            1_000.0,
+            7_999.9,
+            384_000.1,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            assert_eq!(prepared_rate(rejected), 44_100.0, "{rejected} must fall back");
+        }
+    }
+
+    #[test]
+    fn supported_rates_are_kept_exactly() {
+        for accepted in [8_000.0, 44_100.0, 48_000.0, 96_000.0, 384_000.0] {
+            assert_eq!(prepared_rate(accepted), accepted, "{accepted} must be kept");
+        }
+    }
+}
