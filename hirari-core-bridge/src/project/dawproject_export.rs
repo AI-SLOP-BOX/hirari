@@ -272,6 +272,29 @@ pub(in crate::dawproject) fn build_project_xml(
                     effective_source_length as f64 / f64::from(sample_rate)
                 )
             };
+            // DAWproject v1 carries no per-clip warp ratio: a
+            // non-default ratio rides as a custom warpRatio
+            // clip attribute (only when set, so plain clips
+            // keep the historical byte shape; re-import
+            // defaults to 1.0 when absent). The ratio is not
+            // exactly derivable from the exported length and
+            // source span: deriving a timeline length from a
+            // source span rounds up (ceil), warp markers can
+            // fix the timeline span independently of the
+            // ratio, and validation only bounds the ratio
+            // (plus its trim implication) instead of enforcing
+            // length == ceil(source / (ratio * rate
+            // conversion)). So a non-default ratio is always
+            // written rather than suppressed as derived; the
+            // import-side derivation it could be suppressed
+            // against is exactly the 1.0 default.
+            let warp_ratio_attr = if (region.warp_ratio - 1.0).abs() > f64::EPSILON
+                && (0.5..=2.0).contains(&region.warp_ratio)
+            {
+                format!(" warpRatio=\"{:.9}\"", region.warp_ratio)
+            } else {
+                String::new()
+            };
             let mut clip_lanes = String::new();
             if (region.clip_gain - 1.0).abs() > f32::EPSILON {
                 clip_lanes.push_str(&format!(
@@ -290,7 +313,7 @@ pub(in crate::dawproject) fn build_project_xml(
             // non-sequential id survives the round trip; unlike the
             // custom attributes above it is always written.
             lanes.push_str(&format!(
-                "<Clips id=\"clips-{}-{}\" timeUnit=\"beats\"><Clip id=\"clip-{}\" name=\"{}\" time=\"{clip_start:.9}\" duration=\"{clip_duration:.9}\" contentTimeUnit=\"seconds\" playStart=\"{source_offset:.9}\" enable=\"{}\" fadeTimeUnit=\"seconds\" fadeInTime=\"{fade_in:.9}\" fadeOutTime=\"{fade_out:.9}\"{fade_in_shape_attr}{fade_out_shape_attr}{locked_attr}{reverse_attr}{loop_count_attr}{source_length_attr}>{audio_warps}<Lanes id=\"clip-lanes-{}-{}\" timeUnit=\"beats\">{clip_lanes}</Lanes></Clip></Clips>",
+                "<Clips id=\"clips-{}-{}\" timeUnit=\"beats\"><Clip id=\"clip-{}\" name=\"{}\" time=\"{clip_start:.9}\" duration=\"{clip_duration:.9}\" contentTimeUnit=\"seconds\" playStart=\"{source_offset:.9}\" enable=\"{}\" fadeTimeUnit=\"seconds\" fadeInTime=\"{fade_in:.9}\" fadeOutTime=\"{fade_out:.9}\"{fade_in_shape_attr}{fade_out_shape_attr}{locked_attr}{reverse_attr}{loop_count_attr}{source_length_attr}{warp_ratio_attr}>{audio_warps}<Lanes id=\"clip-lanes-{}-{}\" timeUnit=\"beats\">{clip_lanes}</Lanes></Clip></Clips>",
                 track.id,
                 region.id,
                 region.id,

@@ -389,6 +389,26 @@ let mut media_path_by_source = HashMap::<String, String>::new();
                             .and_then(|value| value.parse::<u32>().ok())
                             .filter(|value| (1..=1024).contains(value))
                             .unwrap_or(1);
+                        // Custom warpRatio attribute (see
+                        // export): absent or unparseable reads
+                        // as the 1.0 default, and a finite value
+                        // outside the contract range 0.5..=2.0
+                        // (the document validator's bounds) also
+                        // reads as 1.0 instead of rejecting the
+                        // clip, matching clips written by other
+                        // DAWs. No further geometry check is
+                        // applied: the region built below has
+                        // base_source_offset == source_offset, so
+                        // the validator's trim implication of the
+                        // ratio is trivially satisfied, and the
+                        // clip length/source span are carried
+                        // verbatim rather than re-derived from
+                        // the ratio.
+                        let warp_ratio = clip
+                            .attribute("warpRatio")
+                            .and_then(|value| value.parse::<f64>().ok())
+                            .filter(|value| value.is_finite() && (0.5..=2.0).contains(value))
+                            .unwrap_or(1.0);
                         let source_offset_seconds =
                             optional_number(&clip, "playStart").unwrap_or(0.0).max(0.0);
                         let source_offset =
@@ -658,7 +678,10 @@ let mut media_path_by_source = HashMap::<String, String>::new();
                             // when the file carries none).
                             fade_in_shape,
                             fade_out_shape,
-                            warp_ratio: 1.0,
+                            // Custom warpRatio attribute above
+                            // (1.0 when the file carries none or
+                            // an unusable one).
+                            warp_ratio,
                             pitch_preserve_warp,
                             pitch_semitones: parse_clip_expression_value(
                                 clip,

@@ -617,7 +617,13 @@ mod tests {
             fade_out_samples: 2_400,
             fade_in_shape: 3,
             fade_out_shape: 1,
-            warp_ratio: 1.0,
+            // A non-default warp ratio must survive the
+            // round trip even though this clip's timeline
+            // length, source span, and warp anchors all
+            // have slope 1 (no rate/length derivation can
+            // recover the ratio; the plain region below
+            // stays unwarped and attribute-free).
+            warp_ratio: 1.25,
             pitch_preserve_warp: true,
             pitch_semitones: 0.0,
             // A reversed, repeated clip must survive the
@@ -830,6 +836,20 @@ mod tests {
             1,
             "only the authored clip may carry sourceLength: {exported_project_xml}"
         );
+        // The authored clip's non-default warp ratio rides
+        // as a custom warpRatio attribute right after its
+        // sourceLength; the plain clip (ratio 1.0) omits it,
+        // so exactly one occurrence may appear in the whole
+        // document.
+        assert!(
+            exported_project_xml.contains("sourceLength=\"0.100000000\" warpRatio=\"1.250000000\""),
+            "non-default warpRatio must export: {exported_project_xml}"
+        );
+        assert_eq!(
+            exported_project_xml.matches("warpRatio=").count(),
+            1,
+            "only the authored clip may carry warpRatio: {exported_project_xml}"
+        );
         // The standard Clip id carries each region id verbatim
         // (non-sequential here), so the ids survive re-import.
         assert!(
@@ -881,6 +901,10 @@ mod tests {
             region.source_length, 4_800,
             "source length beyond the last warp anchor must round-trip: {region:?}"
         );
+        assert!(
+            (region.warp_ratio - 1.25).abs() < 1e-9,
+            "non-default warp ratio must round-trip: {region:?}"
+        );
         let plain_region = loaded
             .regions
             .iter()
@@ -891,8 +915,10 @@ mod tests {
             "non-sequential plain clip id must round-trip: {plain_region:?}"
         );
         assert!(
-            !plain_region.reverse && plain_region.loop_count == 1,
-            "plain region must import with the forward/single-pass defaults: {plain_region:?}"
+            !plain_region.reverse
+                && plain_region.loop_count == 1
+                && (plain_region.warp_ratio - 1.0).abs() < 1e-9,
+            "plain region must import with the forward/single-pass/unwarped defaults: {plain_region:?}"
         );
         assert_eq!(
             plain_region.source_length, 4_800,
@@ -1020,6 +1046,10 @@ mod tests {
             authored2.source_length, 4_800,
             "authored source length must be unchanged by the second cycle: {authored2:?}"
         );
+        assert!(
+            (authored2.warp_ratio - 1.25).abs() < 1e-9,
+            "authored warp ratio must be unchanged by the second cycle: {authored2:?}"
+        );
         let plain2 = loaded2
             .regions
             .iter()
@@ -1030,8 +1060,10 @@ mod tests {
             "plain clip id must be unchanged by the second cycle: {plain2:?}"
         );
         assert!(
-            !plain2.reverse && plain2.loop_count == 1,
-            "plain region must stay forward/single-pass in the second cycle: {plain2:?}"
+            !plain2.reverse
+                && plain2.loop_count == 1
+                && (plain2.warp_ratio - 1.0).abs() < 1e-9,
+            "plain region must stay forward/single-pass/unwarped in the second cycle: {plain2:?}"
         );
         assert_eq!(
             plain2.source_length, 4_800,
