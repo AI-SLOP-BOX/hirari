@@ -1,12 +1,14 @@
 use crate::ameui::*;
 
 /// AmeUI pickers reject a select with more than 256 options, and a machine
-/// with weeks of crash spools can exceed that. Keep the picker usable by
-/// listing only the newest candidates first.
-const MAX_RECOVERY_OPTIONS: usize = 200;
+/// with weeks of crash spools can exceed that. Every candidate stays in
+/// the list (newest first); the picker shows one page of this size at a
+/// time and the OLDER/NEWER buttons move between pages.
+const RECOVERY_PAGE_SIZE: usize = 200;
 
-/// Orders candidates from newest to oldest so the picker keeps the most
-/// recent spools when the list must be truncated.
+/// Orders candidates from newest to oldest. Nothing is dropped: when the
+/// list exceeds the picker's option limit the view pages it (see
+/// [`recovery_page_range`]) instead of discarding the oldest spools.
 fn prioritize_recovery_candidates(paths: Vec<std::path::PathBuf>) -> Vec<std::path::PathBuf> {
     let mut paths = paths;
     paths.sort_by(|left, right| {
@@ -20,8 +22,35 @@ fn prioritize_recovery_candidates(paths: Vec<std::path::PathBuf>) -> Vec<std::pa
             _ => left.cmp(right),
         }
     });
-    paths.truncate(MAX_RECOVERY_OPTIONS);
     paths
+}
+
+/// The picker page holding `selected` (the first page when nothing is
+/// selected): `[start, end)` global indexes into the newest-first list,
+/// at most one page long and clamped to `total`.
+fn recovery_page_range(selected: Option<usize>, total: usize) -> (usize, usize) {
+    let start = selected
+        .filter(|&index| index < total)
+        .map_or(0, |index| index / RECOVERY_PAGE_SIZE * RECOVERY_PAGE_SIZE);
+    (start, (start + RECOVERY_PAGE_SIZE).min(total))
+}
+
+/// Selection for the OLDER page button: the first index of the page after
+/// the one holding `selected`, or `None` when already on the last page
+/// (the button stays disabled then). With no selection the current page
+/// is the first, so OLDER lands on the second page.
+fn recovery_older_page_selection(selected: Option<usize>, total: usize) -> Option<usize> {
+    let (start, _) = recovery_page_range(selected, total);
+    let next = start + RECOVERY_PAGE_SIZE;
+    (next < total).then_some(next)
+}
+
+/// Selection for the NEWER page button: the first index of the page before
+/// the one holding `selected`, or `None` when already on the first page
+/// (the button stays disabled then).
+fn recovery_newer_page_selection(selected: Option<usize>, total: usize) -> Option<usize> {
+    let (start, _) = recovery_page_range(selected, total);
+    (start > 0).then(|| start - RECOVERY_PAGE_SIZE)
 }
 
 /// Pure collapse predicate for the recovery card: once the initial scan
@@ -150,22 +179,35 @@ impl HirariAmeApp {
             .get()
             .or_else(|| (candidates.len() == 1).then_some(0))
             .filter(|&index| index < candidates.len());
+        // The picker holds at most one page of candidates (the page the
+        // current selection sits on, else the first); option values stay
+        // global indexes so a selection survives page changes. OLDER and
+        // NEWER move the selection into the neighbouring page.
+        let (page_start, page_end) = recovery_page_range(source_index, candidates.len());
         let take_options = std::iter::once(SelectOption::new("none", "Choose a recording"))
-            .chain(candidates.iter().enumerate().map(|(index, source)| {
-                let label = source
-                    .file_name()
-                    .unwrap_or(source.as_os_str())
-                    .to_string_lossy();
-                let status = if source
-                    .extension()
-                    .is_some_and(|extension| extension == "part")
-                {
-                    "Partial WAV"
-                } else {
-                    "Finalized WAV"
-                };
-                SelectOption::new(index.to_string(), format!("{status} · {label}"))
-            }))
+            .chain(
+                candidates[page_start..page_end]
+                    .iter()
+                    .enumerate()
+                    .map(|(offset, source)| {
+                        let label = source
+                            .file_name()
+                            .unwrap_or(source.as_os_str())
+                            .to_string_lossy();
+                        let status = if source
+                            .extension()
+                            .is_some_and(|extension| extension == "part")
+                        {
+                            "Partial WAV"
+                        } else {
+                            "Finalized WAV"
+                        };
+                        SelectOption::new(
+                            (page_start + offset).to_string(),
+                            format!("{status} · {label}"),
+                        )
+                    }),
+            )
             .collect::<Vec<_>>();
         let selection = self.recovery_source.clone();
         let source_selector = SelectView::new(
@@ -176,6 +218,43 @@ impl HirariAmeApp {
         .disabled(busy || candidates.is_empty())
         .searchable(true)
         .on_change(move |value| selection.set(Some(value.parse::<usize>().unwrap_or(usize::MAX))));
+
+        let page_tooltip = if page_end == 0 {
+            "No recordings to recover".to_owned()
+        } else {
+            format!(
+                "Showing recordings {}–{} of {} (newest first)",
+                page_start + 1,
+                page_end,
+                candidates.len()
+            )
+        };
+        let older_target = recovery_older_page_selection(source_index, candidates.len());
+        let older_selection = self.recovery_source.clone();
+        let older_button = ButtonView::new("OLDER")
+            .small()
+            .secondary()
+            .action_id("recording.recovery.older")
+            .tooltip(page_tooltip.clone())
+            .disabled(busy || older_target.is_none())
+            .on_press(move |_| {
+                if let Some(target) = older_target {
+                    older_selection.set(Some(target));
+                }
+            });
+        let newer_target = recovery_newer_page_selection(source_index, candidates.len());
+        let newer_selection = self.recovery_source.clone();
+        let newer_button = ButtonView::new("NEWER")
+            .small()
+            .secondary()
+            .action_id("recording.recovery.newer")
+            .tooltip(page_tooltip)
+            .disabled(busy || newer_target.is_none())
+            .on_press(move |_| {
+                if let Some(target) = newer_target {
+                    newer_selection.set(Some(target));
+                }
+            });
 
         let source = source_index
             .and_then(|index| candidates.get(index))
@@ -271,6 +350,12 @@ impl HirariAmeApp {
                 track_selector.into(),
                 recover.into(),
             ]));
+            if candidates.len() > RECOVERY_PAGE_SIZE {
+                rows.push(View::HStack(vec![
+                    older_button.into(),
+                    newer_button.into(),
+                ]));
+            }
             rows.push(View::Caption(self.recovery_caption.get()).frame(Some(460), None));
         }
         View::Card(vec![View::VStack(rows)])
@@ -297,11 +382,6 @@ impl HirariAmeApp {
                         let newest = prioritize_recovery_candidates(paths);
                         let caption = if total == 0 {
                             "No recordings to recover".to_owned()
-                        } else if newest.len() < total {
-                            format!(
-                                "Showing {} newest of {total} recordings to recover",
-                                newest.len()
-                            )
                         } else if newest.len() == 1 {
                             "1 recording to recover".to_owned()
                         } else {
@@ -433,7 +513,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn recovery_picker_prefers_recent_and_stays_under_the_option_limit() {
+    fn recovery_candidates_order_newest_first_and_keep_every_candidate() {
         let old = {
             let path = std::env::temp_dir().join("hirari-recovery-old");
             std::fs::write(&path, b"x").unwrap();
@@ -462,7 +542,7 @@ mod tests {
             )
             .unwrap();
         };
-        let many = (0..MAX_RECOVERY_OPTIONS + 50).map(|index| {
+        let many = (0..RECOVERY_PAGE_SIZE + 50).map(|index| {
             let path = std::env::temp_dir().join(format!("hirari-recovery-bulk-{index}"));
             std::fs::write(&path, b"x").unwrap();
             set_mtime(&path, 2_000 + u64::try_from(index).unwrap());
@@ -473,16 +553,150 @@ mod tests {
             .chain(many)
             .collect::<Vec<_>>();
         let newest = prioritize_recovery_candidates(paths);
-        assert_eq!(newest.len(), MAX_RECOVERY_OPTIONS);
+        assert_eq!(
+            newest.len(),
+            RECOVERY_PAGE_SIZE + 52,
+            "every candidate survives ordering; the picker pages instead"
+        );
         assert_eq!(newest[0], new, "newest file must surface first");
-        assert!(!newest.contains(&old), "oldest file must be dropped first");
+        assert_eq!(
+            newest[newest.len() - 1],
+            old,
+            "oldest file sorts last instead of being dropped"
+        );
         let _ = std::fs::remove_file(old);
         let _ = std::fs::remove_file(new);
-        for index in 0..MAX_RECOVERY_OPTIONS + 50 {
+        for index in 0..RECOVERY_PAGE_SIZE + 50 {
             let _ = std::fs::remove_file(
                 std::env::temp_dir().join(format!("hirari-recovery-bulk-{index}")),
             );
         }
+    }
+
+    #[test]
+    fn recovery_page_navigation_matrix() {
+        let total = RECOVERY_PAGE_SIZE + 50;
+        // No selection: the first page shows, OLDER reaches page two and
+        // NEWER has nowhere to go (its button stays disabled).
+        assert_eq!(recovery_page_range(None, total), (0, RECOVERY_PAGE_SIZE));
+        assert_eq!(
+            recovery_older_page_selection(None, total),
+            Some(RECOVERY_PAGE_SIZE)
+        );
+        assert_eq!(recovery_newer_page_selection(None, total), None);
+        // A selection at the end of page one keeps page one in view.
+        assert_eq!(
+            recovery_page_range(Some(RECOVERY_PAGE_SIZE - 1), total),
+            (0, RECOVERY_PAGE_SIZE)
+        );
+        assert_eq!(
+            recovery_newer_page_selection(Some(RECOVERY_PAGE_SIZE - 1), total),
+            None
+        );
+        // The first selection of page two clamps the page end to the
+        // total and re-enables NEWER back to the first page start.
+        assert_eq!(
+            recovery_page_range(Some(RECOVERY_PAGE_SIZE), total),
+            (RECOVERY_PAGE_SIZE, total)
+        );
+        assert_eq!(
+            recovery_older_page_selection(Some(RECOVERY_PAGE_SIZE), total),
+            None
+        );
+        assert_eq!(
+            recovery_newer_page_selection(Some(RECOVERY_PAGE_SIZE), total),
+            Some(0)
+        );
+        assert_eq!(
+            recovery_page_range(Some(total - 1), total),
+            (RECOVERY_PAGE_SIZE, total)
+        );
+        // A stale index past the end (the picker's unparseable sentinel)
+        // falls back to the first page instead of paging into the void.
+        assert_eq!(
+            recovery_page_range(Some(usize::MAX), total),
+            (0, RECOVERY_PAGE_SIZE)
+        );
+        // Empty list: empty range and no navigation either way.
+        assert_eq!(recovery_page_range(None, 0), (0, 0));
+        assert_eq!(recovery_older_page_selection(None, 0), None);
+        assert_eq!(recovery_newer_page_selection(None, 0), None);
+        // A single page holds everything: navigation stays disabled.
+        assert_eq!(recovery_page_range(Some(3), 4), (0, 4));
+        assert_eq!(recovery_older_page_selection(Some(3), 4), None);
+        assert_eq!(recovery_newer_page_selection(Some(3), 4), None);
+    }
+
+    #[test]
+    fn recording_recovery_paging_buttons_move_the_picker_selection() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(check_recovery_paging)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn check_recovery_paging() {
+        let context = ame_ui::app::StateContext::default();
+        let app = create_app(&context, None, None);
+        let total = RECOVERY_PAGE_SIZE + 50;
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1240,
+                height: 806,
+            },
+        )
+        .unwrap();
+        harness.set_full_bleed(true).unwrap();
+        harness
+            .resize(ame_ui::app::Viewport {
+                width: 1240,
+                height: 806,
+            })
+            .unwrap();
+        harness.app().show_genesis.set(false);
+        harness.app().workspace_screen.set("PROJECT".to_owned());
+        harness.app().recovery_initial_scan.set(true);
+        harness.app().recovery_candidates.set(
+            (0..total)
+                .map(|index| {
+                    std::path::PathBuf::from(format!(
+                        "/tmp/hirari-recovery-page-{index}.wav.part"
+                    ))
+                })
+                .collect(),
+        );
+        harness
+            .app()
+            .recovery_caption
+            .set(format!("{total} recordings to recover"));
+        harness.refresh().unwrap();
+
+        // OLDER selects the first candidate of the second page (its
+        // global index), which is what the next paint pages in.
+        let older = harness
+            .find_button_by_action("recording.recovery.older")
+            .expect("older paging button must paint");
+        assert!(harness.click_button(older).unwrap());
+        assert_eq!(
+            harness.app().recovery_source.get(),
+            Some(RECOVERY_PAGE_SIZE),
+            "OLDER must select the second page's first recording"
+        );
+        harness.refresh().unwrap();
+
+        // NEWER from page two returns the selection to the first page.
+        let newer = harness
+            .find_button_by_action("recording.recovery.newer")
+            .expect("newer paging button must paint");
+        assert!(harness.click_button(newer).unwrap());
+        assert_eq!(
+            harness.app().recovery_source.get(),
+            Some(0),
+            "NEWER must select the first page's first recording"
+        );
     }
 
     use std::time::{Duration, Instant};
@@ -551,7 +765,7 @@ mod tests {
             "Could not create an audio track",
             "The arrangement changed during recovery. Choose a track and retry.",
             "Recovered 256 frames at the selected position",
-            "Showing 200 newest of 240 recordings to recover",
+            "240 recordings to recover",
         ] {
             assert!(
                 !recovery_card_collapsed(false, 0, false, true, caption),
