@@ -1373,6 +1373,9 @@ struct NotationLayoutNote {
     /// Lyric to paint under this note (batch 449), already trimmed;
     /// `None` paints nothing.
     lyric: Option<String>,
+    /// Second-displacement (batch 598): this head paints on the
+    /// opposite side of the stem from its chord column.
+    head_displaced: bool,
     /// Chord stem sharing (batch 450): `Some` when this note is a
     /// flagged chord tone whose stem is owned by the chord's single
     /// shared stem (the chord-tone paint skips its own stem line;
@@ -2483,6 +2486,7 @@ fn notation_layout_notes(
                 tuplet_bracket: None,
                 lyric: note.lyric.clone(),
                 chord_stem_shared: None,
+                head_displaced: false,
                 voice: note.voice,
                 grace: note.grace,
                 velocity: note.velocity,
@@ -2775,6 +2779,31 @@ fn notation_layout_notes(
             if current != Some(level) {
                 layout[index].dynamic = Some(level);
                 current = Some(level);
+            }
+        }
+    }
+    // Batch 598: second-displacement — within a same-onset
+    // group (any stem direction: adjacent heads collide
+    // regardless), a note whose neighbour sits
+    // one diatonic step away displaces its head to the
+    // opposite side of the stem (the lower note of each
+    // adjacent pair). Applied at paint time via head_displaced.
+    {
+        let mut groups_map: std::collections::BTreeMap<u64, Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (index, note) in layout.iter().enumerate() {
+            groups_map
+                .entry(note.start_beat.to_bits())
+                .or_default()
+                .push(index);
+        }
+        for members in groups_map.values_mut() {
+            members.sort_by_key(|&index| layout[index].steps);
+            for pair in members.windows(2) {
+                let (lower, upper) = (pair[0], pair[1]);
+                if layout[upper].steps - layout[lower].steps == 1 {
+                    layout[lower].head_displaced = true;
+                }
             }
         }
     }
@@ -5528,7 +5557,17 @@ fn paint_notation_note_model(
     selected: bool,
 ) {
     let line_w = geometry.line_w;
-    let x = note.x;
+    // Batch 598: displaced heads shift to the opposite side of
+    // the stem (left when stems rise, right when they fall) by
+    // one head width; the stem itself keeps the chord column.
+    let head_scale = notation_head_scale(note.grace, note.cue);
+    let x = note.x
+        + if note.head_displaced {
+            let direction = if note.stem_up { -1.0 } else { 1.0 };
+            direction * NOTATION_HEAD_RADIUS * 1.44 * head_scale
+        } else {
+            0.0
+        };
     let y = note.y;
     let steps = note.steps;
     let on_treble = steps >= 2;
@@ -9843,6 +9882,33 @@ mod tests {
         assert_eq!(spaced.x_for_beat(4.0), 640.0);
         assert!(spaced.x_for_beat(1.0) > 160.0, "whole-note span is wider than linear");
         assert!((f64::from(spaced.beat_at_local_x(spaced.x_for_beat(1.5))) - 1.5).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn second_adjacent_chord_tones_displace_the_lower_head() {
+        // Batch 598: within a same-onset, same-stem group, the
+        // lower note of each adjacent-steps pair displaces.
+        let chord = [
+            render_test_note(60, 0.0, 1.0),
+            render_test_note(62, 0.0, 1.0),
+            render_test_note(64, 0.0, 1.0),
+            render_test_note(67, 0.0, 1.0),
+        ];
+        let (layout, _) = notation_layout_notes(&chord, &[0.0, 4.0], &[]);
+        let displaced: Vec<bool> = layout.iter().map(|note| note.head_displaced).collect();
+        assert_eq!(
+            displaced,
+            vec![true, true, false, false],
+            "C and D displace (each is the lower of a seconds pair); E and G do not: {displaced:?}"
+        );
+        // A lone note and a thirds-only chord displace nothing.
+        let thirds = [
+            render_test_note(60, 0.0, 1.0),
+            render_test_note(64, 0.0, 1.0),
+            render_test_note(67, 4.0, 1.0),
+        ];
+        let (layout, _) = notation_layout_notes(&thirds, &[0.0, 4.0], &[]);
+        assert!(layout.iter().all(|note| !note.head_displaced));
     }
 
     fn test_note(pitch: u8, start_beat: f32, length_beats: f32) -> PianoNote {
