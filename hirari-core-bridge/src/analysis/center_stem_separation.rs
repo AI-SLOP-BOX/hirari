@@ -118,12 +118,23 @@ fn fft_in_place(re: &mut [f32], im: &mut [f32], inverse: bool) {
 
 /// Separates interleaved stereo samples into
 /// `(vocal, accompaniment)` interleaved stereo stems.
+/// `sample_rate` must be in the supported range, like
+/// [`separate_four_stems`].
 pub fn separate_center_stems(
     samples: &[f32],
+    sample_rate: f64,
     options: &CenterSeparationOptions,
 ) -> Result<(Vec<f32>, Vec<f32>), String> {
     if samples.len() % 2 != 0 {
         return Err("center separation: interleaved stereo needs an even sample count".to_owned());
+    }
+    // Refuse out-of-range rates up front, like the shared spec and the
+    // WAV writers callers publish through, instead of running the
+    // separation and failing only at the write.
+    if !crate::dsp_limits::is_supported_sample_rate(sample_rate) {
+        return Err(
+            "center separation: sample rate is outside the supported range".to_owned(),
+        );
     }
     let n = options.fft_size;
     if n < 256 || !n.is_power_of_two() {
@@ -254,8 +265,13 @@ pub fn separate_four_stems(
     if samples.len() % 2 != 0 {
         return Err("four-stem separation: interleaved stereo needs an even sample count".to_owned());
     }
-    if !sample_rate.is_finite() || sample_rate <= 0.0 {
-        return Err("four-stem separation: sample rate must be finite and positive".to_owned());
+    // Refuse out-of-range rates up front, like the shared spec and the
+    // WAV writers every caller publishes through, instead of running the
+    // separation and failing only at the write.
+    if !crate::dsp_limits::is_supported_sample_rate(sample_rate) {
+        return Err(
+            "four-stem separation: sample rate is outside the supported range".to_owned(),
+        );
     }
     let n = options.fft_size;
     if n < 256 || !n.is_power_of_two() {
@@ -532,7 +548,7 @@ mod tests {
     fn center_tone_goes_to_vocal_side_tone_to_accompaniment() {
         let mix = synthetic_mix();
         let (vocal, accompaniment) =
-            separate_center_stems(&mix, &CenterSeparationOptions::default())
+            separate_center_stems(&mix, 48_000.0, &CenterSeparationOptions::default())
                 .expect("separation succeeds");
         assert_eq!(vocal.len(), mix.len());
         assert_eq!(accompaniment.len(), mix.len());
@@ -567,7 +583,7 @@ mod tests {
             mix[2 * i + 1] = v;
         }
         let (vocal, accompaniment) =
-            separate_center_stems(&mix, &CenterSeparationOptions::default())
+            separate_center_stems(&mix, 48_000.0, &CenterSeparationOptions::default())
                 .expect("separation succeeds");
         let energy = |s: &[f32]| s.iter().map(|v| f64::from(*v) * f64::from(*v)).sum::<f64>();
         let (ev, ea, em) = (energy(&vocal), energy(&accompaniment), energy(&mix));
@@ -892,13 +908,16 @@ mod tests {
     fn silence_and_validation() {
         let silence = vec![0.0f32; 4096];
         let (vocal, accompaniment) =
-            separate_center_stems(&silence, &CenterSeparationOptions::default())
+            separate_center_stems(&silence, 48_000.0, &CenterSeparationOptions::default())
                 .expect("silence separates");
         assert!(vocal.iter().all(|v| *v == 0.0));
         assert!(accompaniment.iter().all(|v| *v == 0.0));
-        assert!(separate_center_stems(&[0.0], &CenterSeparationOptions::default()).is_err());
+        assert!(
+            separate_center_stems(&[0.0], 48_000.0, &CenterSeparationOptions::default()).is_err()
+        );
         assert!(separate_center_stems(
             &silence,
+            48_000.0,
             &CenterSeparationOptions {
                 fft_size: 1000,
                 ..CenterSeparationOptions::default()
@@ -907,6 +926,7 @@ mod tests {
         .is_err());
         assert!(separate_center_stems(
             &silence,
+            48_000.0,
             &CenterSeparationOptions {
                 fft_size: 128,
                 ..CenterSeparationOptions::default()
@@ -915,6 +935,7 @@ mod tests {
         .is_err());
         assert!(separate_center_stems(
             &silence,
+            48_000.0,
             &CenterSeparationOptions {
                 hop: 0,
                 ..CenterSeparationOptions::default()
@@ -922,9 +943,47 @@ mod tests {
         )
         .is_err());
         assert_eq!(
-            separate_center_stems(&[], &CenterSeparationOptions::default())
+            separate_center_stems(&[], 48_000.0, &CenterSeparationOptions::default())
                 .expect("empty separates"),
             (Vec::new(), Vec::new())
         );
+    }
+
+    #[test]
+    fn four_stem_separation_refuses_rates_outside_the_shared_range() {
+        // Empty input still exercises the entrance gate: refusal happens
+        // before any separation work, and in-range bounds separate empty.
+        for rejected in [0.0, -1.0, 100.0, 7_999.9, 384_000.1, f64::NAN, f64::INFINITY] {
+            assert!(
+                separate_four_stems(&[], rejected, &CenterSeparationOptions::default())
+                    .is_err(),
+                "{rejected} must be refused"
+            );
+        }
+        for accepted in [8_000.0, 48_000.0, 384_000.0] {
+            assert!(
+                separate_four_stems(&[], accepted, &CenterSeparationOptions::default()).is_ok(),
+                "{accepted} must be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn center_separation_refuses_rates_outside_the_shared_range() {
+        // Empty input still exercises the entrance gate: refusal happens
+        // before any separation work, and in-range bounds separate empty.
+        for rejected in [0.0, -1.0, 100.0, 7_999.9, 384_000.1, f64::NAN, f64::INFINITY] {
+            assert!(
+                separate_center_stems(&[], rejected, &CenterSeparationOptions::default())
+                    .is_err(),
+                "{rejected} must be refused"
+            );
+        }
+        for accepted in [8_000.0, 48_000.0, 384_000.0] {
+            assert!(
+                separate_center_stems(&[], accepted, &CenterSeparationOptions::default()).is_ok(),
+                "{accepted} must be accepted"
+            );
+        }
     }
 }
