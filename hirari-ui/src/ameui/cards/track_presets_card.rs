@@ -104,16 +104,21 @@ fn track_preset_row_label(row: &TrackPresetRow) -> String {
     )
 }
 
-fn track_presets_footer(presets: &Option<Vec<TrackPresetRow>>) -> String {
+fn track_presets_footer(
+    presets: &Option<Vec<TrackPresetRow>>,
+    page_start: usize,
+    page_end: usize,
+) -> String {
     match presets {
         None => "Track presets unavailable — engine not ready.".to_owned(),
         Some(rows) if rows.is_empty() => {
             "No track presets yet — save the selected track above to reuse its chain.".to_owned()
         }
         Some(rows) if rows.len() > TRACK_PRESET_VISIBLE_ROWS => format!(
-            "Showing the first {TRACK_PRESET_VISIBLE_ROWS} of {} track preset(s) — \
+            "Showing track presets {}–{page_end} of {} — \
              APPLY replaces the selected track's chain and strip settings \
              as one undo step.",
+            page_start + 1,
             rows.len()
         ),
         Some(rows) => format!(
@@ -124,12 +129,45 @@ fn track_presets_footer(presets: &Option<Vec<TrackPresetRow>>) -> String {
     }
 }
 
+/// The page the fixed slots paint: `[start, end)` global indexes into
+/// the saved-preset listing, at most one page long. An unaligned or
+/// stale `page_start` aligns down and clamps to the last page, so a
+/// stored page can never point past the end of the listing.
+fn track_presets_page_range(page_start: usize, total: usize) -> (usize, usize) {
+    if total == 0 {
+        return (0, 0);
+    }
+    let last_start = (total - 1) / TRACK_PRESET_VISIBLE_ROWS * TRACK_PRESET_VISIBLE_ROWS;
+    let start =
+        (page_start / TRACK_PRESET_VISIBLE_ROWS * TRACK_PRESET_VISIBLE_ROWS).min(last_start);
+    (start, (start + TRACK_PRESET_VISIBLE_ROWS).min(total))
+}
+
+/// Page start for the NEXT button: the page after the current one in
+/// the listed (name-sorted) order, or `None` when already on the last
+/// page (the button stays disabled).
+fn track_presets_next_page_start(page_start: usize, total: usize) -> Option<usize> {
+    let (start, _) = track_presets_page_range(page_start, total);
+    let next = start + TRACK_PRESET_VISIBLE_ROWS;
+    (next < total).then_some(next)
+}
+
+/// Page start for the PREVIOUS button: the page before the current
+/// one, or `None` when already on the first page (disabled then).
+fn track_presets_previous_page_start(page_start: usize, total: usize) -> Option<usize> {
+    let (start, _) = track_presets_page_range(page_start, total);
+    (start > 0).then(|| start - TRACK_PRESET_VISIBLE_ROWS)
+}
+
 /// Preset slots the card always paints, whether or not that many
 /// presets exist yet. Fixed like the plugin-manager card: the saved
 /// list changes between frames (a save adds a row), and a
 /// mid-rebuild insertion is exactly what the retained layout cannot
 /// absorb — with fixed slots a change only alters slot contents,
-/// never the node census.
+/// never the node census. The slots paint one page of the listed
+/// presets at a time (see [`track_presets_page_range`]); presets past
+/// the current page stay reachable through the NEXT / PREVIOUS
+/// buttons instead of being cut off below the first page.
 const TRACK_PRESET_VISIBLE_ROWS: usize = 4;
 
 /// Fixed slot-row height, identical for entry and pad slots (see the
@@ -156,6 +194,24 @@ fn set_track_preset_name_draft(text: String) {
 
 fn clear_track_preset_name_draft() {
     TRACK_PRESET_NAME_DRAFT.with(|draft| draft.borrow_mut().clear());
+}
+
+// First index of the preset page the fixed slots paint. Like the name
+// draft above, the card has no app-owned state slot for this, so the
+// page lives in a thread-local side table and survives view rebuilds;
+// NEXT / PREVIOUS move it by one page. [`track_presets_page_range`]
+// clamps a stale start (a preset deleted elsewhere) to the last page.
+thread_local! {
+    static TRACK_PRESET_PAGE_START: std::cell::RefCell<usize> =
+        std::cell::RefCell::new(0);
+}
+
+fn track_preset_page_start() -> usize {
+    TRACK_PRESET_PAGE_START.with(|page_start| *page_start.borrow())
+}
+
+fn set_track_preset_page_start(page_start: usize) {
+    TRACK_PRESET_PAGE_START.with(|slot| *slot.borrow_mut() = page_start);
 }
 
 /// SAVE commit: resolves the effective name (draft, else the selected
@@ -628,8 +684,10 @@ impl HirariAmeApp {
 
         rows.push(View::Caption("SAVED PRESETS".to_owned()));
         let preset_rows: &[TrackPresetRow] = presets.as_deref().unwrap_or(&[]);
+        let (page_start, page_end) =
+            track_presets_page_range(track_preset_page_start(), preset_rows.len());
         for slot in 0..TRACK_PRESET_VISIBLE_ROWS {
-            match preset_rows.get(slot) {
+            match preset_rows.get(page_start + slot) {
                 Some(entry) => {
                     let label = track_preset_row_label(entry);
                     let apply_core = self.core.clone();
@@ -696,7 +754,56 @@ impl HirariAmeApp {
                 }
             }
         }
-        rows.push(View::Caption(track_presets_footer(&presets)));
+        rows.push(View::Caption(track_presets_footer(
+            &presets,
+            page_start,
+            page_end,
+        )));
+
+        // Page navigation over the fixed slots. The row always paints
+        // (each button disabled at its end of the listing), so paging
+        // changes only slot contents, never the node census. Paging is
+        // view-only: it never touches the selection, so APPLY still
+        // targets the selected track as before.
+        let page_tooltip = if preset_rows.is_empty() {
+            "No track presets".to_owned()
+        } else {
+            format!(
+                "Showing track presets {}–{} of {} (in listed order)",
+                page_start + 1,
+                page_end,
+                preset_rows.len()
+            )
+        };
+        let previous_target =
+            track_presets_previous_page_start(page_start, preset_rows.len());
+        let previous_button = ButtonView::new("PREVIOUS PRESETS")
+            .small()
+            .secondary()
+            .action_id("track_presets.previous")
+            .tooltip(page_tooltip.clone())
+            .disabled(previous_target.is_none())
+            .on_press(move |_| {
+                if let Some(target) = previous_target {
+                    set_track_preset_page_start(target);
+                }
+            });
+        let next_target = track_presets_next_page_start(page_start, preset_rows.len());
+        let next_button = ButtonView::new("NEXT PRESETS")
+            .small()
+            .secondary()
+            .action_id("track_presets.next")
+            .tooltip(page_tooltip)
+            .disabled(next_target.is_none())
+            .on_press(move |_| {
+                if let Some(target) = next_target {
+                    set_track_preset_page_start(target);
+                }
+            });
+        rows.push(View::HStack(vec![
+            previous_button.into(),
+            next_button.into(),
+        ]));
 
         View::Card(vec![View::VStack(rows)])
     }
@@ -747,18 +854,66 @@ mod tests {
         assert!(label.contains("Source Vox"), "{label}");
 
         assert_eq!(
-            track_presets_footer(&None),
+            track_presets_footer(&None, 0, 0),
             "Track presets unavailable — engine not ready."
         );
-        assert!(track_presets_footer(&Some(Vec::new())).starts_with("No track presets yet"));
-        let overflow =
-            track_presets_footer(&Some(vec![sample_row(); TRACK_PRESET_VISIBLE_ROWS + 1]));
+        assert!(track_presets_footer(&Some(Vec::new()), 0, 0).starts_with("No track presets yet"));
+        let overflow_rows = vec![sample_row(); TRACK_PRESET_VISIBLE_ROWS + 1];
+        let (page_start, page_end) =
+            track_presets_page_range(0, overflow_rows.len());
+        let overflow = track_presets_footer(&Some(overflow_rows), page_start, page_end);
         assert!(
-            overflow.contains(&format!("of {}", TRACK_PRESET_VISIBLE_ROWS + 1)),
+            overflow.contains(&format!(
+                "Showing track presets 1–{} of {}",
+                page_end,
+                TRACK_PRESET_VISIBLE_ROWS + 1
+            )),
             "{overflow}"
         );
-        let some = track_presets_footer(&Some(vec![sample_row()]));
+        let some = track_presets_footer(&Some(vec![sample_row()]), 0, 1);
         assert!(some.contains("1 track preset(s)"), "{some}");
+    }
+
+    #[test]
+    fn track_preset_page_navigation_matrix() {
+        let total = 2 * TRACK_PRESET_VISIBLE_ROWS + 3;
+        // First page by default: NEXT reaches page two, PREVIOUS stays
+        // disabled.
+        assert_eq!(
+            track_presets_page_range(0, total),
+            (0, TRACK_PRESET_VISIBLE_ROWS)
+        );
+        assert_eq!(
+            track_presets_next_page_start(0, total),
+            Some(TRACK_PRESET_VISIBLE_ROWS)
+        );
+        assert_eq!(track_presets_previous_page_start(0, total), None);
+        // An unaligned stored start aligns down to its page.
+        assert_eq!(
+            track_presets_page_range(TRACK_PRESET_VISIBLE_ROWS + 2, total),
+            (TRACK_PRESET_VISIBLE_ROWS, 2 * TRACK_PRESET_VISIBLE_ROWS)
+        );
+        // The last page clamps its end to the total and PREVIOUS
+        // re-enables back to the previous page start.
+        let last = 2 * TRACK_PRESET_VISIBLE_ROWS;
+        assert_eq!(track_presets_page_range(last, total), (last, total));
+        assert_eq!(track_presets_next_page_start(last, total), None);
+        assert_eq!(
+            track_presets_previous_page_start(last, total),
+            Some(TRACK_PRESET_VISIBLE_ROWS)
+        );
+        // A stale start past the end falls back to the last page
+        // instead of paging into the void.
+        assert_eq!(track_presets_page_range(usize::MAX, total), (last, total));
+        assert_eq!(track_presets_page_range(total, total), (last, total));
+        // Empty listing: empty range and no navigation either way.
+        assert_eq!(track_presets_page_range(0, 0), (0, 0));
+        assert_eq!(track_presets_next_page_start(0, 0), None);
+        assert_eq!(track_presets_previous_page_start(0, 0), None);
+        // A single page holds everything: navigation stays disabled.
+        assert_eq!(track_presets_page_range(0, 3), (0, 3));
+        assert_eq!(track_presets_next_page_start(0, 3), None);
+        assert_eq!(track_presets_previous_page_start(0, 3), None);
     }
 
     /// Serializes the tests in this module that mutate the
@@ -1007,6 +1162,126 @@ mod tests {
                 assert!(
                     document_plugin_types(&core, instrument).is_empty(),
                     "the refused apply must leave the instrument chain untouched"
+                );
+
+                restore_env_var("HIRARI_TRACK_PRESETS_DIR", previous_dir);
+                let _ = std::fs::remove_dir_all(&dir);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// Paging reaches the preset past the first page: NEXT paints it
+    /// in slot 0 and APPLY there targets that preset, and PREVIOUS
+    /// returns the slot window to the first page.
+    #[test]
+    fn card_paging_reaches_presets_beyond_the_first_page() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let _env_guard = track_preset_env_lock();
+                let dir = unique_preset_temp_dir("paging");
+                let previous_dir = std::env::var_os("HIRARI_TRACK_PRESETS_DIR");
+                std::env::set_var("HIRARI_TRACK_PRESETS_DIR", &dir);
+                clear_track_preset_name_draft();
+                set_track_preset_page_start(0);
+
+                let context = ame_ui::app::StateContext::default();
+                let app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let source = core.add_audio_track();
+                assert_ne!(source, 0);
+                assert!(core.set_track_name(source, "Source"));
+                assert!(core.add_plugin(source, 1), "compressor must add");
+                // Seed one preset past the first page; the listing is
+                // name-sorted, so EchoChain sits alone on page two.
+                for name in [
+                    "AlphaChain",
+                    "BravoChain",
+                    "CharlieChain",
+                    "DeltaChain",
+                    "EchoChain",
+                ] {
+                    let saved = core.save_track_preset_json_in_dir(
+                        source,
+                        name,
+                        &dir.to_string_lossy(),
+                    );
+                    assert!(diagnostic_ok(&saved), "seed save of {name} must succeed: {saved}");
+                }
+                let target = core.add_audio_track();
+                assert_ne!(target, 0);
+                assert!(core.set_track_name(target, "Target"));
+
+                app.workspace_screen.set("PLUGINS".to_owned());
+                app.show_genesis.set(false);
+                app.piano_track.set(target);
+                app.viewport_height.set(12000);
+                app.tracks.set(HirariAmeApp::read_arrange_tracks(&core));
+                let mut harness =
+                    ame_ui::testing::UiTestHarness::new(app, preset_viewport()).unwrap();
+                let _ = harness.refresh();
+                // This card trails the plugin manager below the fold;
+                // scroll it into the painted slice (the apply test
+                // precedent above).
+                let _ = harness.scroll_at(800.0, 600.0, 0.0, -3000.0, false);
+                let _ = harness.refresh();
+                assert_eq!(track_preset_page_start(), 0, "paging starts on the first page");
+
+                let next = harness
+                    .find_button_by_action("track_presets.next")
+                    .expect("NEXT PRESETS must paint");
+                let bounds = harness.button_bounds(next);
+                assert!(
+                    matches!(harness.click_button(next), Ok(true)),
+                    "NEXT click must land (bounds={bounds:?})"
+                );
+                assert_eq!(
+                    track_preset_page_start(),
+                    TRACK_PRESET_VISIBLE_ROWS,
+                    "NEXT must move the slot window to the second page"
+                );
+                let _ = harness.refresh();
+                let apply = harness
+                    .find_button_by_action("track_presets.apply.0")
+                    .expect("APPLY must paint on page-two slot 0");
+                let bounds = harness.button_bounds(apply);
+                assert!(
+                    matches!(harness.click_button(apply), Ok(true)),
+                    "page-two APPLY click must land (bounds={bounds:?})"
+                );
+                assert_eq!(
+                    harness.app().status.get(),
+                    "TRACK PRESET APPLIED · EchoChain → Target"
+                );
+
+                let _ = harness.refresh();
+                let previous = harness
+                    .find_button_by_action("track_presets.previous")
+                    .expect("PREVIOUS PRESETS must paint on page two");
+                let bounds = harness.button_bounds(previous);
+                assert!(
+                    matches!(harness.click_button(previous), Ok(true)),
+                    "PREVIOUS click must land (bounds={bounds:?})"
+                );
+                assert_eq!(
+                    track_preset_page_start(),
+                    0,
+                    "PREVIOUS must move the slot window back to the first page"
+                );
+                let _ = harness.refresh();
+                let apply = harness
+                    .find_button_by_action("track_presets.apply.0")
+                    .expect("APPLY must paint on first-page slot 0 again");
+                let bounds = harness.button_bounds(apply);
+                assert!(
+                    matches!(harness.click_button(apply), Ok(true)),
+                    "first-page APPLY click must land (bounds={bounds:?})"
+                );
+                assert_eq!(
+                    harness.app().status.get(),
+                    "TRACK PRESET APPLIED · AlphaChain → Target"
                 );
 
                 restore_env_var("HIRARI_TRACK_PRESETS_DIR", previous_dir);
