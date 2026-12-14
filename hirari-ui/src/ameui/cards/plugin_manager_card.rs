@@ -939,13 +939,18 @@ fn missing_footer(missing: &Option<Vec<MissingPluginRow>>) -> String {
     }
 }
 
-fn changed_footer(changed: &Option<Vec<ChangedPluginRow>>) -> String {
+fn changed_footer(
+    changed: &Option<Vec<ChangedPluginRow>>,
+    page_start: usize,
+    page_end: usize,
+) -> String {
     match changed {
         None => "Changed plugins unavailable — engine not ready.".to_owned(),
         Some(rows) if rows.is_empty() => "No changed plugins.".to_owned(),
         Some(rows) if rows.len() > CHANGED_VISIBLE_ROWS => format!(
-            "Showing the first {CHANGED_VISIBLE_ROWS} of {} changed plugin(s) — \
-             informational only; no reset action is offered yet.",
+            "Showing changed plugins {}–{page_end} of {} — informational only; \
+             no reset action is offered yet.",
+            page_start + 1,
             rows.len()
         ),
         Some(rows) => format!(
@@ -1185,7 +1190,10 @@ fn format_rescan_report(response: &str) -> RescanReport {
 }
 
 /// Extra scan-folder rows the panel always paints (see
-/// [`MISSING_VISIBLE_ROWS`]).
+/// [`MISSING_VISIBLE_ROWS`]). The slots paint one page of folders
+/// at a time (see [`scan_paths_page_range`]), so folders past the
+/// first page stay reachable through the NEXT / PREVIOUS buttons
+/// instead of being cut off below the first page.
 const SCAN_PATH_VISIBLE_ROWS: usize = 4;
 
 // In-progress scan-path editor text. The card has no app-owned state
@@ -1369,6 +1377,105 @@ fn scan_failures_previous_page_start(page_start: usize, total: usize) -> Option<
     (start > 0).then(|| start - SCAN_FAILURE_VISIBLE_ROWS)
 }
 
+/// The page the fixed slots paint: `[start, end)` global indexes into
+/// the changed-plugin listing, at most one page long. An unaligned or
+/// stale `page_start` aligns down and clamps to the last page, so a
+/// stored page can never point past the end of the listing.
+fn changed_plugins_page_range(page_start: usize, total: usize) -> (usize, usize) {
+    if total == 0 {
+        return (0, 0);
+    }
+    let last_start = (total - 1) / CHANGED_VISIBLE_ROWS * CHANGED_VISIBLE_ROWS;
+    let start =
+        (page_start / CHANGED_VISIBLE_ROWS * CHANGED_VISIBLE_ROWS).min(last_start);
+    (start, (start + CHANGED_VISIBLE_ROWS).min(total))
+}
+
+/// Page start for the NEXT button: the page after the current one in
+/// the listed order, or `None` when already on the last page (the
+/// button stays disabled).
+fn changed_plugins_next_page_start(page_start: usize, total: usize) -> Option<usize> {
+    let (start, _) = changed_plugins_page_range(page_start, total);
+    let next = start + CHANGED_VISIBLE_ROWS;
+    (next < total).then_some(next)
+}
+
+/// Page start for the PREVIOUS button: the page before the current
+/// one, or `None` when already on the first page (disabled then).
+fn changed_plugins_previous_page_start(page_start: usize, total: usize) -> Option<usize> {
+    let (start, _) = changed_plugins_page_range(page_start, total);
+    (start > 0).then(|| start - CHANGED_VISIBLE_ROWS)
+}
+
+/// The page the fixed slots paint: `[start, end)` global indexes into
+/// the persisted scan-folder listing, at most one page long. An
+/// unaligned or stale `page_start` aligns down and clamps to the
+/// last page, so a stored page can never point past the end of the
+/// listing.
+fn scan_paths_page_range(page_start: usize, total: usize) -> (usize, usize) {
+    if total == 0 {
+        return (0, 0);
+    }
+    let last_start = (total - 1) / SCAN_PATH_VISIBLE_ROWS * SCAN_PATH_VISIBLE_ROWS;
+    let start =
+        (page_start / SCAN_PATH_VISIBLE_ROWS * SCAN_PATH_VISIBLE_ROWS).min(last_start);
+    (start, (start + SCAN_PATH_VISIBLE_ROWS).min(total))
+}
+
+/// Page start for the NEXT button: the page after the current one in
+/// the listed order, or `None` when already on the last page (the
+/// button stays disabled).
+fn scan_paths_next_page_start(page_start: usize, total: usize) -> Option<usize> {
+    let (start, _) = scan_paths_page_range(page_start, total);
+    let next = start + SCAN_PATH_VISIBLE_ROWS;
+    (next < total).then_some(next)
+}
+
+/// Page start for the PREVIOUS button: the page before the current
+/// one, or `None` when already on the first page (disabled then).
+fn scan_paths_previous_page_start(page_start: usize, total: usize) -> Option<usize> {
+    let (start, _) = scan_paths_page_range(page_start, total);
+    (start > 0).then(|| start - SCAN_PATH_VISIBLE_ROWS)
+}
+
+// First index of the scan-path page the fixed slots paint. Like the
+// scan-path draft above, the card has no app-owned state slot for
+// this, so the page lives in a thread-local side table and survives
+// view rebuilds; NEXT / PREVIOUS move it by one page.
+// [`scan_paths_page_range`] clamps a stale start (folders removed
+// since the page was turned) to the last page.
+thread_local! {
+    static SCAN_PATH_PAGE_START: std::cell::RefCell<usize> =
+        std::cell::RefCell::new(0);
+}
+
+fn scan_path_page_start() -> usize {
+    SCAN_PATH_PAGE_START.with(|page_start| *page_start.borrow())
+}
+
+fn set_scan_path_page_start(page_start: usize) {
+    SCAN_PATH_PAGE_START.with(|slot| *slot.borrow_mut() = page_start);
+}
+
+// First index of the changed-plugin page the fixed slots paint. Like
+// the effective-root page below, the card has no app-owned state
+// slot for this, so the page lives in a thread-local side table and
+// survives view rebuilds; NEXT / PREVIOUS move it by one page.
+// [`changed_plugins_page_range`] clamps a stale start (a later load
+// reporting fewer changed plugins) to the last page.
+thread_local! {
+    static CHANGED_PLUGIN_PAGE_START: std::cell::RefCell<usize> =
+        std::cell::RefCell::new(0);
+}
+
+fn changed_plugin_page_start() -> usize {
+    CHANGED_PLUGIN_PAGE_START.with(|page_start| *page_start.borrow())
+}
+
+fn set_changed_plugin_page_start(page_start: usize) {
+    CHANGED_PLUGIN_PAGE_START.with(|slot| *slot.borrow_mut() = page_start);
+}
+
 // First index of the scan-failure page the fixed slots paint. Like
 // the effective-root page below, the card has no app-owned state
 // slot for this, so the page lives in a thread-local side table and
@@ -1452,12 +1559,13 @@ fn scan_failures_footer(
     }
 }
 
-fn scan_paths_footer(paths: &[String]) -> String {
+fn scan_paths_footer(paths: &[String], page_start: usize, page_end: usize) -> String {
     match paths.len() {
         0 => "No extra scan folders — defaults and HIRARI_PLUGIN_PATHS only.".to_owned(),
         count if count > SCAN_PATH_VISIBLE_ROWS => format!(
-            "Showing the first {SCAN_PATH_VISIBLE_ROWS} of {count} extra scan \
-             folder(s) — appended after HIRARI_PLUGIN_PATHS; RESCAN applies changes."
+            "Showing scan paths {}–{page_end} of {count} extra scan \
+             folder(s) — appended after HIRARI_PLUGIN_PATHS; RESCAN applies changes.",
+            page_start + 1
         ),
         count => format!(
             "{count} extra scan folder(s) — appended after HIRARI_PLUGIN_PATHS; \
@@ -1475,7 +1583,10 @@ fn scan_paths_footer(paths: &[String]) -> String {
 const MISSING_VISIBLE_ROWS: usize = 4;
 
 /// Changed-hash slots, fixed for the same reason as
-/// [`MISSING_VISIBLE_ROWS`].
+/// [`MISSING_VISIBLE_ROWS`]. The slots paint one page of changed
+/// plugins at a time (see [`changed_plugins_page_range`]), so entries
+/// past the first page stay reachable through the NEXT / PREVIOUS
+/// buttons instead of being cut off below the first page.
 const CHANGED_VISIBLE_ROWS: usize = 4;
 
 /// Quarantined-plugin slots, fixed for the same reason as
@@ -1663,8 +1774,10 @@ impl HirariAmeApp {
             ])
             .frame(None, Some(PLUGIN_MANAGER_ROW_HEIGHT)),
         );
+        let (page_start, page_end) =
+            scan_paths_page_range(scan_path_page_start(), scan_paths.len());
         for slot in 0..SCAN_PATH_VISIBLE_ROWS {
-            match scan_paths.get(slot) {
+            match scan_paths.get(page_start + slot) {
                 Some(path) => {
                     let remove_status = self.status.clone();
                     let remove_feedback = self.transport_feedback.clone();
@@ -1697,7 +1810,60 @@ impl HirariAmeApp {
                 }
             }
         }
-        rows.push(View::Caption(scan_paths_footer(&scan_paths)));
+        rows.push(View::Caption(scan_paths_footer(
+            &scan_paths,
+            page_start,
+            page_end,
+        )));
+
+        // Page navigation over the fixed slots. The row always paints
+        // (each button disabled at its end of the listing), so paging
+        // changes only slot contents, never the node census. A page
+        // turn cannot retarget a REMOVE: every paint rebuilds each
+        // slot's closure from the row that slot paints in that frame
+        // (`scan_paths.get(page_start + slot)` above, capturing that
+        // row's exact path) while the action_id stays slot-based, so
+        // pressing REMOVE removes the painted row's captured path —
+        // never a path recomputed from the slot index at press time.
+        let page_tooltip = if scan_paths.is_empty() {
+            "No extra scan folders".to_owned()
+        } else {
+            format!(
+                "Showing scan paths {}–{} of {} (in listed order)",
+                page_start + 1,
+                page_end,
+                scan_paths.len()
+            )
+        };
+        let previous_target =
+            scan_paths_previous_page_start(page_start, scan_paths.len());
+        let previous_button = ButtonView::new("PREVIOUS PATHS")
+            .small()
+            .secondary()
+            .action_id("plugin_manager.scan_paths_previous")
+            .tooltip(page_tooltip.clone())
+            .disabled(previous_target.is_none())
+            .on_press(move |_| {
+                if let Some(target) = previous_target {
+                    set_scan_path_page_start(target);
+                }
+            });
+        let next_target = scan_paths_next_page_start(page_start, scan_paths.len());
+        let next_button = ButtonView::new("NEXT PATHS")
+            .small()
+            .secondary()
+            .action_id("plugin_manager.scan_paths_next")
+            .tooltip(page_tooltip)
+            .disabled(next_target.is_none())
+            .on_press(move |_| {
+                if let Some(target) = next_target {
+                    set_scan_path_page_start(target);
+                }
+            });
+        rows.push(View::HStack(vec![
+            previous_button.into(),
+            next_button.into(),
+        ]));
 
         // EFFECTIVE ROOTS: the full root list the scan walks
         // (platform defaults, HIRARI_PLUGIN_PATHS, persisted extras),
@@ -1947,8 +2113,12 @@ impl HirariAmeApp {
 
         rows.push(View::Caption("CHANGED PLUGINS".to_owned()));
         let changed_rows: &[ChangedPluginRow] = changed.as_deref().unwrap_or(&[]);
+        let (page_start, page_end) = changed_plugins_page_range(
+            changed_plugin_page_start(),
+            changed_rows.len(),
+        );
         for slot in 0..CHANGED_VISIBLE_ROWS {
-            let label = match changed_rows.get(slot) {
+            let label = match changed_rows.get(page_start + slot) {
                 Some(entry) => {
                     let track_name = plugin_track_label(&tracks, entry.track_id);
                     changed_row_label(entry, &track_name)
@@ -1960,7 +2130,59 @@ impl HirariAmeApp {
                     .frame(None, Some(PLUGIN_MANAGER_ROW_HEIGHT)),
             );
         }
-        rows.push(View::Caption(changed_footer(&changed)));
+        rows.push(View::Caption(changed_footer(
+            &changed,
+            page_start,
+            page_end,
+        )));
+
+        // Page navigation over the fixed slots. The row always paints
+        // (each button disabled at its end of the listing), so paging
+        // changes only slot contents, never the node census. Paging is
+        // view-only: the listing is informational captions with no
+        // per-row action, selection, or closure capturing a
+        // track/slot or path, so no row target can be retargeted by a
+        // page turn — only the rendered rows are swapped to the
+        // current page.
+        let page_tooltip = if changed_rows.is_empty() {
+            "No changed plugins".to_owned()
+        } else {
+            format!(
+                "Showing changed plugins {}–{} of {} (in listed order)",
+                page_start + 1,
+                page_end,
+                changed_rows.len()
+            )
+        };
+        let previous_target =
+            changed_plugins_previous_page_start(page_start, changed_rows.len());
+        let previous_button = ButtonView::new("PREVIOUS CHANGED")
+            .small()
+            .secondary()
+            .action_id("plugin_manager.changed_plugins_previous")
+            .tooltip(page_tooltip.clone())
+            .disabled(previous_target.is_none())
+            .on_press(move |_| {
+                if let Some(target) = previous_target {
+                    set_changed_plugin_page_start(target);
+                }
+            });
+        let next_target = changed_plugins_next_page_start(page_start, changed_rows.len());
+        let next_button = ButtonView::new("NEXT CHANGED")
+            .small()
+            .secondary()
+            .action_id("plugin_manager.changed_plugins_next")
+            .tooltip(page_tooltip)
+            .disabled(next_target.is_none())
+            .on_press(move |_| {
+                if let Some(target) = next_target {
+                    set_changed_plugin_page_start(target);
+                }
+            });
+        rows.push(View::HStack(vec![
+            previous_button.into(),
+            next_button.into(),
+        ]));
 
         rows.push(View::Caption("QUARANTINED PLUGINS".to_owned()));
         let quarantined_rows: &[QuarantinedPluginRow] = quarantined.as_deref().unwrap_or(&[]);
@@ -2479,7 +2701,10 @@ mod tests {
             "Missing plugins unavailable — engine not ready."
         );
         assert_eq!(missing_footer(&Some(Vec::new())), "No missing plugins.");
-        assert_eq!(changed_footer(&Some(Vec::new())), "No changed plugins.");
+        assert_eq!(
+            changed_footer(&Some(Vec::new()), 0, 0),
+            "No changed plugins."
+        );
         assert_eq!(
             quarantine_footer(&Some(Vec::new())),
             "No quarantined plugins."
@@ -3237,10 +3462,23 @@ mod tests {
             "PLUGIN RESCAN FAILED"
         );
 
-        assert!(scan_paths_footer(&[]).starts_with("No extra scan folders"));
-        assert!(scan_paths_footer(&["/a".to_owned()]).contains("1 extra scan folder"));
-        let overflow = scan_paths_footer(&vec!["/a".to_owned(); SCAN_PATH_VISIBLE_ROWS + 1]);
-        assert!(overflow.contains("Showing the first"), "{overflow}");
+        assert!(scan_paths_footer(&[], 0, 0).starts_with("No extra scan folders"));
+        assert!(
+            scan_paths_footer(&["/a".to_owned()], 0, 1).contains("1 extra scan folder")
+        );
+        let overflow_paths = vec!["/a".to_owned(); SCAN_PATH_VISIBLE_ROWS + 1];
+        let (overflow_start, overflow_end) =
+            scan_paths_page_range(0, overflow_paths.len());
+        let overflow = scan_paths_footer(&overflow_paths, overflow_start, overflow_end);
+        assert!(
+            overflow.contains(&format!(
+                "Showing scan paths {}–{} of {}",
+                overflow_start + 1,
+                overflow_end,
+                overflow_paths.len()
+            )),
+            "{overflow}"
+        );
     }
 
     #[test]
@@ -3488,6 +3726,146 @@ mod tests {
     }
 
     #[test]
+    fn changed_plugins_page_navigation_matrix() {
+        let total = 2 * CHANGED_VISIBLE_ROWS + 3;
+        // First page by default: NEXT reaches page two, PREVIOUS stays
+        // disabled.
+        assert_eq!(
+            changed_plugins_page_range(0, total),
+            (0, CHANGED_VISIBLE_ROWS)
+        );
+        assert_eq!(
+            changed_plugins_next_page_start(0, total),
+            Some(CHANGED_VISIBLE_ROWS)
+        );
+        assert_eq!(changed_plugins_previous_page_start(0, total), None);
+        // An unaligned stored start aligns down to its page.
+        assert_eq!(
+            changed_plugins_page_range(CHANGED_VISIBLE_ROWS + 2, total),
+            (CHANGED_VISIBLE_ROWS, 2 * CHANGED_VISIBLE_ROWS)
+        );
+        // The last page clamps its end to the total and PREVIOUS
+        // re-enables back to the previous page start.
+        let last = 2 * CHANGED_VISIBLE_ROWS;
+        assert_eq!(changed_plugins_page_range(last, total), (last, total));
+        assert_eq!(changed_plugins_next_page_start(last, total), None);
+        assert_eq!(
+            changed_plugins_previous_page_start(last, total),
+            Some(CHANGED_VISIBLE_ROWS)
+        );
+        // A stale start past the end falls back to the last page
+        // instead of paging into the void.
+        assert_eq!(changed_plugins_page_range(usize::MAX, total), (last, total));
+        assert_eq!(changed_plugins_page_range(total, total), (last, total));
+        // Empty listing: empty range and no navigation either way.
+        assert_eq!(changed_plugins_page_range(0, 0), (0, 0));
+        assert_eq!(changed_plugins_next_page_start(0, 0), None);
+        assert_eq!(changed_plugins_previous_page_start(0, 0), None);
+        // A single page holds everything: navigation stays disabled.
+        assert_eq!(changed_plugins_page_range(0, 3), (0, 3));
+        assert_eq!(changed_plugins_next_page_start(0, 3), None);
+        assert_eq!(changed_plugins_previous_page_start(0, 3), None);
+        // Unavailable reads as empty through the footer.
+        assert_eq!(
+            changed_footer(&None, 0, 0),
+            "Changed plugins unavailable — engine not ready."
+        );
+        // The overflow footer names the painted page, not the first
+        // page alone, on later pages too.
+        let last_footer = changed_footer(
+            &Some(vec![
+                ChangedPluginRow {
+                    track_id: 1,
+                    slot: 0,
+                    path: "/bin/Gain.clap".to_owned(),
+                    stored_hash: "a".repeat(64),
+                    current_hash: "b".repeat(64),
+                    state_applied: false,
+                };
+                total
+            ]),
+            last,
+            total,
+        );
+        assert!(
+            last_footer.contains(&format!(
+                "Showing changed plugins {}–{total} of {total}",
+                last + 1
+            )),
+            "{last_footer}"
+        );
+    }
+
+    #[test]
+    fn scan_paths_page_navigation_matrix() {
+        let total = 2 * SCAN_PATH_VISIBLE_ROWS + 3;
+        // First page by default: NEXT reaches page two, PREVIOUS stays
+        // disabled.
+        assert_eq!(
+            scan_paths_page_range(0, total),
+            (0, SCAN_PATH_VISIBLE_ROWS)
+        );
+        assert_eq!(
+            scan_paths_next_page_start(0, total),
+            Some(SCAN_PATH_VISIBLE_ROWS)
+        );
+        assert_eq!(scan_paths_previous_page_start(0, total), None);
+        // An unaligned stored start aligns down to its page.
+        assert_eq!(
+            scan_paths_page_range(SCAN_PATH_VISIBLE_ROWS + 2, total),
+            (SCAN_PATH_VISIBLE_ROWS, 2 * SCAN_PATH_VISIBLE_ROWS)
+        );
+        // The last page clamps its end to the total and PREVIOUS
+        // re-enables back to the previous page start.
+        let last = 2 * SCAN_PATH_VISIBLE_ROWS;
+        assert_eq!(scan_paths_page_range(last, total), (last, total));
+        assert_eq!(scan_paths_next_page_start(last, total), None);
+        assert_eq!(
+            scan_paths_previous_page_start(last, total),
+            Some(SCAN_PATH_VISIBLE_ROWS)
+        );
+        // A stale start past the end falls back to the last page
+        // instead of paging into the void.
+        assert_eq!(scan_paths_page_range(usize::MAX, total), (last, total));
+        assert_eq!(scan_paths_page_range(total, total), (last, total));
+        // A stale start one page past a shrink-to-one-page listing
+        // (folders removed while a later page was painted) falls
+        // back to the only page.
+        assert_eq!(
+            scan_paths_page_range(SCAN_PATH_VISIBLE_ROWS, SCAN_PATH_VISIBLE_ROWS),
+            (0, SCAN_PATH_VISIBLE_ROWS)
+        );
+        // Empty listing: empty range and no navigation either way.
+        assert_eq!(scan_paths_page_range(0, 0), (0, 0));
+        assert_eq!(scan_paths_next_page_start(0, 0), None);
+        assert_eq!(scan_paths_previous_page_start(0, 0), None);
+        // A single page holds everything: navigation stays disabled.
+        assert_eq!(scan_paths_page_range(0, 3), (0, 3));
+        assert_eq!(scan_paths_next_page_start(0, 3), None);
+        assert_eq!(scan_paths_previous_page_start(0, 3), None);
+        // The slot a REMOVE paints on page two is the page's first
+        // global row: slot index plus painted page start, which is
+        // the identity the closure captures at paint time.
+        let rows: Vec<String> = (0..total).map(|index| format!("/scan-{index}")).collect();
+        let (page_start, _) = scan_paths_page_range(SCAN_PATH_VISIBLE_ROWS, total);
+        assert_eq!(rows[page_start], format!("/scan-{SCAN_PATH_VISIBLE_ROWS}"));
+        // The overflow footer names the painted page, not the first
+        // page alone, on later pages too.
+        let last_footer = scan_paths_footer(
+            &vec!["/a".to_owned(); total],
+            last,
+            total,
+        );
+        assert!(
+            last_footer.contains(&format!(
+                "Showing scan paths {}–{total} of {total}",
+                last + 1
+            )),
+            "{last_footer}"
+        );
+    }
+
+    #[test]
     fn rescan_report_surfaces_scan_failures_in_feedback() {
         // A diagnostic that lists failures names the first one.
         let report = format_rescan_report(
@@ -3593,6 +3971,148 @@ mod tests {
                 restore_env_var("HIRARI_CONFIG_DIR", previous_config);
                 let _ = std::fs::remove_dir_all(&config_dir);
                 let _ = std::fs::remove_dir_all(&target_dir);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// Paging reaches the scan folder past the first page and the
+    /// REMOVE on that page targets the row painted beside it: NEXT
+    /// moves the slot window, PREVIOUS returns it, NEXT again paints
+    /// the overflow folder in slot 0 (action_id stays slot-based),
+    /// and clicking that slot's REMOVE removes exactly that folder —
+    /// a closure that recomputed its target from the slot index at
+    /// press time, or kept the first page's captured row, would have
+    /// removed the first folder instead. The paging row paints on
+    /// every page (stable node census).
+    #[test]
+    fn scan_paths_paging_reaches_overflow_and_remove_targets_painted_row() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let _env_guard = plugin_manager_env_lock();
+                let directory = unique_temp_dir("scanpath-paging");
+                let seeded: Vec<String> = (0..SCAN_PATH_VISIBLE_ROWS + 1)
+                    .map(|index| {
+                        let folder = directory.join(format!("folder-{index}"));
+                        std::fs::create_dir_all(&folder).expect("scan folder fixture must create");
+                        folder.to_string_lossy().into_owned()
+                    })
+                    .collect();
+                let config_dir = unique_temp_dir("scanpath-paging-config");
+                let previous_config = std::env::var_os("HIRARI_CONFIG_DIR");
+                std::env::set_var("HIRARI_CONFIG_DIR", &config_dir);
+                set_scan_path_page_start(0);
+                crate::ui_shared::preferences::store_plugin_scan_paths(&seeded)
+                    .expect("seeded scan paths must store");
+                assert_eq!(
+                    crate::ui_shared::preferences::load_plugin_scan_paths(),
+                    seeded,
+                    "the seeded folders must persist in listed order"
+                );
+
+                let context = ame_ui::app::StateContext::default();
+                let app = create_app(&context, None, None);
+                let _ = app.core.clone().expect("headless core must exist");
+                app.workspace_screen.set("PLUGINS".to_owned());
+                app.show_genesis.set(false);
+                app.transport_feedback.set(None);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 4000,
+                    },
+                )
+                .unwrap();
+                assert_eq!(scan_path_page_start(), 0, "paging starts on the first page");
+
+                let next = harness
+                    .find_button_by_action("plugin_manager.scan_paths_next")
+                    .expect("NEXT PATHS must paint");
+                let bounds = harness.button_bounds(next);
+                assert!(
+                    matches!(harness.click_button(next), Ok(true)),
+                    "NEXT click must land (bounds={bounds:?})"
+                );
+                assert_eq!(
+                    scan_path_page_start(),
+                    SCAN_PATH_VISIBLE_ROWS,
+                    "NEXT must move the slot window to the second page"
+                );
+
+                let _ = harness.refresh();
+                let previous = harness
+                    .find_button_by_action("plugin_manager.scan_paths_previous")
+                    .expect("PREVIOUS PATHS must paint on page two");
+                let bounds = harness.button_bounds(previous);
+                assert!(
+                    matches!(harness.click_button(previous), Ok(true)),
+                    "PREVIOUS click must land (bounds={bounds:?})"
+                );
+                assert_eq!(
+                    scan_path_page_start(),
+                    0,
+                    "PREVIOUS must move the slot window back to the first page"
+                );
+
+                let _ = harness.refresh();
+                let next = harness
+                    .find_button_by_action("plugin_manager.scan_paths_next")
+                    .expect("NEXT PATHS must still paint on the first page (stable census)");
+                let bounds = harness.button_bounds(next);
+                assert!(
+                    matches!(harness.click_button(next), Ok(true)),
+                    "NEXT click must land again (bounds={bounds:?})"
+                );
+                assert_eq!(scan_path_page_start(), SCAN_PATH_VISIBLE_ROWS);
+
+                // Slot 0 now paints the overflow folder. Its REMOVE
+                // keeps the slot-based action_id, but the closure
+                // captured that painted row's path at paint time.
+                let _ = harness.refresh();
+                let remove = harness
+                    .find_button_by_action("plugin_manager.scan_path_remove.0")
+                    .expect("REMOVE must paint in slot 0 on the second page");
+                let bounds = harness.button_bounds(remove);
+                assert!(
+                    matches!(harness.click_button(remove), Ok(true)),
+                    "REMOVE click must land (bounds={bounds:?})"
+                );
+                assert_eq!(
+                    harness.app().status.get(),
+                    format!(
+                        "PLUGIN SCAN PATH REMOVED · {}",
+                        seeded[SCAN_PATH_VISIBLE_ROWS]
+                    ),
+                    "REMOVE must name the folder painted beside it on page two"
+                );
+                assert_eq!(harness.app().transport_feedback.get(), None);
+                assert_eq!(
+                    crate::ui_shared::preferences::load_plugin_scan_paths(),
+                    seeded[..SCAN_PATH_VISIBLE_ROWS].to_vec(),
+                    "only the painted overflow folder is removed; the first page stays intact"
+                );
+
+                let _ = harness.refresh();
+                assert!(
+                    harness
+                        .find_button_by_action("plugin_manager.scan_paths_next")
+                        .is_some(),
+                    "NEXT PATHS must still paint after the removal (stable census)"
+                );
+                assert!(
+                    harness
+                        .find_button_by_action("plugin_manager.scan_paths_previous")
+                        .is_some(),
+                    "PREVIOUS PATHS must still paint after the removal (stable census)"
+                );
+
+                set_scan_path_page_start(0);
+                restore_env_var("HIRARI_CONFIG_DIR", previous_config);
+                let _ = std::fs::remove_dir_all(&config_dir);
+                let _ = std::fs::remove_dir_all(&directory);
             })
             .unwrap()
             .join()
@@ -3843,6 +4363,179 @@ mod tests {
                 restore_env_var("HIRARI_CONFIG_DIR", previous_config);
                 let _ = std::fs::remove_dir_all(&directory);
                 let _ = std::fs::remove_dir_all(&config_dir);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// Paging reaches the changed plugin past the first page: NEXT
+    /// moves the slot window, PREVIOUS returns it, and the paging
+    /// row paints on both pages (stable node census). The listing
+    /// is view-only informational captions with no per-row action,
+    /// selection, or closure capturing a track/slot or path, so a
+    /// page turn has no row target to retarget — only the rendered
+    /// rows swap to the current page. Seeding needs a real
+    /// admittable binary (a changed entry is a stored hash that no
+    /// longer matches the binary at the stored path), so the test
+    /// gates on the sandbox fixture + worker like the core
+    /// changed-hash test and skips when either is absent.
+    #[test]
+    fn changed_plugins_paging_reaches_entries_beyond_the_first_page() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                if !ensure_plugin_worker_env() {
+                    eprintln!(
+                        "plugin manager changed-paging test skipped: no \
+                         hirari-plugin-host-worker (build it via \
+                         scripts/build_plugin_worker.sh or set \
+                         HIRARI_PLUGIN_HOST_BIN)"
+                    );
+                    return;
+                }
+                let Some(fixture_path) = std::env::var_os("HIRARI_CLAP_FIXTURE")
+                    .or_else(|| std::env::var_os("HIRARI_VST3_FIXTURE"))
+                    .map(|path| std::path::PathBuf::from(path))
+                    .filter(|path| path.is_file())
+                else {
+                    eprintln!(
+                        "plugin manager changed-paging test skipped: no \
+                         HIRARI_CLAP_FIXTURE/HIRARI_VST3_FIXTURE"
+                    );
+                    return;
+                };
+                let _env_guard = plugin_manager_env_lock();
+                let context = ame_ui::app::StateContext::default();
+                let app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let directory = unique_temp_dir("changed-paging");
+                let path = directory.join("candidate.hirari");
+                let path_text = path.to_string_lossy().into_owned();
+                let previous_paths = std::env::var_os("HIRARI_PLUGIN_PATHS");
+                let fixture_parent = fixture_path
+                    .parent()
+                    .map(|parent| parent.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                std::env::set_var("HIRARI_PLUGIN_PATHS", &fixture_parent);
+                set_changed_plugin_page_start(0);
+
+                let audio = core.add_audio_track();
+                assert_ne!(audio, 0);
+                assert!(core.set_track_name(audio, "Plugin Manager Changed Track"));
+                let fixture_string = fixture_path.to_string_lossy().into_owned();
+                if !core.add_sandboxed_plugin(audio, &fixture_string) {
+                    eprintln!(
+                        "plugin manager changed-paging test skipped: \
+                         fixture not admittable in this environment"
+                    );
+                    restore_env_var("HIRARI_PLUGIN_PATHS", previous_paths);
+                    let _ = std::fs::remove_dir_all(&directory);
+                    return;
+                }
+                let is_minimal_gain_clap = fixture_path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("clap"));
+                if is_minimal_gain_clap {
+                    let _ = core.set_plugin_parameter(audio, 0, 401, 0.75);
+                }
+                let captured_state = core.sandbox_plugin_state(audio, 0);
+                let tampered_hash = "00".repeat(32);
+                let specs: Vec<MissingSlotSpec> = (0..CHANGED_VISIBLE_ROWS + 1)
+                    .map(|_| MissingSlotSpec {
+                        path: fixture_string.clone(),
+                        plugin_id: "gain".to_owned(),
+                        binary_hash: tampered_hash.clone(),
+                        state_blob: captured_state.clone(),
+                        gui_state: Vec::new(),
+                        parameter_values: if is_minimal_gain_clap {
+                            vec![0.75]
+                        } else {
+                            Vec::new()
+                        },
+                        bypassed: false,
+                    })
+                    .collect();
+                let document = document_with_sandbox_slots(&core, audio, specs);
+                document
+                    .save_atomic(&path_text)
+                    .expect("the changed-slot document must save");
+                core.load_project_v2(&path_text)
+                    .expect("a changed binary must not block the load");
+
+                // Every tampered slot lists as changed, so the
+                // listing overflows one page and NEXT is enabled.
+                let changed = parse_changed_plugins(&core.changed_plugins_json())
+                    .expect("changed diagnostic parses");
+                assert!(
+                    changed.len() > CHANGED_VISIBLE_ROWS,
+                    "tampered slots must overflow one page: {changed:?}"
+                );
+                assert!(
+                    changed
+                        .iter()
+                        .all(|entry| entry.stored_hash == tampered_hash),
+                    "every seeded slot must list with the stored hash: {changed:?}"
+                );
+
+                app.workspace_screen.set("PLUGINS".to_owned());
+                app.show_genesis.set(false);
+                app.tracks.set(HirariAmeApp::read_arrange_tracks(&core));
+                app.transport_feedback.set(None);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 4000,
+                    },
+                )
+                .unwrap();
+                assert_eq!(
+                    changed_plugin_page_start(),
+                    0,
+                    "paging starts on the first page"
+                );
+
+                let next = harness
+                    .find_button_by_action("plugin_manager.changed_plugins_next")
+                    .expect("NEXT CHANGED must paint");
+                let bounds = harness.button_bounds(next);
+                assert!(
+                    matches!(harness.click_button(next), Ok(true)),
+                    "NEXT click must land (bounds={bounds:?})"
+                );
+                assert_eq!(
+                    changed_plugin_page_start(),
+                    CHANGED_VISIBLE_ROWS,
+                    "NEXT must move the slot window to the second page"
+                );
+
+                let _ = harness.refresh();
+                let previous = harness
+                    .find_button_by_action("plugin_manager.changed_plugins_previous")
+                    .expect("PREVIOUS CHANGED must paint on page two");
+                let bounds = harness.button_bounds(previous);
+                assert!(
+                    matches!(harness.click_button(previous), Ok(true)),
+                    "PREVIOUS click must land (bounds={bounds:?})"
+                );
+                assert_eq!(
+                    changed_plugin_page_start(),
+                    0,
+                    "PREVIOUS must move the slot window back to the first page"
+                );
+
+                let _ = harness.refresh();
+                assert!(
+                    harness
+                        .find_button_by_action("plugin_manager.changed_plugins_next")
+                        .is_some(),
+                    "NEXT CHANGED must still paint on the first page (stable census)"
+                );
+
+                restore_env_var("HIRARI_PLUGIN_PATHS", previous_paths);
+                let _ = std::fs::remove_dir_all(&directory);
             })
             .unwrap()
             .join()
