@@ -366,7 +366,7 @@ fn recovery_format(fmt: &[u8; 16]) -> Option<(u16, u32, RecordingSampleFormat, u
         _ => return None,
     };
     if !(1..=32).contains(&channels)
-        || !(1..=384_000).contains(&sample_rate)
+        || !(8_000..=384_000).contains(&sample_rate)
         || block_align != channels.checked_mul(bits / 8)?
     {
         return None;
@@ -572,7 +572,11 @@ impl StreamingRecordingWriter {
         channels: u16,
         sample_format: RecordingSampleFormat,
     ) -> Result<Self, RecordingStreamError> {
-        if !(1..=384_000).contains(&sample_rate) {
+        // The shared supported range (8_000..=384_000 Hz): the preview
+        // recorder feeding this writer and the downstream spool header
+        // checks admit only that range, so a spool written below it could
+        // never be imported.
+        if !(8_000..=384_000).contains(&sample_rate) {
             return Err(RecordingStreamError::InvalidSampleRate);
         }
         if !(1..=32).contains(&channels) {

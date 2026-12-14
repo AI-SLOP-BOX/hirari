@@ -296,3 +296,95 @@ fn recoverable_spools_diagnostic_counts_unreadable_candidates() {
     assert_eq!(diagnostic.dropped_count, 1);
     let _ = std::fs::remove_dir_all(&directory);
 }
+
+#[test]
+fn writer_sample_rate_matches_the_shared_range_downstream_admits() {
+    // Below 8_000 Hz (or above 384_000 Hz) the writer refuses up front:
+    // the preview recorder and the spool header checks downstream only
+    // admit the shared range, so such a spool could never be imported.
+    for rejected in [0, 1, 4_000, 7_999, 384_001, u32::MAX] {
+        let path = temp_path();
+        assert_eq!(
+            StreamingRecordingWriter::create(&path, rejected, 2).err(),
+            Some(RecordingStreamError::InvalidSampleRate),
+            "rate {rejected} must be refused"
+        );
+        assert!(
+            !path.with_extension("wav.part").exists(),
+            "a refused rate must not create a spool"
+        );
+    }
+    // Both entry points share the same gate.
+    assert_eq!(
+        StreamingRecordingWriter::create_float32(&temp_path(), 4_000, 1).err(),
+        Some(RecordingStreamError::InvalidSampleRate)
+    );
+    for accepted in [8_000, 48_000, 384_000] {
+        let writer = StreamingRecordingWriter::create(&temp_path(), accepted, 2).unwrap();
+        assert_eq!(writer.frames(), 0, "rate {accepted} must be kept");
+        drop(writer);
+    }
+}
+
+#[test]
+fn recovery_metadata_and_copy_refuse_rates_outside_the_shared_range() {
+    // A published take at 48 kHz, with only the header sample-rate field
+    // (bytes 60..64 of the spool header) rewritten per case.
+    let path = temp_path();
+    let mut writer = StreamingRecordingWriter::create(&path, 48_000, 2).unwrap();
+    writer.append_interleaved(&[0.1, -0.1]).unwrap();
+    let published = writer.finalize().unwrap();
+    let valid = std::fs::read(&published).unwrap();
+    assert_eq!(recording_wav_metadata(&valid), Some((2, 4)));
+
+    for rejected in [1u32, 4_000, 7_999, 384_001] {
+        let mut mutated = valid.clone();
+        mutated[60..64].copy_from_slice(&rejected.to_le_bytes());
+        assert!(
+            recording_wav_metadata(&mutated).is_none(),
+            "rate {rejected} must not parse as a supported spool"
+        );
+    }
+    for accepted in [8_000u32, 384_000] {
+        let mut mutated = valid.clone();
+        mutated[60..64].copy_from_slice(&accepted.to_le_bytes());
+        assert_eq!(
+            recording_wav_metadata(&mutated),
+            Some((2, 4)),
+            "rate {accepted} must stay supported"
+        );
+    }
+    let _ = std::fs::remove_file(published);
+
+    // A crash-surviving spool below the shared range is not a recovery
+    // candidate and cannot be copied, while an in-range spool still is.
+    let directory = std::env::temp_dir().join(format!(
+        "hirari-recovery-rate-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let valid_spool = directory.join("hirari-capture-valid.wav.part");
+    {
+        let mut file = std::fs::File::create(&valid_spool).unwrap();
+        write_header(&mut file, 48_000, 1, 2).unwrap();
+        file.write_all(&[0x7f, 0x00]).unwrap();
+        file.sync_all().unwrap();
+    }
+    let low_spool = directory.join("hirari-capture-low.wav.part");
+    {
+        let mut file = std::fs::File::create(&low_spool).unwrap();
+        write_header(&mut file, 4_000, 1, 2).unwrap();
+        file.write_all(&[0x7f, 0x00]).unwrap();
+        file.sync_all().unwrap();
+    }
+    assert_eq!(recoverable_spools(&directory), vec![valid_spool]);
+    let output = directory.join("hirari-capture-low.wav");
+    assert!(copy_recovered_recording(&low_spool, &output).is_err());
+    assert!(!output.exists());
+    let _ = std::fs::remove_dir_all(&directory);
+}
