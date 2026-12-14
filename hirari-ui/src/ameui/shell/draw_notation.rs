@@ -5939,7 +5939,9 @@ fn score_pdf_bytes_multi_paper(
 // Linear and radial gradients decode to PDF shadings
 // (batch 586, Pad extend only); sweep gradients decode as
 // angular wedge slices (batch 591, Pad only); blur rects
-// and glyph runs remain unsupported and fail loudly (declared).
+// and glyph runs remain unsupported and fail loudly (declared);
+// blur rects approximate the Gaussian falloff with layered
+// rounded rects (batch 592).
 
 #[derive(Debug, Clone, PartialEq)]
 enum VectorSeg {
@@ -6569,6 +6571,40 @@ fn ramp_color_at(stops: &[(f64, [f64; 3])], f: f64) -> [f64; 3] {
     stops[stops.len() - 1].1
 }
 
+/// Error-function approximation (Abramowitz–Stegun 7.1.26),
+/// for the blur coverage falloff (batch 592).
+fn erf_approx(x: f64) -> f64 {
+    let t = 1.0 / (1.0 + 0.3275911 * x.abs());
+    let y = 1.0
+        - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t
+            + 0.254829592)
+            * t
+            * (-x * x).exp();
+    if x < 0.0 {
+        -y
+    } else {
+        y
+    }
+}
+
+/// Rounded-rectangle segments centered on the origin (batch
+/// 592 blur layers): half extents `hw`/`hh`, corner `radius`.
+fn rounded_rect_segs(hw: f64, hh: f64, radius: f64) -> Vec<VectorSeg> {
+    let r = radius.min(hw).min(hh).max(0.0);
+    vec![
+        VectorSeg::Move(-hw + r, -hh),
+        VectorSeg::Line(hw - r, -hh),
+        VectorSeg::Quad(hw, -hh, hw, -hh + r),
+        VectorSeg::Line(hw, hh - r),
+        VectorSeg::Quad(hw, hh, hw - r, hh),
+        VectorSeg::Line(-hw + r, hh),
+        VectorSeg::Quad(-hw, hh, -hw, hh - r),
+        VectorSeg::Line(-hw, -hh + r),
+        VectorSeg::Quad(-hw, -hh, -hw + r, -hh),
+        VectorSeg::Close,
+    ]
+}
+
 fn score_pdf_vector_bytes(
     scene: &vello::Scene,
     canvas_w: f64,
@@ -7084,10 +7120,87 @@ fn decode_vector_page_rect(
                 }
             }
             0x2D4 => {
-                return Err(format!(
-                    "vector export: unsupported brush tag {:#x}",
-                    tag.0
-                ));
+                // Batch 592: blurred rounded rect approximated
+                // by concentric rounded-rect layers whose
+                // alphas stack to the Gaussian coverage falloff
+                // (0.4-sigma steps out to 3 sigma, then solid).
+                let color_word = draw_word(word_ix)?;
+                let f32word = |ix: usize| -> Result<f64, String> {
+                    Ok(f64::from(f32::from_bits(draw_word(ix)?)))
+                };
+                let width = f32word(word_ix + 1)?;
+                let height = f32word(word_ix + 2)?;
+                let radius = f32word(word_ix + 3)?;
+                let std_dev = f32word(word_ix + 4)?;
+                word_ix += 5;
+                let path = paths
+                    .get(path_ix)
+                    .ok_or_else(|| "vector export: path/draw mismatch".to_owned())?;
+                path_ix += 1;
+                let (r, g, b, a) = (
+                    (color_word & 0xFF) as u32,
+                    ((color_word >> 8) & 0xFF) as u32,
+                    ((color_word >> 16) & 0xFF) as u32,
+                    ((color_word >> 24) & 0xFF) as u8,
+                );
+                let un = |c: u32| -> f64 {
+                    if a == 0 {
+                        0.0
+                    } else if a == 255 {
+                        c as f64 / 255.0
+                    } else {
+                        ((c * 255) / u32::from(a)).min(255) as f64 / 255.0
+                    }
+                };
+                let mut layers: Vec<(f64, f64)> = Vec::new();
+                if std_dev > 0.0 && std_dev.is_finite() {
+                    let step = std_dev * 0.4;
+                    let rings = ((3.0 * std_dev) / step).ceil() as usize;
+                    let mut alphas = vec![0.0f64; rings];
+                    // Suffix products from the outside in:
+                    // P_i = 1 - A(e_i), a_i = 1 - P_i / P_{i+1}.
+                    let mut suffix = 1.0f64;
+                    for index in (1..=rings).rev() {
+                        let e = index as f64 * step;
+                        let target = 0.5 * (1.0 - erf_approx(e / (std_dev * std::f64::consts::SQRT_2)));
+                        let p_i = 1.0 - target;
+                        alphas[index - 1] = (1.0 - p_i / suffix).clamp(0.0, 1.0);
+                        suffix = p_i;
+                    }
+                    for index in (1..=rings).rev() {
+                        layers.push((index as f64 * step, alphas[index - 1]));
+                    }
+                }
+                layers.push((0.0, 1.0));
+                content.push_str("q\n");
+                for (expansion, layer_alpha) in layers {
+                    let total_alpha =
+                        (f64::from(a) * layer_alpha).round().clamp(0.0, 255.0) as u8;
+                    if total_alpha == 0 {
+                        continue;
+                    }
+                    if total_alpha < 255 {
+                        let slot = *gs_cache.entry(total_alpha).or_insert_with(|| {
+                            gs_alphas.push(total_alpha);
+                            gs_alphas.len() - 1
+                        });
+                        content.push_str(&format!("/GS{} gs\n", slot + 1));
+                    }
+                    content.push_str(&format!(
+                        "{:.4} {:.4} {:.4} rg\n",
+                        un(r),
+                        un(g),
+                        un(b)
+                    ));
+                    let segs = rounded_rect_segs(
+                        width / 2.0 + expansion,
+                        height / 2.0 + expansion,
+                        radius + expansion,
+                    );
+                    emit_vector_path(&mut content, &segs, path.transform, &to_page);
+                    content.push_str("f\n");
+                }
+                content.push_str("Q\n");
             }
             other => {
                 return Err(format!("vector export: unknown draw tag {other:#x}"));
@@ -8580,7 +8693,7 @@ impl HirariAmeApp {
     /// operators; text strips become traced outline paths
     /// (batch 550 — the painter's draw_text rasterizes first).
     /// Unsupported brushes
-    /// (blur/glyphs) fail loudly; linear/radial gradients decode to shadings (batch 586) and sweep gradients to wedge slices (batch 591).
+    /// (glyphs) fail loudly; linear/radial gradients decode to shadings (batch 586), sweep gradients to wedge slices (batch 591), and blur rects to layered rounded rects (batch 592).
     pub(in crate::ameui) fn export_score_pdf_vector(
         &self,
         path: &std::path::Path,
@@ -10587,6 +10700,30 @@ mod tests {
             error.contains("unsupported gradient extend"),
             "repeat refusal names the extend mode: {error}"
         );
+    }
+
+    #[test]
+    fn vector_blur_rect_decodes_to_layered_rounded_rects() {
+        // Batch 592: a blurred rounded rect decodes to a
+        // q...Q block of concentric rounded-rect layers with
+        // fading alpha (the Gaussian falloff approximation).
+        let mut scene = vello::Scene::new();
+        scene.draw_blurred_rounded_rect(
+            Affine::IDENTITY,
+            Rect::new(10.0, 10.0, 110.0, 60.0),
+            Color::from_rgba8(255, 0, 0, 255),
+            8.0,
+            6.0,
+        );
+        let pdf = score_pdf_vector_bytes(&scene, 1280.0, 520.0).expect("blur PDF");
+        let contains = |needle: &[u8]| {
+            pdf.windows(needle.len()).any(|window| window == needle)
+        };
+        assert!(contains(b"1.0000 0.0000 0.0000 rg"), "blur color: {pdf:?}");
+        let fills = pdf.windows(2).filter(|w| *w == b"f\n").count();
+        assert!(fills >= 6, "layered falloff fills: {fills}");
+        assert!(contains(b"/GS1 gs"), "outer layers carry reduced alpha");
+        assert!(contains(b"q\n"), "blur block saved state");
     }
 
     #[test]
