@@ -62,8 +62,13 @@ impl TempoOrchestrator {
     }
 
     pub fn upsert_event(&mut self, event: TempoEvent) -> bool {
+        // Admission mirrors the project tempo-event range (20..=300 BPM,
+        // the same bounds the tap-tempo clamp above produces and the
+        // project contract/native decoder enforce on save/load), so an
+        // event upserted here can round-trip instead of being refused
+        // by the persistence gates.
         if event.bpm.is_finite()
-            && (20.0..=999.0).contains(&event.bpm)
+            && (20.0..=300.0).contains(&event.bpm)
             && event.world_beats.is_finite()
             && event.world_beats >= 0.0
         {
@@ -301,18 +306,26 @@ impl TempoOrchestrator {
                 pair[0].sample_pos < pair[1].sample_pos
                     && pair[0].world_beats.is_finite()
                     && pair[0].bpm.is_finite()
-                    && pair[0].bpm > 0.0
+                    && (20.0..=300.0).contains(&pair[0].bpm)
             })
             && self.events.iter().all(|event| {
-                event.bpm.is_finite() && event.bpm > 0.0 && event.world_beats.is_finite()
+                event.bpm.is_finite()
+                    && (20.0..=300.0).contains(&event.bpm)
+                    && event.world_beats.is_finite()
             })
     }
 
     /// Sorts and sanitizes externally edited tempo events before any binary
     /// search. Duplicate sample positions are collapsed deterministically.
     pub fn normalize_events(&mut self) {
+        // Keep the admitted range in step with `upsert_event`/`audit_tempo`
+        // (20..=300 BPM) so the sanitizer drops the same externally edited
+        // events the audit would refuse; a missing origin is re-seeded
+        // with the 120 BPM default below.
         self.events.retain(|event| {
-            event.bpm.is_finite() && event.bpm > 0.0 && event.world_beats.is_finite()
+            event.bpm.is_finite()
+                && (20.0..=300.0).contains(&event.bpm)
+                && event.world_beats.is_finite()
         });
         self.events.sort_by_key(|event| event.sample_pos);
         let mut normalized: Vec<TempoEvent> = Vec::with_capacity(self.events.len().max(1));
@@ -354,3 +367,76 @@ mod native_tempo_map_tests;
 #[cfg(test)]
 #[path = "tempo_tests.rs"]
 mod tempo_tests;
+
+#[cfg(test)]
+mod bpm_range_tests {
+    use super::{TempoEvent, TempoOrchestrator};
+
+    fn event(sample_pos: u64, bpm: f64) -> TempoEvent {
+        TempoEvent {
+            sample_pos,
+            bpm,
+            ramp: false,
+            world_beats: 0.0,
+        }
+    }
+
+    #[test]
+    fn upsert_event_admits_only_the_project_tempo_range() {
+        for accepted in [20.0, 120.0, 300.0] {
+            let mut tempo = TempoOrchestrator::new();
+            assert!(
+                tempo.upsert_event(event(48_000, accepted)),
+                "{accepted} BPM must be admitted"
+            );
+            assert_eq!(tempo.events.len(), 2);
+            assert_eq!(tempo.events[1].bpm, accepted);
+            assert!(tempo.audit_tempo());
+        }
+        for rejected in [19.9, 300.1, 999.0, f64::NAN, f64::INFINITY] {
+            let mut tempo = TempoOrchestrator::new();
+            assert!(
+                !tempo.upsert_event(event(48_000, rejected)),
+                "{rejected} BPM must be refused"
+            );
+            assert_eq!(tempo.events.len(), 1, "a refusal must not insert");
+            assert_eq!(tempo.events[0].bpm, 120.0);
+            assert!(tempo.audit_tempo());
+        }
+    }
+
+    #[test]
+    fn a_refused_upsert_leaves_the_previous_event_at_that_position() {
+        let mut tempo = TempoOrchestrator::new();
+        assert!(tempo.upsert_event(event(48_000, 180.0)));
+        assert!(!tempo.upsert_event(event(48_000, 999.0)));
+        assert_eq!(tempo.events.len(), 2);
+        assert_eq!(tempo.events[1].bpm, 180.0);
+    }
+
+    #[test]
+    fn audit_and_normalize_share_the_upsert_range() {
+        let mut tempo = TempoOrchestrator::new();
+        assert!(tempo.upsert_event(event(48_000, 300.0)));
+        tempo.events.push(event(96_000, 999.0));
+        assert!(
+            !tempo.audit_tempo(),
+            "audit must refuse a hand-written over-range event"
+        );
+        tempo.normalize_events();
+        assert_eq!(tempo.events.len(), 2, "normalize drops the over-range event");
+        assert_eq!(tempo.events[1].bpm, 300.0);
+        assert!(tempo.audit_tempo());
+    }
+
+    #[test]
+    fn normalize_reseeds_the_origin_when_it_was_over_range() {
+        let mut tempo = TempoOrchestrator::new();
+        tempo.events = vec![event(0, 999.0), event(48_000, 180.0)];
+        tempo.normalize_events();
+        assert_eq!(tempo.events.len(), 2);
+        assert_eq!(tempo.events[0].sample_pos, 0);
+        assert_eq!(tempo.events[0].bpm, 120.0);
+        assert!(tempo.audit_tempo());
+    }
+}
