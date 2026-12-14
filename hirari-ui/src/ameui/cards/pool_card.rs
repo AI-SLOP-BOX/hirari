@@ -328,11 +328,129 @@ fn cached_media_pool(core: &HirariCore, project_dir: &str) -> Option<PoolSnapsho
 /// exist yet. Fixed like the history card's slots: pool and orphan
 /// counts change as clips/files change, and inserting layout nodes
 /// mid-rebuild is what the retained-layout harness cannot absorb —
-/// with fixed slots a new file only changes slot contents.
+/// with fixed slots a new file only changes slot contents. The slots
+/// paint one page at a time (see [`pool_page_range`]); files past the
+/// current page stay reachable through the PREVIOUS FILES / NEXT
+/// FILES buttons instead of being cut off below the first page.
 const POOL_VISIBLE_ROWS: usize = 12;
 
-/// Fixed orphan slots, for the same fixed-census reason.
+/// Fixed orphan slots, for the same fixed-census reason. Orphans past
+/// the current page stay reachable through the PREVIOUS ORPHANS /
+/// NEXT ORPHANS buttons.
 const ORPHAN_VISIBLE_ROWS: usize = 6;
+
+/// The page the fixed slots paint: `[start, end)` global indexes into
+/// one listing, at most one page long. An unaligned or stale
+/// `page_start` aligns down and clamps to the last page, so a stored
+/// page can never point past the end of the listing. Generic over
+/// `page_size` because the file and orphan listings page at their
+/// own slot counts.
+fn pool_page_range(page_start: usize, total: usize, page_size: usize) -> (usize, usize) {
+    if total == 0 || page_size == 0 {
+        return (0, 0);
+    }
+    let last_start = (total - 1) / page_size * page_size;
+    let start = (page_start / page_size * page_size).min(last_start);
+    (start, (start + page_size).min(total))
+}
+
+/// Page start for a NEXT button: the page after the current one in
+/// listed order, or `None` when already on the last page (the button
+/// stays disabled).
+fn pool_next_page_start(page_start: usize, total: usize, page_size: usize) -> Option<usize> {
+    if page_size == 0 {
+        return None;
+    }
+    let (start, _) = pool_page_range(page_start, total, page_size);
+    let next = start + page_size;
+    (next < total).then_some(next)
+}
+
+/// Page start for a PREVIOUS button: the page before the current one,
+/// or `None` when already on the first page (disabled then).
+fn pool_previous_page_start(page_start: usize, total: usize, page_size: usize) -> Option<usize> {
+    if page_size == 0 {
+        return None;
+    }
+    let (start, _) = pool_page_range(page_start, total, page_size);
+    (start > 0).then(|| start - page_size)
+}
+
+/// The footer's file-listing segment for the page being painted.
+/// Empty when the whole listing fits on one page, preserving the
+/// non-overflow footer exactly.
+fn pool_files_caption(page_start: usize, page_end: usize, total: usize) -> String {
+    if total > POOL_VISIBLE_ROWS {
+        format!("Showing files {}–{} of {total} · ", page_start + 1, page_end)
+    } else {
+        String::new()
+    }
+}
+
+/// The footer's orphan-listing segment for the page being painted.
+fn pool_orphans_caption(page_start: usize, page_end: usize, total: usize) -> String {
+    if total > ORPHAN_VISIBLE_ROWS {
+        format!("Showing orphans {}–{} of {total} · ", page_start + 1, page_end)
+    } else {
+        String::new()
+    }
+}
+
+/// The card footer: page-range segments for whichever listings
+/// overflow their slots, then the standing hint.
+fn pool_footer_text(
+    has_snapshot: bool,
+    has_project: bool,
+    rows_len: usize,
+    file_page_start: usize,
+    file_page_end: usize,
+    orphans_len: usize,
+    orphan_page_start: usize,
+    orphan_page_end: usize,
+) -> String {
+    if !has_snapshot {
+        "Media pool unavailable — engine not ready.".to_owned()
+    } else if !has_project {
+        "Open a project to scan its folder for orphans.".to_owned()
+    } else {
+        let mut footer = pool_files_caption(file_page_start, file_page_end, rows_len);
+        footer.push_str(&pool_orphans_caption(
+            orphan_page_start,
+            orphan_page_end,
+            orphans_len,
+        ));
+        footer.push_str("Click a file to select its first clip.");
+        footer
+    }
+}
+
+// First index of the page each listing's fixed slots paint. Like the
+// track-presets card, this card has no app-owned state slot for them,
+// so the pages live in a thread-local side table and survive view
+// rebuilds; the navigation buttons move them by one page.
+// [`pool_page_range`] clamps a stale start (files removed elsewhere)
+// to the last page. Paging is view-only: it never changes the clip
+// selection made from a row.
+thread_local! {
+    static POOL_FILE_PAGE_START: std::cell::RefCell<usize> = std::cell::RefCell::new(0);
+    static POOL_ORPHAN_PAGE_START: std::cell::RefCell<usize> = std::cell::RefCell::new(0);
+}
+
+fn pool_file_page_start() -> usize {
+    POOL_FILE_PAGE_START.with(|page_start| *page_start.borrow())
+}
+
+fn set_pool_file_page_start(page_start: usize) {
+    POOL_FILE_PAGE_START.with(|slot| *slot.borrow_mut() = page_start);
+}
+
+fn pool_orphan_page_start() -> usize {
+    POOL_ORPHAN_PAGE_START.with(|page_start| *page_start.borrow())
+}
+
+fn set_pool_orphan_page_start(page_start: usize) {
+    POOL_ORPHAN_PAGE_START.with(|slot| *slot.borrow_mut() = page_start);
+}
 
 /// Fixed slot height, identical for entry and pad slots.
 const POOL_ROW_HEIGHT: u32 = 28;
@@ -396,8 +514,10 @@ impl HirariAmeApp {
         let selected_clip = self.selected_clip.clone();
         let piano_track = self.piano_track.clone();
         let status = self.status.clone();
+        let (file_page_start, file_page_end) =
+            pool_page_range(pool_file_page_start(), rows.len(), POOL_VISIBLE_ROWS);
         for slot in 0..POOL_VISIBLE_ROWS {
-            match rows.get(slot) {
+            match rows.get(file_page_start + slot) {
                 Some(row) => {
                     let is_selected =
                         self.selected_clip.get() == Some((row.first_track_id, row.first_clip_id));
@@ -451,10 +571,59 @@ impl HirariAmeApp {
                 }
             }
         }
+        // Page navigation over the fixed file slots. The row always
+        // paints (each button disabled at its end of the listing), so
+        // paging changes only slot contents, never the node census.
+        let file_page_tooltip = if rows.is_empty() {
+            "No files in the media pool".to_owned()
+        } else {
+            format!(
+                "Showing files {}–{} of {} (sorted by path)",
+                file_page_start + 1,
+                file_page_end,
+                rows.len()
+            )
+        };
+        let previous_file_target =
+            pool_previous_page_start(file_page_start, rows.len(), POOL_VISIBLE_ROWS);
+        let previous_file_button = ButtonView::new("PREVIOUS FILES")
+            .small()
+            .secondary()
+            .action_id("pool.files_previous")
+            .tooltip(file_page_tooltip.clone())
+            .disabled(previous_file_target.is_none())
+            .on_press(move |_| {
+                if let Some(target) = previous_file_target {
+                    set_pool_file_page_start(target);
+                }
+            });
+        let next_file_target =
+            pool_next_page_start(file_page_start, rows.len(), POOL_VISIBLE_ROWS);
+        let next_file_button = ButtonView::new("NEXT FILES")
+            .small()
+            .secondary()
+            .action_id("pool.files_next")
+            .tooltip(file_page_tooltip)
+            .disabled(next_file_target.is_none())
+            .on_press(move |_| {
+                if let Some(target) = next_file_target {
+                    set_pool_file_page_start(target);
+                }
+            });
+        views.push(View::HStack(vec![
+            previous_file_button.into(),
+            next_file_button.into(),
+        ]));
+
         views.push(View::Text(format!("ORPHANS · {}", orphans.len())));
         let feedback = self.transport_feedback.clone();
+        let (orphan_page_start, orphan_page_end) = pool_page_range(
+            pool_orphan_page_start(),
+            orphans.len(),
+            ORPHAN_VISIBLE_ROWS,
+        );
         for slot in 0..ORPHAN_VISIBLE_ROWS {
-            match orphans.get(slot) {
+            match orphans.get(orphan_page_start + slot) {
                 Some(path) => {
                     let reveal_feedback = feedback.clone();
                     let reveal_path = path.clone();
@@ -484,6 +653,49 @@ impl HirariAmeApp {
                 }
             }
         }
+        // Page navigation over the fixed orphan slots, painted like
+        // the file navigation above.
+        let orphan_page_tooltip = if orphans.is_empty() {
+            "No orphan files".to_owned()
+        } else {
+            format!(
+                "Showing orphans {}–{} of {} (in listed order)",
+                orphan_page_start + 1,
+                orphan_page_end,
+                orphans.len()
+            )
+        };
+        let previous_orphan_target =
+            pool_previous_page_start(orphan_page_start, orphans.len(), ORPHAN_VISIBLE_ROWS);
+        let previous_orphan_button = ButtonView::new("PREVIOUS ORPHANS")
+            .small()
+            .secondary()
+            .action_id("pool.orphans_previous")
+            .tooltip(orphan_page_tooltip.clone())
+            .disabled(previous_orphan_target.is_none())
+            .on_press(move |_| {
+                if let Some(target) = previous_orphan_target {
+                    set_pool_orphan_page_start(target);
+                }
+            });
+        let next_orphan_target =
+            pool_next_page_start(orphan_page_start, orphans.len(), ORPHAN_VISIBLE_ROWS);
+        let next_orphan_button = ButtonView::new("NEXT ORPHANS")
+            .small()
+            .secondary()
+            .action_id("pool.orphans_next")
+            .tooltip(orphan_page_tooltip)
+            .disabled(next_orphan_target.is_none())
+            .on_press(move |_| {
+                if let Some(target) = next_orphan_target {
+                    set_pool_orphan_page_start(target);
+                }
+            });
+        views.push(View::HStack(vec![
+            previous_orphan_button.into(),
+            next_orphan_button.into(),
+        ]));
+
         // COLLECT MEDIA: copies every referenced existing file into
         // the project folder's Media/ directory and saves the project
         // with Media/ relative paths (core `collect_media_diagnostic_json`
@@ -556,27 +768,16 @@ impl HirariAmeApp {
             View::HStack(vec![collect_button.into(), View::Caption(String::new())])
                 .frame(None, Some(POOL_ROW_HEIGHT)),
         );
-        let footer = match &snapshot {
-            None => "Media pool unavailable — engine not ready.".to_owned(),
-            Some(_) if !has_project => "Open a project to scan its folder for orphans.".to_owned(),
-            Some(_) => {
-                let mut footer = String::new();
-                if rows.len() > POOL_VISIBLE_ROWS {
-                    footer.push_str(&format!(
-                        "Showing {POOL_VISIBLE_ROWS} of {} files · ",
-                        rows.len()
-                    ));
-                }
-                if orphans.len() > ORPHAN_VISIBLE_ROWS {
-                    footer.push_str(&format!(
-                        "Showing {ORPHAN_VISIBLE_ROWS} of {} orphans · ",
-                        orphans.len()
-                    ));
-                }
-                footer.push_str("Click a file to select its first clip.");
-                footer
-            }
-        };
+        let footer = pool_footer_text(
+            snapshot.is_some(),
+            has_project,
+            rows.len(),
+            file_page_start,
+            file_page_end,
+            orphans.len(),
+            orphan_page_start,
+            orphan_page_end,
+        );
         views.push(View::Caption(footer));
         View::Card(vec![View::VStack(views)])
     }
@@ -835,6 +1036,128 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn pool_page_navigation_matrix() {
+        let total = 2 * POOL_VISIBLE_ROWS + 3;
+        // First page by default: NEXT reaches page two, PREVIOUS
+        // stays disabled.
+        assert_eq!(
+            pool_page_range(0, total, POOL_VISIBLE_ROWS),
+            (0, POOL_VISIBLE_ROWS)
+        );
+        assert_eq!(
+            pool_next_page_start(0, total, POOL_VISIBLE_ROWS),
+            Some(POOL_VISIBLE_ROWS)
+        );
+        assert_eq!(
+            pool_previous_page_start(0, total, POOL_VISIBLE_ROWS),
+            None
+        );
+        // An unaligned stored start aligns down to its page.
+        assert_eq!(
+            pool_page_range(POOL_VISIBLE_ROWS + 2, total, POOL_VISIBLE_ROWS),
+            (POOL_VISIBLE_ROWS, 2 * POOL_VISIBLE_ROWS)
+        );
+        // The last page clamps its end to the total and PREVIOUS
+        // re-enables back to the previous page start.
+        let last = 2 * POOL_VISIBLE_ROWS;
+        assert_eq!(pool_page_range(last, total, POOL_VISIBLE_ROWS), (last, total));
+        assert_eq!(pool_next_page_start(last, total, POOL_VISIBLE_ROWS), None);
+        assert_eq!(
+            pool_previous_page_start(last, total, POOL_VISIBLE_ROWS),
+            Some(POOL_VISIBLE_ROWS)
+        );
+        // A stale start past the end falls back to the last page
+        // instead of paging into the void.
+        assert_eq!(
+            pool_page_range(usize::MAX, total, POOL_VISIBLE_ROWS),
+            (last, total)
+        );
+        assert_eq!(pool_page_range(total, total, POOL_VISIBLE_ROWS), (last, total));
+        // Empty listing: empty range and no navigation either way.
+        assert_eq!(pool_page_range(0, 0, POOL_VISIBLE_ROWS), (0, 0));
+        assert_eq!(pool_next_page_start(0, 0, POOL_VISIBLE_ROWS), None);
+        assert_eq!(pool_previous_page_start(0, 0, POOL_VISIBLE_ROWS), None);
+        // A single page holds everything: navigation stays disabled.
+        assert_eq!(pool_page_range(0, 3, POOL_VISIBLE_ROWS), (0, 3));
+        assert_eq!(pool_next_page_start(0, 3, POOL_VISIBLE_ROWS), None);
+        assert_eq!(pool_previous_page_start(0, 3, POOL_VISIBLE_ROWS), None);
+        // The orphan listing pages at its own (smaller) slot count
+        // through the same helpers.
+        let orphan_total = 2 * ORPHAN_VISIBLE_ROWS + 1;
+        assert_eq!(
+            pool_page_range(0, orphan_total, ORPHAN_VISIBLE_ROWS),
+            (0, ORPHAN_VISIBLE_ROWS)
+        );
+        assert_eq!(
+            pool_next_page_start(0, orphan_total, ORPHAN_VISIBLE_ROWS),
+            Some(ORPHAN_VISIBLE_ROWS)
+        );
+        assert_eq!(
+            pool_page_range(orphan_total, orphan_total, ORPHAN_VISIBLE_ROWS),
+            (2 * ORPHAN_VISIBLE_ROWS, orphan_total)
+        );
+        assert_eq!(
+            pool_previous_page_start(2 * ORPHAN_VISIBLE_ROWS, orphan_total, ORPHAN_VISIBLE_ROWS),
+            Some(ORPHAN_VISIBLE_ROWS)
+        );
+        // A zero page size never divides or navigates.
+        assert_eq!(pool_page_range(0, 5, 0), (0, 0));
+        assert_eq!(pool_next_page_start(0, 5, 0), None);
+        assert_eq!(pool_previous_page_start(0, 5, 0), None);
+    }
+
+    #[test]
+    fn pool_footer_names_page_ranges_only_when_a_listing_overflows() {
+        assert_eq!(
+            pool_footer_text(false, false, 0, 0, 0, 0, 0, 0),
+            "Media pool unavailable — engine not ready."
+        );
+        assert_eq!(
+            pool_footer_text(true, false, 0, 0, 0, 0, 0, 0),
+            "Open a project to scan its folder for orphans."
+        );
+        // Both listings fit on one page: the footer is the standing
+        // hint alone, exactly as before paging.
+        assert_eq!(
+            pool_footer_text(true, true, 3, 0, 3, 2, 0, 2),
+            "Click a file to select its first clip."
+        );
+        // Files overflow: the footer names the painted range.
+        let file_total = POOL_VISIBLE_ROWS + 1;
+        let (file_start, file_end) = pool_page_range(0, file_total, POOL_VISIBLE_ROWS);
+        let footer = pool_footer_text(true, true, file_total, file_start, file_end, 1, 0, 1);
+        assert!(
+            footer.contains(&format!(
+                "Showing files 1–{file_end} of {file_total} · "
+            )),
+            "{footer}"
+        );
+        assert!(footer.ends_with("Click a file to select its first clip."), "{footer}");
+        // Orphans overflow onto a later page: both segments name
+        // their own ranges.
+        let orphan_total = 2 * ORPHAN_VISIBLE_ROWS + 1;
+        let (orphan_start, orphan_end) =
+            pool_page_range(ORPHAN_VISIBLE_ROWS, orphan_total, ORPHAN_VISIBLE_ROWS);
+        let footer = pool_footer_text(
+            true,
+            true,
+            file_total,
+            file_start,
+            file_end,
+            orphan_total,
+            orphan_start,
+            orphan_end,
+        );
+        assert!(
+            footer.contains(&format!(
+                "Showing orphans {}–{orphan_end} of {orphan_total} · ",
+                orphan_start + 1
+            )),
+            "{footer}"
+        );
     }
 
     #[test]
