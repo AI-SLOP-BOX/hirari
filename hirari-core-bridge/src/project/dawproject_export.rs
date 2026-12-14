@@ -206,7 +206,7 @@ pub(in crate::dawproject) fn build_project_xml(
                 .collect::<Vec<_>>();
             region_warps.sort_by_key(|marker| marker.timeline_sample);
             let mut warp_xml = String::new();
-            for marker in region_warps {
+            for marker in &region_warps {
                 let time = samples_to_beats(
                     marker.timeline_sample,
                     document.sample_rate,
