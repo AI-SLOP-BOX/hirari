@@ -126,7 +126,7 @@ impl HirariAmeApp {
                 None,
                 &Line::new((px(geometry.left), py(y)), (px(geometry.right), py(y))),
             );
-            context.draw_text_in_rect(
+            context.draw_text_glyphs_in_rect(
                 scene,
                 &bounds,
                 &format!("{bpm:.0}"),

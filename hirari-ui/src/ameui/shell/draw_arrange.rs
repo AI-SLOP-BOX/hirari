@@ -482,7 +482,7 @@ impl HirariAmeApp {
                 context.elide_text(&section.label, section_width as f32, 11.0, &bounds, None);
             let section_text_width =
                 f64::from(context.measure_text(&section_label, 11.0, &bounds, None).0);
-            context.draw_text_in_rect(
+            context.draw_text_glyphs_in_rect(
                 scene,
                 &bounds,
                 &section_label,
@@ -550,7 +550,7 @@ impl HirariAmeApp {
             let label_width = (right - left - 8.0).max(0.0);
             let label = context.elide_text(&section.name, label_width as f32, 10.0, &bounds, None);
             let text_width = f64::from(context.measure_text(&label, 10.0, &bounds, None).0);
-            context.draw_text_in_rect(
+            context.draw_text_glyphs_in_rect(
                 scene,
                 &bounds,
                 &label,
@@ -642,7 +642,7 @@ impl HirariAmeApp {
             // 120px header otherwise leaves ~25px for the track name
             // (\"Dr…\"/\"C…\"). The lane order is visible anyway.
             if !compact {
-                context.draw_text_in_rect(
+                context.draw_text_glyphs_in_rect(
                     scene,
                     &bounds,
                     &number,
@@ -674,7 +674,7 @@ impl HirariAmeApp {
             let name_width = (x0 + geometry.track_control_rect(0).0 - 4.0 - name_left).max(0.0);
             let font_size = if compact { 11.0 } else { 12.0 };
             let name = context.elide_text(&track.name, name_width as f32, font_size, &bounds, None);
-            context.draw_text_in_rect(
+            context.draw_text_glyphs_in_rect(
                 scene,
                 &bounds,
                 &name,
@@ -745,7 +745,7 @@ impl HirariAmeApp {
                     );
                 }
                 let label_width = f64::from(context.measure_text(label, 10.0, &bounds, None).0);
-                context.draw_text_in_rect(
+                context.draw_text_glyphs_in_rect(
                     scene,
                     &bounds,
                     label,
@@ -992,7 +992,7 @@ impl HirariAmeApp {
                         &badge,
                     );
                     if let Some(canvas_context) = Some(context) {
-                        canvas_context.draw_text_in_rect(
+                        canvas_context.draw_text_glyphs_in_rect(
                             scene,
                             &bounds,
                             "M",
@@ -1022,7 +1022,7 @@ impl HirariAmeApp {
                         None,
                         &badge,
                     );
-                    context.draw_text_in_rect(
+                    context.draw_text_glyphs_in_rect(
                         scene,
                         &bounds,
                         "L",
@@ -1849,7 +1849,7 @@ impl HirariAmeApp {
             let title = "DROP AUDIO TO BEGIN";
             let title_width =
                 f64::from(context.measure_text(title, 12.0, &bounds, None).0).min(text_width);
-            context.draw_text_in_rect(
+            context.draw_text_glyphs_in_rect(
                 scene,
                 &bounds,
                 title,
@@ -1865,7 +1865,7 @@ impl HirariAmeApp {
             let subtitle = "Drag a sound file onto this timeline";
             let subtitle_width =
                 f64::from(context.measure_text(subtitle, 10.0, &bounds, None).0).min(text_width);
-            context.draw_text_in_rect(
+            context.draw_text_glyphs_in_rect(
                 scene,
                 &bounds,
                 subtitle,
@@ -2130,7 +2130,7 @@ impl HirariAmeApp {
                 }
                 let label_width = f64::from(context.measure_text("PUNCH", 10.0, &bounds, None).0);
                 if punch_right - punch_left > label_width + 8.0 {
-                    context.draw_text_in_rect(
+                    context.draw_text_glyphs_in_rect(
                         scene,
                         &bounds,
                         "PUNCH",

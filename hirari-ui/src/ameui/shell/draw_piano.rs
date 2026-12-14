@@ -5023,7 +5023,7 @@ impl HirariAmeApp {
                 &RoundedRect::new(backing_x, y, backing_right, backing_bottom, 3.0),
             );
             pitch_label_rects.push((backing_x, y, backing_right, backing_bottom));
-            context.draw_text(
+            context.draw_text_glyphs(
                 scene,
                 &bounds,
                 &label,
@@ -5067,7 +5067,7 @@ impl HirariAmeApp {
                 &RoundedRect::new(backing_x, backing_y, backing_right, backing_bottom, 3.0),
             );
             last_bar_right = Some(backing_right);
-            context.draw_text(
+            context.draw_text_glyphs(
                 scene,
                 &bounds,
                 &text,
@@ -5148,7 +5148,7 @@ impl HirariAmeApp {
                 ),
                 None => "VELOCITY".to_owned(),
             };
-            context.draw_text_in_rect(
+            context.draw_text_glyphs_in_rect(
                 scene,
                 &bounds,
                 &lane_label,
@@ -5283,7 +5283,7 @@ impl HirariAmeApp {
             } else {
                 selected_lane.commit_label().to_owned()
             };
-            context.draw_text_in_rect(
+            context.draw_text_glyphs_in_rect(
                 scene,
                 &bounds,
                 &lane_label,
@@ -5367,7 +5367,7 @@ impl HirariAmeApp {
                     &note,
                 );
             }
-            context.draw_text(
+            context.draw_text_glyphs(
                 scene,
                 &bounds,
                 "WRITE THE FIRST NOTES",
@@ -5377,7 +5377,7 @@ impl HirariAmeApp {
                 context.theme().text,
                 None,
             );
-            context.draw_text(
+            context.draw_text_glyphs(
                 scene,
                 &bounds,
                 "Click and drag to draw · drag a note to move it",

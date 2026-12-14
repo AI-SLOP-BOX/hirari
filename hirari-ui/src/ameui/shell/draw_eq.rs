@@ -198,7 +198,7 @@ impl HirariAmeApp {
                 None,
                 &Line::new((px(geometry.left), y), (px(geometry.right), y)),
             );
-            context.draw_text_in_rect(
+            context.draw_text_glyphs_in_rect(
                 scene,
                 &bounds,
                 &format!("{db:+.0}"),
@@ -238,7 +238,7 @@ impl HirariAmeApp {
                 continue;
             }
             last_label_x = x;
-            context.draw_text_in_rect(
+            context.draw_text_glyphs_in_rect(
                 scene,
                 &bounds,
                 label,
