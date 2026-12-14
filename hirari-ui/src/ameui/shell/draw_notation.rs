@@ -3776,12 +3776,151 @@ fn notation_ties_in_x_range(ties: &[NotationTie], x_min: f64, x_max: f64) -> Vec
         .collect()
 }
 
+/// Content-aware spacing knots (batch 597): `(beat, px offset
+/// from the window's left edge)` covering `[window_start,
+/// window_start + window_beats]`. Columns sit at note onsets
+/// and measure starts (plus both window edges); each span's
+/// width weight is `sqrt(shortest note duration starting in
+/// the span)` (empty spans use `sqrt(span)`), normalized to
+/// the canvas width — Gould-style spacing where dense spans
+/// get relatively more room per beat than sparse ones.
+/// Returns `None` (linear fallback) when no note starts inside
+/// the window or the geometry is degenerate.
+fn notation_spacing_knots(
+    notes: &[(f64, f64)],
+    measure_beats: &[f64],
+    window_start: f64,
+    window_beats: f64,
+    width: f64,
+) -> Option<Vec<(f64, f64)>> {
+    if !window_start.is_finite()
+        || !window_beats.is_finite()
+        || window_beats <= 0.0
+        || !width.is_finite()
+        || width <= 0.0
+    {
+        return None;
+    }
+    let window_end = window_start + window_beats;
+    let mut beats: Vec<f64> = vec![window_start, window_end];
+    let mut any_onset = false;
+    for &(start, length) in notes {
+        if !start.is_finite() || !length.is_finite() || length <= 0.0 {
+            continue;
+        }
+        if start >= window_start && start < window_end {
+            any_onset = true;
+            beats.push(start);
+        }
+    }
+    if !any_onset {
+        return None;
+    }
+    for &beat in measure_beats {
+        if beat.is_finite() && beat > window_start && beat < window_end {
+            beats.push(beat);
+        }
+    }
+    beats.sort_by(f64::total_cmp);
+    beats.dedup_by(|a, b| (*a - *b).abs() < 1.0e-6);
+    let mut weights: Vec<f64> = Vec::with_capacity(beats.len() - 1);
+    for pair in beats.windows(2) {
+        let (lo, hi) = (pair[0], pair[1]);
+        let shortest = notes
+            .iter()
+            .filter(|&&(start, length)| {
+                start.is_finite() && length.is_finite() && length > 0.0 && start >= lo && start < hi
+            })
+            .map(|&(_, length)| length)
+            .fold(f64::INFINITY, f64::min);
+        let basis = if shortest.is_finite() {
+            shortest
+        } else {
+            hi - lo
+        };
+        weights.push(basis.max(1.0 / 960.0).sqrt());
+    }
+    let total: f64 = weights.iter().sum();
+    if total <= 0.0 || !total.is_finite() {
+        return None;
+    }
+    let mut knots: Vec<(f64, f64)> = Vec::with_capacity(beats.len());
+    let mut offset = 0.0f64;
+    knots.push((beats[0], 0.0));
+    for (index, weight) in weights.iter().enumerate() {
+        offset += width * weight / total;
+        knots.push((beats[index + 1], offset));
+    }
+    Some(knots)
+}
+
+/// Px offset for `beat` on a spacing-knot ladder (piecewise
+/// linear; end slopes extrapolate outside the covered range).
+fn spacing_offset_at(knots: &[(f64, f64)], beat: f64) -> f64 {
+    if knots.len() < 2 {
+        return 0.0;
+    }
+    if beat <= knots[0].0 {
+        let (b0, x0) = knots[0];
+        let (b1, x1) = knots[1];
+        let slope = if b1 > b0 { (x1 - x0) / (b1 - b0) } else { 0.0 };
+        return x0 + (beat - b0) * slope;
+    }
+    for pair in knots.windows(2) {
+        let ((b0, x0), (b1, x1)) = (pair[0], pair[1]);
+        if beat <= b1 {
+            if b1 <= b0 {
+                return x1;
+            }
+            return x0 + (x1 - x0) * ((beat - b0) / (b1 - b0));
+        }
+    }
+    let (b_last, x_last) = knots[knots.len() - 1];
+    let (b_prev, x_prev) = knots[knots.len() - 2];
+    let slope = if b_last > b_prev {
+        (x_last - x_prev) / (b_last - b_prev)
+    } else {
+        0.0
+    };
+    x_last + (beat - b_last) * slope
+}
+
+/// Inverse of [`spacing_offset_at`]: beat at a px offset.
+fn spacing_beat_at(knots: &[(f64, f64)], offset: f64) -> f64 {
+    if knots.len() < 2 {
+        return knots.first().map_or(0.0, |(beat, _)| *beat);
+    }
+    if offset <= knots[0].1 {
+        let (b0, x0) = knots[0];
+        let (b1, x1) = knots[1];
+        let slope = if x1 > x0 { (b1 - b0) / (x1 - x0) } else { 0.0 };
+        return b0 + (offset - x0) * slope;
+    }
+    for pair in knots.windows(2) {
+        let ((b0, x0), (b1, x1)) = (pair[0], pair[1]);
+        if offset <= x1 {
+            if x1 <= x0 {
+                return b1;
+            }
+            return b0 + (b1 - b0) * ((offset - x0) / (x1 - x0));
+        }
+    }
+    let (b_last, x_last) = knots[knots.len() - 1];
+    let (b_prev, x_prev) = knots[knots.len() - 2];
+    let slope = if x_last > x_prev {
+        (b_last - b_prev) / (x_last - x_prev)
+    } else {
+        0.0
+    };
+    b_last + (offset - x_last) * slope
+}
+
 /// Painted geometry of one notation canvas, shared by the painter and
 /// the pointer hit-test so the two cannot drift. Scene coordinates are
 /// absolute window pixels (offset by the canvas `bounds` origin);
 /// pointer events are canvas-local, so the `*_at_local_*` inverses take
 /// local coordinates and add the origin back.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct NotationGeometry {
     x0: f64,
     y0: f64,
@@ -3805,6 +3944,11 @@ struct NotationGeometry {
     line_w: f64,
     treble_top: f64,
     bass_top: f64,
+    /// Content-aware horizontal spacing knots (batch 597):
+    /// `(beat, px offset from window left)` pairs covering the
+    /// window, built from note onsets/durations (Gould-style
+    /// sqrt weights). `None` keeps the linear mapping.
+    spacing: Option<std::sync::Arc<Vec<(f64, f64)>>>,
 }
 
 impl NotationGeometry {
@@ -3822,6 +3966,7 @@ impl NotationGeometry {
             line_w,
             treble_top: treble_bottom - 4.0 * line_w,
             bass_top: bass_bottom - 4.0 * line_w,
+            spacing: None,
         }
     }
 
@@ -3856,6 +4001,26 @@ impl NotationGeometry {
         self
     }
 
+    /// Attaches content-aware spacing (batch 597) built from
+    /// `(start_beat, length_beats)` notes plus measure-start
+    /// beats. No notes in the window keeps linear spacing.
+    fn with_spacing_notes(
+        mut self,
+        notes: &[(f64, f64)],
+        measure_beats: &[f64],
+    ) -> Self {
+        if let Some(knots) = notation_spacing_knots(
+            notes,
+            measure_beats,
+            self.window_start,
+            self.window_beats,
+            self.width,
+        ) {
+            self.spacing = Some(std::sync::Arc::new(knots));
+        }
+        self
+    }
+
     fn treble_bottom(&self) -> f64 {
         self.treble_top + 4.0 * self.line_w
     }
@@ -3877,6 +4042,9 @@ impl NotationGeometry {
     }
 
     fn x_for_beat(&self, beat: f64) -> f64 {
+        if let Some(knots) = &self.spacing {
+            return self.x0 + spacing_offset_at(knots, beat);
+        }
         self.x0 + (beat - self.window_start) * self.px_per_beat
     }
 
@@ -3884,6 +4052,13 @@ impl NotationGeometry {
     /// clamped at the window's left edge (the windowed form of the old
     /// beat-0 clamp).
     fn beat_at_local_x(&self, x: f64) -> f32 {
+        if let Some(knots) = &self.spacing {
+            if x.is_finite() {
+                let beat = spacing_beat_at(knots, x);
+                return beat.max(self.window_start.max(0.0)) as f32;
+            }
+            return self.window_start.max(0.0) as f32;
+        }
         if self.px_per_beat > 0.0 && x.is_finite() {
             (self.window_start + x / self.px_per_beat).max(self.window_start.max(0.0)) as f32
         } else {
@@ -3947,7 +4122,7 @@ fn store_notation_geometry(geometry: NotationGeometry) {
 }
 
 fn notation_geometry_snapshot() -> Option<NotationGeometry> {
-    NOTATION_GEOMETRY.with(|cell| *cell.borrow())
+    NOTATION_GEOMETRY.with(|cell| cell.borrow().clone())
 }
 
 /// Session-only notation view state: whether the window follows the
@@ -7967,11 +8142,27 @@ impl HirariAmeApp {
             current_window_start,
             view,
         );
+        // Batch 597: content-aware horizontal spacing from
+        // this track's notes in the window (display-only;
+        // hit-testing shares the same knots via the stash).
+        let track_id = self.piano_track.get();
+        let spacing_notes: Vec<(f64, f64)> = self
+            .piano_notes
+            .get()
+            .iter()
+            .filter(|note| note.track_id == track_id)
+            .map(|note| (f64::from(note.start_beat), f64::from(note.length_beats)))
+            .collect();
+        let measure_beats: Vec<f64> = measure_starts
+            .iter()
+            .map(|measure| f64::from(measure.beat))
+            .collect();
         let geometry = NotationGeometry::new(x0, y0, width, height)
             .with_window_start(window_start)
-            .with_window_beats(view.window_beats);
+            .with_window_beats(view.window_beats)
+            .with_spacing_notes(&spacing_notes, &measure_beats);
         let window_beats = geometry.window_beats;
-        store_notation_geometry(geometry);
+        store_notation_geometry(geometry.clone());
         let treble_top = geometry.treble_top;
         let bass_top = geometry.bass_top;
         scene.fill(
@@ -7981,7 +8172,6 @@ impl HirariAmeApp {
             None,
             &Rect::new(x0, y0, x0 + width, y0 + height),
         );
-        let track_id = self.piano_track.get();
         let staff_color = themed(context.theme().surface_border, 200);
         let staff_s = Stroke::new(1.25);
         for line in 0..5 {
@@ -9615,6 +9805,46 @@ mod tests {
         NotationGeometry::new(0.0, 0.0, 640.0, 260.0)
     }
 
+    #[test]
+    fn spacing_knots_give_dense_spans_more_room_and_round_trip() {
+        // Batch 597: spans whose shortest note is a sixteenth
+        // get relatively more width per beat than whole-note
+        // spans (sqrt weights), and the geometry inverse
+        // round-trips through the knots.
+        let notes = [
+            (0.0f64, 1.0f64),
+            (1.0, 0.25),
+            (2.0, 0.25),
+            (3.0, 1.0),
+        ];
+        let knots = notation_spacing_knots(&notes, &[], 0.0, 4.0, 300.0)
+            .expect("spacing knots must build");
+        assert_eq!(knots.len(), 5, "edges plus one knot per onset: {knots:?}");
+        assert_eq!(knots[0], (0.0, 0.0));
+        assert_eq!(knots[4], (4.0, 300.0));
+        // weights 1, .5, .5, 1 (total 3): knots at 0/100/150/200/300
+        assert!((knots[1].1 - 100.0).abs() < 1.0e-9, "whole-note span: {knots:?}");
+        assert!((knots[2].1 - 150.0).abs() < 1.0e-9, "dense span: {knots:?}");
+        assert!((knots[3].1 - 200.0).abs() < 1.0e-9, "dense span: {knots:?}");
+        for beat in [0.0, 0.5, 1.0, 1.5, 2.25, 3.0, 3.9, 4.0] {
+            let offset = spacing_offset_at(&knots, beat);
+            let back = spacing_beat_at(&knots, offset);
+            assert!((back - beat).abs() < 1.0e-9, "round trip {beat} -> {offset} -> {back}");
+        }
+        // No notes in window: linear fallback (None).
+        assert!(notation_spacing_knots(&[(100.0, 1.0)], &[], 0.0, 4.0, 300.0).is_none());
+
+        // Geometry integration: spaced x positions differ from
+        // linear, and the inverse maps back through the stash.
+        let spaced = test_geometry()
+            .with_window_beats(4.0)
+            .with_spacing_notes(&notes, &[]);
+        assert_eq!(spaced.x_for_beat(0.0), 0.0);
+        assert_eq!(spaced.x_for_beat(4.0), 640.0);
+        assert!(spaced.x_for_beat(1.0) > 160.0, "whole-note span is wider than linear");
+        assert!((f64::from(spaced.beat_at_local_x(spaced.x_for_beat(1.5))) - 1.5).abs() < 1.0e-6);
+    }
+
     fn test_note(pitch: u8, start_beat: f32, length_beats: f32) -> PianoNote {
         PianoNote {
             track_id: 1,
@@ -10455,7 +10685,7 @@ mod tests {
         // The last paint followed the playhead to beat 64; the handler
         // resolves clicks through that same stashed window.
         let geometry = test_geometry().with_window_start(64.0);
-        store_notation_geometry(geometry);
+        store_notation_geometry(geometry.clone());
 
         let (ax, ay) = head_at(&geometry, 67, 68.0);
         assert!(app.on_canvas_pointer_event("notation", pointer(CanvasPointerPhase::Down, ax, ay)));
@@ -12072,7 +12302,7 @@ mod tests {
         // manual geometry stashed (what the header buttons leave
         // behind), an empty click adds at the windowed beat.
         let (mut app, core, track) = app_with_one_note();
-        store_notation_geometry(geometry);
+        store_notation_geometry(geometry.clone());
         let (ax, ay) = head_at(&geometry, 67, 84.0);
         assert!(app.on_canvas_pointer_event("notation", pointer(CanvasPointerPhase::Down, ax, ay)));
         assert!(app.on_canvas_pointer_event("notation", pointer(CanvasPointerPhase::Up, ax, ay)));
