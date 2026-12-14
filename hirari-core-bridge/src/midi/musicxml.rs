@@ -79,6 +79,10 @@ pub struct MusicXmlNote {
     /// Parenthesized notehead from `<notehead
     /// parentheses="yes">`.
     pub parenthesized: bool,
+    /// Stem direction override from `<stem>`:
+    /// `Some(true)` = up, `Some(false)` = down, `None` =
+    /// auto (the element is absent or reads `none`).
+    pub stem_up: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -977,6 +981,15 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
                         let parenthesized = child(element, "notehead")
                             .and_then(|notehead| notehead.attribute("parentheses"))
                             .is_some_and(|value| value.trim() == "yes");
+                        // <stem>up</stem> / down map to the
+                        // override; `none`, an absent element,
+                        // and any other value read as auto
+                        // (None — declared).
+                        let stem_up = match child_text(element, "stem") {
+                            Some("up") => Some(true),
+                            Some("down") => Some(false),
+                            _ => None,
+                        };
                         if duration == 0 && !grace {
                             continue;
                         }
@@ -1116,6 +1129,7 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
                                     slash_head,
                                     string_number,
                                     parenthesized,
+                                    stem_up,
                                 });
                                 if grace {
                                     let index = notes.len() - 1;
@@ -1388,6 +1402,9 @@ pub struct MusicXmlExportNote {
     /// Emit `<notehead parentheses="yes">` (with the head
     /// text above, or `normal` when no special head).
     pub parenthesized: bool,
+    /// Emit `<stem>up|down</stem>` override: `Some(true)` =
+    /// up, `Some(false)` = down, `None` = omit (auto).
+    pub stem_up: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2011,6 +2028,11 @@ fn export_musicxml_inner(
                     (false, false, true) => "<notehead parentheses=\"yes\">normal</notehead>",
                     (false, false, false) => "",
                 };
+                let stem_xml = match note.stem_up {
+                    Some(true) => "<stem>up</stem>",
+                    Some(false) => "<stem>down</stem>",
+                    None => "",
+                };
                 let chord_xml = if note.grace && prev_grace_start == Some(start) {
                     "<chord/>"
                 } else {
@@ -2020,7 +2042,7 @@ fn export_musicxml_inner(
                     prev_grace_start = Some(start);
                 }
                 xml.push_str(&format!(
-                    "{volta_xml}{dynamic_xml}{wedge_xml}{octave_xml}<note>{grace_xml}{cue_xml}{chord_xml}<pitch><step>{step}</step>{alter}<octave>{octave}</octave></pitch><duration>{duration}</duration>{tie_stop_xml}<voice>{voice}</voice><type>{note_type}</type>{dots}{notehead_xml}<play><other-play type=\"velocity\">{}</other-play></play>{notations}{lyric}</note>",
+                    "{volta_xml}{dynamic_xml}{wedge_xml}{octave_xml}<note>{grace_xml}{cue_xml}{chord_xml}<pitch><step>{step}</step>{alter}<octave>{octave}</octave></pitch><duration>{duration}</duration>{tie_stop_xml}<voice>{voice}</voice><type>{note_type}</type>{dots}{notehead_xml}{stem_xml}<play><other-play type=\"velocity\">{}</other-play></play>{notations}{lyric}</note>",
                     note.velocity,
                 ));
                 if !note.grace {
@@ -2209,6 +2231,7 @@ mod tests {
                     slash_head: false,
                     string_number: 0,
                     parenthesized: false,
+                    stem_up: None,
                     fermata: false,
                     volta: 0,
                     breath: false,
@@ -2237,6 +2260,7 @@ mod tests {
                     slash_head: false,
                     string_number: 0,
                     parenthesized: false,
+                    stem_up: None,
                     fermata: false,
                     volta: 0,
                     breath: false,
@@ -2265,6 +2289,7 @@ mod tests {
                     slash_head: false,
                     string_number: 0,
                     parenthesized: false,
+                    stem_up: None,
                     fermata: false,
                     volta: 0,
                     breath: false,
@@ -2355,6 +2380,7 @@ mod tests {
                     slash_head: false,
                     string_number: 0,
                     parenthesized: false,
+                    stem_up: None,
                     fermata: false,
                     volta: 0,
                     breath: false,
@@ -2383,6 +2409,7 @@ mod tests {
                     slash_head: false,
                     string_number: 0,
                     parenthesized: false,
+                    stem_up: None,
                     fermata: false,
                     volta: 0,
                     breath: false,
@@ -2463,6 +2490,7 @@ mod tests {
                     slash_head: false,
                     string_number: 0,
                     parenthesized: false,
+                    stem_up: None,
                     fermata: false,
                     volta: 0,
                     breath: false,
@@ -2491,6 +2519,7 @@ mod tests {
                     slash_head: false,
                     string_number: 0,
                     parenthesized: false,
+                    stem_up: None,
                     fermata: false,
                     volta: 0,
                     breath: false,
@@ -2519,6 +2548,7 @@ mod tests {
                     slash_head: false,
                     string_number: 0,
                     parenthesized: false,
+                    stem_up: None,
                     fermata: false,
                     volta: 0,
                     breath: false,
@@ -2547,6 +2577,7 @@ mod tests {
                     slash_head: false,
                     string_number: 0,
                     parenthesized: false,
+                    stem_up: None,
                     fermata: false,
                     volta: 0,
                     breath: false,
@@ -2689,6 +2720,7 @@ mod tests {
             slash_head: false,
             string_number: 0,
             parenthesized: false,
+            stem_up: None,
         };
         let parts = vec![MusicXmlExportPart {
             name: "Piano".to_owned(),
@@ -2806,6 +2838,7 @@ mod tests {
             slash_head: false,
             string_number: 0,
             parenthesized: false,
+            stem_up: None,
         };
         let parts = vec![MusicXmlExportPart {
             name: "Piano".to_owned(),
@@ -3009,6 +3042,7 @@ mod tests {
                     slash_head: false,
                     string_number: 0,
                     parenthesized: false,
+                    stem_up: None,
                     fermata: false,
                     volta: 0,
                     breath: false,
@@ -3037,6 +3071,7 @@ mod tests {
                     slash_head: false,
                     string_number: 0,
                     parenthesized: false,
+                    stem_up: None,
                     fermata: false,
                     volta: 0,
                     breath: false,
@@ -3197,6 +3232,7 @@ mod tests {
                     slash_head: false,
                     string_number: 0,
                     parenthesized: false,
+                    stem_up: None,
                 },
                 MusicXmlExportNote {
                     start_beat: 1.0,
@@ -3225,6 +3261,7 @@ mod tests {
                     slash_head: false,
                     string_number: 0,
                     parenthesized: false,
+                    stem_up: None,
                 },
             ],
         });
@@ -3446,6 +3483,7 @@ mod tests {
                     slash_head: false,
                     string_number: 0,
                     parenthesized: false,
+                    stem_up: None,
                 },
                 MusicXmlExportNote {
                     start_beat: 1.0,
@@ -3474,6 +3512,7 @@ mod tests {
                     slash_head: false,
                     string_number: 0,
                     parenthesized: false,
+                    stem_up: None,
                 },
                 MusicXmlExportNote {
                     start_beat: 2.0,
@@ -3502,6 +3541,7 @@ mod tests {
                     slash_head: false,
                     string_number: 0,
                     parenthesized: false,
+                    stem_up: None,
                 },
                 MusicXmlExportNote {
                     start_beat: 3.0,
@@ -3530,6 +3570,7 @@ mod tests {
                     slash_head: false,
                     string_number: 0,
                     parenthesized: false,
+                    stem_up: None,
                 },
             ],
         });
@@ -4033,6 +4074,50 @@ mod tests {
         assert_eq!(paren, vec![true, true, false, false]);
         assert_eq!(slash, vec![false, true, false, false]);
         assert_eq!(harmonic, vec![false, false, true, false]);
+    }
+
+    #[test]
+    fn stem_up_round_trip_and_plain_export_emits_none() {
+        // Stem overrides export as <stem>up|down</stem>
+        // (after the notehead, before notations) and parse
+        // back; auto (None) notes emit nothing.
+        let mut parts = export_part();
+        parts[0].notes[0].stem_up = Some(true);
+        parts[0].notes[1].stem_up = Some(false);
+        let xml = export_musicxml(&parts, &[], &[], "Stem", &[], &KeySignatureContract::default(), &[]).unwrap();
+        assert_eq!(xml.matches("<stem>up</stem>").count(), 1, "{xml}");
+        assert_eq!(xml.matches("<stem>down</stem>").count(), 1, "{xml}");
+        let score = parse_musicxml(&xml).unwrap();
+        let stems: Vec<Option<bool>> = score.parts[0]
+            .notes
+            .iter()
+            .map(|note| note.stem_up)
+            .collect();
+        assert_eq!(stems, vec![Some(true), Some(false), None]);
+
+        let plain = export_musicxml(&export_part(), &[], &[], "Plain", &[], &KeySignatureContract::default(), &[]).unwrap();
+        assert!(!plain.contains("<stem>"), "stem-free export:\n{plain}");
+    }
+
+    #[test]
+    fn stem_up_import_maps_stem_element() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1"><part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+<part id="P1">
+<measure number="1"><attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><type>quarter</type><stem>up</stem></note>
+<note><pitch><step>D</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><stem>down</stem><type>quarter</type></note>
+<note><pitch><step>E</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><type>quarter</type><stem>none</stem></note>
+<note><pitch><step>F</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><type>quarter</type></note>
+</measure>
+</part></score-partwise>"#;
+        let score = parse_musicxml(xml).unwrap();
+        let stems: Vec<Option<bool>> = score.parts[0]
+            .notes
+            .iter()
+            .map(|note| note.stem_up)
+            .collect();
+        assert_eq!(stems, vec![Some(true), Some(false), None, None]);
     }
 
     #[test]

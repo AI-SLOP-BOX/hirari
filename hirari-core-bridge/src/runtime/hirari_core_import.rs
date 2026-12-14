@@ -168,6 +168,9 @@ struct ImportBeatNote {
     /// Parenthesized mark (MusicXML notehead only —
     /// MIDI import leaves false).
     parenthesized: bool,
+    /// Stem direction override (MusicXML `<stem>` only —
+    /// MIDI import leaves None).
+    stem_up: Option<bool>,
 }
 
 struct ImportBeatTrack {
@@ -436,6 +439,7 @@ impl HirariCore {
                             slash_head: false,
                             string_number: 0,
                             parenthesized: false,
+                            stem_up: None,
                             slur_start: false,
                             slur_end: false,
                         }
@@ -514,6 +518,7 @@ impl HirariCore {
                         slash_head: note.slash_head,
                         string_number: note.string_number,
                         parenthesized: note.parenthesized,
+                        stem_up: note.stem_up,
                         slur_start: note.slur_start,
                         slur_end: note.slur_end,
                     })
@@ -794,7 +799,7 @@ impl HirariCore {
                     take_id: 0,
                     voice: 0,
                     grace: note.grace,
-                    stem_up: None,
+                    stem_up: note.stem_up,
                     fermata: note.fermata,
                     volta: note.volta,
                     slur_start: note.slur_start,
@@ -1903,6 +1908,7 @@ mod import_tests {
                 slash_head: false,
                 string_number: 0,
                 parenthesized: false,
+                stem_up: None,
             }],
         }];
         let bytes = crate::musicxml::export_musicxml_mxl(
