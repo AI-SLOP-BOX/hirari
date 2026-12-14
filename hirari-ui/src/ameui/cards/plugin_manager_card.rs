@@ -987,18 +987,22 @@ fn quarantine_footer(
     }
 }
 
-fn blocklist_footer(blocklisted: &Option<Vec<BlocklistRow>>) -> String {
+fn blocklist_footer(
+    blocklisted: &Option<Vec<BlocklistRow>>,
+    page_start: usize,
+    page_end: usize,
+) -> String {
     match blocklisted {
         None => "Blocklist unavailable — engine not ready.".to_owned(),
         Some(rows) if rows.is_empty() => {
             "No blocklisted plugins, scan-cache entries, or orphan quarantine entries.".to_owned()
         }
         Some(rows) if rows.len() > BLOCKLIST_VISIBLE_ROWS => format!(
-            "Showing the first {BLOCKLIST_VISIBLE_ROWS} of {} blocklist entr{} — \
+            "Showing blocklist entries {}–{page_end} of {} — \
              CLEAR re-admits the plug-in, clears a scan-cache entry, or removes \
              the orphan hash.",
-            rows.len(),
-            if rows.len() == 1 { "y" } else { "ies" }
+            page_start + 1,
+            rows.len()
         ),
         Some(rows) => format!(
             "{} blocklist entr{} — CLEAR re-admits the plug-in, clears a \
@@ -1513,6 +1517,38 @@ fn scan_paths_previous_page_start(page_start: usize, total: usize) -> Option<usi
     (start > 0).then(|| start - SCAN_PATH_VISIBLE_ROWS)
 }
 
+/// The page the fixed slots paint: `[start, end)` global indexes into
+/// the blocklist listing, at most one page long. An unaligned or
+/// stale `page_start` aligns down and clamps to the last page, so a
+/// stored page can never point past the end of the listing (a CLEAR
+/// on the last page, or a later snapshot reporting fewer blocklist
+/// entries, shrinks the listing under the stored page the same way).
+fn blocklist_page_range(page_start: usize, total: usize) -> (usize, usize) {
+    if total == 0 {
+        return (0, 0);
+    }
+    let last_start = (total - 1) / BLOCKLIST_VISIBLE_ROWS * BLOCKLIST_VISIBLE_ROWS;
+    let start =
+        (page_start / BLOCKLIST_VISIBLE_ROWS * BLOCKLIST_VISIBLE_ROWS).min(last_start);
+    (start, (start + BLOCKLIST_VISIBLE_ROWS).min(total))
+}
+
+/// Page start for the NEXT button: the page after the current one in
+/// the listed order, or `None` when already on the last page (the
+/// button stays disabled).
+fn blocklist_next_page_start(page_start: usize, total: usize) -> Option<usize> {
+    let (start, _) = blocklist_page_range(page_start, total);
+    let next = start + BLOCKLIST_VISIBLE_ROWS;
+    (next < total).then_some(next)
+}
+
+/// Page start for the PREVIOUS button: the page before the current
+/// one, or `None` when already on the first page (disabled then).
+fn blocklist_previous_page_start(page_start: usize, total: usize) -> Option<usize> {
+    let (start, _) = blocklist_page_range(page_start, total);
+    (start > 0).then(|| start - BLOCKLIST_VISIBLE_ROWS)
+}
+
 // First index of the scan-path page the fixed slots paint. Like the
 // scan-path draft above, the card has no app-owned state slot for
 // this, so the page lives in a thread-local side table and survives
@@ -1629,6 +1665,26 @@ fn set_effective_scan_root_page_start(page_start: usize) {
     EFFECTIVE_SCAN_ROOT_PAGE_START.with(|slot| *slot.borrow_mut() = page_start);
 }
 
+// First index of the blocklist page the fixed slots paint. Like the
+// effective-root page above, the card has no app-owned state slot for
+// this, so the page lives in a thread-local side table and survives
+// view rebuilds; NEXT / PREVIOUS move it by one page.
+// [`blocklist_page_range`] clamps a stale start (a CLEAR removing the
+// painted page's last row, or a later snapshot reporting fewer
+// blocklist entries) to the last page.
+thread_local! {
+    static BLOCKLIST_PAGE_START: std::cell::RefCell<usize> =
+        std::cell::RefCell::new(0);
+}
+
+fn blocklist_page_start() -> usize {
+    BLOCKLIST_PAGE_START.with(|page_start| *page_start.borrow())
+}
+
+fn set_blocklist_page_start(page_start: usize) {
+    BLOCKLIST_PAGE_START.with(|slot| *slot.borrow_mut() = page_start);
+}
+
 fn effective_roots_footer(
     roots: &Option<Vec<EffectiveScanRootRow>>,
     page_start: usize,
@@ -1714,8 +1770,12 @@ const CHANGED_VISIBLE_ROWS: usize = 4;
 /// PREVIOUS buttons instead of being cut off below the first page.
 const QUARANTINE_VISIBLE_ROWS: usize = 4;
 
-/// Blocklist slots (registry-blocked plug-ins + orphan quarantine
-/// hashes), fixed for the same reason as [`MISSING_VISIBLE_ROWS`].
+/// Blocklist slots (registry-blocked plug-ins + scan-cache entries +
+/// orphan quarantine hashes), fixed for the same reason as
+/// [`MISSING_VISIBLE_ROWS`]. The slots paint one page of blocklist
+/// entries at a time (see [`blocklist_page_range`]), so entries past
+/// the first page stay reachable through the NEXT / PREVIOUS buttons
+/// instead of being cut off below the first page.
 const BLOCKLIST_VISIBLE_ROWS: usize = 4;
 
 /// Fixed slot-row height, identical for entry and pad slots (see the
@@ -2508,8 +2568,12 @@ impl HirariAmeApp {
         // frame with no cache to bust.
         rows.push(View::Caption("BLOCKLIST".to_owned()));
         let blocklisted_rows: &[BlocklistRow] = blocklisted.as_deref().unwrap_or(&[]);
+        let (page_start, page_end) = blocklist_page_range(
+            blocklist_page_start(),
+            blocklisted_rows.len(),
+        );
         for slot in 0..BLOCKLIST_VISIBLE_ROWS {
-            match blocklisted_rows.get(slot) {
+            match blocklisted_rows.get(page_start + slot) {
                 Some(entry) => {
                     let label = blocklist_row_label(entry);
                     let clear_core = self.core.clone();
@@ -2614,7 +2678,67 @@ impl HirariAmeApp {
                 }
             }
         }
-        rows.push(View::Caption(blocklist_footer(&blocklisted)));
+        rows.push(View::Caption(blocklist_footer(
+            &blocklisted,
+            page_start,
+            page_end,
+        )));
+
+        // Page navigation over the fixed slots. The row always paints
+        // (each button disabled at its end of the listing), so paging
+        // changes only slot contents, never the node census. A page
+        // turn cannot retarget a CLEAR: every paint rebuilds each
+        // slot's closure from the row that slot paints in that frame
+        // (`blocklisted_rows.get(page_start + slot)` above, capturing
+        // that row's exact path/hash/fingerprint and its
+        // registry / scan-cache / orphan branch) while the action_id
+        // stays slot-based, so pressing CLEAR clears the painted
+        // row's captured identity through the matching core API —
+        // never an identity recomputed from the slot index at press
+        // time, and never the first page's row kept from an earlier
+        // frame. A successful clear removes its captured row at the
+        // next paint (the snapshot is re-read every frame, so there
+        // is no cache to bust), and [`blocklist_page_range`] clamps
+        // the stored page when that shrink leaves it past the end.
+        let page_tooltip = if blocklisted_rows.is_empty() {
+            "No blocklisted plugins".to_owned()
+        } else {
+            format!(
+                "Showing blocklist entries {}–{} of {} (in listed order)",
+                page_start + 1,
+                page_end,
+                blocklisted_rows.len()
+            )
+        };
+        let previous_target =
+            blocklist_previous_page_start(page_start, blocklisted_rows.len());
+        let previous_button = ButtonView::new("PREVIOUS BLOCKLIST")
+            .small()
+            .secondary()
+            .action_id("plugin_manager.blocklist_previous")
+            .tooltip(page_tooltip.clone())
+            .disabled(previous_target.is_none())
+            .on_press(move |_| {
+                if let Some(target) = previous_target {
+                    set_blocklist_page_start(target);
+                }
+            });
+        let next_target = blocklist_next_page_start(page_start, blocklisted_rows.len());
+        let next_button = ButtonView::new("NEXT BLOCKLIST")
+            .small()
+            .secondary()
+            .action_id("plugin_manager.blocklist_next")
+            .tooltip(page_tooltip)
+            .disabled(next_target.is_none())
+            .on_press(move |_| {
+                if let Some(target) = next_target {
+                    set_blocklist_page_start(target);
+                }
+            });
+        rows.push(View::HStack(vec![
+            previous_button.into(),
+            next_button.into(),
+        ]));
 
         View::Card(vec![View::VStack(rows)])
     }
@@ -2914,11 +3038,11 @@ mod tests {
     #[test]
     fn blocklist_footer_is_honest_about_empty_unavailable_and_overflow() {
         assert_eq!(
-            blocklist_footer(&None),
+            blocklist_footer(&None, 0, 0),
             "Blocklist unavailable — engine not ready."
         );
         assert_eq!(
-            blocklist_footer(&Some(Vec::new())),
+            blocklist_footer(&Some(Vec::new()), 0, 0),
             "No blocklisted plugins, scan-cache entries, or orphan quarantine entries."
         );
         let row = BlocklistRow {
@@ -2935,9 +3059,20 @@ mod tests {
             scan_cache_reason: None,
             scan_cache_fingerprint: None,
         };
-        let overflow = blocklist_footer(&Some(vec![row; BLOCKLIST_VISIBLE_ROWS + 1]));
+        let (overflow_start, overflow_end) =
+            blocklist_page_range(0, BLOCKLIST_VISIBLE_ROWS + 1);
+        let overflow = blocklist_footer(
+            &Some(vec![row; BLOCKLIST_VISIBLE_ROWS + 1]),
+            overflow_start,
+            overflow_end,
+        );
         assert!(
-            overflow.contains(&format!("of {}", BLOCKLIST_VISIBLE_ROWS + 1)),
+            overflow.contains(&format!(
+                "Showing blocklist entries {}–{} of {}",
+                overflow_start + 1,
+                overflow_end,
+                BLOCKLIST_VISIBLE_ROWS + 1
+            )),
             "{overflow}"
         );
     }
@@ -3858,6 +3993,268 @@ mod tests {
             .unwrap();
     }
 
+    /// Paging reaches the blocklist entry past the first page and the
+    /// CLEAR on that page targets the row painted beside it: NEXT
+    /// moves the slot window, PREVIOUS returns it, NEXT again moves
+    /// to the target orphan's page, and clicking that slot's CLEAR
+    /// clears exactly that entry — a closure that recomputed its
+    /// target from the slot index at press time, or kept the first
+    /// page's captured row, would have cleared the first page's
+    /// slot-0 entry instead. Seeding uses orphan quarantine rows
+    /// through the safe diagnostic only: fake catalog plugins are
+    /// quarantined like the quarantine-paging fixture above, their
+    /// hashes are captured from the catalog, then the fake files are
+    /// deleted so no catalog row carries those hashes (a still-
+    /// catalogued quarantined fake is deduped against the
+    /// QUARANTINED section and never paints here). The fingerprint
+    /// scan-cache store is deliberately not seeded: its only seeding
+    /// export is the unsafe record-failure FFI. The target is the
+    /// first seeded orphan at or past the first page in the listing
+    /// itself, so registry/scan-cache rows ahead of the orphan
+    /// segment cannot shift the test onto a row it did not seed.
+    #[test]
+    fn blocklist_paging_reaches_overflow_and_clear_targets_painted_row() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let _env_guard = plugin_manager_env_lock();
+                let context = ame_ui::app::StateContext::default();
+                let app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let directory = unique_temp_dir("blocklist-paging");
+                let mut fake_paths: Vec<std::path::PathBuf> = Vec::new();
+                let mut fake_texts: Vec<String> = Vec::new();
+                for index in 0..BLOCKLIST_VISIBLE_ROWS + 1 {
+                    let fake = directory.join(format!("PagingBlocklisted{index}.vst3"));
+                    std::fs::write(
+                        &fake,
+                        format!(
+                            "hirari fake blocklisted plugin paging {index} {}\n",
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_nanos()
+                        ),
+                    )
+                    .expect("fake plugin must write");
+                    // The catalog stores canonical paths, so key every
+                    // comparison on the canonical form of the fake file.
+                    fake_texts.push(
+                        std::fs::canonicalize(&fake)
+                            .expect("fake plugin must canonicalize")
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                    fake_paths.push(fake);
+                }
+                let previous_paths = std::env::var_os("HIRARI_PLUGIN_PATHS");
+                let previous_quarantine = std::env::var_os("HIRARI_PLUGIN_QUARANTINE_FILE");
+                std::env::set_var("HIRARI_PLUGIN_PATHS", directory.to_string_lossy().as_ref());
+                std::env::set_var(
+                    "HIRARI_PLUGIN_QUARANTINE_FILE",
+                    directory
+                        .join("quarantined-plugins.txt")
+                        .to_string_lossy()
+                        .as_ref(),
+                );
+                set_blocklist_page_start(0);
+
+                for fake_text in &fake_texts {
+                    let quarantined = core.quarantine_plugin_diagnostic_json(fake_text);
+                    assert!(
+                        diagnostic_ok(&quarantined),
+                        "seeding the quarantine must be accepted: {quarantined}"
+                    );
+                }
+                // Capture the seeded hashes from the catalog while the
+                // fakes still exist, then delete the fakes so those
+                // hashes have no catalog row and list as orphans.
+                let seeded_hashes: Vec<String> =
+                    parse_quarantined_plugins(&core.installed_plugin_catalog_json())
+                        .iter()
+                        .filter(|entry| fake_texts.contains(&entry.path))
+                        .map(|entry| entry.binary_hash.clone())
+                        .collect();
+                assert_eq!(
+                    seeded_hashes.len(),
+                    BLOCKLIST_VISIBLE_ROWS + 1,
+                    "every seeded fake must quarantine with a catalog hash: \
+                     {seeded_hashes:?}"
+                );
+                assert!(
+                    seeded_hashes.iter().all(|hash| !hash.is_empty()),
+                    "seeded fakes must carry binary hashes: {seeded_hashes:?}"
+                );
+                for fake in &fake_paths {
+                    std::fs::remove_file(fake).expect("fake plugin must delete");
+                }
+
+                // The paint-time listing, rebuilt exactly as the card
+                // builds it (catalogued subset first, then the
+                // snapshot deduped against it).
+                let listing = |core: &HirariCore| -> Vec<BlocklistRow> {
+                    let catalogued =
+                        parse_quarantined_plugins(&core.installed_plugin_catalog_json());
+                    parse_blocklist_snapshot(&core.registry_snapshot_json(), &catalogued)
+                        .expect("blocklist snapshot parses")
+                };
+                let rows = listing(&core);
+                assert!(
+                    rows.len() > BLOCKLIST_VISIBLE_ROWS,
+                    "seeded orphans must overflow one page: {rows:?}"
+                );
+                let seeded_positions: Vec<usize> = rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, entry)| {
+                        entry.orphan_hash && seeded_hashes.contains(&entry.binary_hash)
+                    })
+                    .map(|(index, _)| index)
+                    .collect();
+                assert_eq!(
+                    seeded_positions.len(),
+                    BLOCKLIST_VISIBLE_ROWS + 1,
+                    "every seeded hash must list as an orphan row: {rows:?}"
+                );
+                let target_index = seeded_positions
+                    .iter()
+                    .copied()
+                    .find(|index| *index >= BLOCKLIST_VISIBLE_ROWS)
+                    .expect("a seeded orphan must reach past the first page");
+                let target = rows[target_index].clone();
+                let target_page_start =
+                    target_index / BLOCKLIST_VISIBLE_ROWS * BLOCKLIST_VISIBLE_ROWS;
+                let target_slot = target_index % BLOCKLIST_VISIBLE_ROWS;
+                let expected_name = short_binary_hash(&target.binary_hash);
+
+                app.workspace_screen.set("PLUGINS".to_owned());
+                app.show_genesis.set(false);
+                app.transport_feedback.set(None);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 4000,
+                    },
+                )
+                .unwrap();
+                assert_eq!(blocklist_page_start(), 0, "paging starts on the first page");
+
+                let next = harness
+                    .find_button_by_action("plugin_manager.blocklist_next")
+                    .expect("NEXT BLOCKLIST must paint");
+                let bounds = harness.button_bounds(next);
+                assert!(
+                    matches!(harness.click_button(next), Ok(true)),
+                    "NEXT click must land (bounds={bounds:?})"
+                );
+                assert_eq!(
+                    blocklist_page_start(),
+                    BLOCKLIST_VISIBLE_ROWS,
+                    "NEXT must move the slot window to the second page"
+                );
+
+                let _ = harness.refresh();
+                let previous = harness
+                    .find_button_by_action("plugin_manager.blocklist_previous")
+                    .expect("PREVIOUS BLOCKLIST must paint on page two");
+                let bounds = harness.button_bounds(previous);
+                assert!(
+                    matches!(harness.click_button(previous), Ok(true)),
+                    "PREVIOUS click must land (bounds={bounds:?})"
+                );
+                assert_eq!(
+                    blocklist_page_start(),
+                    0,
+                    "PREVIOUS must move the slot window back to the first page"
+                );
+
+                // Move to the page that paints the seeded orphan.
+                while blocklist_page_start() < target_page_start {
+                    let _ = harness.refresh();
+                    let next = harness
+                        .find_button_by_action("plugin_manager.blocklist_next")
+                        .expect("NEXT BLOCKLIST must paint on the way to the target page");
+                    let bounds = harness.button_bounds(next);
+                    assert!(
+                        matches!(harness.click_button(next), Ok(true)),
+                        "NEXT click must land (bounds={bounds:?})"
+                    );
+                }
+                assert_eq!(blocklist_page_start(), target_page_start);
+
+                // The target slot now paints the seeded orphan. Its
+                // CLEAR keeps the slot-based action_id, but the
+                // closure captured that painted row's hash (and its
+                // orphan branch) at paint time.
+                let _ = harness.refresh();
+                let clear_action = format!("plugin_manager.blocklist_clear.{target_slot}");
+                let clear = harness
+                    .find_button_by_action(&clear_action)
+                    .expect("CLEAR must paint in the target slot on the target page");
+                let bounds = harness.button_bounds(clear);
+                assert!(
+                    matches!(harness.click_button(clear), Ok(true)),
+                    "CLEAR click must land (bounds={bounds:?})"
+                );
+                assert_eq!(
+                    harness.app().status.get(),
+                    format!("PLUGIN BLOCKLIST ENTRY CLEARED · {expected_name}"),
+                    "CLEAR must name the entry painted beside it"
+                );
+                assert_eq!(harness.app().transport_feedback.get(), None);
+                let after = listing(&core);
+                assert!(
+                    !after.iter().any(|entry| {
+                        entry.orphan_hash && entry.binary_hash == target.binary_hash
+                    }),
+                    "only the painted orphan entry is cleared: {after:?}"
+                );
+                assert!(
+                    after.iter().any(|entry| {
+                        entry.orphan_hash
+                            && entry.binary_hash != target.binary_hash
+                            && seeded_hashes.contains(&entry.binary_hash)
+                    }),
+                    "the other seeded orphans stay listed: {after:?}"
+                );
+
+                let _ = harness.refresh();
+                assert!(
+                    harness
+                        .find_button_by_action("plugin_manager.blocklist_next")
+                        .is_some(),
+                    "NEXT BLOCKLIST must still paint after the clear (stable census)"
+                );
+                assert!(
+                    harness
+                        .find_button_by_action("plugin_manager.blocklist_previous")
+                        .is_some(),
+                    "PREVIOUS BLOCKLIST must still paint after the clear (stable census)"
+                );
+
+                // Remove the remaining seeded hashes from the
+                // process-wide quarantine store (the target's second
+                // clear is a no-op success) while the quarantine-file
+                // env override still points at this fixture.
+                for hash in &seeded_hashes {
+                    let cleared = core.clear_quarantine_hash_diagnostic_json(hash);
+                    assert!(
+                        diagnostic_ok(&cleared),
+                        "seeded orphan cleanup must succeed: {cleared}"
+                    );
+                }
+
+                set_blocklist_page_start(0);
+                restore_env_var("HIRARI_PLUGIN_PATHS", previous_paths);
+                restore_env_var("HIRARI_PLUGIN_QUARANTINE_FILE", previous_quarantine);
+                let _ = std::fs::remove_dir_all(&directory);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
     /// Paging reaches the missing placeholder past the first page and
     /// the RELINK on that page targets the row painted beside it: NEXT
     /// moves the slot window, PREVIOUS returns it, NEXT again paints
@@ -4757,6 +5154,100 @@ mod tests {
         assert!(
             last_footer.contains(&format!(
                 "Showing quarantined plugins {}–{total} of {total}",
+                last + 1
+            )),
+            "{last_footer}"
+        );
+    }
+
+    #[test]
+    fn blocklist_page_navigation_matrix() {
+        let total = 2 * BLOCKLIST_VISIBLE_ROWS + 3;
+        // First page by default: NEXT reaches page two, PREVIOUS stays
+        // disabled.
+        assert_eq!(
+            blocklist_page_range(0, total),
+            (0, BLOCKLIST_VISIBLE_ROWS)
+        );
+        assert_eq!(
+            blocklist_next_page_start(0, total),
+            Some(BLOCKLIST_VISIBLE_ROWS)
+        );
+        assert_eq!(blocklist_previous_page_start(0, total), None);
+        // An unaligned stored start aligns down to its page.
+        assert_eq!(
+            blocklist_page_range(BLOCKLIST_VISIBLE_ROWS + 2, total),
+            (BLOCKLIST_VISIBLE_ROWS, 2 * BLOCKLIST_VISIBLE_ROWS)
+        );
+        // The last page clamps its end to the total and PREVIOUS
+        // re-enables back to the previous page start.
+        let last = 2 * BLOCKLIST_VISIBLE_ROWS;
+        assert_eq!(blocklist_page_range(last, total), (last, total));
+        assert_eq!(blocklist_next_page_start(last, total), None);
+        assert_eq!(
+            blocklist_previous_page_start(last, total),
+            Some(BLOCKLIST_VISIBLE_ROWS)
+        );
+        // A stale start past the end falls back to the last page
+        // instead of paging into the void.
+        assert_eq!(blocklist_page_range(usize::MAX, total), (last, total));
+        assert_eq!(blocklist_page_range(total, total), (last, total));
+        // A stale start one page past a listing shrunk to a single
+        // page (a CLEAR removing the painted page's last row) falls
+        // back to the only page.
+        assert_eq!(
+            blocklist_page_range(BLOCKLIST_VISIBLE_ROWS, BLOCKLIST_VISIBLE_ROWS),
+            (0, BLOCKLIST_VISIBLE_ROWS)
+        );
+        // Empty listing: empty range and no navigation either way.
+        assert_eq!(blocklist_page_range(0, 0), (0, 0));
+        assert_eq!(blocklist_next_page_start(0, 0), None);
+        assert_eq!(blocklist_previous_page_start(0, 0), None);
+        // A single page holds everything: navigation stays disabled.
+        assert_eq!(blocklist_page_range(0, 3), (0, 3));
+        assert_eq!(blocklist_next_page_start(0, 3), None);
+        assert_eq!(blocklist_previous_page_start(0, 3), None);
+        // Unavailable reads as empty through the footer.
+        assert_eq!(
+            blocklist_footer(&None, 0, 0),
+            "Blocklist unavailable — engine not ready."
+        );
+        assert_eq!(
+            blocklist_footer(&Some(Vec::new()), 0, 0),
+            "No blocklisted plugins, scan-cache entries, or orphan quarantine entries."
+        );
+        // The slot a CLEAR paints on page two is the page's first
+        // global row: slot index plus painted page start, which is
+        // the identity the closure captures at paint time (the
+        // painted row's exact path/hash/fingerprint and branch),
+        // never a slot-index recomputation at press time.
+        let rows: Vec<BlocklistRow> = (0..total)
+            .map(|index| BlocklistRow {
+                name: format!("Bad{index}"),
+                path: format!("/bin/Blocklisted{index}.vst3"),
+                reason: "scan_crash".to_owned(),
+                binary_hash: String::new(),
+                vendor: String::new(),
+                version: String::new(),
+                architecture: String::new(),
+                bitness: 0,
+                orphan_hash: false,
+                scan_cache_entry: false,
+                scan_cache_reason: None,
+                scan_cache_fingerprint: None,
+            })
+            .collect();
+        let (page_start, _) = blocklist_page_range(BLOCKLIST_VISIBLE_ROWS, total);
+        assert_eq!(
+            rows[page_start].path,
+            format!("/bin/Blocklisted{BLOCKLIST_VISIBLE_ROWS}.vst3")
+        );
+        // The overflow footer names the painted page, not the first
+        // page alone, on later pages too.
+        let last_footer = blocklist_footer(&Some(rows), last, total);
+        assert!(
+            last_footer.contains(&format!(
+                "Showing blocklist entries {}–{total} of {total}",
                 last + 1
             )),
             "{last_footer}"
