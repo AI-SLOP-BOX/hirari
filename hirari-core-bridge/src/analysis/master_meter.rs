@@ -527,10 +527,10 @@ pub unsafe fn hirari_master_meter_loudness_range(state: *const c_void) -> Option
 /// every `hirari_master_meter_reset` — including the reset every
 /// `hirari_master_meter_prepare` runs — so generation equality is
 /// exactly "no reset since the readings started accumulating".
-/// Declared plumbing choice: exposed via this getter (and the FFI
-/// wrapper below), not via `master_loudness_range_json`, whose
-/// builder is outside this change's ownership; the JSON gains the
-/// field additively in a follow-up without changing this counter.
+/// Also published as the `generation` field of
+/// `master_loudness_range_json` (the diagnostic twin of the sibling
+/// loudness reads), read through this getter so the JSON and the
+/// epoch stamp share one counter.
 ///
 /// # Safety
 /// `state` must be a live handle from `hirari_master_meter_create`

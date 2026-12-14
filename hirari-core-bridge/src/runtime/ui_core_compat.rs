@@ -1114,6 +1114,18 @@ impl HirariCore {
     /// (−100 dBTP is the engine's no-programme floor); anything
     /// else publishes null, and preset consumers refuse on null
     /// rather than guess a ceiling.
+    ///
+    /// `generation` (additive) is the master meter's
+    /// cumulative-readings generation, read through
+    /// `hirari_master_meter_generation_value`: 0 at meter creation
+    /// and incremented by one on every meter reset — `prepare`
+    /// routes through reset, so exactly once per prepare — and
+    /// never by processing audio. The readings in this payload
+    /// (integrated/short-term, cumulative peak, loudness range)
+    /// accumulated only since the reset that produced the reported
+    /// generation, so consumers can tell when they re-based. The
+    /// field publishes the getter's value verbatim, or null when
+    /// there is no live meter state to read it from.
     pub fn master_loudness_range_json(&self) -> String {
         let Some(engine) = self.engine_opt() else {
             return r#"{"ok":false,"code":"engine_unavailable","retryable":true}"#.into();
@@ -1151,6 +1163,20 @@ impl HirariCore {
         } else {
             serde_json::Value::Null
         };
+        // Meter generation from the same live meter the range and
+        // stats above were read from: the core accessor returns
+        // `None` for a null meter state, published as null rather
+        // than the FFI wrapper's `u64::MAX` sentinel so a missing
+        // meter never masquerades as a reachable generation.
+        let generation = unsafe {
+            crate::master_meter::hirari_master_meter_generation_value(
+                unified.meter_state() as *const std::ffi::c_void,
+            )
+        };
+        let generation = match generation {
+            Some(generation) => serde_json::json!(generation),
+            None => serde_json::Value::Null,
+        };
         serde_json::json!({
             "ok": true,
             "integrated_lufs": meter.integrated,
@@ -1158,6 +1184,7 @@ impl HirariCore {
             "loudness_range_lu": loudness_range_lu,
             "cumulative_true_peak_dbtp": cumulative_true_peak_dbtp,
             "source": source,
+            "generation": generation,
         })
         .to_string()
     }
@@ -2309,6 +2336,10 @@ mod loudness_range_diagnostic_tests {
         // Cumulative peak publishes the engine's no-programme floor
         // before any audio (present, not absent/null).
         assert_eq!(response["cumulative_true_peak_dbtp"], -100.0, "response: {response}");
+        // Generation publishes alongside the readings even before
+        // any audio: the live meter exists, so it is a number, not
+        // absent/null.
+        assert!(response["generation"].as_u64().is_some(), "response: {response}");
     }
 
     #[test]
@@ -2382,6 +2413,65 @@ mod loudness_range_diagnostic_tests {
         assert!(
             (peak_after - peak).abs() < 1e-6,
             "cumulative peak must not decay on silence: {peak} -> {peak_after}"
+        );
+    }
+
+    #[test]
+    fn master_loudness_range_generation_advances_once_per_reset_and_prepare() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().unwrap();
+        let engine = core.engine_opt().unwrap();
+        let meter_state =
+            crate::get_unified_engine(engine).meter_state() as *mut std::ffi::c_void;
+        assert!(!meter_state.is_null());
+
+        let published_generation = |core: &HirariCore| -> u64 {
+            let response: serde_json::Value =
+                serde_json::from_str(&core.master_loudness_range_json()).unwrap();
+            assert_eq!(response["ok"], true, "response: {response}");
+            response["generation"]
+                .as_u64()
+                .unwrap_or_else(|| panic!("expected a numeric generation: {response}"))
+        };
+
+        // The JSON publishes the core accessor's value verbatim, so
+        // the diagnostic and the epoch stamp cannot disagree.
+        let initial = published_generation(&core);
+        assert_eq!(
+            Some(initial),
+            unsafe { crate::master_meter::hirari_master_meter_generation_value(meter_state) },
+            "published generation must match the meter accessor"
+        );
+
+        // Processing audio never bumps the generation: readings keep
+        // accumulating in the same epoch.
+        let silence = vec![0.0f32; 512];
+        unsafe {
+            crate::master_meter::hirari_master_meter_process(
+                meter_state,
+                silence.as_ptr(),
+                silence.as_ptr(),
+                silence.len(),
+            );
+        }
+        assert_eq!(published_generation(&core), initial, "processing must not bump");
+
+        // Every reset starts a new cumulative-readings epoch.
+        unsafe { crate::master_meter::hirari_master_meter_reset(meter_state) };
+        assert_eq!(published_generation(&core), initial + 1, "one reset, one bump");
+
+        // Prepare routes through reset, so it bumps exactly once
+        // per prepare — never twice.
+        unsafe { crate::master_meter::hirari_master_meter_prepare(meter_state, 48_000.0) };
+        assert_eq!(
+            published_generation(&core),
+            initial + 2,
+            "one prepare, exactly one bump"
+        );
+        assert_eq!(
+            Some(initial + 2),
+            unsafe { crate::master_meter::hirari_master_meter_generation_value(meter_state) },
+            "published generation must match the meter accessor"
         );
     }
 }

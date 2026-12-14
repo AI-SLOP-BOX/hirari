@@ -35,9 +35,8 @@ pub fn admit_master_gain(value: f32) -> bool {
 //   `&AudioEngine` seam and the UI's `&HirariCore`), and
 // * the meter generation (see `master_meter.rs`: incremented by
 //   every meter reset, prepare included), read through the getter
-//   FFI — the declared plumbing choice, since the
-//   `master_loudness_range_json` builder is outside this change's
-//   ownership and gains the field additively only in a follow-up.
+//   FFI; `master_loudness_range_json` now also carries the same
+//   counter additively as `generation`.
 //
 // Stamp rules (the audited convergence contract):
 //
