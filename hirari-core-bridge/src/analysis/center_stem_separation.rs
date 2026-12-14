@@ -31,7 +31,12 @@
 //! the band test, so the shipped split keeps the residual
 //! ring at 4 and shortens only the bass ring to 2 — mean SDR
 //! 6.21 dB (bass 6.34, drums 2.98, vocals 9.88, other 5.64)
-//! with every legacy test green, floors updated. Batch 583
+//! with every legacy test green, floors updated. Batch 596
+//! swept hop/FFT/taper: hop 256/1024 and FFT 1024/4096 all
+//! regressed; widening the drum taper top to 4 kHz (from
+//! 2 kHz) raised mean SDR to 6.51 dB (drums 3.23, vocals
+//! 11.04) while keeping click concentration green (6 kHz
+//! scored 6.57 dB but dented it below threshold, rejected). Batch 583
 //! added per-part capture gains to the bench (kick 0.75 at
 //! the shipped config's predecessor, hat 0.99) and rejected
 //! two further drums experiments on measurement: a
@@ -404,10 +409,10 @@ pub fn separate_four_stems(
             };
             let taper = if freq <= 500.0 {
                 0.0
-            } else if freq >= 2000.0 {
+            } else if freq >= 4000.0 {
                 1.0
             } else {
-                ((freq - 500.0) / 1500.0) as f32
+                ((freq - 500.0) / 3500.0) as f32
             };
             let drum_mask = onset * taper;
             dre_l[k] = rl * drum_mask + tl;
@@ -724,8 +729,8 @@ mod tests {
 
     #[test]
     fn realistic_mixture_sdr_stays_above_the_batch577_floors() {
-        // Batch 577/578/582: pin the measured SDRs (bass 6.34 dB,
-        // drums 2.98 dB, vocals 9.88 dB, other 5.64 dB on the
+        // Batch 577/578/582/596: pin the measured SDRs (bass 6.34 dB,
+        // drums 3.23 dB, vocals 11.04 dB, other 5.45 dB on the
         // realistic mixture) with ~1 dB of margin, and pin the
         // exact-sum invariant the low-onset transfer relies on.
         let (mix, bass_t, drums_t, vocals_t, other_t, kick_t, hat_t) = realistic_mixture();
@@ -745,8 +750,8 @@ mod tests {
             "sdr-pin: bass {sdr_bass:.2}, drums {sdr_drums:.2}, vocals {sdr_vocals:.2}, other {sdr_other:.2}"
         );
         assert!(sdr_bass > 5.5, "bass SDR {sdr_bass} dB");
-        assert!(sdr_drums > 2.2, "drums SDR {sdr_drums} dB");
-        assert!(sdr_vocals > 9.5, "vocals SDR {sdr_vocals} dB");
+        assert!(sdr_drums > 2.4, "drums SDR {sdr_drums} dB");
+        assert!(sdr_vocals > 10.0, "vocals SDR {sdr_vocals} dB");
         assert!(sdr_other > 4.8, "other SDR {sdr_other} dB");
     }
 
