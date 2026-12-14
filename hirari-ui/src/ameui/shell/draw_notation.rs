@@ -5122,7 +5122,13 @@ fn notation_ornament_center(x: f64, y: f64, stem_up: bool) -> (f64, f64) {
 /// (batch 511): `(points, stroke_x)` — turn (2) is a sine S,
 /// inverted turn (3) its mirror; mordent (4) is a zigzag with
 /// a vertical stroke, inverted mordent (5) the bare zigzag.
-/// Trill (1) paints text instead (see painter).
+/// Shake (6) is a short dense wiggle distinct from the trill
+/// continuation line (batch 523): sine peaks alternating
+/// ±3px every 1.5px across the ±6px width (~4 cycles over
+/// 12px; declared v1 glyph for rapid alternation).
+/// Schleifer (7) is a single rising diagonal (declared v1
+/// glyph for a slide up to the next tone). Trill (1) paints
+/// text instead (see painter).
 fn notation_ornament_points(
     ornament: u8,
     cx: f64,
@@ -5169,19 +5175,35 @@ fn notation_ornament_points(
             ],
             None,
         ),
+        6 => (
+            vec![
+                (cx - 6.0, cy - 3.0),
+                (cx - 4.5, cy + 3.0),
+                (cx - 3.0, cy - 3.0),
+                (cx - 1.5, cy + 3.0),
+                (cx, cy - 3.0),
+                (cx + 1.5, cy + 3.0),
+                (cx + 3.0, cy - 3.0),
+                (cx + 4.5, cy + 3.0),
+                (cx + 6.0, cy - 3.0),
+            ],
+            None,
+        ),
+        7 => (vec![(cx - 6.0, cy + 4.0), (cx + 6.0, cy - 4.0)], None),
         _ => (Vec::new(), None),
     }
 }
 
 /// Paints one ornament mark (batch 511): trill as text, the
-/// turn/mordent family as strokes, opposite the stem.
+/// turn/mordent family plus shake (6) and schleifer (7) as
+/// strokes, opposite the stem.
 fn paint_notation_ornament(
     scene: &mut vello::Scene,
     context: &CanvasContext,
     bounds: &CanvasBounds,
     note: &NotationLayoutNote,
 ) {
-    if note.ornament == 0 || note.ornament > 5 {
+    if note.ornament == 0 || note.ornament > 7 {
         return;
     }
     let note_color = themed(context.theme().text, 235);
@@ -13614,6 +13636,44 @@ mod tests {
         let (inv_mordent, inv_stroke) = notation_ornament_points(5, 100.0, 50.0);
         assert_eq!(inv_mordent, mordent);
         assert_eq!(inv_stroke, None);
+        // Shake (6) / schleifer (7): both paint (no stroke), and
+        // their shapes differ from each other.
+        let (shake, shake_stroke) = notation_ornament_points(6, 100.0, 50.0);
+        let (schleifer, schleifer_stroke) = notation_ornament_points(7, 100.0, 50.0);
+        assert!(!shake.is_empty(), "shake paints points");
+        assert!(!schleifer.is_empty(), "schleifer paints points");
+        assert_ne!(shake, schleifer, "shake and schleifer differ");
+        assert_eq!(shake_stroke, None);
+        assert_eq!(schleifer_stroke, None);
+        assert_eq!(schleifer, vec![(94.0, 54.0), (106.0, 46.0)]);
+        // Shake spans cx±6 at ±3px amplitude in 1.5px x steps.
+        assert_eq!(shake.first().unwrap().0, 94.0);
+        assert_eq!(shake.last().unwrap().0, 106.0);
+        assert!(shake.iter().all(|&(_, y)| (y - 50.0).abs() == 3.0));
+        assert!(shake.windows(2).all(|pair| (pair[1].0 - pair[0].0 - 1.5).abs() < 1.0e-9));
+        // Shake oscillates far more than the turn family: sign
+        // changes of the y offset from the center (zero offsets
+        // skipped, as the turn S passes through the center).
+        let sign_changes = |points: &[(f64, f64)]| -> usize {
+            let mut prev: Option<i32> = None;
+            let mut changes = 0usize;
+            for &(_, y) in points {
+                let dy = y - 50.0;
+                if dy == 0.0 {
+                    continue;
+                }
+                let sign = if dy > 0.0 { 1 } else { -1 };
+                if let Some(prev_sign) = prev {
+                    if sign != prev_sign {
+                        changes += 1;
+                    }
+                }
+                prev = Some(sign);
+            }
+            changes
+        };
+        assert!(sign_changes(&shake) > sign_changes(&turn), "shake oscillates more than turn");
+        assert!(sign_changes(&shake) > sign_changes(&inv_turn), "shake beats inverted turn");
         assert_eq!(notation_ornament_points(1, 100.0, 50.0), (Vec::new(), None));
         assert_eq!(notation_ornament_points(9, 100.0, 50.0), (Vec::new(), None));
         // Layout carries the mark through untouched.
