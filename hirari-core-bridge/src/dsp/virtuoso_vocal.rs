@@ -136,7 +136,7 @@ impl ZdfFilter {
     }
 
     pub fn update(&mut self, cutoff: f32, resonance: f32, filter_type: ZdfFilterType) {
-        if !self.sample_rate.is_finite() || self.sample_rate <= 100.0 {
+        if !crate::dsp_limits::is_supported_sample_rate(self.sample_rate) {
             return;
         }
         let cutoff = if cutoff.is_finite() {
@@ -347,7 +347,7 @@ impl VirtuosoVocalEngine {
 
 #[cfg(test)]
 mod tests {
-    use super::VirtuosoVocalEngine;
+    use super::{VirtuosoVocalEngine, ZdfFilter, ZdfFilterType};
 
     #[test]
     fn process_handles_mismatched_buffers_and_audits_state() {
@@ -365,5 +365,62 @@ mod tests {
         let mut e = VirtuosoVocalEngine::new(48_000.0);
         e.pitch_shift_semi = f32::NAN;
         assert!(!e.audit_virtuoso_vocal());
+    }
+
+    #[test]
+    fn formant_filter_update_refuses_rates_outside_the_shared_range() {
+        // The owning engine's constructor, prepare, process and audit all
+        // gate on the shared dsp_limits range, and the engine configures
+        // this filter by assigning its public sample_rate field. The
+        // filter's own update gate must refuse the same out-of-range
+        // rates (leaving the previous coefficients untouched) instead of
+        // computing coefficients for rates the engine would refuse.
+        let mut filter = ZdfFilter::new();
+        filter.update(1_000.0, 0.5, ZdfFilterType::BandPass);
+        let baseline = (filter.g, filter.k, filter.a1, filter.a2, filter.a3);
+        assert!(baseline.0 > 0.0, "baseline update at 44.1 kHz must compute");
+        for rejected in [
+            0.0,
+            -1.0,
+            100.0,
+            1_000.0,
+            7_999.9,
+            384_000.1,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            filter.sample_rate = rejected;
+            filter.update(2_000.0, 0.9, ZdfFilterType::HighPass);
+            assert_eq!(
+                (filter.g, filter.k, filter.a1, filter.a2, filter.a3),
+                baseline,
+                "{rejected} must leave the coefficients untouched"
+            );
+            assert!(
+                matches!(filter.filter_type, ZdfFilterType::BandPass),
+                "{rejected} must leave the filter type untouched"
+            );
+        }
+        // Both shared bounds are accepted and recompute for their rate.
+        let mut gains = Vec::new();
+        for accepted in [8_000.0, 384_000.0] {
+            let mut bound = ZdfFilter::new();
+            bound.sample_rate = accepted;
+            bound.update(1_000.0, 0.707, ZdfFilterType::BandPass);
+            assert!(
+                bound.g.is_finite() && bound.g > 0.0,
+                "{accepted} must compute a coefficient"
+            );
+            assert!(
+                bound.a1.is_finite() && (0.0..1.0).contains(&bound.a1),
+                "{accepted} must compute a stable a1"
+            );
+            gains.push(bound.g);
+        }
+        assert!(
+            (gains[0] - gains[1]).abs() > 0.1,
+            "coefficients must be recomputed per accepted rate: {gains:?}"
+        );
     }
 }
