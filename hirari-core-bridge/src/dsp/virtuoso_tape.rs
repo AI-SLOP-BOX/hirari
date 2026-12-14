@@ -20,7 +20,7 @@ pub struct VirtuosoTapeEngine {
 
 impl VirtuosoTapeEngine {
     pub fn new(sample_rate: f64) -> Self {
-        let rate = if sample_rate > 0.0 {
+        let rate = if crate::dsp_limits::is_supported_sample_rate(sample_rate) {
             sample_rate
         } else {
             44_100.0
@@ -205,6 +205,43 @@ impl VirtuosoTapeEngine {
             self.z1[channel] = 0.0;
         }
         input * (1.0 - mix) + self.z1[channel] * mix
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::VirtuosoTapeEngine;
+
+    #[test]
+    fn constructor_uses_the_shared_sample_rate_gate_like_prepare() {
+        for rejected in [
+            0.0,
+            -48_000.0,
+            1.0,
+            100.0,
+            7_999.9,
+            384_000.1,
+            1.0e9,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            assert_eq!(
+                VirtuosoTapeEngine::new(rejected).sample_rate,
+                44_100.0,
+                "{rejected} must fall back in new"
+            );
+            let mut prepared = VirtuosoTapeEngine::new(48_000.0);
+            prepared.prepare_to_play(rejected);
+            assert_eq!(
+                prepared.sample_rate,
+                44_100.0,
+                "{rejected} must fall back in prepare"
+            );
+        }
+        for accepted in [8_000.0, 44_100.0, 48_000.0, 384_000.0] {
+            assert_eq!(VirtuosoTapeEngine::new(accepted).sample_rate, accepted);
+        }
     }
 }
 
