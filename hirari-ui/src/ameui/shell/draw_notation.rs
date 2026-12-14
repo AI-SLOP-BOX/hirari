@@ -5652,7 +5652,7 @@ fn paint_notation_articulation(
         Some(glyph) => (glyph, 16.0),
         None => (mark.as_str(), 10.0),
     };
-    context.draw_text_in_rect(
+    context.draw_text_glyphs_in_rect(
         scene,
         bounds,
         text,
@@ -5690,7 +5690,7 @@ fn paint_notation_dynamic(
     // Clamp to the canvas left edge so a beat-0 marking is not
     // half-clipped offscreen.
     let x = (note.x - 20.0).max(geometry.x0);
-    context.draw_text_in_rect(
+    context.draw_text_glyphs_in_rect(
         scene,
         bounds,
         marking,
@@ -5721,7 +5721,7 @@ fn paint_notation_lyric(
     let width = ((note.length_beats * geometry.px_per_beat).max(NOTATION_LYRIC_MIN_WIDTH))
         .max(1.0);
     let y = note.y + notation_lyric_offset_y(geometry, note.steps);
-    context.draw_text_in_rect(
+    context.draw_text_glyphs_in_rect(
         scene,
         bounds,
         lyric,
