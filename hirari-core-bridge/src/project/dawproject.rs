@@ -619,6 +619,42 @@ mod tests {
             warp_ratio: 1.0,
             pitch_preserve_warp: true,
             pitch_semitones: 0.0,
+            // A reversed, repeated clip must survive the
+            // DAWproject round trip (the plain region below
+            // stays forward / single-pass and attribute-free).
+            reverse: true,
+            loop_count: 3,
+            sync_group: 0,
+            processing_history: Vec::new(),
+            range_edits: Vec::new(),
+            audio_note_segments: Vec::new(),
+        });
+        // A plain forward, single-pass region on the second
+        // track: it must export attribute-free and import back
+        // with the defaults.
+        document.regions.push(ProjectRegion {
+            id: 2,
+            track_id: 9,
+            name: "Plain".to_string(),
+            path: "tone.wav".to_string(),
+            start: 9_600,
+            length: 4_800,
+            source_length: 4_800,
+            source_sample_rate: 48_000,
+            source_offset: 0,
+            base_source_offset: 0,
+            base_length: 4_800,
+            base_start: Some(9_600),
+            muted: false,
+            locked: false,
+            clip_gain: 1.0,
+            fade_in_samples: 0,
+            fade_out_samples: 0,
+            fade_in_shape: 0,
+            fade_out_shape: 0,
+            warp_ratio: 1.0,
+            pitch_preserve_warp: false,
+            pitch_semitones: 0.0,
             reverse: false,
             loop_count: 1,
             sync_group: 0,
@@ -735,8 +771,8 @@ mod tests {
         let archive = root.join("roundtrip.dawproject");
         let report = export_dawproject_file(&document, &root.join("song.hirari"), &archive)
             .expect("export must succeed");
-        assert_eq!(report.audio_clip_count, 1);
-        assert_eq!(report.embedded_media_count, 1);
+        assert_eq!(report.audio_clip_count, 2);
+        assert_eq!(report.embedded_media_count, 2);
 
         // The authored marker rides as custom color/endBeat
         // attributes; the plain marker keeps the historical
@@ -760,12 +796,30 @@ mod tests {
                 .contains("<Marker id=\"marker-9\" time=\"8.000000000\" name=\"Verse\"/>"),
             "plain marker must stay attribute-free: {exported_project_xml}"
         );
+        // The reversed, repeated clip rides as custom
+        // reverse/loopCount attributes right after its lock
+        // attribute; the plain clip omits both, so exactly one
+        // occurrence of each may appear in the whole document.
+        assert!(
+            exported_project_xml.contains("locked=\"true\" reverse=\"true\" loopCount=\"3\""),
+            "reversed/looped clip attributes must export: {exported_project_xml}"
+        );
+        assert_eq!(
+            exported_project_xml.matches("reverse=").count(),
+            1,
+            "only the authored clip may carry reverse: {exported_project_xml}"
+        );
+        assert_eq!(
+            exported_project_xml.matches("loopCount=").count(),
+            1,
+            "only the authored clip may carry loopCount: {exported_project_xml}"
+        );
 
         let destination = root.join("imported.hirari");
         let report = import_dawproject_file(&archive, &destination, 48_000.0)
             .expect("the exported archive must import");
         assert_eq!(report.track_count, 2);
-        assert_eq!(report.audio_clip_count, 1);
+        assert_eq!(report.audio_clip_count, 2);
 
         let loaded = ProjectDocument::load(destination.to_str().unwrap()).unwrap();
         let track_names: Vec<&str> = loaded
@@ -774,7 +828,7 @@ mod tests {
             .map(|track| track.name.as_str())
             .collect();
         assert_eq!(track_names, vec!["Vocal", "Keys"]);
-        assert_eq!(loaded.regions.len(), 1);
+        assert_eq!(loaded.regions.len(), 2);
         let region = &loaded.regions[0];
         assert_eq!(region.track_id, loaded.tracks[0].id);
         assert_eq!(region.start, 0);
@@ -785,6 +839,21 @@ mod tests {
         assert_eq!(region.fade_in_shape, 3, "fade-in shape must round-trip: {region:?}");
         assert_eq!(region.fade_out_shape, 1, "fade-out shape must round-trip: {region:?}");
         assert!(region.locked, "clip lock must round-trip: {region:?}");
+        assert!(region.reverse, "clip reverse must round-trip: {region:?}");
+        assert_eq!(region.loop_count, 3, "clip loop count must round-trip: {region:?}");
+        assert_eq!(
+            region.length, 4_800,
+            "loop repeats must not fold into the single-pass length: {region:?}"
+        );
+        let plain_region = loaded
+            .regions
+            .iter()
+            .find(|candidate| candidate.name == "Plain")
+            .expect("plain region survives the round trip");
+        assert!(
+            !plain_region.reverse && plain_region.loop_count == 1,
+            "plain region must import with the forward/single-pass defaults: {plain_region:?}"
+        );
         assert_eq!(loaded.warp_markers.len(), 2);
         assert!(loaded
             .warp_markers
@@ -889,6 +958,24 @@ mod tests {
         assert_eq!(
             loaded2.markers, loaded.markers,
             "markers must be unchanged by the second cycle"
+        );
+        let authored2 = loaded2
+            .regions
+            .iter()
+            .find(|candidate| candidate.name == "Vox")
+            .expect("authored region survives the second cycle");
+        assert!(
+            authored2.reverse && authored2.loop_count == 3,
+            "reversed/looped clip must be unchanged by the second cycle: {authored2:?}"
+        );
+        let plain2 = loaded2
+            .regions
+            .iter()
+            .find(|candidate| candidate.name == "Plain")
+            .expect("plain region survives the second cycle");
+        assert!(
+            !plain2.reverse && plain2.loop_count == 1,
+            "plain region must stay forward/single-pass in the second cycle: {plain2:?}"
         );
         let archive3 = root.join("third.dawproject");
         export_dawproject_file(&loaded2, &destination2, &archive3).unwrap();

@@ -374,11 +374,40 @@ let mut media_path_by_source = HashMap::<String, String>::new();
                             .attribute("locked")
                             .and_then(parse_bool)
                             .unwrap_or(false);
+                        // Custom reverse/loopCount attributes (see
+                        // export): absent or unparseable reads as
+                        // forward / a single pass, and a loop count
+                        // outside the contract range 1..=1024 also
+                        // reads as a single pass, matching clips
+                        // written by other DAWs.
+                        let reverse = clip
+                            .attribute("reverse")
+                            .and_then(parse_bool)
+                            .unwrap_or(false);
+                        let loop_count = clip
+                            .attribute("loopCount")
+                            .and_then(|value| value.parse::<u32>().ok())
+                            .filter(|value| (1..=1024).contains(value))
+                            .unwrap_or(1);
                         let source_offset_seconds =
                             optional_number(&clip, "playStart").unwrap_or(0.0).max(0.0);
                         let source_offset =
                             (source_offset_seconds * f64::from(source_rate)).round() as u64;
                         let timeline_length = end_sample.saturating_sub(start_sample).max(1);
+                        // A repeat count whose total timeline span
+                        // would overflow is unrepresentable (the
+                        // document validator refuses it), so it
+                        // reads as a single pass like any other
+                        // invalid count above.
+                        let loop_count = if timeline_length
+                            .checked_mul(u64::from(loop_count))
+                            .and_then(|total| start_sample.checked_add(total))
+                            .is_some()
+                        {
+                            loop_count
+                        } else {
+                            1
+                        };
                         let timeline_source_length = (timeline_length as f64
                             * f64::from(source_rate)
                             / f64::from(sample_rate))
@@ -544,8 +573,8 @@ let mut media_path_by_source = HashMap::<String, String>::new();
                             )?
                             .map(|value| value.clamp(-24.0, 24.0))
                             .unwrap_or(0.0),
-                            reverse: false,
-                            loop_count: 1,
+                            reverse,
+                            loop_count,
                             sync_group: 0,
                             // DAWproject import has no processing-step concept;
                             // an empty history keeps the field honest.
