@@ -594,7 +594,8 @@ mod tests {
         let mut document =
             ProjectDocument::from_layout_json("Roundtrip", 120.0, 48_000.0, layout).unwrap();
         document.regions.push(ProjectRegion {
-            id: 1,
+            // Non-sequential id: must survive the round trip.
+            id: 41,
             track_id: 7,
             name: "Vox".to_string(),
             path: "tone.wav".to_string(),
@@ -630,10 +631,11 @@ mod tests {
             audio_note_segments: Vec::new(),
         });
         // A plain forward, single-pass region on the second
-        // track: it must export attribute-free and import back
-        // with the defaults.
+        // track: it must export without the custom clip
+        // attributes and import back with the defaults.
         document.regions.push(ProjectRegion {
-            id: 2,
+            // Non-sequential id: must survive the round trip.
+            id: 97,
             track_id: 9,
             name: "Plain".to_string(),
             path: "tone.wav".to_string(),
@@ -665,7 +667,7 @@ mod tests {
         document.warp_markers = vec![
             WarpMarkerContract {
                 marker_id: "w0".to_string(),
-                region_id: 1,
+                region_id: 41,
                 source_sample: 0,
                 timeline_sample: 0,
                 algorithm: "linear-anchor-map".to_string(),
@@ -676,7 +678,7 @@ mod tests {
             },
             WarpMarkerContract {
                 marker_id: "w1".to_string(),
-                region_id: 1,
+                region_id: 41,
                 source_sample: 2_400,
                 timeline_sample: 2_400,
                 algorithm: "linear-anchor-map".to_string(),
@@ -814,6 +816,35 @@ mod tests {
             1,
             "only the authored clip may carry loopCount: {exported_project_xml}"
         );
+        // The authored clip's source span (4800) cannot be
+        // re-derived from its last warp anchor (2400), so it
+        // rides as a custom sourceLength in seconds; the plain
+        // clip's span is exactly its timeline-derived length and
+        // it stays attribute-free.
+        assert!(
+            exported_project_xml.contains("loopCount=\"3\" sourceLength=\"0.100000000\""),
+            "non-derivable sourceLength must export: {exported_project_xml}"
+        );
+        assert_eq!(
+            exported_project_xml.matches("sourceLength=").count(),
+            1,
+            "only the authored clip may carry sourceLength: {exported_project_xml}"
+        );
+        // The standard Clip id carries each region id verbatim
+        // (non-sequential here), so the ids survive re-import.
+        assert!(
+            exported_project_xml.contains("<Clip id=\"clip-41\" name=\"Vox\""),
+            "authored clip id must export: {exported_project_xml}"
+        );
+        assert!(
+            exported_project_xml.contains("<Clip id=\"clip-97\" name=\"Plain\""),
+            "plain clip id must export: {exported_project_xml}"
+        );
+        assert_eq!(
+            exported_project_xml.matches("<Clip id=\"clip-").count(),
+            2,
+            "only the two audio clips may carry a clip id: {exported_project_xml}"
+        );
 
         let destination = root.join("imported.hirari");
         let report = import_dawproject_file(&archive, &destination, 48_000.0)
@@ -830,6 +861,7 @@ mod tests {
         assert_eq!(track_names, vec!["Vocal", "Keys"]);
         assert_eq!(loaded.regions.len(), 2);
         let region = &loaded.regions[0];
+        assert_eq!(region.id, 41, "non-sequential clip id must round-trip: {region:?}");
         assert_eq!(region.track_id, loaded.tracks[0].id);
         assert_eq!(region.start, 0);
         assert_eq!(region.length, 4_800);
@@ -845,14 +877,26 @@ mod tests {
             region.length, 4_800,
             "loop repeats must not fold into the single-pass length: {region:?}"
         );
+        assert_eq!(
+            region.source_length, 4_800,
+            "source length beyond the last warp anchor must round-trip: {region:?}"
+        );
         let plain_region = loaded
             .regions
             .iter()
             .find(|candidate| candidate.name == "Plain")
             .expect("plain region survives the round trip");
+        assert_eq!(
+            plain_region.id, 97,
+            "non-sequential plain clip id must round-trip: {plain_region:?}"
+        );
         assert!(
             !plain_region.reverse && plain_region.loop_count == 1,
             "plain region must import with the forward/single-pass defaults: {plain_region:?}"
+        );
+        assert_eq!(
+            plain_region.source_length, 4_800,
+            "plain source length must round-trip through the timeline derivation: {plain_region:?}"
         );
         assert_eq!(loaded.warp_markers.len(), 2);
         assert!(loaded
@@ -964,18 +1008,232 @@ mod tests {
             .iter()
             .find(|candidate| candidate.name == "Vox")
             .expect("authored region survives the second cycle");
+        assert_eq!(
+            authored2.id, 41,
+            "authored clip id must be unchanged by the second cycle: {authored2:?}"
+        );
         assert!(
             authored2.reverse && authored2.loop_count == 3,
             "reversed/looped clip must be unchanged by the second cycle: {authored2:?}"
+        );
+        assert_eq!(
+            authored2.source_length, 4_800,
+            "authored source length must be unchanged by the second cycle: {authored2:?}"
         );
         let plain2 = loaded2
             .regions
             .iter()
             .find(|candidate| candidate.name == "Plain")
             .expect("plain region survives the second cycle");
+        assert_eq!(
+            plain2.id, 97,
+            "plain clip id must be unchanged by the second cycle: {plain2:?}"
+        );
         assert!(
             !plain2.reverse && plain2.loop_count == 1,
             "plain region must stay forward/single-pass in the second cycle: {plain2:?}"
+        );
+        assert_eq!(
+            plain2.source_length, 4_800,
+            "plain source length must be unchanged by the second cycle: {plain2:?}"
+        );
+        let archive3 = root.join("third.dawproject");
+        export_dawproject_file(&loaded2, &destination2, &archive3).unwrap();
+        assert_eq!(
+            fs::read(&archive2).unwrap(),
+            fs::read(&archive3).unwrap(),
+            "DAWproject export/import must reach a byte-stable fixed point"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn export_import_round_trip_preserves_trimmed_source_length() {
+        // A trimmed, warped clip whose source span (4800 from
+        // offset 1200) matches neither derivation: the last warp
+        // anchor would give 3600 - 1200 = 2400 and the timeline
+        // length would give 2400, so the span must ride as the
+        // custom sourceLength and survive both cycles. The plain
+        // clip's span equals its timeline-derived length, so it
+        // exports in the conventional attribute-free form and
+        // still round-trips.
+        let root = std::env::temp_dir().join(format!(
+            "hirari-dawproject-source-length-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("tone.wav"), wav_bytes(9_600)).unwrap();
+        let layout = r#"[{"id":7,"name":"Vocal","type":"Audio","regions":[]}]"#;
+        let mut document =
+            ProjectDocument::from_layout_json("Trimmed", 120.0, 48_000.0, layout).unwrap();
+        document.regions.push(ProjectRegion {
+            id: 43,
+            track_id: 7,
+            name: "Trimmed".to_string(),
+            path: "tone.wav".to_string(),
+            start: 4_800,
+            length: 2_400,
+            source_length: 4_800,
+            source_sample_rate: 48_000,
+            source_offset: 1_200,
+            base_source_offset: 1_200,
+            base_length: 9_600,
+            base_start: Some(4_800),
+            muted: false,
+            locked: false,
+            clip_gain: 1.0,
+            fade_in_samples: 0,
+            fade_out_samples: 0,
+            fade_in_shape: 0,
+            fade_out_shape: 0,
+            warp_ratio: 1.0,
+            pitch_preserve_warp: true,
+            pitch_semitones: 0.0,
+            reverse: false,
+            loop_count: 1,
+            sync_group: 0,
+            processing_history: Vec::new(),
+            range_edits: Vec::new(),
+            audio_note_segments: Vec::new(),
+        });
+        document.regions.push(ProjectRegion {
+            id: 44,
+            track_id: 7,
+            name: "Plain".to_string(),
+            path: "tone.wav".to_string(),
+            start: 9_600,
+            length: 2_400,
+            source_length: 2_400,
+            source_sample_rate: 48_000,
+            source_offset: 0,
+            base_source_offset: 0,
+            base_length: 9_600,
+            base_start: Some(9_600),
+            muted: false,
+            locked: false,
+            clip_gain: 1.0,
+            fade_in_samples: 0,
+            fade_out_samples: 0,
+            fade_in_shape: 0,
+            fade_out_shape: 0,
+            warp_ratio: 1.0,
+            pitch_preserve_warp: false,
+            pitch_semitones: 0.0,
+            reverse: false,
+            loop_count: 1,
+            sync_group: 0,
+            processing_history: Vec::new(),
+            range_edits: Vec::new(),
+            audio_note_segments: Vec::new(),
+        });
+        document.warp_markers = vec![
+            WarpMarkerContract {
+                marker_id: "w0".to_string(),
+                region_id: 43,
+                source_sample: 1_200,
+                timeline_sample: 4_800,
+                algorithm: "linear-anchor-map".to_string(),
+                pitch_semitones: 0.0,
+                transient: false,
+                analysis_generation: 0,
+                cache_generation: 0,
+            },
+            WarpMarkerContract {
+                marker_id: "w1".to_string(),
+                region_id: 43,
+                source_sample: 3_600,
+                timeline_sample: 7_200,
+                algorithm: "linear-anchor-map".to_string(),
+                pitch_semitones: 0.0,
+                transient: false,
+                analysis_generation: 0,
+                cache_generation: 0,
+            },
+        ];
+        document.validate().unwrap();
+
+        let archive = root.join("trimmed.dawproject");
+        let report = export_dawproject_file(&document, &root.join("song.hirari"), &archive)
+            .expect("export must succeed");
+        assert_eq!(report.audio_clip_count, 2);
+        let mut exported_project_xml = String::new();
+        ZipArchive::new(File::open(&archive).unwrap())
+            .unwrap()
+            .by_name("project.xml")
+            .unwrap()
+            .read_to_string(&mut exported_project_xml)
+            .unwrap();
+        assert!(
+            exported_project_xml.contains("sourceLength=\"0.100000000\""),
+            "trimmed source length must export in seconds: {exported_project_xml}"
+        );
+        assert_eq!(
+            exported_project_xml.matches("sourceLength=").count(),
+            1,
+            "only the trimmed clip may carry sourceLength: {exported_project_xml}"
+        );
+        assert!(
+            !exported_project_xml.contains("sourceLength=\"0.050000000\""),
+            "plain clip must keep the conventional form: {exported_project_xml}"
+        );
+
+        let destination = root.join("imported.hirari");
+        import_dawproject_file(&archive, &destination, 48_000.0)
+            .expect("the exported archive must import");
+        let loaded = ProjectDocument::load(destination.to_str().unwrap()).unwrap();
+        let trimmed = loaded
+            .regions
+            .iter()
+            .find(|candidate| candidate.name == "Trimmed")
+            .expect("trimmed region survives the round trip");
+        assert_eq!(trimmed.start, 4_800);
+        assert_eq!(trimmed.length, 2_400);
+        assert_eq!(trimmed.source_offset, 1_200);
+        assert_eq!(
+            trimmed.source_length, 4_800,
+            "trimmed source length must round-trip: {trimmed:?}"
+        );
+        let plain = loaded
+            .regions
+            .iter()
+            .find(|candidate| candidate.name == "Plain")
+            .expect("plain region survives the round trip");
+        assert_eq!(plain.source_offset, 0);
+        assert_eq!(
+            plain.source_length, 2_400,
+            "plain source length must round-trip through the derivation: {plain:?}"
+        );
+        assert_eq!(loaded.warp_markers.len(), 2);
+        assert!(loaded
+            .warp_markers
+            .iter()
+            .all(|marker| marker.region_id == trimmed.id));
+
+        // Second cycle must be a fixed point for both spans.
+        let archive2 = root.join("second.dawproject");
+        export_dawproject_file(&loaded, &destination, &archive2).unwrap();
+        let destination2 = root.join("imported2.hirari");
+        import_dawproject_file(&archive2, &destination2, 48_000.0).unwrap();
+        let loaded2 = ProjectDocument::load(destination2.to_str().unwrap()).unwrap();
+        let trimmed2 = loaded2
+            .regions
+            .iter()
+            .find(|candidate| candidate.name == "Trimmed")
+            .expect("trimmed region survives the second cycle");
+        assert_eq!(
+            trimmed2.source_length, 4_800,
+            "trimmed source length must be unchanged by the second cycle: {trimmed2:?}"
+        );
+        assert_eq!(trimmed2.source_offset, 1_200);
+        let plain2 = loaded2
+            .regions
+            .iter()
+            .find(|candidate| candidate.name == "Plain")
+            .expect("plain region survives the second cycle");
+        assert_eq!(
+            plain2.source_length, 2_400,
+            "plain source length must be unchanged by the second cycle: {plain2:?}"
         );
         let archive3 = root.join("third.dawproject");
         export_dawproject_file(&loaded2, &destination2, &archive3).unwrap();

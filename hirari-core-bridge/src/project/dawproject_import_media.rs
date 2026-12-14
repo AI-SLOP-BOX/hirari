@@ -412,14 +412,39 @@ let mut media_path_by_source = HashMap::<String, String>::new();
                             * f64::from(source_rate)
                             / f64::from(sample_rate))
                         .round();
-                        if !timeline_source_length.is_finite()
-                            || timeline_source_length < 1.0
-                            || timeline_source_length > u64::MAX as f64
-                        {
-                            bail!("DAWproject audio clip source duration is out of range");
-                        }
-                        let id =
-                            u32::try_from(regions.len() + 1).context("region id range exceeded")?;
+                        // The timeline span's validity is checked
+                        // in the derived fallback below, not here:
+                        // an explicit custom sourceLength (see
+                        // below) outranks the derivation and does
+                        // not need a representable timeline span.
+                        // The exported clip id is `clip-<n>` (see
+                        // export): keep it when present and unused,
+                        // otherwise fall back to one above the
+                        // largest id seen so far, mirroring the
+                        // marker import. Files from other DAWs (no
+                        // id, a foreign id, or a duplicate) read
+                        // forgivingly through the same fallback.
+                        let parsed_id = clip
+                            .attribute("id")
+                            .and_then(|id| id.strip_prefix("clip-"))
+                            .and_then(|id| id.parse::<u32>().ok())
+                            .filter(|id| *id > 0);
+                        let id = match parsed_id {
+                            Some(id)
+                                if !regions
+                                    .iter()
+                                    .any(|existing: &ProjectRegion| existing.id == id) =>
+                            {
+                                id
+                            }
+                            _ => regions
+                                .iter()
+                                .map(|existing: &ProjectRegion| existing.id)
+                                .max()
+                                .unwrap_or(0)
+                                .checked_add(1)
+                                .context("region id range exceeded")?,
+                        };
                         let warp_time_unit = warp_container
                             .and_then(|node| node.attribute("timeUnit"))
                             .unwrap_or(clips_unit);
@@ -442,48 +467,117 @@ let mut media_path_by_source = HashMap::<String, String>::new();
                         // applies those anchors; varispeed would change pitch
                         // whenever the source/timeline slope differs from 1.
                         let pitch_preserve_warp = warp_nodes.len() >= 2;
-                        // The clip duration lives on the arrangement timeline;
-                        // it is not a reliable source span after time-warping.
-                        // Prefer explicit playStop, then the last warp content
-                        // anchor, and use the old rate-derived span only for
-                        // clips that carry neither source bound.
-                        let source_stop_seconds = if let Some(play_stop) =
-                            optional_number(&clip, "playStop")
-                        {
-                            play_stop
-                        } else if !warp_nodes.is_empty() {
-                            if warp_content_time_unit != "seconds" {
-                                bail!("unsupported DAWproject warp content unit: {warp_content_time_unit}");
+                        // Custom Hirari sourceLength (seconds, see
+                        // export): the exact source span, written
+                        // only when the derivation below cannot
+                        // reproduce it. It outranks every derived
+                        // rule (playStop, then the last warp
+                        // anchor, then the timeline span). Forgiving
+                        // parse like the other custom clip
+                        // attributes: absent, unparseable,
+                        // non-finite, sub-sample, longer than the
+                        // embedded media, overflowing the source
+                        // range, or too short to cover a warp
+                        // anchor reads as absent and the derived
+                        // rules apply. Those bounds mirror the
+                        // validator for the region built below,
+                        // whose base_length is the file frame
+                        // count, whose base_source_offset equals
+                        // source_offset, and whose warp anchors
+                        // must lie inside the source span.
+                        let explicit_source_length =
+                            optional_number(&clip, "sourceLength").and_then(|seconds| {
+                                let samples = (seconds * f64::from(source_rate)).round();
+                                if !samples.is_finite()
+                                    || samples < 1.0
+                                    || samples > u64::MAX as f64
+                                {
+                                    return None;
+                                }
+                                let samples = samples as u64;
+                                if samples > source_frames {
+                                    return None;
+                                }
+                                let Some(source_end) = source_offset.checked_add(samples)
+                                else {
+                                    return None;
+                                };
+                                if warp_content_time_unit == "seconds" {
+                                    for warp in &warp_nodes {
+                                        let Some(content_time) =
+                                            optional_number(warp, "contentTime")
+                                        else {
+                                            continue;
+                                        };
+                                        let marker_source =
+                                            (content_time * f64::from(source_rate)).round();
+                                        if !marker_source.is_finite()
+                                            || marker_source < 0.0
+                                            || marker_source > u64::MAX as f64
+                                        {
+                                            continue;
+                                        }
+                                        if marker_source as u64 > source_end {
+                                            return None;
+                                        }
+                                    }
+                                }
+                                Some(samples)
+                            });
+                        let source_length = if let Some(explicit) = explicit_source_length {
+                            explicit
+                        } else {
+                            if !timeline_source_length.is_finite()
+                                || timeline_source_length < 1.0
+                                || timeline_source_length > u64::MAX as f64
+                            {
+                                bail!("DAWproject audio clip source duration is out of range");
                             }
-                            let mut last_content_time = source_offset_seconds;
-                            for warp in &warp_nodes {
-                                last_content_time =
-                                    last_content_time.max(required_number(warp, "contentTime")?);
-                            }
-                            if last_content_time > source_offset_seconds {
-                                last_content_time
+                            // The clip duration lives on the arrangement timeline;
+                            // it is not a reliable source span after time-warping.
+                            // Prefer explicit playStop, then the last warp content
+                            // anchor, and use the old rate-derived span only for
+                            // clips that carry neither source bound.
+                            let source_stop_seconds = if let Some(play_stop) =
+                                optional_number(&clip, "playStop")
+                            {
+                                play_stop
+                            } else if !warp_nodes.is_empty() {
+                                if warp_content_time_unit != "seconds" {
+                                    bail!("unsupported DAWproject warp content unit: {warp_content_time_unit}");
+                                }
+                                let mut last_content_time = source_offset_seconds;
+                                for warp in &warp_nodes {
+                                    last_content_time = last_content_time
+                                        .max(required_number(warp, "contentTime")?);
+                                }
+                                if last_content_time > source_offset_seconds {
+                                    last_content_time
+                                } else {
+                                    source_offset_seconds
+                                        + timeline_source_length / f64::from(source_rate)
+                                }
                             } else {
                                 source_offset_seconds
                                     + timeline_source_length / f64::from(source_rate)
+                            };
+                            if !source_stop_seconds.is_finite()
+                                || source_stop_seconds <= source_offset_seconds
+                            {
+                                bail!("DAWproject audio clip source range is invalid");
                             }
-                        } else {
-                            source_offset_seconds + timeline_source_length / f64::from(source_rate)
+                            let derived_source_length =
+                                ((source_stop_seconds - source_offset_seconds)
+                                    * f64::from(source_rate))
+                                .round();
+                            if !derived_source_length.is_finite()
+                                || derived_source_length < 1.0
+                                || derived_source_length > u64::MAX as f64
+                            {
+                                bail!("DAWproject audio clip source duration is out of range");
+                            }
+                            derived_source_length as u64
                         };
-                        if !source_stop_seconds.is_finite()
-                            || source_stop_seconds <= source_offset_seconds
-                        {
-                            bail!("DAWproject audio clip source range is invalid");
-                        }
-                        let source_length = ((source_stop_seconds - source_offset_seconds)
-                            * f64::from(source_rate))
-                        .round();
-                        if !source_length.is_finite()
-                            || source_length < 1.0
-                            || source_length > u64::MAX as f64
-                        {
-                            bail!("DAWproject audio clip source duration is out of range");
-                        }
-                        let source_length = source_length as u64;
                         let warp_base = match warp_time_unit {
                             unit if unit == clips_unit => start_value,
                             "seconds" => start_sample as f64 / sample_rate,

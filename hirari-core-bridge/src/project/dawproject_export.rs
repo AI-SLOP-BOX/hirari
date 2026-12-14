@@ -224,6 +224,54 @@ pub(in crate::dawproject) fn build_project_xml(
                 region.id,
                 track.id, region.id
             );
+            // DAWproject v1 has no clip source-length attribute
+            // and this writer never emits playStop: re-import
+            // derives the span from playStop, else the last warp
+            // content anchor, else the rate-scaled timeline
+            // length. Write the span as a custom sourceLength
+            // (seconds, like playStart) only when that derived
+            // value would not reproduce it, so plain clips keep
+            // the historical byte shape. A zero source_length is
+            // the legacy sentinel the validator reads as the
+            // timeline length, so compare that effective length.
+            // The timeline validity gate mirrors import, which
+            // refuses a sub-sample timeline span before either
+            // derived rule, so an invalid timeline span also
+            // counts as not reproducible.
+            let effective_source_length = if region.source_length > 0 {
+                region.source_length
+            } else {
+                region.length
+            };
+            let timeline_source_length = (region.length as f64 * f64::from(sample_rate)
+                / document.sample_rate)
+                .round();
+            let derived_source_length = if !timeline_source_length.is_finite()
+                || timeline_source_length < 1.0
+                || timeline_source_length > u64::MAX as f64
+            {
+                None
+            } else if let Some(last_warp_source) = region_warps
+                .iter()
+                .map(|marker| marker.source_sample)
+                .max()
+            {
+                if last_warp_source > region.source_offset {
+                    Some(last_warp_source - region.source_offset)
+                } else {
+                    Some(timeline_source_length as u64)
+                }
+            } else {
+                Some(timeline_source_length as u64)
+            };
+            let source_length_attr = if derived_source_length == Some(effective_source_length) {
+                String::new()
+            } else {
+                format!(
+                    " sourceLength=\"{:.9}\"",
+                    effective_source_length as f64 / f64::from(sample_rate)
+                )
+            };
             let mut clip_lanes = String::new();
             if (region.clip_gain - 1.0).abs() > f32::EPSILON {
                 clip_lanes.push_str(&format!(
@@ -237,9 +285,14 @@ pub(in crate::dawproject) fn build_project_xml(
                     track.id, region.id, region.pitch_semitones
                 ));
             }
+            // The standard Clip id carries the region id
+            // (`clip-<n>`, like `marker-<n>` / `track-<n>`) so a
+            // non-sequential id survives the round trip; unlike the
+            // custom attributes above it is always written.
             lanes.push_str(&format!(
-                "<Clips id=\"clips-{}-{}\" timeUnit=\"beats\"><Clip name=\"{}\" time=\"{clip_start:.9}\" duration=\"{clip_duration:.9}\" contentTimeUnit=\"seconds\" playStart=\"{source_offset:.9}\" enable=\"{}\" fadeTimeUnit=\"seconds\" fadeInTime=\"{fade_in:.9}\" fadeOutTime=\"{fade_out:.9}\"{fade_in_shape_attr}{fade_out_shape_attr}{locked_attr}{reverse_attr}{loop_count_attr}>{audio_warps}<Lanes id=\"clip-lanes-{}-{}\" timeUnit=\"beats\">{clip_lanes}</Lanes></Clip></Clips>",
+                "<Clips id=\"clips-{}-{}\" timeUnit=\"beats\"><Clip id=\"clip-{}\" name=\"{}\" time=\"{clip_start:.9}\" duration=\"{clip_duration:.9}\" contentTimeUnit=\"seconds\" playStart=\"{source_offset:.9}\" enable=\"{}\" fadeTimeUnit=\"seconds\" fadeInTime=\"{fade_in:.9}\" fadeOutTime=\"{fade_out:.9}\"{fade_in_shape_attr}{fade_out_shape_attr}{locked_attr}{reverse_attr}{loop_count_attr}{source_length_attr}>{audio_warps}<Lanes id=\"clip-lanes-{}-{}\" timeUnit=\"beats\">{clip_lanes}</Lanes></Clip></Clips>",
                 track.id,
+                region.id,
                 region.id,
                 escape_xml(&region.name),
                 !region.muted,
