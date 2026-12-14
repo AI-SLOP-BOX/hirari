@@ -1141,6 +1141,16 @@ impl HirariCore {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         repeat_redo.clear();
+        let mut drum_history = self
+            .drum_lane_history
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        drum_history.clear();
+        let mut drum_redo = self
+            .drum_lane_redo_history
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        drum_redo.clear();
         let mut history = self
             .comping_history
             .lock()

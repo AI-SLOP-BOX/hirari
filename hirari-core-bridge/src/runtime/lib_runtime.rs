@@ -259,6 +259,8 @@ pub struct HirariCore {
     key_event_redo_history: std::sync::Mutex<Vec<KeyEventHistoryEntry>>,
     repeat_section_history: std::sync::Mutex<Vec<RepeatSectionHistoryEntry>>,
     repeat_section_redo_history: std::sync::Mutex<Vec<RepeatSectionHistoryEntry>>,
+    drum_lane_history: std::sync::Mutex<Vec<DrumLaneHistoryEntry>>,
+    drum_lane_redo_history: std::sync::Mutex<Vec<DrumLaneHistoryEntry>>,
     comping_history: std::sync::Mutex<Vec<CompingHistoryEntry>>,
     comping_redo_history: std::sync::Mutex<Vec<CompingHistoryEntry>>,
     plugin_parameter_events: std::sync::Mutex<Vec<PluginParameterEvent>>,
@@ -335,6 +337,8 @@ pub struct HirariCore {
         RevisionedMutex<Vec<crate::project_contracts::RepeatSectionContract>>,
     /// Custom drum-lane name overrides mirror (batch 602),
     /// canonical pitch order, persisted like markers.
+    /// Edits are undo-recorded since batch 603 (bulk restore
+    /// records nothing either).
     drum_lane_names:
         RevisionedMutex<Vec<crate::project_contracts::DrumLaneNameContract>>,
     /// Key-signature timeline mirror (batch 477): strictly
@@ -437,6 +441,13 @@ pub(crate) struct KeyEventHistoryEntry {
     pub depth_after: u32,
     pub before: Vec<crate::project_contracts::KeySignatureEventContract>,
     pub after: Vec<crate::project_contracts::KeySignatureEventContract>,
+}
+
+#[derive(Clone)]
+pub(crate) struct DrumLaneHistoryEntry {
+    pub depth_after: u32,
+    pub before: Vec<crate::project_contracts::DrumLaneNameContract>,
+    pub after: Vec<crate::project_contracts::DrumLaneNameContract>,
 }
 
 #[derive(Clone)]

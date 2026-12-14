@@ -509,6 +509,126 @@ impl HirariCore {
         }
     }
 
+    /// Batch 603: drum-lane twin of
+    /// `undo_marker_history_at_native_depth` (same bundled-group
+    /// and poison-parity semantics).
+    fn undo_drum_lane_history_at_native_depth(&self, depth: u32) -> bool {
+        let mut group = Vec::new();
+        {
+            let Ok(mut history) = self.drum_lane_history.lock() else {
+                return false;
+            };
+            while history
+                .last()
+                .is_some_and(|entry| entry.depth_after == depth)
+            {
+                if let Some(entry) = history.pop() {
+                    group.push(entry);
+                }
+            }
+        }
+        let mut purged = Vec::new();
+        {
+            let Ok(mut redo) = self.drum_lane_redo_history.lock() else {
+                if let Ok(mut history) = self.drum_lane_history.lock() {
+                    history.extend(group.into_iter().rev());
+                }
+                return false;
+            };
+            let mut keep = Vec::with_capacity(redo.len());
+            for entry in redo.drain(..) {
+                if entry.depth_after == depth {
+                    purged.push(entry);
+                } else {
+                    keep.push(entry);
+                }
+            }
+            *redo = keep;
+        }
+        if group.is_empty() {
+            return true;
+        }
+        let target = &group
+            .last()
+            .expect("non-empty key-event history group")
+            .before;
+        let installed = match self.drum_lane_names.lock() {
+            Ok(mut events) => {
+                *events = target.clone();
+                true
+            }
+            Err(_) => false,
+        };
+        if !installed {
+            if let Ok(mut history) = self.drum_lane_history.lock() {
+                history.extend(group.into_iter().rev());
+            }
+            if let Ok(mut redo) = self.drum_lane_redo_history.lock() {
+                redo.extend(purged);
+            }
+            return false;
+        }
+        // Batch 574: keep the engine jump window in sync.
+        match self.drum_lane_redo_history.lock() {
+            Ok(mut redo) => {
+                redo.extend(group);
+                true
+            }
+            Err(_) => {
+                if let Ok(mut history) = self.drum_lane_history.lock() {
+                    history.extend(group.into_iter().rev());
+                }
+                false
+            }
+        }
+    }
+
+    /// Batch 603: drum-lane twin of
+    /// `redo_marker_history_at_native_depth`.
+    fn redo_drum_lane_history_at_native_depth(&self, depth: u32) -> bool {
+        let mut group = Vec::new();
+        {
+            let Ok(mut redo) = self.drum_lane_redo_history.lock() else {
+                return false;
+            };
+            while redo.last().is_some_and(|entry| entry.depth_after == depth) {
+                if let Some(entry) = redo.pop() {
+                    group.push(entry);
+                }
+            }
+        }
+        if group.is_empty() {
+            return true;
+        }
+        let target = &group.last().expect("non-empty key-event redo group").after;
+        let installed = match self.drum_lane_names.lock() {
+            Ok(mut events) => {
+                *events = target.clone();
+                true
+            }
+            Err(_) => false,
+        };
+        if !installed {
+            if let Ok(mut redo) = self.drum_lane_redo_history.lock() {
+                redo.extend(group.into_iter().rev());
+            }
+            return false;
+        }
+        // Batch 574: keep the engine jump window in sync.
+        match self.drum_lane_history.lock() {
+            Ok(mut history) => {
+                history.extend(group);
+                true
+            }
+            Err(_) => {
+                if let Ok(mut redo) = self.drum_lane_redo_history.lock() {
+                    redo.extend(group.into_iter().rev());
+                }
+                false
+            }
+        }
+    }
+
     pub fn undo(&self) {
         if let Some(e) = self.engine_opt() {
             if e.get_undo_count() == 0 {
@@ -597,6 +717,26 @@ impl HirariCore {
                         }
                     }
                 }
+                // Batch 603: drum-lane single pop (depth-0 path).
+                if let Ok(mut history) = self.drum_lane_history.lock() {
+                    if let Some(entry) = history.pop() {
+                        let mut installed = false;
+                        if let Ok(mut events) = self.drum_lane_names.lock() {
+                            *events = entry.before.clone();
+                            installed = true;
+                        }
+                        let mut pushed = false;
+                        if installed {
+                            if let Ok(mut redo) = self.drum_lane_redo_history.lock() {
+                                redo.push(entry.clone());
+                                pushed = true;
+                            }
+                        }
+                        if !pushed {
+                            history.push(entry);
+                        }
+                    }
+                }
                 if let Ok(mut history) = self.comping_history.lock() {
                     if history
                         .last()
@@ -642,6 +782,7 @@ impl HirariCore {
             let _ = self.undo_marker_history_at_native_depth(depth_before);
             let _ = self.undo_key_event_history_at_native_depth(depth_before);
             let _ = self.undo_repeat_section_history_at_native_depth(depth_before);
+            let _ = self.undo_drum_lane_history_at_native_depth(depth_before);
             // Batch 574: keep the engine jump window in sync.
             self.publish_repeat_sections_to_engine();
         }
@@ -1009,6 +1150,34 @@ impl HirariCore {
                     return serde_json::json!({"ok": true, "operation": "undo", "domain": "repeat_sections"}).to_string();
                 }
             }
+            // Batch 603: drum-lane single pop (depth-0 path).
+            if let Ok(mut history) = self.drum_lane_history.lock() {
+                if let Some(entry) = history.pop() {
+                    let mut installed = false;
+                    if let Ok(mut events) = self.drum_lane_names.lock() {
+                        *events = entry.before.clone();
+                        installed = true;
+                    }
+                    let mut pushed = false;
+                    if installed {
+                        if let Ok(mut redo) = self.drum_lane_redo_history.lock() {
+                            redo.push(entry.clone());
+                            pushed = true;
+                        }
+                    }
+                    if !pushed {
+                        history.push(entry);
+                        return serde_json::json!({
+                            "ok": false,
+                            "code": "drum_lane_undo_restore_failed",
+                            "retryable": true,
+                            "undo_depth": 0,
+                        })
+                        .to_string();
+                    }
+                    return serde_json::json!({"ok": true, "operation": "undo", "domain": "drum_lanes"}).to_string();
+                }
+            }
             if let Ok(mut history) = self.comping_history.lock() {
                 if history
                     .last()
@@ -1114,6 +1283,15 @@ impl HirariCore {
             return serde_json::json!({
                 "ok": false,
                 "code": "repeat_section_undo_restore_failed",
+                "retryable": true,
+                "undo_depth": engine.get_undo_count(),
+            })
+            .to_string();
+        }
+        if !self.undo_drum_lane_history_at_native_depth(before) {
+            return serde_json::json!({
+                "ok": false,
+                "code": "drum_lane_undo_restore_failed",
                 "retryable": true,
                 "undo_depth": engine.get_undo_count(),
             })
@@ -1240,6 +1418,31 @@ impl HirariCore {
                         }
                     }
                 }
+                // Batch 603: drum-lane single pop (depth-0 path).
+                let popped = self
+                    .drum_lane_redo_history
+                    .lock()
+                    .ok()
+                    .and_then(|mut redo| redo.pop());
+                if let Some(entry) = popped {
+                    let mut installed = false;
+                    if let Ok(mut events) = self.drum_lane_names.lock() {
+                        *events = entry.after.clone();
+                        installed = true;
+                    }
+                    let mut pushed = false;
+                    if installed {
+                        if let Ok(mut history) = self.drum_lane_history.lock() {
+                            history.push(entry.clone());
+                            pushed = true;
+                        }
+                    }
+                    if !pushed {
+                        if let Ok(mut redo) = self.drum_lane_redo_history.lock() {
+                            redo.push(entry);
+                        }
+                    }
+                }
                 if let Ok(mut redo) = self.comping_redo_history.lock() {
                     if redo
                         .last()
@@ -1282,6 +1485,7 @@ impl HirariCore {
             let _ = self.redo_marker_history_at_native_depth(depth_after);
             let _ = self.redo_key_event_history_at_native_depth(depth_after);
             let _ = self.redo_repeat_section_history_at_native_depth(depth_after);
+            let _ = self.redo_drum_lane_history_at_native_depth(depth_after);
             // Batch 574: keep the engine jump window in sync.
             self.publish_repeat_sections_to_engine();
         }
@@ -1427,6 +1631,39 @@ impl HirariCore {
                 self.publish_repeat_sections_to_engine();
                 return serde_json::json!({"ok": true, "operation": "redo", "domain": "repeat_sections"}).to_string();
             }
+            // Batch 603: drum-lane single pop (depth-0 path).
+            let popped = self
+                .drum_lane_redo_history
+                .lock()
+                .ok()
+                .and_then(|mut redo| redo.pop());
+            if let Some(entry) = popped {
+                let mut installed = false;
+                if let Ok(mut events) = self.drum_lane_names.lock() {
+                    *events = entry.after.clone();
+                    installed = true;
+                }
+                let mut pushed = false;
+                if installed {
+                    if let Ok(mut history) = self.drum_lane_history.lock() {
+                        history.push(entry.clone());
+                        pushed = true;
+                    }
+                }
+                if !pushed {
+                    if let Ok(mut redo) = self.drum_lane_redo_history.lock() {
+                        redo.push(entry);
+                    }
+                    return serde_json::json!({
+                        "ok": false,
+                        "code": "drum_lane_redo_restore_failed",
+                        "retryable": true,
+                        "redo_depth": 0,
+                    })
+                    .to_string();
+                }
+                return serde_json::json!({"ok": true, "operation": "redo", "domain": "drum_lanes"}).to_string();
+            }
             if let Ok(mut redo) = self.comping_redo_history.lock() {
                 if redo
                     .last()
@@ -1528,6 +1765,15 @@ impl HirariCore {
             return serde_json::json!({
                 "ok": false,
                 "code": "repeat_section_redo_restore_failed",
+                "retryable": true,
+                "undo_depth": depth_after_native,
+            })
+            .to_string();
+        }
+        if !self.redo_drum_lane_history_at_native_depth(depth_after_native) {
+            return serde_json::json!({
+                "ok": false,
+                "code": "drum_lane_redo_restore_failed",
                 "retryable": true,
                 "undo_depth": depth_after_native,
             })

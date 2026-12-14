@@ -5405,6 +5405,25 @@ fn drum_lane_name_overrides_persist_and_label_notes() {
 }
 
 #[test]
+fn drum_lane_edits_are_undo_recorded() {
+    // Batch 603: set/clear record repeat-style history entries.
+    let fixture = CoreProjectLoadFixture::new("drum-undo");
+    assert!(fixture.core.set_drum_lane_name(36, "Kick"));
+    assert_eq!(fixture.core.drum_lane_label(36), "Kick");
+    fixture.core.undo();
+    assert_eq!(fixture.core.drum_lane_label(36), "Bass Drum 1", "undo removes the override");
+    fixture.core.redo();
+    assert_eq!(fixture.core.drum_lane_label(36), "Kick", "redo restores it");
+
+    assert!(fixture.core.set_drum_lane_name(38, "Snarey"));
+    assert!(fixture.core.set_drum_lane_name(36, "   "), "clearing records too");
+    assert_eq!(fixture.core.drum_lane_label(36), "Bass Drum 1");
+    fixture.core.undo();
+    assert_eq!(fixture.core.drum_lane_label(36), "Kick", "undo restores the clear");
+    assert_eq!(fixture.core.drum_lane_label(38), "Snarey");
+}
+
+#[test]
 fn marker_range_refused_before_the_write() {
     let fixture = CoreProjectLoadFixture::new("marker-range-refused");
     let audio = fixture.core.add_audio_track();

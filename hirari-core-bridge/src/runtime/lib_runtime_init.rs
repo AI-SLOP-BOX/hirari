@@ -87,6 +87,8 @@ impl HirariCore {
             key_event_redo_history: std::sync::Mutex::new(Vec::new()),
             repeat_section_history: std::sync::Mutex::new(Vec::new()),
             repeat_section_redo_history: std::sync::Mutex::new(Vec::new()),
+            drum_lane_history: std::sync::Mutex::new(Vec::new()),
+            drum_lane_redo_history: std::sync::Mutex::new(Vec::new()),
             comping_history: std::sync::Mutex::new(Vec::new()),
             comping_redo_history: std::sync::Mutex::new(Vec::new()),
             plugin_parameter_events: std::sync::Mutex::new(Vec::with_capacity(64)),

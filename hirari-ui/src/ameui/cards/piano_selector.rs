@@ -2304,6 +2304,76 @@ impl HirariAmeApp {
         } else {
             piano_tool_buttons.push(lyric_field.into());
         }
+        // Batch 603: drum-lane name editor (drum mode only):
+        // submits the selected note's pitch lane to the core
+        // override table (empty text clears back to the GM name).
+        if drum_on {
+            let lane_core = self.core.clone();
+            let lane_notes = self.piano_notes.clone();
+            let lane_selected = self.selected_note.clone();
+            let lane_locked = self.arrange_locked.clone();
+            let lane_status = self.status.clone();
+            let lane_names = self.drum_lane_names.clone();
+            let lane_initial = self
+                .selected_note
+                .get()
+                .and_then(|index| self.piano_notes.get().get(index).map(|note| note.pitch))
+                .map(|pitch| {
+                    self.drum_lane_names
+                        .get()
+                        .iter()
+                        .find(|lane| lane.pitch == pitch)
+                        .map(|lane| lane.name.clone())
+                        .unwrap_or_else(|| {
+                            hirari_core_bridge::piano_roll_editor::drum_lane_label(pitch)
+                                .to_owned()
+                        })
+                })
+                .unwrap_or_default();
+            let lane_text = Rc::new(RefCell::new(lane_initial));
+            let lane_change_text = lane_text.clone();
+            let lane_submit_text = lane_text.clone();
+            let lane_field = TextFieldView::new(
+                lane_text.borrow().clone(),
+                "drum lane name (Enter to apply)",
+            )
+            .change_action_id("piano.drum_lane_name")
+            .submit_action_id("piano.drum_lane_name")
+            .on_change(move |value| {
+                *lane_change_text.borrow_mut() = value;
+            })
+            .on_submit(move || {
+                if lane_locked.get() {
+                    return;
+                }
+                let Some(core) = &lane_core else { return };
+                let Some(index) = lane_selected.get() else {
+                    return;
+                };
+                let Some(note) = lane_notes.get().get(index).cloned() else {
+                    return;
+                };
+                let text = lane_submit_text.borrow().clone();
+                let pitch = note.pitch;
+                if core.set_drum_lane_name(pitch, &text) {
+                    lane_status.set(if text.trim().is_empty() {
+                        format!("DRUM LANE {pitch} RESTORED")
+                    } else {
+                        format!("DRUM LANE {pitch} RENAMED")
+                    });
+                    if let Some(names) = crate::ui_shared::arrange_model::try_parse_drum_lane_names(
+                        &core.drum_lane_names_json(),
+                    ) {
+                        lane_names.set(names);
+                    }
+                }
+            });
+            if self.viewport_width.get() < 1315 {
+                text_field_buttons.push(View::from(lane_field).frame(Some(220), Some(28)));
+            } else {
+                piano_tool_buttons.push(lane_field.into());
+            }
+        }
         // Articulation stepper for the selected note.
         for (label, delta) in [("ART-", -1), ("ART+", 1)] {
             let art_core = self.core.clone();
@@ -3323,6 +3393,66 @@ mod tests {
                 core.undo();
                 harness.app().refresh_arrange_state(&core);
                 assert_eq!(fermata_of(harness.app()), Some(true));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn drum_lane_name_field_paints_in_drum_mode() {
+        // Batch 603: the drum-lane name field paints in drum
+        // mode seeded with the selected lane's current label.
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let track = core.add_midi_track();
+                assert_ne!(track, 0);
+                let start = core.beats_to_samples(0.0);
+                core.set_midi_note(
+                    track,
+                    36,
+                    90,
+                    start,
+                    core.beats_to_samples(1.0) - start,
+                );
+                app.show_genesis.set(false);
+                app.workspace_screen.set("MIDI".to_owned());
+                app.drum_mode.set(true);
+                app.piano_track.set(track);
+                app.refresh_arrange_state(&core);
+                let first = app
+                    .piano_notes
+                    .get()
+                    .iter()
+                    .position(|note| note.track_id == track)
+                    .expect("note must mirror into the roll");
+                app.selected_note.set(Some(first));
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1200,
+                    },
+                )
+                .unwrap();
+                harness.refresh().unwrap();
+                let nodes = ame_ui::testing::collect_layout_tree(&harness);
+                let found = nodes.iter().any(|node| {
+                    matches!(
+                        &node.kind,
+                        ame_ui::view::ViewKind::TextField {
+                            submit_action_id,
+                            value,
+                            ..
+                        } if submit_action_id.as_deref() == Some("piano.drum_lane_name")
+                            && value == "Bass Drum 1"
+                    )
+                });
+                assert!(found, "drum lane name field must paint in drum mode with the GM label");
             })
             .unwrap()
             .join()

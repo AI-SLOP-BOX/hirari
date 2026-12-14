@@ -738,9 +738,45 @@ impl HirariCore {
         true
     }
 
-    // Batch 602: custom drum-lane name overrides. Edits record
-    // no undo history in v1 (declared — the bulk restore
-    // records nothing either, like the marker restore).
+    // Batch 602: custom drum-lane name overrides. Batch 603:
+    // edits are undo-recorded (repeat-section pattern; the
+    // bulk restore records nothing either).
+
+    /// Records one drum-lane snapshot pair (batch 603): the
+    /// repeat-section pattern verbatim (depth anchoring,
+    /// same-depth bundling, capped, recording clears redo;
+    /// poisoned history lock drops without clearing redo).
+    fn record_drum_lane_snapshot(
+        &self,
+        before: Vec<crate::project_contracts::DrumLaneNameContract>,
+        after: Vec<crate::project_contracts::DrumLaneNameContract>,
+    ) {
+        if before == after {
+            return;
+        }
+        let depth_after = self.engine_opt().map_or(0, |e| e.get_undo_count());
+        let cap = self.undo_max_depth();
+        let recorded = if let Ok(mut history) = self.drum_lane_history.lock() {
+            history.push(crate::DrumLaneHistoryEntry {
+                depth_after,
+                before,
+                after,
+            });
+            if history.len() > cap {
+                let excess = history.len() - cap;
+                history.drain(..excess);
+            }
+            true
+        } else {
+            false
+        };
+        if !recorded {
+            return;
+        }
+        if let Ok(mut redo) = self.drum_lane_redo_history.lock() {
+            redo.clear();
+        }
+    }
     pub fn drum_lane_names_json(&self) -> String {
         self.drum_lane_names
             .lock()
@@ -784,10 +820,16 @@ impl HirariCore {
         let Ok(mut current) = self.drum_lane_names.lock() else {
             return false;
         };
+        let before = current.clone();
         if trimmed.is_empty() {
-            let before = current.len();
             current.retain(|lane| lane.pitch != pitch);
-            return current.len() != before;
+            if current.len() == before.len() {
+                return false;
+            }
+            let after = current.clone();
+            drop(current);
+            self.record_drum_lane_snapshot(before, after);
+            return true;
         }
         let lane = crate::project_contracts::DrumLaneNameContract {
             pitch,
@@ -797,6 +839,9 @@ impl HirariCore {
             return false;
         }
         if let Some(existing) = current.iter_mut().find(|lane| lane.pitch == pitch) {
+            if existing.name == trimmed {
+                return false;
+            }
             existing.name = trimmed.to_owned();
         } else if current.len() >= 128 {
             return false;
@@ -804,6 +849,9 @@ impl HirariCore {
             current.push(lane);
             current.sort_by_key(|lane| lane.pitch);
         }
+        let after = current.clone();
+        drop(current);
+        self.record_drum_lane_snapshot(before, after);
         true
     }
 
