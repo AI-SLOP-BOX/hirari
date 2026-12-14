@@ -1390,9 +1390,11 @@ pub struct MusicXmlExportTempoEvent {
 }
 
 /// Derives the MusicXML harmony kind (and `<degree>` list for
-/// the `other` fallback) from chord intervals (batch 505).
-/// Superset matching: extensions beyond the kind's tones are
-/// dropped on export (declared).
+/// tones beyond the kind's base intervals) from chord
+/// intervals (batch 505). Superset matching: extensions
+/// beyond the kind's tones (e.g. a 9th over `dominant`) are
+/// emitted as `add` `<degree>` elements so they survive the
+/// round trip instead of being dropped.
 fn musicxml_chord_kind(intervals: &[u8]) -> (&'static str, Vec<(u8, i32)>) {
     let has = |semitone: u8| intervals.contains(&semitone);
     let kind = if has(3) && has(6) && has(9) {
@@ -1426,15 +1428,13 @@ fn musicxml_chord_kind(intervals: &[u8]) -> (&'static str, Vec<(u8, i32)>) {
     } else {
         "other"
     };
-    if kind != "other" {
-        return (kind, Vec::new());
-    }
+    let base = harmony_kind_intervals(kind);
     let mut unique: Vec<u8> = intervals.to_vec();
     unique.sort_unstable();
     unique.dedup();
     let degrees = unique
         .into_iter()
-        .filter(|semitone| *semitone != 0)
+        .filter(|semitone| *semitone != 0 && !base.contains(semitone))
         .map(|semitone| {
             let wrap = u8::from(semitone / 12) * 7;
             let (degree, alter) = match semitone % 12 {
@@ -3269,6 +3269,18 @@ mod tests {
                 intervals: vec![0, 4, 7, 10],
                 name: "G7".to_owned(),
             },
+            MusicXmlChordEvent {
+                beat: 1.0,
+                root: 60,
+                intervals: vec![0, 4, 7, 11, 14],
+                name: "Cmaj9".to_owned(),
+            },
+            MusicXmlChordEvent {
+                beat: 3.5,
+                root: 67,
+                intervals: vec![0, 4, 7, 10, 14],
+                name: "G9".to_owned(),
+            },
         ];
         let xml = export_musicxml(
             &export_part(),
@@ -3283,6 +3295,10 @@ mod tests {
         assert!(xml.contains("<harmony><root><root-step>C</root-step></root><kind>major</kind>"), "{xml}");
         assert!(xml.contains("<root-step>A</root-step></root><kind>minor</kind>"), "{xml}");
         assert!(xml.contains("<root-step>G</root-step></root><kind>dominant</kind>"), "{xml}");
+        // Extensions beyond the kind base ride as `add` degrees
+        // even with a named kind (9th = degree 9, alter 0).
+        assert!(xml.contains("<kind>major-seventh</kind><degree><degree-value>9</degree-value><degree-alter>0</degree-alter><degree-type>add</degree-type></degree><offset>480</offset>"), "{xml}");
+        assert!(xml.contains("<kind>dominant</kind><degree><degree-value>9</degree-value><degree-alter>0</degree-alter><degree-type>add</degree-type></degree><offset>1680</offset>"), "{xml}");
         let score = parse_musicxml(&xml).unwrap();
         let round_tripped: Vec<(f64, u8, Vec<u8>, &str)> = score
             .chord_events
@@ -3293,8 +3309,10 @@ mod tests {
             round_tripped,
             vec![
                 (0.0, 0, vec![0, 4, 7], "C"),
+                (1.0, 0, vec![0, 4, 7, 11, 14], "Cmaj7"),
                 (2.0, 9, vec![0, 3, 7], "Am"),
                 (3.0, 7, vec![0, 4, 7, 10], "G7"),
+                (3.5, 7, vec![0, 4, 7, 10, 14], "G7"),
             ]
         );
 
@@ -3340,8 +3358,16 @@ mod tests {
                 (2.0, 7, vec![0, 4, 7, 10], "G7"),
             ]
         );
-        // Kind derivation pins (superset matching, extensions drop).
-        assert_eq!(musicxml_chord_kind(&[0, 4, 7, 10, 14]).0, "dominant");
+        // Kind derivation pins (superset matching; extensions
+        // beyond the kind base become `add` degrees).
+        assert_eq!(
+            musicxml_chord_kind(&[0, 4, 7, 10, 14]),
+            ("dominant", vec![(9, 0)])
+        );
+        assert_eq!(
+            musicxml_chord_kind(&[0, 4, 7, 11, 14]),
+            ("major-seventh", vec![(9, 0)])
+        );
         assert_eq!(musicxml_chord_kind(&[0, 3, 6, 10]).0, "half-diminished");
         assert_eq!(musicxml_chord_kind(&[0, 5, 7]).0, "suspended-fourth");
         assert_eq!(musicxml_chord_kind(&[0, 7]).0, "power");
