@@ -149,28 +149,85 @@ fn jump_to_history_index(core: &HirariCore, target_index: i64) -> Result<String,
 /// action — and a mid-rebuild insertion is exactly what the retained
 /// layout (and the test harness driving it) cannot absorb, as the
 /// dynamic-row cards' tests document. With a fixed slot count a new
-/// entry only changes slot contents, never the node census.
+/// entry only changes slot contents, never the node census. The slots
+/// paint one window of entries at a time (see
+/// [`history_visible_window`]): by default the window follows the
+/// cursor, and the PREVIOUS STEPS / NEXT STEPS buttons page it away
+/// from the cursor instead of leaving far-off steps reachable only by
+/// jumping the cursor step by step.
 const HISTORY_VISIBLE_ROWS: usize = 16;
 
 /// Fixed slot-row height, identical for entry and pad slots (see the
 /// slot-count note on [`HISTORY_VISIBLE_ROWS`]).
 const HISTORY_ROW_HEIGHT: u32 = 28;
 
+/// Page start for the NEXT STEPS button: one slot window after the
+/// currently painted start, or `None` when the painted window already
+/// reaches the last entry (the button stays disabled then).
+fn history_next_page_start(page_start: usize, total: usize) -> Option<usize> {
+    let next = page_start + HISTORY_VISIBLE_ROWS;
+    (next < total).then_some(next)
+}
+
+/// Page start for the PREVIOUS STEPS button: one slot window before
+/// the currently painted start (saturating at the first entry, since
+/// the follow window's start need not be page-aligned), or `None`
+/// when the painted window already starts at the first entry.
+fn history_previous_page_start(page_start: usize) -> Option<usize> {
+    (page_start > 0).then(|| page_start.saturating_sub(HISTORY_VISIBLE_ROWS))
+}
+
+// Manually paged window: the cursor the page was taken at plus the
+// first entry position it paints. Like the pool card's page starts,
+// this card has no app-owned state slot for it, so it lives in a
+// thread-local side table and survives view rebuilds. The pair is
+// only honoured while the cursor still equals the recorded one (see
+// [`history_visible_window`]), so any cursor move — a jump from this
+// card, or an undo/redo elsewhere — returns the panel to following
+// the cursor without any handler here having to notice.
+thread_local! {
+    static HISTORY_PAGE_STATE: std::cell::RefCell<(Option<i64>, Option<usize>)> =
+        std::cell::RefCell::new((None, None));
+}
+
+fn history_page_state() -> (Option<i64>, Option<usize>) {
+    HISTORY_PAGE_STATE.with(|state| *state.borrow())
+}
+
+fn set_history_page_start(cursor: i64, page_start: usize) {
+    HISTORY_PAGE_STATE.with(|state| {
+        *state.borrow_mut() = (Some(cursor), Some(page_start));
+    });
+}
+
 /// The window of entries the fixed slots show: everything when the
-/// history fits, otherwise the `HISTORY_VISIBLE_ROWS` entries anchored
-/// around the cursor (clamped to both ends, so the current entry is
-/// always visible). Returns `(first_entry_position, window)`.
+/// history fits, otherwise `HISTORY_VISIBLE_ROWS` entries. With no
+/// manual page (or after the cursor has moved since one was taken)
+/// the window anchors around the cursor, clamped to both ends so the
+/// current entry is always visible; a manual page recorded at the
+/// still-current cursor paints from its recorded start instead,
+/// clamped to the last full window so a stale start (steps undone
+/// and replaced since) can never point past the end. Returns
+/// `(first_entry_position, window)`.
 fn history_visible_window(
     entries: &[UndoHistoryEntryRow],
     current_index: i64,
+    page_cursor: Option<i64>,
+    page_start: Option<usize>,
 ) -> (usize, &[UndoHistoryEntryRow]) {
     if entries.len() <= HISTORY_VISIBLE_ROWS {
         return (0, entries);
     }
     let cursor = usize::try_from(current_index).unwrap_or(0);
-    let start = cursor
+    let anchored = cursor
         .saturating_sub(HISTORY_VISIBLE_ROWS / 2)
         .min(entries.len() - HISTORY_VISIBLE_ROWS);
+    let start = match page_start {
+        Some(requested) if page_cursor == Some(current_index) => {
+            requested.min(entries.len() - HISTORY_VISIBLE_ROWS)
+        }
+        _ => anchored,
+    };
     (start, &entries[start..start + HISTORY_VISIBLE_ROWS])
 }
 
@@ -196,8 +253,14 @@ impl HirariAmeApp {
             icon("undo"),
             View::Text(format!("UNDO HISTORY · {entry_count}")),
         ]));
+        let (page_cursor, page_start) = history_page_state();
         let (visible_start, visible) = match &history {
-            Some(history) => history_visible_window(&history.entries, history.current_index),
+            Some(history) => history_visible_window(
+                &history.entries,
+                history.current_index,
+                page_cursor,
+                page_start,
+            ),
             None => (0, &[][..]),
         };
         for slot in 0..HISTORY_VISIBLE_ROWS {
@@ -282,7 +345,7 @@ impl HirariAmeApp {
             Some(history) => {
                 let mut footer = if history.entries.len() > HISTORY_VISIBLE_ROWS {
                     format!(
-                        "Steps #{}–#{} of {} (window around the current step)",
+                        "Steps #{}–#{} of {} (PREVIOUS/NEXT STEPS page through history)",
                         visible_start,
                         visible_start + visible.len() - 1,
                         history.entries.len()
@@ -297,6 +360,51 @@ impl HirariAmeApp {
             }
         };
         rows.push(View::Caption(footer));
+
+        // Page navigation over the fixed slots. The row always paints
+        // (each button disabled at its end of the listing), so paging
+        // changes only slot contents, never the node census. Paging is
+        // view-only: it never jumps the history cursor itself.
+        let entry_total = history.as_ref().map_or(0, |history| history.entries.len());
+        let page_tooltip = if entry_total == 0 {
+            "No undo history yet".to_owned()
+        } else {
+            format!(
+                "Showing steps {}–{} of {} (in recorded order)",
+                visible_start + 1,
+                visible_start + visible.len(),
+                entry_total
+            )
+        };
+        let page_cursor_index = history.as_ref().map_or(-1, |history| history.current_index);
+        let previous_target = history_previous_page_start(visible_start);
+        let previous_button = ButtonView::new("PREVIOUS STEPS")
+            .small()
+            .secondary()
+            .action_id("history.previous_page")
+            .tooltip(page_tooltip.clone())
+            .disabled(previous_target.is_none())
+            .on_press(move |_| {
+                if let Some(target) = previous_target {
+                    set_history_page_start(page_cursor_index, target);
+                }
+            });
+        let next_target = history_next_page_start(visible_start, entry_total);
+        let next_button = ButtonView::new("NEXT STEPS")
+            .small()
+            .secondary()
+            .action_id("history.next_page")
+            .tooltip(page_tooltip)
+            .disabled(next_target.is_none())
+            .on_press(move |_| {
+                if let Some(target) = next_target {
+                    set_history_page_start(page_cursor_index, target);
+                }
+            });
+        rows.push(View::HStack(vec![
+            previous_button.into(),
+            next_button.into(),
+        ]));
         View::Card(vec![View::VStack(rows)])
     }
 }
@@ -356,22 +464,67 @@ mod tests {
             })
             .collect();
         // Cursor in the middle: a full window around it, current inside.
-        let (start, window) = history_visible_window(&entries, 20);
+        let (start, window) = history_visible_window(&entries, 20, None, None);
         assert_eq!(window.len(), HISTORY_VISIBLE_ROWS);
         assert_eq!(start, 12);
         assert!(window.iter().any(|entry| entry.index == 20));
         // Cursor at the end clamps to the last full window.
-        let (start, window) = history_visible_window(&entries, 29);
+        let (start, window) = history_visible_window(&entries, 29, None, None);
         assert_eq!(start, 30 - HISTORY_VISIBLE_ROWS);
         assert_eq!(window.last().expect("window").index, 29);
         // Nothing applied yet (cursor -1): the first window.
-        let (start, window) = history_visible_window(&entries, -1);
+        let (start, window) = history_visible_window(&entries, -1, None, None);
         assert_eq!(start, 0);
         assert_eq!(window.len(), HISTORY_VISIBLE_ROWS);
         // Short histories show whole.
-        let (start, window) = history_visible_window(&entries[..3], 1);
+        let (start, window) = history_visible_window(&entries[..3], 1, None, None);
         assert_eq!(start, 0);
         assert_eq!(window.len(), 3);
+    }
+
+    #[test]
+    fn manual_page_applies_only_while_the_cursor_stays_put() {
+        let entries: Vec<UndoHistoryEntryRow> = (0..30i64)
+            .map(|index| UndoHistoryEntryRow {
+                index,
+                name: format!("step {index}"),
+                timestamp_ms: None,
+            })
+            .collect();
+        // A manual page taken at the still-current cursor paints from
+        // its recorded start, even away from the cursor.
+        let (start, window) = history_visible_window(&entries, 20, Some(20), Some(0));
+        assert_eq!(start, 0);
+        assert_eq!(window.first().expect("window").index, 0);
+        assert_eq!(window.len(), HISTORY_VISIBLE_ROWS);
+        // Once the cursor moves (a jump, or an undo/redo elsewhere) the
+        // manual page is dropped and the window follows the cursor again.
+        let (start, window) = history_visible_window(&entries, 21, Some(20), Some(0));
+        assert_eq!(start, 13);
+        assert!(window.iter().any(|entry| entry.index == 21));
+        // A stale manual start past the end clamps to the last full window.
+        let (start, window) = history_visible_window(&entries, 20, Some(20), Some(999));
+        assert_eq!(start, 30 - HISTORY_VISIBLE_ROWS);
+        assert_eq!(window.last().expect("window").index, 29);
+    }
+
+    #[test]
+    fn page_buttons_step_one_window_from_the_painted_start() {
+        // NEXT from an unaligned follow-window start steps a full window.
+        assert_eq!(
+            history_next_page_start(12, 30),
+            Some(12 + HISTORY_VISIBLE_ROWS)
+        );
+        // The last full window has no NEXT after it.
+        assert_eq!(history_next_page_start(30 - HISTORY_VISIBLE_ROWS, 30), None);
+        assert_eq!(history_next_page_start(0, HISTORY_VISIBLE_ROWS), None);
+        // PREVIOUS saturates at the first entry from an unaligned start.
+        assert_eq!(history_previous_page_start(12), Some(0));
+        assert_eq!(
+            history_previous_page_start(2 * HISTORY_VISIBLE_ROWS),
+            Some(HISTORY_VISIBLE_ROWS)
+        );
+        assert_eq!(history_previous_page_start(0), None);
     }
 
     #[test]
@@ -476,6 +629,93 @@ mod tests {
                 assert_eq!(
                     harness.app().status.get(),
                     "UNDO HISTORY · History Step Beta"
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// Seeds one more step than the fixed slots paint: the follow
+    /// window (anchored on the latest step) leaves the first step
+    /// unpainted, PREVIOUS STEPS pages it into the slots without
+    /// moving the cursor, and clicking it jumps there — after which
+    /// the window follows the new cursor again.
+    #[test]
+    fn paging_reaches_steps_outside_the_follow_window() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                for index in 0..=HISTORY_VISIBLE_ROWS {
+                    seed_named_tempo(
+                        &core,
+                        &format!("History Overflow {index}"),
+                        90.0 + index as f32,
+                    );
+                }
+                let first_index = history_index_of_name(&core, "History Overflow 0");
+                let last_index = history_index_of_name(
+                    &core,
+                    &format!("History Overflow {HISTORY_VISIBLE_ROWS}"),
+                );
+
+                app.workspace_screen.set("PROJECT".to_owned());
+                app.show_genesis.set(false);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 4000,
+                    },
+                )
+                .unwrap();
+                assert!(
+                    harness
+                        .find_button_by_action(&format!("history.jump.{first_index}"))
+                        .is_none(),
+                    "the first step must start outside the follow window"
+                );
+
+                // PREVIOUS STEPS pages the first step into the slots; the
+                // recorded page is tied to the cursor it was taken at.
+                let previous_button = harness
+                    .find_button_by_action("history.previous_page")
+                    .expect("previous paging button must paint");
+                assert!(harness.click_button(previous_button).unwrap());
+                assert_eq!(
+                    history_page_state().0,
+                    Some(last_index),
+                    "PREVIOUS STEPS must record its manual page at the current cursor"
+                );
+                assert_eq!(
+                    core.get_tempo(),
+                    90.0 + HISTORY_VISIBLE_ROWS as f32,
+                    "paging alone must not jump the history cursor"
+                );
+                harness.refresh().unwrap();
+                let first_button = harness
+                    .find_button_by_action(&format!("history.jump.{first_index}"))
+                    .expect("the paged-in first step must paint as a jump button");
+                assert!(harness.click_button(first_button).unwrap());
+                assert_eq!(
+                    harness.app().transport_feedback.get(),
+                    None,
+                    "a clean jump must not report failure"
+                );
+                assert_eq!(
+                    core.get_tempo(),
+                    90.0,
+                    "jumping to the first step must restore the tempo it set"
+                );
+                let history = parse_undo_history(&core.undo_history_json())
+                    .expect("history must parse after the jump");
+                assert_eq!(history.current_index, first_index);
+                assert_eq!(
+                    harness.app().status.get(),
+                    "UNDO HISTORY · History Overflow 0"
                 );
             })
             .unwrap()
