@@ -21,6 +21,12 @@ pub(crate) struct ProjectLoadRollbackState {
     chord_redo_history: Vec<ChordHistoryEntry>,
     marker_history: Vec<MarkerHistoryEntry>,
     marker_redo_history: Vec<MarkerHistoryEntry>,
+    key_event_history: Vec<KeyEventHistoryEntry>,
+    key_event_redo_history: Vec<KeyEventHistoryEntry>,
+    repeat_section_history: Vec<RepeatSectionHistoryEntry>,
+    repeat_section_redo_history: Vec<RepeatSectionHistoryEntry>,
+    drum_lane_history: Vec<DrumLaneHistoryEntry>,
+    drum_lane_redo_history: Vec<DrumLaneHistoryEntry>,
     track_stack_base_volumes: HashMap<u32, f32>,
     midi_pickup_acquired: std::collections::HashSet<String>,
     tonal_root: i32,
@@ -112,6 +118,36 @@ impl HirariCore {
                 .marker_redo_history
                 .lock()
                 .map_err(|_| anyhow::anyhow!("marker redo history lock poisoned"))?
+                .clone();
+            let key_event_history = self
+                .key_event_history
+                .lock()
+                .map_err(|_| anyhow::anyhow!("key event history lock poisoned"))?
+                .clone();
+            let key_event_redo_history = self
+                .key_event_redo_history
+                .lock()
+                .map_err(|_| anyhow::anyhow!("key event redo history lock poisoned"))?
+                .clone();
+            let repeat_section_history = self
+                .repeat_section_history
+                .lock()
+                .map_err(|_| anyhow::anyhow!("repeat section history lock poisoned"))?
+                .clone();
+            let repeat_section_redo_history = self
+                .repeat_section_redo_history
+                .lock()
+                .map_err(|_| anyhow::anyhow!("repeat section redo history lock poisoned"))?
+                .clone();
+            let drum_lane_history = self
+                .drum_lane_history
+                .lock()
+                .map_err(|_| anyhow::anyhow!("drum lane history lock poisoned"))?
+                .clone();
+            let drum_lane_redo_history = self
+                .drum_lane_redo_history
+                .lock()
+                .map_err(|_| anyhow::anyhow!("drum lane redo history lock poisoned"))?
                 .clone();
             let track_stack_base_volumes = self
                 .track_stack_base_volumes
@@ -250,6 +286,12 @@ impl HirariCore {
                 chord_redo_history,
                 marker_history,
                 marker_redo_history,
+                key_event_history,
+                key_event_redo_history,
+                repeat_section_history,
+                repeat_section_redo_history,
+                drum_lane_history,
+                drum_lane_redo_history,
                 track_stack_base_volumes,
                 midi_pickup_acquired,
                 tonal_root,
@@ -539,6 +581,36 @@ impl HirariCore {
             .lock()
             .map_err(|_| anyhow::anyhow!("marker redo history lock poisoned"))? =
             state.marker_redo_history.clone();
+        *self
+            .key_event_history
+            .lock()
+            .map_err(|_| anyhow::anyhow!("key event history lock poisoned"))? =
+            state.key_event_history.clone();
+        *self
+            .key_event_redo_history
+            .lock()
+            .map_err(|_| anyhow::anyhow!("key event redo history lock poisoned"))? =
+            state.key_event_redo_history.clone();
+        *self
+            .repeat_section_history
+            .lock()
+            .map_err(|_| anyhow::anyhow!("repeat section history lock poisoned"))? =
+            state.repeat_section_history.clone();
+        *self
+            .repeat_section_redo_history
+            .lock()
+            .map_err(|_| anyhow::anyhow!("repeat section redo history lock poisoned"))? =
+            state.repeat_section_redo_history.clone();
+        *self
+            .drum_lane_history
+            .lock()
+            .map_err(|_| anyhow::anyhow!("drum lane history lock poisoned"))? =
+            state.drum_lane_history.clone();
+        *self
+            .drum_lane_redo_history
+            .lock()
+            .map_err(|_| anyhow::anyhow!("drum lane redo history lock poisoned"))? =
+            state.drum_lane_redo_history.clone();
         *self
             .midi_events
             .lock()

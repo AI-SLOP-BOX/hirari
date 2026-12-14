@@ -709,6 +709,36 @@ impl HirariCore {
             .lock()
             .map_err(|_| rollback_error(anyhow::anyhow!("comping redo history lock poisoned")))? =
             Vec::new();
+        *self
+            .key_event_history
+            .lock()
+            .map_err(|_| rollback_error(anyhow::anyhow!("key event history lock poisoned")))? =
+            Vec::new();
+        *self
+            .key_event_redo_history
+            .lock()
+            .map_err(|_| rollback_error(anyhow::anyhow!("key event redo history lock poisoned")))? =
+            Vec::new();
+        *self
+            .repeat_section_history
+            .lock()
+            .map_err(|_| rollback_error(anyhow::anyhow!("repeat section history lock poisoned")))? =
+            Vec::new();
+        *self
+            .repeat_section_redo_history
+            .lock()
+            .map_err(|_| rollback_error(anyhow::anyhow!("repeat section redo history lock poisoned")))? =
+            Vec::new();
+        *self
+            .drum_lane_history
+            .lock()
+            .map_err(|_| rollback_error(anyhow::anyhow!("drum lane history lock poisoned")))? =
+            Vec::new();
+        *self
+            .drum_lane_redo_history
+            .lock()
+            .map_err(|_| rollback_error(anyhow::anyhow!("drum lane redo history lock poisoned")))? =
+            Vec::new();
 
         // Validation accepts bus labels case-insensitively; the Control Room
         // Cue bus check must match so a validly-cased document cannot fail.

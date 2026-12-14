@@ -771,20 +771,19 @@ impl HirariCore {
         )
     }
 
-    /// Clears the marker, chord, and comping undo/redo histories
-    /// (round-34 P2-2 residual, mirroring the v2 finalize tail; the
-    /// comping pair completes the batch-388 declared residual): a
-    /// legacy-load or backup-restore success replaces the open
-    /// project, so an entry recorded against the previous project's
-    /// tables must not survive — at native depth 0 `undo()` pops it
-    /// unconditionally and installs the stale `before` table into
-    /// the new project. All six locks are taken before any is
-    /// cleared, so a poisoned lock refuses the clear with every
-    /// history untouched and the caller flows through its rollback
-    /// tail (the finalize pattern: poisoned history lock → load
-    /// error) instead of publishing a half-cleared state. Lock
-    /// order matches `undo()`'s nesting (each history before its
-    /// redo stack).
+    /// Clears the marker, chord, key-event, repeat-section,
+    /// drum-lane, and comping undo/redo histories (mirroring the v2
+    /// finalize tail): a legacy-load or backup-restore success
+    /// replaces the open project, so an entry recorded against the
+    /// previous project's tables must not survive — at native depth
+    /// 0 `undo()` pops it unconditionally and installs the stale
+    /// `before` table into the new project. All twelve locks are
+    /// taken before any is cleared, so a poisoned lock refuses the
+    /// clear with every history untouched and the caller flows
+    /// through its rollback tail (the finalize pattern: poisoned
+    /// history lock → load error) instead of publishing a
+    /// half-cleared state. Lock order matches `undo()`'s nesting
+    /// (each history before its redo stack).
     ///
     /// Only the histories are cleared: the ARUA container carries no
     /// Rust marker/chord tables to restore from (its tail markers are
@@ -808,6 +807,26 @@ impl HirariCore {
         let Ok(mut marker_redo_history) = self.marker_redo_history.lock() else {
             return false;
         };
+        let Ok(mut key_event_history) = self.key_event_history.lock() else {
+            return false;
+        };
+        let Ok(mut key_event_redo_history) = self.key_event_redo_history.lock() else {
+            return false;
+        };
+        let Ok(mut repeat_section_history) = self.repeat_section_history.lock() else {
+            return false;
+        };
+        let Ok(mut repeat_section_redo_history) =
+            self.repeat_section_redo_history.lock()
+        else {
+            return false;
+        };
+        let Ok(mut drum_lane_history) = self.drum_lane_history.lock() else {
+            return false;
+        };
+        let Ok(mut drum_lane_redo_history) = self.drum_lane_redo_history.lock() else {
+            return false;
+        };
         let Ok(mut comping_history) = self.comping_history.lock() else {
             return false;
         };
@@ -818,6 +837,12 @@ impl HirariCore {
         chord_redo_history.clear();
         marker_history.clear();
         marker_redo_history.clear();
+        key_event_history.clear();
+        key_event_redo_history.clear();
+        repeat_section_history.clear();
+        repeat_section_redo_history.clear();
+        drum_lane_history.clear();
+        drum_lane_redo_history.clear();
         comping_history.clear();
         comping_redo_history.clear();
         true
@@ -2048,7 +2073,11 @@ mod legacy_backup_marker_chord_history_tests {
         std::sync::atomic::AtomicBool::new(false)
     }
 
-    fn history_lens(core: &crate::HirariCore) -> (usize, usize, usize, usize, usize, usize) {
+    #[allow(clippy::type_complexity)]
+    fn history_lens(
+        core: &crate::HirariCore,
+    ) -> (usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize)
+    {
         (
             core.marker_history.lock().unwrap().len(),
             core.marker_redo_history.lock().unwrap().len(),
@@ -2056,30 +2085,57 @@ mod legacy_backup_marker_chord_history_tests {
             core.chord_redo_history.lock().unwrap().len(),
             core.comping_history.lock().unwrap().len(),
             core.comping_redo_history.lock().unwrap().len(),
+            core.key_event_history.lock().unwrap().len(),
+            core.key_event_redo_history.lock().unwrap().len(),
+            core.repeat_section_history.lock().unwrap().len(),
+            core.repeat_section_redo_history.lock().unwrap().len(),
+            core.drum_lane_history.lock().unwrap().len(),
+            core.drum_lane_redo_history.lock().unwrap().len(),
         )
     }
 
     fn assert_histories_seeded(core: &crate::HirariCore) {
-        let (markers, marker_redos, chords, chord_redos, compings, comping_redos) =
-            history_lens(core);
+        let (
+            markers,
+            marker_redos,
+            chords,
+            chord_redos,
+            compings,
+            comping_redos,
+            keys,
+            key_redos,
+            repeats,
+            repeat_redos,
+            drums,
+            drum_redos,
+        ) = history_lens(core);
         assert!(
             markers > 0
                 && marker_redos > 0
                 && chords > 0
                 && chord_redos > 0
                 && compings > 0
-                && comping_redos > 0,
-            "seed must leave every marker/chord/comping history and redo stack non-empty: \
-             markers={markers} marker_redos={marker_redos} chords={chords} \
-             chord_redos={chord_redos} compings={compings} comping_redos={comping_redos}"
+                && comping_redos > 0
+                && keys > 0
+                && key_redos > 0
+                && repeats > 0
+                && repeat_redos > 0
+                && drums > 0
+                && drum_redos > 0,
+            "seed must leave every marker/chord/comping/key/repeat/drum history and \
+             redo stack non-empty: markers={markers} marker_redos={marker_redos} \
+             chords={chords} chord_redos={chord_redos} compings={compings} \
+             comping_redos={comping_redos} keys={keys} key_redos={key_redos} \
+             repeats={repeats} repeat_redos={repeat_redos} drums={drums} \
+             drum_redos={drum_redos}"
         );
     }
 
     fn assert_histories_cleared(core: &crate::HirariCore) {
         assert_eq!(
             history_lens(core),
-            (0, 0, 0, 0, 0, 0),
-            "a successful legacy load/restore must clear marker+chord+comping history and redo stacks"
+            (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+            "a successful legacy load/restore must clear marker+chord+comping+key+repeat+drum history and redo stacks"
         );
     }
 
@@ -2106,6 +2162,36 @@ mod legacy_backup_marker_chord_history_tests {
             .push(marker_entry);
         let chord_entry = core.chord_history.lock().unwrap().last().unwrap().clone();
         core.chord_redo_history.lock().unwrap().push(chord_entry);
+        assert!(core.set_key_signature_event(4.0, 2, false));
+        assert!(core.upsert_repeat_section(1, 0.0, 8.0));
+        assert!(core.set_drum_lane_name(36, "Custom Kick"));
+        let key_entry = core
+            .key_event_history
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone();
+        core.key_event_redo_history.lock().unwrap().push(key_entry);
+        let repeat_entry = core
+            .repeat_section_history
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone();
+        core.repeat_section_redo_history
+            .lock()
+            .unwrap()
+            .push(repeat_entry);
+        let drum_entry = core
+            .drum_lane_history
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone();
+        core.drum_lane_redo_history.lock().unwrap().push(drum_entry);
         // Synthetic comping entry (default orchestrator both sides):
         // enough to prove the stack is seeded/cleared/preserved; the
         // entry shape matches CompingHistoryEntry exactly.
@@ -2157,6 +2243,9 @@ mod legacy_backup_marker_chord_history_tests {
         let markers = core.markers_json();
         let chords = core.chord_track_json();
         let comping = core.comping_snapshot_json();
+        let keys = core.key_signature_events_json();
+        let repeats = core.repeat_sections_json();
+        let drums = core.drum_lane_names_json();
         core.undo();
         assert_eq!(core.markers_json(), markers);
         assert_eq!(core.chord_track_json(), chords);
@@ -2165,6 +2254,9 @@ mod legacy_backup_marker_chord_history_tests {
             comping,
             "undo at native depth 0 must not install a stale comping snapshot"
         );
+        assert_eq!(core.key_signature_events_json(), keys);
+        assert_eq!(core.repeat_sections_json(), repeats);
+        assert_eq!(core.drum_lane_names_json(), drums);
         cleanup(&path);
     }
 
@@ -2193,6 +2285,9 @@ mod legacy_backup_marker_chord_history_tests {
         let markers = core.markers_json();
         let chords = core.chord_track_json();
         let comping = core.comping_snapshot_json();
+        let keys = core.key_signature_events_json();
+        let repeats = core.repeat_sections_json();
+        let drums = core.drum_lane_names_json();
         core.undo();
         assert_eq!(core.markers_json(), markers);
         assert_eq!(core.chord_track_json(), chords);
@@ -2201,6 +2296,9 @@ mod legacy_backup_marker_chord_history_tests {
             comping,
             "undo at native depth 0 must not install a stale comping snapshot"
         );
+        assert_eq!(core.key_signature_events_json(), keys);
+        assert_eq!(core.repeat_sections_json(), repeats);
+        assert_eq!(core.drum_lane_names_json(), drums);
         cleanup(&path);
     }
 
