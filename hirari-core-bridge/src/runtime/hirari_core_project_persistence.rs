@@ -434,6 +434,11 @@ impl HirariCore {
             .lock()
             .map_err(|_| anyhow::anyhow!("Repeat section lock poisoned"))?
             .clone();
+        document.drum_lane_names = self
+            .drum_lane_names
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Drum lane name lock poisoned"))?
+            .clone();
         document.arranger_sections = self
             .arranger_sections
             .lock()

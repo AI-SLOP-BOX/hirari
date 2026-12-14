@@ -454,6 +454,17 @@ impl HirariCore {
                 "loaded project contains invalid repeat sections"
             )));
         }
+        let drum_lane_names_json =
+            serde_json::to_string(&document.drum_lane_names).map_err(|error| {
+                rollback_error(anyhow::anyhow!(
+                    "drum lane name snapshot serialization failed: {error}"
+                ))
+            })?;
+        if !self.restore_drum_lane_names_json(&drum_lane_names_json) {
+            return Err(rollback_error(anyhow::anyhow!(
+                "loaded project contains invalid drum lane names"
+            )));
+        }
         let key_events_json =
             serde_json::to_string(&document.key_signature_events).map_err(|error| {
                 rollback_error(anyhow::anyhow!(

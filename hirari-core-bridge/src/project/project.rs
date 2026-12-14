@@ -179,6 +179,10 @@ pub struct ProjectDocument {
     /// serialize while empty so those files stay byte-identical.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repeat_sections: Vec<crate::project_contracts::RepeatSectionContract>,
+    /// Custom drum-lane name overrides (batch 602), keyed by
+    /// pitch in canonical order. Empty in legacy documents.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drum_lane_names: Vec<crate::project_contracts::DrumLaneNameContract>,
     /// Key-signature timeline (batch 477): strictly increasing
     /// beats; empty in legacy documents (the derived single
     /// project signature applies everywhere) and skipped on

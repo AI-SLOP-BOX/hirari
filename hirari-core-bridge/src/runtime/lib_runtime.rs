@@ -333,6 +333,10 @@ pub struct HirariCore {
     /// (bulk restore records nothing either).
     repeat_sections:
         RevisionedMutex<Vec<crate::project_contracts::RepeatSectionContract>>,
+    /// Custom drum-lane name overrides mirror (batch 602),
+    /// canonical pitch order, persisted like markers.
+    drum_lane_names:
+        RevisionedMutex<Vec<crate::project_contracts::DrumLaneNameContract>>,
     /// Key-signature timeline mirror (batch 477): strictly
     /// increasing beats, persisted in the document like markers.
     /// Undo-recorded since batch 483 (marker-style snapshot

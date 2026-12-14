@@ -5368,6 +5368,43 @@ fn repeat_sections_round_trip_through_save_and_load() {
 }
 
 #[test]
+fn drum_lane_name_overrides_persist_and_label_notes() {
+    // Batch 602: custom drum lane names override the GM table
+    // in labels + note JSON, persist through save/load, and
+    // clear back to the GM entry; invalid sets are refused.
+    let fixture = CoreProjectLoadFixture::new("drum-names");
+    assert_eq!(fixture.core.drum_lane_label(36), "Bass Drum 1");
+    assert!(fixture.core.set_drum_lane_name(36, "Kick"));
+    assert_eq!(fixture.core.drum_lane_label(36), "Kick");
+    assert!(fixture.core.set_drum_lane_name(36, "My Kick"));
+    assert_eq!(fixture.core.drum_lane_label(36), "My Kick");
+    assert!(!fixture.core.set_drum_lane_name(37, &"x".repeat(65)), "overlong name refused");
+    assert!(!fixture.core.restore_drum_lane_names_json(
+        "[{\"pitch\":36,\"name\":\"A\"},{\"pitch\":36,\"name\":\"B\"}]"
+    ), "duplicate pitches refused");
+
+    let track = fixture.core.add_midi_track();
+    assert_ne!(track, 0);
+    fixture.core.set_midi_note(track, 36, 100, 0, 480);
+    let json = fixture.core.midi_notes_json();
+    assert!(json.contains("\"drum_lane\":\"My Kick\""), "note JSON uses override: {json}");
+
+    let document = fixture.document();
+    assert_eq!(document.drum_lane_names.len(), 1);
+    document
+        .save_atomic(&fixture.path)
+        .expect("project with drum lane names must save");
+    assert!(fixture.core.restore_drum_lane_names_json("[]"));
+    assert_eq!(fixture.core.drum_lane_label(36), "Bass Drum 1");
+    assert!(fixture.core.load_project(&fixture.path), "project must load");
+    assert_eq!(fixture.core.drum_lane_label(36), "My Kick", "override restored on load");
+
+    assert!(fixture.core.set_drum_lane_name(36, "  "), "whitespace clears the override");
+    assert_eq!(fixture.core.drum_lane_label(36), "Bass Drum 1");
+    assert!(!fixture.core.set_drum_lane_name(36, ""), "second clear is a no-op");
+}
+
+#[test]
 fn marker_range_refused_before_the_write() {
     let fixture = CoreProjectLoadFixture::new("marker-range-refused");
     let audio = fixture.core.add_audio_track();

@@ -3,8 +3,8 @@ use crate::ameui::*;
 use crate::ui_shared::arrange_model::{
     attach_comp_takes, attach_region_hitpoints, attach_track_visuals, group_midi_spans,
     parse_comping_takes, parse_track_visuals, try_parse_arrange_tracks,
-    try_parse_arranger_sections, try_parse_grooves, try_parse_markers,
-    try_parse_repeat_sections,
+    try_parse_arranger_sections, try_parse_drum_lane_names, try_parse_grooves,
+    try_parse_markers, try_parse_repeat_sections,
     try_parse_midi_notes_with_onsets, ArrangeClip,
 };
 
@@ -372,6 +372,18 @@ impl HirariAmeApp {
             None => self.note_poll_mirror_error(
                 "repeat sections",
                 "repeat sections parse failed".to_owned(),
+            ),
+        }
+        // Batch 602: drum lane name overrides mirror, gated
+        // like markers above.
+        match try_parse_drum_lane_names(&core.drum_lane_names_json()) {
+            Some(names) => {
+                self.clear_poll_mirror_error("drum lane names");
+                self.drum_lane_names.set(names);
+            }
+            None => self.note_poll_mirror_error(
+                "drum lane names",
+                "drum lane names parse failed".to_owned(),
             ),
         }
         match try_parse_grooves(&core.grooves_json()) {

@@ -4508,6 +4508,7 @@ pub(in crate::ameui) fn piano_pitch_label_spacing_pitches(
 pub(in crate::ameui) fn piano_pitch_labels(
     geometry: &PianoRollGeometry,
     drum: bool,
+    drum_lane_names: &[crate::ui_shared::arrange_model::ArrangeDrumLaneName],
 ) -> Vec<(u8, String)> {
     let spacing = piano_pitch_label_spacing_pitches(geometry, drum);
     let mut labels = Vec::new();
@@ -4515,10 +4516,15 @@ pub(in crate::ameui) fn piano_pitch_labels(
         if drum {
             let row_index = u32::from(pitch - geometry.bottom_pitch);
             if row_index % spacing == 0 {
-                labels.push((
-                    pitch,
-                    hirari_core_bridge::piano_roll_editor::drum_lane_label(pitch).to_owned(),
-                ));
+                // Batch 602: custom overrides win over the GM table.
+                let label = drum_lane_names
+                    .iter()
+                    .find(|lane| lane.pitch == pitch)
+                    .map(|lane| lane.name.clone())
+                    .unwrap_or_else(|| {
+                        hirari_core_bridge::piano_roll_editor::drum_lane_label(pitch).to_owned()
+                    });
+                labels.push((pitch, label));
             }
         } else if pitch % 12 == 0 {
             labels.push((pitch, midi_pitch_label(pitch)));
@@ -4840,7 +4846,7 @@ impl HirariAmeApp {
             * f64::from(geometry.px_per_pitch);
         let label_backing_height = PIANO_LABEL_BACKING_HEIGHT.min(label_spacing_px).max(1.0);
         let mut pitch_label_rects: Vec<(f64, f64, f64, f64)> = Vec::new();
-        for (pitch, label) in piano_pitch_labels(&geometry, drum) {
+        for (pitch, label) in piano_pitch_labels(&geometry, drum, &self.drum_lane_names.get()) {
             let y = y0 + f64::from(geometry.y_for_pitch(pitch));
             let (text_width, _) =
                 context.measure_text(&label, PIANO_LABEL_FONT_SIZE, &bounds, None);
@@ -5326,7 +5332,7 @@ mod tests {
     fn midi_pitch_labels_cover_every_c_in_the_window() {
         // Every C row in the window is labelled with its octave, and no
         // other pitch is.
-        let labels = piano_pitch_labels(&geometry(72, 48, 15.0), false);
+        let labels = piano_pitch_labels(&geometry(72, 48, 15.0), false, &[]);
         assert_eq!(
             labels,
             vec![
@@ -5336,7 +5342,7 @@ mod tests {
             ]
         );
         // A window with no C row labels nothing.
-        assert!(piano_pitch_labels(&geometry(70, 62, 15.0), false).is_empty());
+        assert!(piano_pitch_labels(&geometry(70, 62, 15.0), false, &[]).is_empty());
         assert_eq!(
             piano_pitch_label_spacing_pitches(&geometry(72, 48, 15.0), false),
             12
@@ -5349,7 +5355,7 @@ mod tests {
         let tall = geometry(38, 36, 15.0);
         assert_eq!(piano_pitch_label_spacing_pitches(&tall, true), 1);
         assert_eq!(
-            piano_pitch_labels(&tall, true),
+            piano_pitch_labels(&tall, true, &[]),
             vec![
                 (36, "Bass Drum 1".to_owned()),
                 (37, "Side Stick".to_owned()),
@@ -5361,7 +5367,7 @@ mod tests {
         let short = geometry(45, 36, 7.5);
         assert_eq!(piano_pitch_label_spacing_pitches(&short, true), 4);
         assert_eq!(
-            piano_pitch_labels(&short, true),
+            piano_pitch_labels(&short, true, &[]),
             vec![
                 (36, "Bass Drum 1".to_owned()),
                 (40, "Electric Snare".to_owned()),

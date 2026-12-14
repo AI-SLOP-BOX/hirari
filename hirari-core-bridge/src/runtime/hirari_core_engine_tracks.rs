@@ -1237,6 +1237,7 @@ impl HirariCore {
         deactivated.clear();
         self.reset_markers();
         self.reset_repeat_sections();
+        self.reset_drum_lane_names();
     }
     pub fn duplicate_track(&self, id: u32) -> u32 {
         // Duplication is a track add too: refuse at the cap rather

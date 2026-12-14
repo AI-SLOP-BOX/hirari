@@ -581,6 +581,11 @@ impl HirariCore {
         if !self.restore_repeat_sections_json(&repeat_sections_json) {
             anyhow::bail!("failed to restore repeat sections during project rollback");
         }
+        let drum_lane_names_json = serde_json::to_string(&state.document.drum_lane_names)
+            .map_err(|_| anyhow::anyhow!("drum lane name rollback state is malformed"))?;
+        if !self.restore_drum_lane_names_json(&drum_lane_names_json) {
+            anyhow::bail!("failed to restore drum lane names during project rollback");
+        }
         let key_events_json = serde_json::to_string(&state.document.key_signature_events)
             .map_err(|_| anyhow::anyhow!("key signature rollback state is malformed"))?;
         if !self.restore_key_signature_events_json(&key_events_json) {

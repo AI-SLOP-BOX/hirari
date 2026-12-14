@@ -1871,6 +1871,28 @@ pub struct RepeatSectionContract {
     pub end_beat: f64,
 }
 
+/// One custom drum-lane name override (batch 602): the lane
+/// label shown for `pitch` in drum mode, replacing the
+/// built-in GM table entry. Canonical order is pitch.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DrumLaneNameContract {
+    pub pitch: u8,
+    pub name: String,
+}
+
+impl DrumLaneNameContract {
+    pub fn validate(&self) -> Result<()> {
+        let name = self.name.trim();
+        if name.is_empty() || name.chars().count() > 64 {
+            bail!("drum lane name must be 1..=64 characters");
+        }
+        if name.chars().any(|c| c.is_control()) {
+            bail!("drum lane name must not contain control characters");
+        }
+        Ok(())
+    }
+}
+
 impl RepeatSectionContract {
     pub fn validate(&self) -> Result<()> {
         if self.id == 0 {

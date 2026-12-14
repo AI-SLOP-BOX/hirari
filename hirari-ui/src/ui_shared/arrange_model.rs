@@ -1510,6 +1510,37 @@ pub fn try_parse_repeat_sections(repeat_json: &str) -> Option<Vec<ArrangeRepeatS
     Some(sections)
 }
 
+/// One custom drum-lane name override mirrored from the
+/// engine (batch 602): the label shown for a drum pitch.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArrangeDrumLaneName {
+    pub pitch: u8,
+    pub name: String,
+}
+
+/// Parses the engine drum-lane-name snapshot, dropping
+/// invalid rows. Returns None only on a malformed snapshot,
+/// like [`try_parse_markers`].
+pub fn try_parse_drum_lane_names(lanes_json: &str) -> Option<Vec<ArrangeDrumLaneName>> {
+    #[derive(Deserialize)]
+    struct LaneLayout {
+        pitch: u8,
+        name: String,
+    }
+    let lanes = serde_json::from_str::<Vec<LaneLayout>>(lanes_json).ok()?;
+    let mut lanes = lanes
+        .into_iter()
+        .filter(|lane| !lane.name.trim().is_empty() && lane.name.chars().count() <= 64)
+        .map(|lane| ArrangeDrumLaneName {
+            pitch: lane.pitch,
+            name: lane.name.trim().to_owned(),
+        })
+        .collect::<Vec<_>>();
+    lanes.sort_by_key(|lane| lane.pitch);
+    lanes.dedup_by_key(|lane| lane.pitch);
+    Some(lanes)
+}
+
 pub fn parse_markers(markers_json: &str) -> Vec<ArrangeMarker> {
     try_parse_markers(markers_json).unwrap_or_default()
 }

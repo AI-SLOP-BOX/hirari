@@ -125,6 +125,7 @@ impl HirariCore {
                 },
             ]),
             repeat_sections: RevisionedMutex::new(Vec::new()),
+            drum_lane_names: RevisionedMutex::new(Vec::new()),
             key_signature_events: RevisionedMutex::new(Vec::new()),
             expression_maps: RevisionedMutex::new(HashMap::new()),
             arranger_sections: RevisionedMutex::new(Vec::new()),

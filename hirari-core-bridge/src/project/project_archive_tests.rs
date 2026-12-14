@@ -75,6 +75,7 @@ fn project(path: &str) -> ProjectDocument {
         track_stack_base_volumes: vec![],
         markers: vec![],
         repeat_sections: Vec::new(),
+        drum_lane_names: Vec::new(),
         arranger_sections: Vec::new(),
         groove_templates: Vec::new(),
         hitpoints: Vec::new(),

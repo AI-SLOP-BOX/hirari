@@ -738,6 +738,81 @@ impl HirariCore {
         true
     }
 
+    // Batch 602: custom drum-lane name overrides. Edits record
+    // no undo history in v1 (declared — the bulk restore
+    // records nothing either, like the marker restore).
+    pub fn drum_lane_names_json(&self) -> String {
+        self.drum_lane_names
+            .lock()
+            .ok()
+            .and_then(|value| serde_json::to_string(&*value).ok())
+            .unwrap_or_else(|| "[]".to_owned())
+    }
+
+    pub fn restore_drum_lane_names_json(&self, snapshot: &str) -> bool {
+        let Ok(mut candidate) =
+            serde_json::from_str::<Vec<crate::project_contracts::DrumLaneNameContract>>(snapshot)
+        else {
+            return false;
+        };
+        if candidate.len() > 128 {
+            return false;
+        }
+        let mut pitches = HashSet::with_capacity(candidate.len());
+        if candidate
+            .iter()
+            .any(|lane| lane.validate().is_err() || !pitches.insert(lane.pitch))
+        {
+            return false;
+        }
+        candidate.sort_by_key(|lane| lane.pitch);
+        for lane in &mut candidate {
+            lane.name = lane.name.trim().to_owned();
+        }
+        let Ok(mut current) = self.drum_lane_names.lock() else {
+            return false;
+        };
+        *current = candidate;
+        true
+    }
+
+    /// Sets (or with an empty/whitespace name, clears) the
+    /// custom label for one drum lane. Returns false when the
+    /// name is invalid or the table is at its cap.
+    pub fn set_drum_lane_name(&self, pitch: u8, name: &str) -> bool {
+        let trimmed = name.trim();
+        let Ok(mut current) = self.drum_lane_names.lock() else {
+            return false;
+        };
+        if trimmed.is_empty() {
+            let before = current.len();
+            current.retain(|lane| lane.pitch != pitch);
+            return current.len() != before;
+        }
+        let lane = crate::project_contracts::DrumLaneNameContract {
+            pitch,
+            name: trimmed.to_owned(),
+        };
+        if lane.validate().is_err() {
+            return false;
+        }
+        if let Some(existing) = current.iter_mut().find(|lane| lane.pitch == pitch) {
+            existing.name = trimmed.to_owned();
+        } else if current.len() >= 128 {
+            return false;
+        } else {
+            current.push(lane);
+            current.sort_by_key(|lane| lane.pitch);
+        }
+        true
+    }
+
+    pub fn reset_drum_lane_names(&self) {
+        if let Ok(mut current) = self.drum_lane_names.lock() {
+            current.clear();
+        }
+    }
+
     pub fn reset_repeat_sections(&self) {
         if let Ok(mut current) = self.repeat_sections.lock() {
             current.clear();

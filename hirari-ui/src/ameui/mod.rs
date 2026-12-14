@@ -74,7 +74,8 @@ use crate::ui_shared::arrange_model::{
     parse_comping_crossfade, parse_markers, parse_midi_notes, parse_preview_catalog,
     parse_track_stacks, piano_roll_geometry, plugin_name, snap_beats, time_signature_at,
     trim_edge_at, valid_time_signatures, visible_arrange_tracks, ArrangeCanvasGeometry,
-    ArrangeMarker, ArrangeRepeatSection, ArrangeTrack, AudioDevice, ClipFadeEdge, CompTake,
+    ArrangeDrumLaneName, ArrangeMarker, ArrangeRepeatSection, ArrangeTrack, AudioDevice,
+    ClipFadeEdge, CompTake,
     LibraryAsset, MeasureStart,
     PianoNote, PianoRollGeometry, TrimEdge, ARRANGE_ZOOM_MAX, ARRANGE_ZOOM_MIN,
 };
@@ -1057,6 +1058,8 @@ pub struct HirariAmeApp {
     markers: State<Vec<ArrangeMarker>>,
     /// Authored repeat sections mirror (batch 572).
     repeat_sections: State<Vec<ArrangeRepeatSection>>,
+    /// Custom drum-lane name overrides mirror (batch 602).
+    drum_lane_names: State<Vec<ArrangeDrumLaneName>>,
     measure_starts: State<Vec<MeasureStart>>,
     timeline_end_beats: State<f32>,
     arrange_zoom: State<f32>,
@@ -1989,6 +1992,7 @@ pub fn create_app(
         tracks: context.state(Vec::<ArrangeTrack>::new()),
         markers: context.state(Vec::<ArrangeMarker>::new()),
         repeat_sections: context.state(Vec::<ArrangeRepeatSection>::new()),
+        drum_lane_names: context.state(Vec::<ArrangeDrumLaneName>::new()),
         measure_starts: context.state(Vec::<MeasureStart>::new()),
         timeline_end_beats: context.state(128.0f32),
         arrange_zoom: context.state(1.0f32),

@@ -880,6 +880,25 @@ impl ProjectDocument {
                 previous = Some(section);
             }
         }
+        // Batch 602: drum lane name overrides — valid names,
+        // unique pitches, canonical pitch order.
+        if self.drum_lane_names.len() > 128 {
+            bail!("too many drum lane name overrides");
+        }
+        {
+            let mut pitches = std::collections::HashSet::with_capacity(self.drum_lane_names.len());
+            let mut previous: Option<u8> = None;
+            for lane in &self.drum_lane_names {
+                lane.validate()?;
+                if !pitches.insert(lane.pitch) {
+                    bail!("duplicate drum lane name pitch {}", lane.pitch);
+                }
+                if previous.is_some_and(|prev| lane.pitch <= prev) {
+                    bail!("drum lane names are not in canonical pitch order");
+                }
+                previous = Some(lane.pitch);
+            }
+        }
         // `restore_arranger_sections_json` rejects the whole snapshot for any
         // of these, and hydration rolls back the project when it does. Apply
         // the same admission rules while saving instead of at open time.

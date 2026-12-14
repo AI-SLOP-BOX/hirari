@@ -841,9 +841,7 @@ impl HirariCore {
                     );
                     object.insert(
                         "drum_lane".to_owned(),
-                        serde_json::Value::String(
-                            crate::piano_roll_editor::drum_lane_label(note.pitch).to_owned(),
-                        ),
+                        serde_json::Value::String(self.drum_lane_label(note.pitch)),
                     );
                 }
                 value

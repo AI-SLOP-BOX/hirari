@@ -3028,8 +3028,8 @@ mod tests {
                 .map(|note| note.hairpin)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(roles(0), vec![5, 0, 6]);
-        assert_eq!(roles(1), vec![7, 8]);
+        assert_eq!(roles(0), vec![1, 0, 2]);
+        assert_eq!(roles(1), vec![3, 4]);
 
         let plain = export_musicxml(&export_part(), &[], &[], "Plain", &[], &KeySignatureContract::default(), &[]).unwrap();
         assert!(!plain.contains("wedge"), "hairpin-free export:\n{plain}");

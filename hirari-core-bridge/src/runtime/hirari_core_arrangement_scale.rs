@@ -328,6 +328,12 @@ impl HirariCore {
     }
 
     pub fn drum_lane_label(&self, pitch: u8) -> String {
+        // Batch 602: custom overrides win over the GM table.
+        if let Ok(names) = self.drum_lane_names.lock() {
+            if let Some(lane) = names.iter().find(|lane| lane.pitch == pitch) {
+                return lane.name.clone();
+            }
+        }
         crate::piano_roll_editor::drum_lane_label(pitch).to_owned()
     }
     pub fn get_fft_bands(&self) -> Vec<f32> {
