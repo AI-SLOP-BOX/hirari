@@ -31,7 +31,13 @@
 //! the band test, so the shipped split keeps the residual
 //! ring at 4 and shortens only the bass ring to 2 — mean SDR
 //! 6.21 dB (bass 6.34, drums 2.98, vocals 9.88, other 5.64)
-//! with every legacy test green, floors updated.
+//! with every legacy test green, floors updated. Batch 583
+//! added per-part capture gains to the bench (kick 0.75 at
+//! the shipped config's predecessor, hat 0.99) and rejected
+//! two further drums experiments on measurement: a
+//! low-bin-gated kick-tail follower (mean 6.14 dB) and a
+//! sqrt onset drum mask (mean 6.18 dB) — both reverted, the
+//! shipped masks are unchanged from batch 582.
 
 /// Options for [`separate_center_stems`].
 #[derive(Clone, Copy, Debug, PartialEq)]
