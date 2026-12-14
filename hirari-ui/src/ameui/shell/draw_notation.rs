@@ -5936,8 +5936,9 @@ fn score_pdf_bytes_multi_paper(
 // subpaths end with a cap-marker segment on the END bit), and
 // draw objects in draw-tag order consuming one path each
 // (BEGIN_CLIP consumes the clip shape, END_CLIP its dummy).
-// Gradients, blur rects and glyph runs are unsupported and
-// fail the export loudly (declared v1).
+// Linear and radial gradients decode to PDF shadings
+// (batch 586, Pad extend only); sweep gradients, blur rects
+// and glyph runs remain unsupported and fail loudly (declared).
 
 #[derive(Debug, Clone, PartialEq)]
 enum VectorSeg {
@@ -6467,6 +6468,79 @@ struct VectorPageContent {
     content: String,
     images: Vec<(Vec<u8>, Option<Vec<u8>>, u32, u32)>,
     gs_alphas: Vec<u8>,
+    /// Inline Pattern dictionaries (batch 586 gradients), one
+    /// per gradient draw in emission order (slot = index + 1).
+    patterns: Vec<String>,
+}
+
+/// Builds one inline Type-2 Pattern dictionary for a gradient
+/// stop list (`(offset, rgb)` with offsets already clamped and
+/// strictly increasing) — batch 586. Stitch FunctionType 3 of
+/// per-segment Type 2 interpolations; stop alphas are dropped
+/// (declared: shadings are opaque DeviceRGB here).
+fn gradient_pattern_dict(shading_type: u32, coords: &str, stops: &[(f64, [f64; 3])]) -> String {
+    let mut functions = String::new();
+    let mut bounds = String::new();
+    let mut encode = String::new();
+    for pair in stops.windows(2) {
+        let (c0, c1) = (pair[0].1, pair[1].1);
+        functions.push_str(&format!(
+            "<< /FunctionType 2 /Domain [0 1] /C0 [{:.4} {:.4} {:.4}] /C1 [{:.4} {:.4} {:.4}] /N 1 >> ",
+            c0[0], c0[1], c0[2], c1[0], c1[1], c1[2]
+        ));
+        encode.push_str("0 1 ");
+    }
+    // Bounds holds only the interior breakpoints (n-1 values
+    // for n segment functions).
+    for stop in stops.iter().skip(1).take(stops.len().saturating_sub(2)) {
+        bounds.push_str(&format!("{:.4} ", stop.0));
+    }
+    if stops.len() == 1 {
+        let c = stops[0].1;
+        functions.push_str(&format!(
+            "<< /FunctionType 2 /Domain [0 1] /C0 [{:.4} {:.4} {:.4}] /C1 [{:.4} {:.4} {:.4}] /N 1 >> ",
+            c[0], c[1], c[2], c[0], c[1], c[2]
+        ));
+        encode.push_str("0 1 ");
+    }
+    format!(
+        "<< /Type /Pattern /PatternType 2 /Shading << /ShadingType {shading_type} \
+         /ColorSpace /DeviceRGB /Coords [{coords}] \
+         /Function << /FunctionType 3 /Domain [0 1] /Functions [{functions}] /Bounds [{bounds}] \
+         /Encode [{encode}] >> /Extend [true true] >> >>"
+    )
+}
+
+/// Resolves one ramp's stops to clamped, strictly increasing
+/// `(offset, rgb)` pairs (batch 586), un-premultiplying like
+/// the solid-color path.
+fn ramp_stop_colors(
+    enc: &vello::low_level::vello_encoding::Encoding,
+    stops: std::ops::Range<usize>,
+) -> Vec<(f64, [f64; 3])> {
+    let mut out: Vec<(f64, [f64; 3])> = Vec::new();
+    for stop in &enc.resources.color_stops[stops] {
+        let rgba = stop
+            .color
+            .to_alpha_color::<vello::peniko::color::Srgb>()
+            .premultiply()
+            .to_rgba8();
+        let un = |c: u8| -> f64 {
+            if rgba.a == 0 {
+                0.0
+            } else if rgba.a == 255 {
+                f64::from(c) / 255.0
+            } else {
+                ((u32::from(c) * 255) / u32::from(rgba.a)).min(255) as f64 / 255.0
+            }
+        };
+        let offset = f64::from(stop.offset).clamp(0.0, 1.0);
+        if out.last().is_some_and(|(prev, _)| offset <= *prev + 1.0e-6) {
+            continue;
+        }
+        out.push((offset, [un(rgba.r), un(rgba.g), un(rgba.b)]));
+    }
+    out
 }
 
 fn score_pdf_vector_bytes(
@@ -6577,6 +6651,7 @@ fn decode_vector_page_rect(
     // Per image slot: (rgb stream, smask stream, width, height).
     let mut images: Vec<(Vec<u8>, Option<Vec<u8>>, u32, u32)> = Vec::new();
     let mut gs_alphas: Vec<u8> = Vec::new();
+    let mut patterns: Vec<String> = Vec::new();
     let mut gs_cache: HashMap<u8, usize> = HashMap::new();
     let mut word_ix = 0usize;
     let mut path_ix = 0usize;
@@ -6744,7 +6819,98 @@ fn decode_vector_page_rect(
                 path_ix += 1;
                 content.push_str("Q\n");
             }
-            0x114 | 0x29C | 0x254 | 0x2D4 => {
+            0x114 | 0x29C => {
+                // Batch 586: linear/radial gradient fill/stroke
+                // via an inline Type-2 Pattern (Pad extend only).
+                let offset = word_ix;
+                let f32word = |ix: usize| -> Result<f64, String> {
+                    Ok(f64::from(f32::from_bits(draw_word(ix)?)))
+                };
+                let path = paths
+                    .get(path_ix)
+                    .ok_or_else(|| "vector export: path/draw mismatch".to_owned())?;
+                path_ix += 1;
+                let (shading_type, coords) = if tag.0 == 0x114 {
+                    let p0 = to_page(path.transform, (f32word(word_ix + 1)?, f32word(word_ix + 2)?));
+                    let p1 = to_page(path.transform, (f32word(word_ix + 3)?, f32word(word_ix + 4)?));
+                    word_ix += 5;
+                    (2, format!("{:.2} {:.2} {:.2} {:.2}", p0.0, p0.1, p1.0, p1.1))
+                } else {
+                    let p0 = to_page(path.transform, (f32word(word_ix + 1)?, f32word(word_ix + 2)?));
+                    let p1 = to_page(path.transform, (f32word(word_ix + 3)?, f32word(word_ix + 4)?));
+                    let r0 = f32word(word_ix + 5)?;
+                    let r1 = f32word(word_ix + 6)?;
+                    word_ix += 7;
+                    (
+                        3,
+                        format!(
+                            "{:.2} {:.2} {:.2} {:.2} {:.2} {:.2}",
+                            p0.0, p0.1, (r0 * sx).abs(), p1.0, p1.1, (r1 * sx).abs()
+                        ),
+                    )
+                };
+                let flags = path.style_flags;
+                let stroke = flags & 0x8000_0000 != 0;
+                let even_odd = flags & 0x4000_0000 != 0;
+                let ramp = enc
+                    .resources
+                    .patches
+                    .iter()
+                    .find_map(|patch| match patch {
+                        Patch::Ramp {
+                            draw_data_offset,
+                            stops,
+                            extend,
+                            ..
+                        } if *draw_data_offset == offset => Some((stops.clone(), *extend)),
+                        _ => None,
+                    })
+                    .ok_or_else(|| "vector export: gradient ramp patch not found".to_owned())?;
+                if ramp.1 != vello::peniko::Extend::Pad {
+                    return Err(format!(
+                        "vector export: unsupported gradient extend {:?}",
+                        ramp.1
+                    ));
+                }
+                let stops = ramp_stop_colors(enc, ramp.0);
+                if stops.is_empty() {
+                    return Err("vector export: gradient ramp has no stops".to_owned());
+                }
+                patterns.push(gradient_pattern_dict(shading_type, &coords, &stops));
+                let slot = patterns.len();
+                if stroke {
+                    content.push_str(&format!("/Pattern CS\n/GP{slot} SCN\n"));
+                    content.push_str(&format!("{:.2} w\n", path.line_width * sx));
+                    let cap = match flags & 0x0C00_0000 {
+                        0x0800_0000 => 1,
+                        0x0400_0000 => 2,
+                        _ => 0,
+                    };
+                    content.push_str(&format!("{cap} J\n"));
+                    let join_bits = flags & 0x3000_0000;
+                    let join = match join_bits {
+                        0x1000_0000 => 0,
+                        0x2000_0000 => 1,
+                        _ => 2,
+                    };
+                    content.push_str(&format!("{join} j\n"));
+                    if join_bits == 0x1000_0000 {
+                        let miter = f16_bits_to_f64((flags & 0xFFFF) as u16);
+                        content.push_str(&format!("{miter:.2} M\n"));
+                    }
+                } else {
+                    content.push_str(&format!("/Pattern cs\n/GP{slot} scn\n"));
+                }
+                emit_vector_path(&mut content, &path.segs, path.transform, &to_page);
+                content.push_str(if stroke {
+                    "S\n"
+                } else if even_odd {
+                    "f*\n"
+                } else {
+                    "f\n"
+                });
+            }
+            0x254 | 0x2D4 => {
                 return Err(format!(
                     "vector export: unsupported brush tag {:#x}",
                     tag.0
@@ -6763,6 +6929,7 @@ fn decode_vector_page_rect(
         content,
         images,
         gs_alphas,
+        patterns,
     })
 }
 
@@ -6855,6 +7022,21 @@ fn assemble_vector_pdf_pages(pages: &[Vec<VectorPageContent>], paper: (u32, u32)
                 .join(" ");
             resources.push_str(&format!("/ExtGState << {gs_dict} >> "));
         }
+        // Batch 586: inline gradient patterns, numbered across
+        // the page's systems in order (content rebasing below).
+        {
+            let mut pattern_dict = String::new();
+            let mut pattern_slot = 0usize;
+            for system in page {
+                for pattern in &system.patterns {
+                    pattern_slot += 1;
+                    pattern_dict.push_str(&format!("/GP{pattern_slot} {pattern} "));
+                }
+            }
+            if pattern_slot > 0 {
+                resources.push_str(&format!("/Pattern << {pattern_dict}>> "));
+            }
+        }
         resources.push_str(">>");
         objects.push(
             format!(
@@ -6865,12 +7047,13 @@ fn assemble_vector_pdf_pages(pages: &[Vec<VectorPageContent>], paper: (u32, u32)
             .into_bytes(),
         );
         // Concatenate this page's systems, rebasing their
-        // /Im and /GS names onto the page namespace (descending
-        // slot order so replacements cannot cascade).
+        // /Im, /GS and /GP names onto the page namespace
+        // (descending slot order so replacements cannot cascade).
         let mut merged_content = String::new();
         {
             let mut image_base = 0usize;
             let mut gs_base = 0usize;
+            let mut pattern_base = 0usize;
             for system in page {
                 let mut sys_content = system.content.clone();
                 for slot in (0..system.images.len()).rev() {
@@ -6885,9 +7068,16 @@ fn assemble_vector_pdf_pages(pages: &[Vec<VectorPageContent>], paper: (u32, u32)
                         &format!("/GS{} ", gs_base + gi + 1),
                     );
                 }
+                for gi in (0..system.patterns.len()).rev() {
+                    sys_content = sys_content.replace(
+                        &format!("/GP{} ", gi + 1),
+                        &format!("/GP{} ", pattern_base + gi + 1),
+                    );
+                }
                 merged_content.push_str(&sys_content);
                 image_base += system.images.len();
                 gs_base += system.gs_alphas.len();
+                pattern_base += system.patterns.len();
             }
         }
         objects.push(
@@ -8217,7 +8407,7 @@ impl HirariAmeApp {
     /// operators; text strips become traced outline paths
     /// (batch 550 — the painter's draw_text rasterizes first).
     /// Unsupported brushes
-    /// (gradients/blur/glyphs) fail loudly.
+    /// (sweep gradients/blur/glyphs) fail loudly; linear/radial gradients decode to shadings (batch 586).
     pub(in crate::ameui) fn export_score_pdf_vector(
         &self,
         path: &std::path::Path,
@@ -10115,6 +10305,68 @@ mod tests {
                 "xref entry {object} must point at its object header"
             );
         }
+    }
+
+    #[test]
+    fn vector_gradient_fills_decode_to_shadings() {
+        // Batch 586: linear + radial gradient brushes decode
+        // to inline Type-2 Patterns; sweep gradients still fail
+        // loudly (declared).
+        let mut scene = vello::Scene::new();
+        let linear = vello::peniko::Gradient::new_linear((0.0, 0.0), (100.0, 0.0)).with_stops([
+            (0.0, Color::from_rgba8(255, 0, 0, 255)),
+            (1.0, Color::from_rgba8(0, 0, 255, 255)),
+        ]);
+        scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            &linear,
+            None,
+            &Rect::new(0.0, 0.0, 100.0, 20.0),
+        );
+        let radial = vello::peniko::Gradient::new_radial((50.0, 50.0), 40.0).with_stops([
+            (0.0, Color::from_rgba8(0, 255, 0, 255)),
+            (1.0, Color::from_rgba8(0, 0, 0, 255)),
+        ]);
+        scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            &radial,
+            None,
+            &Rect::new(0.0, 30.0, 100.0, 100.0),
+        );
+        let pdf = score_pdf_vector_bytes(&scene, 1280.0, 520.0).expect("gradient PDF");
+        let contains = |needle: &[u8]| {
+            pdf.windows(needle.len()).any(|window| window == needle)
+        };
+        assert!(contains(b"/PatternType 2"), "pattern shading: {pdf:?}");
+        assert!(contains(b"/ShadingType 2"), "linear shading");
+        assert!(contains(b"/ShadingType 3"), "radial shading");
+        assert!(contains(b"/GP1 scn"), "first gradient paints");
+        assert!(contains(b"/GP2 scn"), "second gradient paints");
+        assert!(contains(b"/C0 [1.0000 0.0000 0.0000]"), "red stop");
+        assert!(contains(b"/C1 [0.0000 0.0000 1.0000]"), "blue stop");
+
+        // Sweep gradients remain unsupported (declared).
+        let mut sweep_scene = vello::Scene::new();
+        let sweep = vello::peniko::Gradient::new_sweep((50.0, 50.0), 0.0, 6.283_185_5)
+            .with_stops([
+                (0.0, Color::from_rgba8(255, 0, 0, 255)),
+                (1.0, Color::from_rgba8(0, 0, 255, 255)),
+            ]);
+        sweep_scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            &sweep,
+            None,
+            &Rect::new(0.0, 0.0, 100.0, 100.0),
+        );
+        let error = score_pdf_vector_bytes(&sweep_scene, 1280.0, 520.0)
+            .expect_err("sweep gradients fail loudly");
+        assert!(
+            error.contains("unsupported brush tag"),
+            "sweep refusal names the tag: {error}"
+        );
     }
 
     #[test]
