@@ -13,6 +13,9 @@ description = "Rust and AmeUI desktop application for the Hirari DAW."
 ame-ui.workspace = true
 ame-kit.workspace = true
 vello.workspace = true
+# Glyph outline extraction for vector-PDF glyph runs (batch 593);
+# same version vello itself uses, resolved from the lockfile cache.
+skrifa = "0.44"
 raw-window-handle = "0.6"
 
 # 🟢 ENGINE BRIDGE

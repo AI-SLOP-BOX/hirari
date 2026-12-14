@@ -5939,7 +5939,9 @@ fn score_pdf_bytes_multi_paper(
 // Linear and radial gradients decode to PDF shadings
 // (batch 586, Pad extend only); sweep gradients decode as
 // angular wedge slices (batch 591, Pad only); blur rects
-// and glyph runs remain unsupported and fail loudly (declared);
+// and non-solid-brush glyph runs remain unsupported and fail
+// loudly (declared); solid glyph runs decode via skrifa
+// outlines (batch 593).
 // blur rects approximate the Gaussian falloff with layered
 // rounded rects (batch 592).
 
@@ -5989,9 +5991,9 @@ fn vector_next_point(
 
 fn decode_vector_paths(scene: &vello::Scene) -> Result<Vec<VectorPath>, String> {
     let enc = scene.encoding();
-    if !enc.resources.glyph_runs.is_empty() {
-        return Err("vector export: glyph runs are unsupported".to_owned());
-    }
+    // Batch 593: glyph runs are decoded in decode_vector_page_rect
+    // from the run resources (scene.encoding() paths carry no
+    // glyph paths in the unresolved stream).
     let mut paths: Vec<VectorPath> = Vec::new();
     let mut segs: Vec<VectorSeg> = Vec::new();
     let mut cur_t = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
@@ -6605,6 +6607,78 @@ fn rounded_rect_segs(hw: f64, hh: f64, radius: f64) -> Vec<VectorSeg> {
     ]
 }
 
+/// Collects one glyph's outline segments in scaled font
+/// units (batch 593): `scale` is font_size / units_per_em.
+/// Missing glyphs yield an empty outline (blank), matching
+/// the resolver's empty-encoding fallback.
+fn glyph_outline_segs(
+    font_bytes: &[u8],
+    font_index: u32,
+    glyph_id: u32,
+    scale: f64,
+) -> Result<Vec<VectorSeg>, String> {
+    struct Sink {
+        segs: Vec<VectorSeg>,
+        scale: f64,
+    }
+    impl skrifa::outline::OutlinePen for Sink {
+        fn move_to(&mut self, x: f32, y: f32) {
+            self.segs
+                .push(VectorSeg::Move(f64::from(x) * self.scale, f64::from(y) * self.scale));
+        }
+        fn line_to(&mut self, x: f32, y: f32) {
+            self.segs
+                .push(VectorSeg::Line(f64::from(x) * self.scale, f64::from(y) * self.scale));
+        }
+        fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
+            self.segs.push(VectorSeg::Quad(
+                f64::from(cx) * self.scale,
+                f64::from(cy) * self.scale,
+                f64::from(x) * self.scale,
+                f64::from(y) * self.scale,
+            ));
+        }
+        fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+            self.segs.push(VectorSeg::Cubic(
+                f64::from(cx0) * self.scale,
+                f64::from(cy0) * self.scale,
+                f64::from(cx1) * self.scale,
+                f64::from(cy1) * self.scale,
+                f64::from(x) * self.scale,
+                f64::from(y) * self.scale,
+            ));
+        }
+        fn close(&mut self) {
+            self.segs.push(VectorSeg::Close);
+        }
+    }
+    let font = skrifa::FontRef::from_index(font_bytes, font_index)
+        .map_err(|_| "vector export: glyph font cannot be parsed".to_owned())?;
+    use skrifa::MetadataProvider as _;
+    let Some(outline) = font.outline_glyphs().get(skrifa::GlyphId::new(glyph_id)) else {
+        return Ok(Vec::new());
+    };
+    let mut sink = Sink {
+        segs: Vec::new(),
+        scale,
+    };
+    outline.draw(skrifa::outline::DrawSettings::from(skrifa::instance::Size::unscaled()), &mut sink);
+    Ok(sink.segs)
+}
+
+/// Composes two kurbo-order `[a b c d e f]` transforms
+/// (apply `rhs` first, then `lhs`) — batch 593.
+fn compose_transform(lhs: [f64; 6], rhs: [f64; 6]) -> [f64; 6] {
+    [
+        lhs[0] * rhs[0] + lhs[2] * rhs[1],
+        lhs[1] * rhs[0] + lhs[3] * rhs[1],
+        lhs[0] * rhs[2] + lhs[2] * rhs[3],
+        lhs[1] * rhs[2] + lhs[3] * rhs[3],
+        lhs[0] * rhs[4] + lhs[2] * rhs[5] + lhs[4],
+        lhs[1] * rhs[4] + lhs[3] * rhs[5] + lhs[5],
+    ]
+}
+
 fn score_pdf_vector_bytes(
     scene: &vello::Scene,
     canvas_w: f64,
@@ -6724,7 +6798,151 @@ fn decode_vector_page_rect(
             .ok_or_else(|| "vector export: truncated draw data".to_owned())
     };
 
-    for tag in &enc.draw_tags {
+    // Batch 593: glyph-backed draw indices (run stream offsets
+    // mark the brush draw each run inserts; those draws carry
+    // no path in the unresolved stream).
+    let mut glyph_draws: HashMap<usize, usize> = HashMap::new();
+    for (run_index, run) in enc.resources.glyph_runs.iter().enumerate() {
+        glyph_draws.insert(run.stream_offsets.draw_tags, run_index);
+    }
+
+    for (draw_index, tag) in enc.draw_tags.iter().enumerate() {
+        if let Some(&run_index) = glyph_draws.get(&draw_index) {
+            if tag.0 != 0x44 {
+                return Err(format!(
+                    "vector export: glyph runs with non-solid brushes are unsupported (tag {:#x})",
+                    tag.0
+                ));
+            }
+            let word = draw_word(word_ix)?;
+            word_ix += 1;
+            let run = &enc.resources.glyph_runs[run_index];
+            let (r, g, b, a) = (
+                (word & 0xFF) as u32,
+                ((word >> 8) & 0xFF) as u32,
+                ((word >> 16) & 0xFF) as u32,
+                ((word >> 24) & 0xFF) as u8,
+            );
+            let un = |c: u32| -> f64 {
+                if a == 0 {
+                    0.0
+                } else if a == 255 {
+                    c as f64 / 255.0
+                } else {
+                    ((c * 255) / u32::from(a)).min(255) as f64 / 255.0
+                }
+            };
+            if a < 255 {
+                let slot = *gs_cache.entry(a).or_insert_with(|| {
+                    gs_alphas.push(a);
+                    gs_alphas.len() - 1
+                });
+                content.push_str(&format!("/GS{} gs\n", slot + 1));
+            }
+            // Resolve-style transform/scale split (hinted
+            // uniform-scale runs fold the scale into font_size).
+            let mut run_transform = [
+                f64::from(run.transform.matrix[0]),
+                f64::from(run.transform.matrix[1]),
+                f64::from(run.transform.matrix[2]),
+                f64::from(run.transform.matrix[3]),
+                f64::from(run.transform.translation[0]),
+                f64::from(run.transform.translation[1]),
+            ];
+            let mut scale = 1.0f64;
+            let mut font_size = f64::from(run.font_size);
+            if run.hint
+                && run.transform.matrix[0] == run.transform.matrix[3]
+                && run.transform.matrix[1] == 0.0
+                && run.transform.matrix[2] == 0.0
+            {
+                scale = f64::from(run.transform.matrix[0]);
+                font_size *= scale;
+                run_transform = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+            }
+            let upem = {
+                use skrifa::MetadataProvider as _;
+                skrifa::FontRef::from_index(run.font.data.as_ref(), run.font.index)
+                    .map(|font| {
+                        f64::from(
+                            font.metrics(
+                                skrifa::instance::Size::unscaled(),
+                                skrifa::instance::LocationRef::default(),
+                            )
+                            .units_per_em,
+                        )
+                    })
+                    .unwrap_or(1000.0)
+            };
+            let outline_scale = font_size / upem;
+            let glyph_transform = run.glyph_transform.map(|t| {
+                [
+                    f64::from(t.matrix[0]),
+                    f64::from(t.matrix[1]),
+                    f64::from(t.matrix[2]),
+                    f64::from(t.matrix[3]),
+                    f64::from(t.translation[0]),
+                    f64::from(t.translation[1]),
+                ]
+            });
+            let (stroke_style, even_odd) = match &run.style {
+                vello::peniko::Style::Fill(fill) => {
+                    (None, *fill == vello::peniko::Fill::EvenOdd)
+                }
+                vello::peniko::Style::Stroke(stroke) => (Some(stroke.clone()), false),
+            };
+            if let Some(stroke_style) = &stroke_style {
+                content.push_str(&format!(
+                    "{:.4} {:.4} {:.4} RG\n",
+                    un(r),
+                    un(g),
+                    un(b)
+                ));
+                content.push_str(&format!(
+                    "{:.2} w\n",
+                    stroke_style.width * outline_scale * sx
+                ));
+            } else {
+                content.push_str(&format!(
+                    "{:.4} {:.4} {:.4} rg\n",
+                    un(r),
+                    un(g),
+                    un(b)
+                ));
+            }
+            for glyph in &enc.resources.glyphs[run.glyphs.clone()] {
+                let segs = glyph_outline_segs(
+                    run.font.data.as_ref(),
+                    run.font.index,
+                    glyph.id,
+                    outline_scale,
+                )?;
+                if segs.is_empty() {
+                    continue;
+                }
+                let flip = [
+                    1.0,
+                    0.0,
+                    0.0,
+                    -1.0,
+                    f64::from(glyph.x) * scale,
+                    f64::from(glyph.y) * scale,
+                ];
+                let mut transform = compose_transform(run_transform, flip);
+                if let Some(gt) = glyph_transform {
+                    transform = compose_transform(transform, gt);
+                }
+                emit_vector_path(&mut content, &segs, transform, &to_page);
+                content.push_str(if stroke_style.is_some() {
+                    "S\n"
+                } else if even_odd {
+                    "f*\n"
+                } else {
+                    "f\n"
+                });
+            }
+            continue;
+        }
         match tag.0 {
             0x44 => {
                 // COLOR fill/stroke.
@@ -8693,7 +8911,7 @@ impl HirariAmeApp {
     /// operators; text strips become traced outline paths
     /// (batch 550 — the painter's draw_text rasterizes first).
     /// Unsupported brushes
-    /// (glyphs) fail loudly; linear/radial gradients decode to shadings (batch 586), sweep gradients to wedge slices (batch 591), and blur rects to layered rounded rects (batch 592).
+    /// linear/radial gradients decode to shadings (batch 586), sweep gradients to wedge slices (batch 591), blur rects to layered rounded rects (batch 592), and solid-brush glyph runs to font outlines (batch 593).
     pub(in crate::ameui) fn export_score_pdf_vector(
         &self,
         path: &std::path::Path,
@@ -10724,6 +10942,62 @@ mod tests {
         assert!(fills >= 6, "layered falloff fills: {fills}");
         assert!(contains(b"/GS1 gs"), "outer layers carry reduced alpha");
         assert!(contains(b"q\n"), "blur block saved state");
+    }
+
+    #[test]
+    fn vector_glyph_runs_decode_to_outlines() {
+        // Batch 593: a solid-brush glyph run decodes to real
+        // outline paths (skrifa) instead of failing the export.
+        // Uses a system font when one is present (skipped
+        // silently on font-less hosts).
+        let font_bytes = [
+            "/usr/share/fonts/aajohan-comfortaa-fonts/Comfortaa-Regular.otf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/System/Library/Fonts/Helvetica.ttc",
+        ]
+        .iter()
+        .find_map(|path| std::fs::read(path).ok());
+        let Some(font_bytes) = font_bytes else {
+            return;
+        };
+        use skrifa::MetadataProvider as _;
+        let font = skrifa::FontRef::from_index(&font_bytes, 0).expect("test font parses");
+        let glyph_a = font.charmap().map('A').expect("'A' must map");
+        let glyph_v = font.charmap().map('V').expect("'V' must map");
+        let font_data = vello::peniko::FontData::new(
+            vello::peniko::Blob::new(std::sync::Arc::new(font_bytes)),
+            0,
+        );
+        let mut scene = vello::Scene::new();
+        scene
+            .draw_glyphs(&font_data)
+            .transform(Affine::translate((10.0, 60.0)))
+            .font_size(48.0)
+            .brush(Color::from_rgba8(200, 0, 0, 255))
+            .draw(
+                vello::peniko::Fill::NonZero,
+                [
+                    vello::low_level::vello_encoding::Glyph {
+                        id: glyph_a.to_u32(),
+                        x: 0.0,
+                        y: 0.0,
+                    },
+                    vello::low_level::vello_encoding::Glyph {
+                        id: glyph_v.to_u32(),
+                        x: 40.0,
+                        y: 0.0,
+                    },
+                ]
+                .into_iter(),
+            );
+        let pdf = score_pdf_vector_bytes(&scene, 1280.0, 520.0).expect("glyph PDF decodes");
+        let contains = |needle: &[u8]| {
+            pdf.windows(needle.len()).any(|window| window == needle)
+        };
+        assert!(contains(b"0.7843 0.0000 0.0000 rg"), "glyph brush color: {pdf:?}");
+        assert!(contains(b"\nf\n"), "glyph outlines fill");
+        let fills = pdf.windows(2).filter(|w| *w == b"f\n").count();
+        assert!(fills >= 2, "both glyphs painted: {fills}");
     }
 
     #[test]
