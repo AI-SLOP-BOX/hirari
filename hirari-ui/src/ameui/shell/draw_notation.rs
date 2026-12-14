@@ -5939,9 +5939,9 @@ fn score_pdf_bytes_multi_paper(
 // Linear and radial gradients decode to PDF shadings
 // (batch 586, Pad extend only); sweep gradients decode as
 // angular wedge slices (batch 591, Pad only); blur rects
-// and non-solid-brush glyph runs remain unsupported and fail
-// loudly (declared); solid glyph runs decode via skrifa
-// outlines (batch 593).
+// and image-brush glyph runs remain unsupported and fail
+// loudly (declared); solid and gradient glyph runs decode
+// via skrifa outlines (batches 593/594).
 // blur rects approximate the Gaussian falloff with layered
 // rounded rects (batch 592).
 
@@ -6679,6 +6679,78 @@ fn compose_transform(lhs: [f64; 6], rhs: [f64; 6]) -> [f64; 6] {
     ]
 }
 
+/// Registers one linear/radial gradient draw as an inline
+/// Type-2 Pattern and returns its 1-based slot (batch 594:
+/// shared by path fills and glyph-run brushes). `word_ix` is
+/// the draw-data offset of the gradient's first word (the
+/// ramp patch key); `transform` maps gradient space into the
+/// scene space `to_page` expects.
+#[allow(clippy::too_many_arguments)]
+fn register_gradient_pattern(
+    enc: &vello::low_level::vello_encoding::Encoding,
+    tag: u32,
+    word_ix: usize,
+    transform: [f64; 6],
+    sx: f64,
+    to_page: &dyn Fn([f64; 6], (f64, f64)) -> (f64, f64),
+    patterns: &mut Vec<String>,
+) -> Result<usize, String> {
+    let f32word = |ix: usize| -> Result<f64, String> {
+        enc.draw_data
+            .get(ix)
+            .map(|word| f64::from(f32::from_bits(*word)))
+            .ok_or_else(|| "vector export: truncated draw data".to_owned())
+    };
+    let (shading_type, coords) = if tag == 0x114 {
+        let p0 = to_page(transform, (f32word(word_ix + 1)?, f32word(word_ix + 2)?));
+        let p1 = to_page(transform, (f32word(word_ix + 3)?, f32word(word_ix + 4)?));
+        (2, format!("{:.2} {:.2} {:.2} {:.2}", p0.0, p0.1, p1.0, p1.1))
+    } else {
+        let p0 = to_page(transform, (f32word(word_ix + 1)?, f32word(word_ix + 2)?));
+        let p1 = to_page(transform, (f32word(word_ix + 3)?, f32word(word_ix + 4)?));
+        let r0 = f32word(word_ix + 5)?;
+        let r1 = f32word(word_ix + 6)?;
+        (
+            3,
+            format!(
+                "{:.2} {:.2} {:.2} {:.2} {:.2} {:.2}",
+                p0.0,
+                p0.1,
+                (r0 * sx).abs(),
+                p1.0,
+                p1.1,
+                (r1 * sx).abs()
+            ),
+        )
+    };
+    let ramp = enc
+        .resources
+        .patches
+        .iter()
+        .find_map(|patch| match patch {
+            vello::low_level::vello_encoding::Patch::Ramp {
+                draw_data_offset,
+                stops,
+                extend,
+                ..
+            } if *draw_data_offset == word_ix => Some((stops.clone(), *extend)),
+            _ => None,
+        })
+        .ok_or_else(|| "vector export: gradient ramp patch not found".to_owned())?;
+    if ramp.1 != vello::peniko::Extend::Pad {
+        return Err(format!(
+            "vector export: unsupported gradient extend {:?}",
+            ramp.1
+        ));
+    }
+    let stops = ramp_stop_colors(enc, ramp.0);
+    if stops.is_empty() {
+        return Err("vector export: gradient ramp has no stops".to_owned());
+    }
+    patterns.push(gradient_pattern_dict(shading_type, &coords, &stops));
+    Ok(patterns.len())
+}
+
 fn score_pdf_vector_bytes(
     scene: &vello::Scene,
     canvas_w: f64,
@@ -6808,21 +6880,63 @@ fn decode_vector_page_rect(
 
     for (draw_index, tag) in enc.draw_tags.iter().enumerate() {
         if let Some(&run_index) = glyph_draws.get(&draw_index) {
-            if tag.0 != 0x44 {
-                return Err(format!(
-                    "vector export: glyph runs with non-solid brushes are unsupported (tag {:#x})",
-                    tag.0
-                ));
-            }
-            let word = draw_word(word_ix)?;
-            word_ix += 1;
             let run = &enc.resources.glyph_runs[run_index];
-            let (r, g, b, a) = (
-                (word & 0xFF) as u32,
-                ((word >> 8) & 0xFF) as u32,
-                ((word >> 16) & 0xFF) as u32,
-                ((word >> 24) & 0xFF) as u8,
-            );
+            // Batch 594: solid and linear/radial gradient
+            // brushes paint glyph runs; other brush tags fail.
+            let mut gradient_slot: Option<usize> = None;
+            let mut solid: Option<(u32, u32, u32, u8)> = None;
+            match tag.0 {
+                0x44 => {
+                    let word = draw_word(word_ix)?;
+                    word_ix += 1;
+                    solid = Some((
+                        word & 0xFF,
+                        (word >> 8) & 0xFF,
+                        (word >> 16) & 0xFF,
+                        ((word >> 24) & 0xFF) as u8,
+                    ));
+                }
+                0x114 | 0x29C => {
+                    let run_t = [
+                        f64::from(run.transform.matrix[0]),
+                        f64::from(run.transform.matrix[1]),
+                        f64::from(run.transform.matrix[2]),
+                        f64::from(run.transform.matrix[3]),
+                        f64::from(run.transform.translation[0]),
+                        f64::from(run.transform.translation[1]),
+                    ];
+                    let brush_t = run
+                        .brush_transform
+                        .map(|t| {
+                            [
+                                f64::from(t.matrix[0]),
+                                f64::from(t.matrix[1]),
+                                f64::from(t.matrix[2]),
+                                f64::from(t.matrix[3]),
+                                f64::from(t.translation[0]),
+                                f64::from(t.translation[1]),
+                            ]
+                        })
+                        .unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+                    let paint_transform = compose_transform(run_t, brush_t);
+                    gradient_slot = Some(register_gradient_pattern(
+                        enc,
+                        tag.0,
+                        word_ix,
+                        paint_transform,
+                        sx,
+                        &to_page,
+                        &mut patterns,
+                    )?);
+                    word_ix += if tag.0 == 0x114 { 5 } else { 7 };
+                }
+                other => {
+                    return Err(format!(
+                        "vector export: glyph runs with non-solid brushes are unsupported (tag {other:#x})"
+                    ));
+                }
+            }
+            let (r, g, b, a) = solid.unwrap_or((0, 0, 0, 255));
             let un = |c: u32| -> f64 {
                 if a == 0 {
                     0.0
@@ -6832,7 +6946,7 @@ fn decode_vector_page_rect(
                     ((c * 255) / u32::from(a)).min(255) as f64 / 255.0
                 }
             };
-            if a < 255 {
+            if solid.is_some() && a < 255 {
                 let slot = *gs_cache.entry(a).or_insert_with(|| {
                     gs_alphas.push(a);
                     gs_alphas.len() - 1
@@ -6892,16 +7006,22 @@ fn decode_vector_page_rect(
                 vello::peniko::Style::Stroke(stroke) => (Some(stroke.clone()), false),
             };
             if let Some(stroke_style) = &stroke_style {
-                content.push_str(&format!(
-                    "{:.4} {:.4} {:.4} RG\n",
-                    un(r),
-                    un(g),
-                    un(b)
-                ));
+                if let Some(slot) = gradient_slot {
+                    content.push_str(&format!("/Pattern CS\n/GP{slot} SCN\n"));
+                } else {
+                    content.push_str(&format!(
+                        "{:.4} {:.4} {:.4} RG\n",
+                        un(r),
+                        un(g),
+                        un(b)
+                    ));
+                }
                 content.push_str(&format!(
                     "{:.2} w\n",
                     stroke_style.width * outline_scale * sx
                 ));
+            } else if let Some(slot) = gradient_slot {
+                content.push_str(&format!("/Pattern cs\n/GP{slot} scn\n"));
             } else {
                 content.push_str(&format!(
                     "{:.4} {:.4} {:.4} rg\n",
@@ -7102,62 +7222,23 @@ fn decode_vector_page_rect(
             0x114 | 0x29C => {
                 // Batch 586: linear/radial gradient fill/stroke
                 // via an inline Type-2 Pattern (Pad extend only).
-                let offset = word_ix;
-                let f32word = |ix: usize| -> Result<f64, String> {
-                    Ok(f64::from(f32::from_bits(draw_word(ix)?)))
-                };
                 let path = paths
                     .get(path_ix)
                     .ok_or_else(|| "vector export: path/draw mismatch".to_owned())?;
                 path_ix += 1;
-                let (shading_type, coords) = if tag.0 == 0x114 {
-                    let p0 = to_page(path.transform, (f32word(word_ix + 1)?, f32word(word_ix + 2)?));
-                    let p1 = to_page(path.transform, (f32word(word_ix + 3)?, f32word(word_ix + 4)?));
-                    word_ix += 5;
-                    (2, format!("{:.2} {:.2} {:.2} {:.2}", p0.0, p0.1, p1.0, p1.1))
-                } else {
-                    let p0 = to_page(path.transform, (f32word(word_ix + 1)?, f32word(word_ix + 2)?));
-                    let p1 = to_page(path.transform, (f32word(word_ix + 3)?, f32word(word_ix + 4)?));
-                    let r0 = f32word(word_ix + 5)?;
-                    let r1 = f32word(word_ix + 6)?;
-                    word_ix += 7;
-                    (
-                        3,
-                        format!(
-                            "{:.2} {:.2} {:.2} {:.2} {:.2} {:.2}",
-                            p0.0, p0.1, (r0 * sx).abs(), p1.0, p1.1, (r1 * sx).abs()
-                        ),
-                    )
-                };
                 let flags = path.style_flags;
                 let stroke = flags & 0x8000_0000 != 0;
                 let even_odd = flags & 0x4000_0000 != 0;
-                let ramp = enc
-                    .resources
-                    .patches
-                    .iter()
-                    .find_map(|patch| match patch {
-                        Patch::Ramp {
-                            draw_data_offset,
-                            stops,
-                            extend,
-                            ..
-                        } if *draw_data_offset == offset => Some((stops.clone(), *extend)),
-                        _ => None,
-                    })
-                    .ok_or_else(|| "vector export: gradient ramp patch not found".to_owned())?;
-                if ramp.1 != vello::peniko::Extend::Pad {
-                    return Err(format!(
-                        "vector export: unsupported gradient extend {:?}",
-                        ramp.1
-                    ));
-                }
-                let stops = ramp_stop_colors(enc, ramp.0);
-                if stops.is_empty() {
-                    return Err("vector export: gradient ramp has no stops".to_owned());
-                }
-                patterns.push(gradient_pattern_dict(shading_type, &coords, &stops));
-                let slot = patterns.len();
+                let slot = register_gradient_pattern(
+                    enc,
+                    tag.0,
+                    word_ix,
+                    path.transform,
+                    sx,
+                    &to_page,
+                    &mut patterns,
+                )?;
+                word_ix += if tag.0 == 0x114 { 5 } else { 7 };
                 if stroke {
                     content.push_str(&format!("/Pattern CS\n/GP{slot} SCN\n"));
                     content.push_str(&format!("{:.2} w\n", path.line_width * sx));
@@ -10965,7 +11046,7 @@ mod tests {
         let glyph_a = font.charmap().map('A').expect("'A' must map");
         let glyph_v = font.charmap().map('V').expect("'V' must map");
         let font_data = vello::peniko::FontData::new(
-            vello::peniko::Blob::new(std::sync::Arc::new(font_bytes)),
+            vello::peniko::Blob::new(std::sync::Arc::new(font_bytes.clone())),
             0,
         );
         let mut scene = vello::Scene::new();
@@ -10998,6 +11079,40 @@ mod tests {
         assert!(contains(b"\nf\n"), "glyph outlines fill");
         let fills = pdf.windows(2).filter(|w| *w == b"f\n").count();
         assert!(fills >= 2, "both glyphs painted: {fills}");
+
+        // Batch 594: a gradient brush paints glyph outlines via
+        // the same inline Pattern registration as path fills.
+        let font_data = vello::peniko::FontData::new(
+            vello::peniko::Blob::new(std::sync::Arc::new(font_bytes)),
+            0,
+        );
+        let gradient = vello::peniko::Gradient::new_linear((0.0, 0.0), (100.0, 0.0)).with_stops([
+            (0.0, Color::from_rgba8(255, 0, 0, 255)),
+            (1.0, Color::from_rgba8(0, 0, 255, 255)),
+        ]);
+        let mut gradient_scene = vello::Scene::new();
+        gradient_scene
+            .draw_glyphs(&font_data)
+            .transform(Affine::translate((10.0, 60.0)))
+            .font_size(48.0)
+            .brush(&gradient)
+            .draw(
+                vello::peniko::Fill::NonZero,
+                [vello::low_level::vello_encoding::Glyph {
+                    id: glyph_a.to_u32(),
+                    x: 0.0,
+                    y: 0.0,
+                }]
+                .into_iter(),
+            );
+        let gradient_pdf =
+            score_pdf_vector_bytes(&gradient_scene, 1280.0, 520.0).expect("gradient glyph PDF");
+        let gcontains = |needle: &[u8]| {
+            gradient_pdf.windows(needle.len()).any(|window| window == needle)
+        };
+        assert!(gcontains(b"/PatternType 2"), "glyph gradient pattern: {gradient_pdf:?}");
+        assert!(gcontains(b"/GP1 scn"), "glyph outlines paint with the pattern");
+        assert!(gcontains(b"\nf\n"), "glyph outline fills");
     }
 
     #[test]
