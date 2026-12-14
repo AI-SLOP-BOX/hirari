@@ -165,8 +165,8 @@ struct ImportBeatNote {
     /// String number (batch 532; MusicXML technical string
     /// element only — MIDI import leaves 0).
     string_number: u8,
-    /// Parenthesized mark (batch 533): always false here
-    /// (no MusicXML element read — declared).
+    /// Parenthesized mark (MusicXML notehead only —
+    /// MIDI import leaves false).
     parenthesized: bool,
 }
 
@@ -513,7 +513,7 @@ impl HirariCore {
                         let_ring: note.let_ring,
                         slash_head: note.slash_head,
                         string_number: note.string_number,
-                        parenthesized: false,
+                        parenthesized: note.parenthesized,
                         slur_start: note.slur_start,
                         slur_end: note.slur_end,
                     })
@@ -1902,6 +1902,7 @@ mod import_tests {
                 let_ring: false,
                 slash_head: false,
                 string_number: 0,
+                parenthesized: false,
             }],
         }];
         let bytes = crate::musicxml::export_musicxml_mxl(

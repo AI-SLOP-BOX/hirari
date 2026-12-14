@@ -76,6 +76,9 @@ pub struct MusicXmlNote {
     /// String number from technical `<string>` (batch 532):
     /// 0 none, 1..=6 circled digit.
     pub string_number: u8,
+    /// Parenthesized notehead from `<notehead
+    /// parentheses="yes">`.
+    pub parenthesized: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -971,6 +974,9 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
                             .is_some_and(|value| value.trim() == "diamond");
                         let slash_head = child_text(element, "notehead")
                             .is_some_and(|value| value.trim() == "slash");
+                        let parenthesized = child(element, "notehead")
+                            .and_then(|notehead| notehead.attribute("parentheses"))
+                            .is_some_and(|value| value.trim() == "yes");
                         if duration == 0 && !grace {
                             continue;
                         }
@@ -1109,6 +1115,7 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
                                     let_ring,
                                     slash_head,
                                     string_number,
+                                    parenthesized,
                                 });
                                 if grace {
                                     let index = notes.len() - 1;
@@ -1378,6 +1385,9 @@ pub struct MusicXmlExportNote {
     pub slash_head: bool,
     /// Emit technical `<string>` (batch 532): 0..=6.
     pub string_number: u8,
+    /// Emit `<notehead parentheses="yes">` (with the head
+    /// text above, or `normal` when no special head).
+    pub parenthesized: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1993,12 +2003,13 @@ fn export_musicxml_inner(
                 }
                 let grace_xml = if note.grace { "<grace/>" } else { "" };
                 let cue_xml = if note.cue { "<cue/>" } else { "" };
-                let notehead_xml = if note.harmonic {
-                    "<notehead>diamond</notehead>"
-                } else if note.slash_head {
-                    "<notehead>slash</notehead>"
-                } else {
-                    ""
+                let notehead_xml = match (note.harmonic, note.slash_head, note.parenthesized) {
+                    (true, _, true) => "<notehead parentheses=\"yes\">diamond</notehead>",
+                    (true, _, false) => "<notehead>diamond</notehead>",
+                    (false, true, true) => "<notehead parentheses=\"yes\">slash</notehead>",
+                    (false, true, false) => "<notehead>slash</notehead>",
+                    (false, false, true) => "<notehead parentheses=\"yes\">normal</notehead>",
+                    (false, false, false) => "",
                 };
                 let chord_xml = if note.grace && prev_grace_start == Some(start) {
                     "<chord/>"
@@ -2197,6 +2208,7 @@ mod tests {
                     let_ring: false,
                     slash_head: false,
                     string_number: 0,
+                    parenthesized: false,
                     fermata: false,
                     volta: 0,
                     breath: false,
@@ -2224,6 +2236,7 @@ mod tests {
                     let_ring: false,
                     slash_head: false,
                     string_number: 0,
+                    parenthesized: false,
                     fermata: false,
                     volta: 0,
                     breath: false,
@@ -2251,6 +2264,7 @@ mod tests {
                     let_ring: false,
                     slash_head: false,
                     string_number: 0,
+                    parenthesized: false,
                     fermata: false,
                     volta: 0,
                     breath: false,
@@ -2340,6 +2354,7 @@ mod tests {
                     let_ring: false,
                     slash_head: false,
                     string_number: 0,
+                    parenthesized: false,
                     fermata: false,
                     volta: 0,
                     breath: false,
@@ -2367,6 +2382,7 @@ mod tests {
                     let_ring: false,
                     slash_head: false,
                     string_number: 0,
+                    parenthesized: false,
                     fermata: false,
                     volta: 0,
                     breath: false,
@@ -2446,6 +2462,7 @@ mod tests {
                     let_ring: false,
                     slash_head: false,
                     string_number: 0,
+                    parenthesized: false,
                     fermata: false,
                     volta: 0,
                     breath: false,
@@ -2473,6 +2490,7 @@ mod tests {
                     let_ring: false,
                     slash_head: false,
                     string_number: 0,
+                    parenthesized: false,
                     fermata: false,
                     volta: 0,
                     breath: false,
@@ -2500,6 +2518,7 @@ mod tests {
                     let_ring: false,
                     slash_head: false,
                     string_number: 0,
+                    parenthesized: false,
                     fermata: false,
                     volta: 0,
                     breath: false,
@@ -2527,6 +2546,7 @@ mod tests {
                     let_ring: false,
                     slash_head: false,
                     string_number: 0,
+                    parenthesized: false,
                     fermata: false,
                     volta: 0,
                     breath: false,
@@ -2668,6 +2688,7 @@ mod tests {
             let_ring: false,
             slash_head: false,
             string_number: 0,
+            parenthesized: false,
         };
         let parts = vec![MusicXmlExportPart {
             name: "Piano".to_owned(),
@@ -2784,6 +2805,7 @@ mod tests {
             let_ring: false,
             slash_head: false,
             string_number: 0,
+            parenthesized: false,
         };
         let parts = vec![MusicXmlExportPart {
             name: "Piano".to_owned(),
@@ -2986,6 +3008,7 @@ mod tests {
                     let_ring: false,
                     slash_head: false,
                     string_number: 0,
+                    parenthesized: false,
                     fermata: false,
                     volta: 0,
                     breath: false,
@@ -3013,6 +3036,7 @@ mod tests {
                     let_ring: false,
                     slash_head: false,
                     string_number: 0,
+                    parenthesized: false,
                     fermata: false,
                     volta: 0,
                     breath: false,
@@ -3172,6 +3196,7 @@ mod tests {
                     let_ring: false,
                     slash_head: false,
                     string_number: 0,
+                    parenthesized: false,
                 },
                 MusicXmlExportNote {
                     start_beat: 1.0,
@@ -3199,6 +3224,7 @@ mod tests {
                     let_ring: false,
                     slash_head: false,
                     string_number: 0,
+                    parenthesized: false,
                 },
             ],
         });
@@ -3419,6 +3445,7 @@ mod tests {
                     let_ring: false,
                     slash_head: false,
                     string_number: 0,
+                    parenthesized: false,
                 },
                 MusicXmlExportNote {
                     start_beat: 1.0,
@@ -3446,6 +3473,7 @@ mod tests {
                     let_ring: false,
                     slash_head: false,
                     string_number: 0,
+                    parenthesized: false,
                 },
                 MusicXmlExportNote {
                     start_beat: 2.0,
@@ -3473,6 +3501,7 @@ mod tests {
                     let_ring: false,
                     slash_head: false,
                     string_number: 0,
+                    parenthesized: false,
                 },
                 MusicXmlExportNote {
                     start_beat: 3.0,
@@ -3500,6 +3529,7 @@ mod tests {
                     let_ring: false,
                     slash_head: false,
                     string_number: 0,
+                    parenthesized: false,
                 },
             ],
         });
@@ -3932,6 +3962,77 @@ mod tests {
             .map(|note| note.string_number)
             .collect();
         assert_eq!(digits, vec![3, 6]);
+    }
+
+    #[test]
+    fn parenthesized_round_trip_and_plain_export_emits_none() {
+        // Parenthesized heads export as <notehead
+        // parentheses="yes"> (over the normal/diamond head
+        // text) and parse back; plain notes emit nothing.
+        let mut parts = export_part();
+        parts[0].notes[0].parenthesized = true;
+        parts[0].notes[1].parenthesized = true;
+        parts[0].notes[1].harmonic = true;
+        parts[0].notes[2].slash_head = true;
+        let xml = export_musicxml(&parts, &[], &[], "Paren", &[], &KeySignatureContract::default(), &[]).unwrap();
+        assert_eq!(xml.matches("<notehead parentheses=\"yes\">normal</notehead>").count(), 1, "{xml}");
+        assert_eq!(xml.matches("<notehead parentheses=\"yes\">diamond</notehead>").count(), 1, "{xml}");
+        assert_eq!(xml.matches("<notehead>slash</notehead>").count(), 1, "{xml}");
+        let score = parse_musicxml(&xml).unwrap();
+        let paren: Vec<bool> = score.parts[0]
+            .notes
+            .iter()
+            .map(|note| note.parenthesized)
+            .collect();
+        let harmonic: Vec<bool> = score.parts[0]
+            .notes
+            .iter()
+            .map(|note| note.harmonic)
+            .collect();
+        let slash: Vec<bool> = score.parts[0]
+            .notes
+            .iter()
+            .map(|note| note.slash_head)
+            .collect();
+        assert_eq!(paren, vec![true, true, false]);
+        assert_eq!(harmonic, vec![false, true, false]);
+        assert_eq!(slash, vec![false, false, true]);
+
+        let plain = export_musicxml(&export_part(), &[], &[], "Plain", &[], &KeySignatureContract::default(), &[]).unwrap();
+        assert!(!plain.contains("parentheses"), "paren-free export:\n{plain}");
+    }
+
+    #[test]
+    fn parenthesized_import_maps_notehead_attribute() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1"><part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+<part id="P1">
+<measure number="1"><attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><type>quarter</type><notehead parentheses="yes">normal</notehead></note>
+<note><pitch><step>D</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><type>quarter</type><notehead parentheses="yes">slash</notehead></note>
+<note><pitch><step>E</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><type>quarter</type><notehead parentheses="no">diamond</notehead></note>
+<note><pitch><step>F</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><type>quarter</type></note>
+</measure>
+</part></score-partwise>"#;
+        let score = parse_musicxml(xml).unwrap();
+        let paren: Vec<bool> = score.parts[0]
+            .notes
+            .iter()
+            .map(|note| note.parenthesized)
+            .collect();
+        let slash: Vec<bool> = score.parts[0]
+            .notes
+            .iter()
+            .map(|note| note.slash_head)
+            .collect();
+        let harmonic: Vec<bool> = score.parts[0]
+            .notes
+            .iter()
+            .map(|note| note.harmonic)
+            .collect();
+        assert_eq!(paren, vec![true, true, false, false]);
+        assert_eq!(slash, vec![false, true, false, false]);
+        assert_eq!(harmonic, vec![false, false, true, false]);
     }
 
     #[test]
