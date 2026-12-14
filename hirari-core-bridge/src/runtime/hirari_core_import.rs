@@ -1785,9 +1785,9 @@ mod import_tests {
 
     #[test]
     fn musicxml_export_uses_first_authored_repeat_without_cycle_and_cycle_wins() {
-        // Batch 581: with no cycle enabled the first authored
-        // repeat section is the written MusicXML range; an
-        // enabled cycle takes precedence over authored sections.
+        // Batch 581/590: with no cycle enabled the authored
+        // sections are the written MusicXML ranges; an enabled
+        // cycle leads them (exact duplicates dropped).
         let _guard = crate::tests::native_engine_test_guard();
         let build = |with_cycle: bool| {
             let core = HirariCore::new_offline().expect("offline core must initialize");
@@ -1807,7 +1807,7 @@ mod import_tests {
             if with_cycle {
                 assert!(core.set_cycle_range(
                     core.beats_to_samples(0.0),
-                    core.beats_to_samples(8.0),
+                    core.beats_to_samples(4.0),
                     true,
                 ));
             }
@@ -1816,14 +1816,21 @@ mod import_tests {
                 .expect("MusicXML export must succeed");
             let score = crate::musicxml::read_musicxml(&path).expect("export re-reads");
             let _ = std::fs::remove_file(&path);
-            score.repeat_range.expect("a repeat range must be exported")
+            (
+                score.repeat_range.expect("a repeat range must be exported"),
+                score.repeat_ranges,
+            )
         };
-        let (start, end) = build(false);
+        let ((start, end), ranges) = build(false);
         assert!((start - 4.0).abs() < 1.0e-3, "authored start {start}");
         assert!((end - 12.0).abs() < 1.0e-3, "authored end {end}");
-        let (start, end) = build(true);
-        assert!((start - 0.0).abs() < 1.0e-3, "cycle start wins: {start}");
-        assert!((end - 8.0).abs() < 1.0e-3, "cycle end wins: {end}");
+        assert_eq!(ranges, vec![(4.0, 12.0)]);
+        let ((start, end), ranges) = build(true);
+        assert!((start - 0.0).abs() < 1.0e-3, "cycle leads: {start}");
+        assert!((end - 4.0).abs() < 1.0e-3, "cycle end leads: {end}");
+        // Batch 590: the authored section is written too, after
+        // the cycle, instead of being shadowed by it.
+        assert_eq!(ranges, vec![(0.0, 4.0), (4.0, 12.0)]);
     }
 
     #[test]

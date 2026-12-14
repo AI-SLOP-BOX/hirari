@@ -129,21 +129,29 @@ impl HirariCore {
         // no cycle enabled, the first authored repeat section
         // takes that single written range instead (declared
         // precedence: cycle wins when both exist).
-        let repeat_range = if self.is_loop_enabled() {
+        // Batch 590: every authored section is written too, so
+        // a multi-section score round-trips; the cycle leads
+        // the list and exact duplicates are dropped.
+        let mut repeat_ranges: Vec<(f64, f64)> = Vec::new();
+        if self.is_loop_enabled() {
             let start = self.samples_to_beats(self.cycle_start_sample());
             let end = self.samples_to_beats(self.cycle_end_sample());
-            (end > start).then_some((start, end))
-        } else {
-            self.repeat_sections
-                .lock()
-                .ok()
-                .and_then(|sections| {
-                    sections
-                        .first()
-                        .map(|section| (section.start_beat, section.end_beat))
-                })
-                .filter(|(start, end)| end > start)
-        };
+            if end > start {
+                repeat_ranges.push((start, end));
+            }
+        }
+        if let Ok(sections) = self.repeat_sections.lock() {
+            for section in sections.iter() {
+                let range = (section.start_beat, section.end_beat);
+                if range.1 > range.0
+                    && !repeat_ranges
+                        .iter()
+                        .any(|&(a, b)| (a - range.0).abs() <= 1.0e-6 && (b - range.1).abs() <= 1.0e-6)
+                {
+                    repeat_ranges.push(range);
+                }
+            }
+        }
         if is_mxl {
             let bytes = crate::musicxml::export_musicxml_mxl_with_repeat(
                 &export_parts,
@@ -153,7 +161,7 @@ impl HirariCore {
                 &key_signature_events,
                 &key_signature,
                 &chord_events,
-                repeat_range,
+                &repeat_ranges,
             )
             .map_err(anyhow::Error::msg)?;
             std::fs::write(path, &bytes)
@@ -167,7 +175,7 @@ impl HirariCore {
                 &key_signature_events,
                 &key_signature,
                 &chord_events,
-                repeat_range,
+                &repeat_ranges,
             )
             .map_err(anyhow::Error::msg)?;
             crate::musicxml::write_musicxml(std::path::Path::new(path), &xml)

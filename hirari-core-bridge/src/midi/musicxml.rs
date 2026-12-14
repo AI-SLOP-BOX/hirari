@@ -1464,7 +1464,7 @@ pub fn export_musicxml(
         key_signature_events,
         fallback_key_signature,
         chord_events,
-        None,
+        &[],
     )
 }
 
@@ -1482,7 +1482,7 @@ pub fn export_musicxml_with_repeat(
     key_signature_events: &[crate::project_contracts::KeySignatureEventContract],
     fallback_key_signature: &KeySignatureContract,
     chord_events: &[MusicXmlChordEvent],
-    repeat_range: Option<(f64, f64)>,
+    repeat_ranges: &[(f64, f64)],
 ) -> Result<String, String> {
     export_musicxml_inner(
         parts,
@@ -1492,7 +1492,7 @@ pub fn export_musicxml_with_repeat(
         key_signature_events,
         fallback_key_signature,
         chord_events,
-        repeat_range,
+        repeat_ranges,
     )
 }
 
@@ -1505,9 +1505,12 @@ fn export_musicxml_inner(
     key_signature_events: &[crate::project_contracts::KeySignatureEventContract],
     fallback_key_signature: &KeySignatureContract,
     chord_events: &[MusicXmlChordEvent],
-    repeat_range: Option<(f64, f64)>,
+    repeat_ranges: &[(f64, f64)],
 ) -> Result<String, String> {
-    if let Some((repeat_start, repeat_end)) = repeat_range {
+    // Batch 590: canonicalize the written ranges (validate,
+    // sort by start, dedupe near-identical pairs).
+    let mut repeat_ranges: Vec<(f64, f64)> = repeat_ranges.to_vec();
+    for &(repeat_start, repeat_end) in &repeat_ranges {
         if !repeat_start.is_finite()
             || !repeat_end.is_finite()
             || repeat_start < 0.0
@@ -1517,6 +1520,12 @@ fn export_musicxml_inner(
             return Err("MusicXML repeat range is invalid".into());
         }
     }
+    repeat_ranges.sort_by(|a, b| {
+        a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1))
+    });
+    repeat_ranges.dedup_by(|a, b| {
+        (a.0 - b.0).abs() <= 1.0e-6 && (a.1 - b.1).abs() <= 1.0e-6
+    });
     if parts.is_empty() || parts.len() > MAX_PARTS || title.trim().is_empty() || title.len() > 256 {
         return Err("MusicXML export needs a title and 1–256 parts".into());
     }
@@ -1690,14 +1699,14 @@ fn export_musicxml_inner(
                 ));
             }
             let bar_end = bar_start + bar_length;
-            // Batch 571: forward repeat at the left barline of
-            // the bar containing the range start (in every part).
-            if let Some((repeat_start, _)) = repeat_range {
-                if repeat_start >= *bar_start - 0.000001 && repeat_start < bar_end - 0.000001 {
-                    xml.push_str(
-                        "<barline location=\"left\"><repeat direction=\"forward\"/></barline>",
-                    );
-                }
+            // Batch 571/590: forward repeat at the left barline
+            // of the bar containing a range start (every part).
+            if repeat_ranges.iter().any(|(repeat_start, _)| {
+                *repeat_start >= *bar_start - 0.000001 && *repeat_start < bar_end - 0.000001
+            }) {
+                xml.push_str(
+                    "<barline location=\"left\"><repeat direction=\"forward\"/></barline>",
+                );
             }
             if part_index == 0 {
                 for event in sorted_tempos.iter().filter(|event| {
@@ -1986,12 +1995,12 @@ fn export_musicxml_inner(
             // of the bar containing the range end (in every
             // part; ranges ending past the final bar emit no
             // backward — declared clip by the score end).
-            if let Some((_, repeat_end)) = repeat_range {
-                if repeat_end > *bar_start + 0.000001 && repeat_end <= bar_end + 0.000001 {
-                    xml.push_str(
-                        "<barline location=\"right\"><repeat direction=\"backward\"/></barline>",
-                    );
-                }
+            if repeat_ranges.iter().any(|(_, repeat_end)| {
+                *repeat_end > *bar_start + 0.000001 && *repeat_end <= bar_end + 0.000001
+            }) {
+                xml.push_str(
+                    "<barline location=\"right\"><repeat direction=\"backward\"/></barline>",
+                );
             }
             xml.push_str("</measure>");
         }
@@ -2026,7 +2035,7 @@ pub fn export_musicxml_mxl(
         key_signature_events,
         fallback_key_signature,
         chord_events,
-        None,
+        &[],
     )
 }
 
@@ -2040,7 +2049,7 @@ pub fn export_musicxml_mxl_with_repeat(
     key_signature_events: &[crate::project_contracts::KeySignatureEventContract],
     fallback_key_signature: &KeySignatureContract,
     chord_events: &[MusicXmlChordEvent],
-    repeat_range: Option<(f64, f64)>,
+    repeat_ranges: &[(f64, f64)],
 ) -> Result<Vec<u8>, String> {
     export_musicxml_mxl_inner(
         parts,
@@ -2050,7 +2059,7 @@ pub fn export_musicxml_mxl_with_repeat(
         key_signature_events,
         fallback_key_signature,
         chord_events,
-        repeat_range,
+        repeat_ranges,
     )
 }
 
@@ -2063,7 +2072,7 @@ fn export_musicxml_mxl_inner(
     key_signature_events: &[crate::project_contracts::KeySignatureEventContract],
     fallback_key_signature: &KeySignatureContract,
     chord_events: &[MusicXmlChordEvent],
-    repeat_range: Option<(f64, f64)>,
+    repeat_ranges: &[(f64, f64)],
 ) -> Result<Vec<u8>, String> {
     use std::io::Write as _;
     let xml = export_musicxml_inner(
@@ -2074,7 +2083,7 @@ fn export_musicxml_mxl_inner(
         key_signature_events,
         fallback_key_signature,
         chord_events,
-        repeat_range,
+        repeat_ranges,
     )?;
     let container = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<container><rootfiles><rootfile full-path=\"score.xml\" media-type=\"application/vnd.recordare.musicxml+xml\"/></rootfiles></container>\n";
     let cursor = std::io::Cursor::new(Vec::<u8>::new());
@@ -2743,7 +2752,7 @@ mod tests {
             &[],
             &KeySignatureContract::default(),
             &[],
-            Some((4.0, 12.0)),
+            &[(4.0, 12.0)],
         )
         .unwrap();
         assert!(
@@ -2766,7 +2775,7 @@ mod tests {
             &[],
             &KeySignatureContract::default(),
             &[],
-            Some((4.0, 12.0)),
+            &[(4.0, 12.0)],
         )
         .unwrap();
         assert_eq!(
@@ -2797,7 +2806,7 @@ mod tests {
             &[],
             &KeySignatureContract::default(),
             &[],
-            Some((12.0, 4.0)),
+            &[(12.0, 4.0)],
         )
         .is_err());
         assert!(export_musicxml_with_repeat(
@@ -2808,7 +2817,7 @@ mod tests {
             &[],
             &KeySignatureContract::default(),
             &[],
-            Some((-1.0, 4.0)),
+            &[(-1.0, 4.0)],
         )
         .is_err());
 
@@ -2853,6 +2862,25 @@ mod tests {
             two.repeat_ranges,
             vec![(0.0, 8.0), (8.0, 16.0)],
             "all complete pairs collected in order"
+        );
+
+        // Batch 590: writing several ranges emits one barline
+        // pair per range and parses back to the same list.
+        let multi = export_musicxml_with_repeat(
+            &parts,
+            &[],
+            &[],
+            "Multi",
+            &[],
+            &KeySignatureContract::default(),
+            &[],
+            &[(0.0, 8.0), (8.0, 16.0)],
+        )
+        .unwrap();
+        assert_eq!(
+            parse_musicxml(&multi).unwrap().repeat_ranges,
+            vec![(0.0, 8.0), (8.0, 16.0)],
+            "multi-range export round-trips"
         );
     }
 
