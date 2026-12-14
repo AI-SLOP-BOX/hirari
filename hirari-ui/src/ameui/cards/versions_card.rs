@@ -235,6 +235,7 @@ fn effective_version_selection<'a>(
 struct VersionsUiState {
     selected: Option<String>,
     pending_restore: Option<String>,
+    page_start: usize,
 }
 
 thread_local! {
@@ -255,6 +256,19 @@ fn set_versions_selected(project_path: &str, commit_id: &str) {
         // A pending restore names the previously selected commit;
         // selecting another version must not leave it armed.
         state.pending_restore = None;
+    });
+}
+
+/// Moves the slot window to another page of the listing. Paging only
+/// changes which commits the fixed slots paint; it never touches the
+/// selection or an armed restore, so the diff readout and the confirm
+/// row keep naming the same version.
+fn set_versions_page_start(project_path: &str, page_start: usize) {
+    VERSIONS_UI_STATE.with(|cell| {
+        cell.borrow_mut()
+            .entry(project_path.to_owned())
+            .or_default()
+            .page_start = page_start;
     });
 }
 
@@ -324,8 +338,48 @@ fn cached_version_diff(
 /// commits exist yet. Fixed like the history card's slots: a newly
 /// committed version would otherwise insert layout nodes mid-rebuild,
 /// which the retained layout cannot absorb — with fixed slots a new
-/// commit only changes slot contents.
+/// commit only changes slot contents. The slots paint one page of the
+/// newest-first listing at a time (see [`versions_page_range`]);
+/// commits past the current page stay reachable through the OLDER /
+/// NEWER buttons instead of being cut off below the first page.
 const VERSION_VISIBLE_ROWS: usize = 8;
+
+/// The page the fixed slots paint: `[start, end)` global indexes into
+/// the newest-first listing, at most one page long. An unaligned or
+/// stale `page_start` aligns down and clamps to the last page, so a
+/// stored page can never point past the end of the listing.
+fn versions_page_range(page_start: usize, total: usize) -> (usize, usize) {
+    if total == 0 {
+        return (0, 0);
+    }
+    let last_start = (total - 1) / VERSION_VISIBLE_ROWS * VERSION_VISIBLE_ROWS;
+    let start = (page_start / VERSION_VISIBLE_ROWS * VERSION_VISIBLE_ROWS).min(last_start);
+    (start, (start + VERSION_VISIBLE_ROWS).min(total))
+}
+
+/// Page start for the OLDER button: the page after the current one, or
+/// `None` when already on the last page (the button stays disabled).
+fn versions_older_page_start(page_start: usize, total: usize) -> Option<usize> {
+    let (start, _) = versions_page_range(page_start, total);
+    let next = start + VERSION_VISIBLE_ROWS;
+    (next < total).then_some(next)
+}
+
+/// Page start for the NEWER button: the page before the current one,
+/// or `None` when already on the first page (disabled then).
+fn versions_newer_page_start(page_start: usize, total: usize) -> Option<usize> {
+    let (start, _) = versions_page_range(page_start, total);
+    (start > 0).then(|| start - VERSION_VISIBLE_ROWS)
+}
+
+/// The footer's listing segment for the page being painted.
+fn versions_page_caption(page_start: usize, page_end: usize, total: usize) -> String {
+    if total > VERSION_VISIBLE_ROWS {
+        format!("Showing versions {}–{} of {total} · ", page_start + 1, page_end)
+    } else {
+        format!("{total} version(s) · ")
+    }
+}
 
 /// Fixed slot-row height, identical for entry and pad slots (see the
 /// slot-count note on [`VERSION_VISIBLE_ROWS`]).
@@ -392,8 +446,9 @@ impl HirariAmeApp {
         let commits: &[VersionCommitRow] = snapshot
             .as_ref()
             .map_or(&[][..], |snapshot| snapshot.commits.as_slice());
+        let (page_start, page_end) = versions_page_range(ui_state.page_start, commits.len());
         for slot in 0..VERSION_VISIBLE_ROWS {
-            match commits.get(slot) {
+            match commits.get(page_start + slot) {
                 Some(commit) => {
                     let is_head = head.as_deref() == Some(commit.commit_id.as_str());
                     let is_selected = selected_id.as_deref() == Some(commit.commit_id.as_str());
@@ -589,19 +644,57 @@ impl HirariAmeApp {
                     .to_owned()
             }
             (Some(snapshot), Some(_)) => {
-                let mut footer = if snapshot.commits.len() > VERSION_VISIBLE_ROWS {
-                    format!(
-                        "Showing the {VERSION_VISIBLE_ROWS} newest of {} versions · ",
-                        snapshot.commits.len()
-                    )
-                } else {
-                    format!("{} version(s) · ", snapshot.commits.len())
-                };
+                let mut footer =
+                    versions_page_caption(page_start, page_end, snapshot.commits.len());
                 footer.push_str("Select a version to compare it with HEAD.");
                 footer
             }
         };
         rows.push(View::Caption(footer));
+
+        // Page navigation over the fixed slots. The row always paints
+        // (each button disabled at its end of the listing), so paging
+        // changes only slot contents, never the node census.
+        let page_tooltip = if commits.is_empty() {
+            "No saved versions".to_owned()
+        } else {
+            format!(
+                "Showing versions {}–{} of {} (newest first)",
+                page_start + 1,
+                page_end,
+                commits.len()
+            )
+        };
+        let older_target = versions_older_page_start(page_start, commits.len());
+        let older_path = path_key.clone();
+        let older_button = ButtonView::new("OLDER VERSIONS")
+            .small()
+            .secondary()
+            .action_id("versions.older")
+            .tooltip(page_tooltip.clone())
+            .disabled(older_target.is_none())
+            .on_press(move |_| {
+                if let Some(target) = older_target {
+                    set_versions_page_start(&older_path, target);
+                }
+            });
+        let newer_target = versions_newer_page_start(page_start, commits.len());
+        let newer_path = path_key.clone();
+        let newer_button = ButtonView::new("NEWER VERSIONS")
+            .small()
+            .secondary()
+            .action_id("versions.newer")
+            .tooltip(page_tooltip)
+            .disabled(newer_target.is_none())
+            .on_press(move |_| {
+                if let Some(target) = newer_target {
+                    set_versions_page_start(&newer_path, target);
+                }
+            });
+        rows.push(View::HStack(vec![
+            older_button.into(),
+            newer_button.into(),
+        ]));
         View::Card(vec![View::VStack(rows)])
     }
 }
@@ -700,6 +793,56 @@ mod tests {
             "without HEAD the newest commit is the selection"
         );
         assert_eq!(effective_version_selection(&[], None, None), None);
+    }
+
+    #[test]
+    fn versions_page_navigation_matrix() {
+        let total = 2 * VERSION_VISIBLE_ROWS + 3;
+        // First page by default: OLDER reaches page two, NEWER stays
+        // disabled.
+        assert_eq!(versions_page_range(0, total), (0, VERSION_VISIBLE_ROWS));
+        assert_eq!(
+            versions_older_page_start(0, total),
+            Some(VERSION_VISIBLE_ROWS)
+        );
+        assert_eq!(versions_newer_page_start(0, total), None);
+        // An unaligned stored start aligns down to its page.
+        assert_eq!(
+            versions_page_range(VERSION_VISIBLE_ROWS + 2, total),
+            (VERSION_VISIBLE_ROWS, 2 * VERSION_VISIBLE_ROWS)
+        );
+        // The last page clamps its end to the total and re-enables
+        // NEWER back to the previous page start.
+        let last = 2 * VERSION_VISIBLE_ROWS;
+        assert_eq!(versions_page_range(last, total), (last, total));
+        assert_eq!(versions_older_page_start(last, total), None);
+        assert_eq!(
+            versions_newer_page_start(last, total),
+            Some(VERSION_VISIBLE_ROWS)
+        );
+        // A stale start past the end falls back to the last page
+        // instead of paging into the void.
+        assert_eq!(versions_page_range(usize::MAX, total), (last, total));
+        assert_eq!(versions_page_range(total, total), (last, total));
+        // Empty listing: empty range and no navigation either way.
+        assert_eq!(versions_page_range(0, 0), (0, 0));
+        assert_eq!(versions_older_page_start(0, 0), None);
+        assert_eq!(versions_newer_page_start(0, 0), None);
+        // A single page holds everything: navigation stays disabled.
+        assert_eq!(versions_page_range(0, 3), (0, 3));
+        assert_eq!(versions_older_page_start(0, 3), None);
+        assert_eq!(versions_newer_page_start(0, 3), None);
+        // The footer caption names the painted page only when the
+        // listing actually overflows the slots.
+        assert_eq!(
+            versions_page_caption(VERSION_VISIBLE_ROWS, total, total),
+            format!(
+                "Showing versions {}–{} of {total} · ",
+                VERSION_VISIBLE_ROWS + 1,
+                total
+            )
+        );
+        assert_eq!(versions_page_caption(0, 3, 3), "3 version(s) · ");
     }
 
     #[test]
@@ -867,6 +1010,128 @@ mod tests {
                     listing.commits[0].parent.as_deref(),
                     Some(beta.commit_id.as_str()),
                     "the previous HEAD stays reachable as the revert parent"
+                );
+
+                let _ = std::fs::remove_dir_all(&dir);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// Seeds one more commit than the fixed slots paint, then pages
+    /// the slot window: OLDER puts the overflow commit in slot 0 and
+    /// selecting it names that commit, NEWER returns to the first
+    /// page. Paging alone never changes the selection.
+    #[test]
+    fn versions_paging_reaches_commits_beyond_the_first_page() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let (dir, path) = versions_fixture();
+                let path_text = path.to_string_lossy().into_owned();
+
+                // Seed VERSION_VISIBLE_ROWS + 1 commits through the
+                // engine's own save path + the store's CLI entry
+                // point, oldest first, so the first page holds the
+                // newest VERSION_VISIBLE_ROWS and the overflow commit
+                // sits alone on page two.
+                let track = core.add_audio_track();
+                assert_ne!(track, 0);
+                let mut ids_oldest_first = Vec::new();
+                for index in 0..=VERSION_VISIBLE_ROWS {
+                    assert!(core.set_tempo(90.0 + index as f32));
+                    assert!(core.save_project(&path_text), "save {index} must succeed");
+                    let store =
+                        hirari_core_bridge::project_history::ProjectHistoryStore::open_project_file(
+                            &path,
+                        )
+                        .expect("history store must open");
+                    let committed = store
+                        .commit_file(&path, &format!("state-{index}"))
+                        .expect("commit must land");
+                    drop(store);
+                    ids_oldest_first.push(committed.commit_id);
+                }
+                let listing =
+                    parse_project_versions(&core.project_versions_diagnostic_json(&path_text))
+                        .expect("seeded listing must parse");
+                assert_eq!(
+                    listing.commits.len(),
+                    VERSION_VISIBLE_ROWS + 1,
+                    "the seeded listing must overflow the first page"
+                );
+                let overflow_id = ids_oldest_first[0].clone();
+                let head_id = ids_oldest_first[VERSION_VISIBLE_ROWS].clone();
+                assert_eq!(listing.commits[0].commit_id, head_id);
+                assert_eq!(listing.commits[VERSION_VISIBLE_ROWS].commit_id, overflow_id);
+
+                *app.project_path.borrow_mut() = Some(path_text.clone());
+                app.workspace_screen.set("PROJECT".to_owned());
+                app.show_genesis.set(false);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 4000,
+                    },
+                )
+                .unwrap();
+                assert_eq!(
+                    versions_ui_state(&path_text).page_start, 0,
+                    "paging starts on the newest page"
+                );
+
+                // OLDER moves the slot window to page two: slot 0 now
+                // paints the overflow commit, and selecting it stores
+                // exactly that commit.
+                let older = harness
+                    .find_button_by_action("versions.older")
+                    .expect("older paging button must paint");
+                assert!(harness.click_button(older).unwrap());
+                assert_eq!(
+                    versions_ui_state(&path_text).page_start,
+                    VERSION_VISIBLE_ROWS,
+                    "OLDER must move the slot window to the second page"
+                );
+                harness.refresh().unwrap();
+                let overflow_button = harness
+                    .find_button_by_action("versions.select.0")
+                    .expect("page-two slot 0 must paint as a select button");
+                assert!(harness.click_button(overflow_button).unwrap());
+                assert_eq!(
+                    versions_ui_state(&path_text).selected.as_deref(),
+                    Some(overflow_id.as_str()),
+                    "selecting page-two slot 0 must name the overflow commit"
+                );
+
+                // NEWER returns to the first page without touching
+                // the selection; slot 0 is HEAD again.
+                let newer = harness
+                    .find_button_by_action("versions.newer")
+                    .expect("newer paging button must paint");
+                assert!(harness.click_button(newer).unwrap());
+                assert_eq!(
+                    versions_ui_state(&path_text).page_start, 0,
+                    "NEWER must move the slot window back to the first page"
+                );
+                assert_eq!(
+                    versions_ui_state(&path_text).selected.as_deref(),
+                    Some(overflow_id.as_str()),
+                    "paging alone must not change the selection"
+                );
+                harness.refresh().unwrap();
+                let head_button = harness
+                    .find_button_by_action("versions.select.0")
+                    .expect("first-page slot 0 must paint as a select button");
+                assert!(harness.click_button(head_button).unwrap());
+                assert_eq!(
+                    versions_ui_state(&path_text).selected.as_deref(),
+                    Some(head_id.as_str()),
+                    "selecting first-page slot 0 must name HEAD again"
                 );
 
                 let _ = std::fs::remove_dir_all(&dir);
