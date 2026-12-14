@@ -48,9 +48,16 @@ pub fn write_wave64_float32(
         .len()
         .checked_mul(4)
         .ok_or(WavExportError::FileTooLarge)? as u64;
-    let data_chunk = 24u64
-        .checked_add(payload_bytes)
-        .and_then(|v| v.checked_add((8 - (v % 8)) % 8))
+    // The declared chunk size excludes the 8-byte alignment padding
+    // (Sony WAVE64 spec: chunk size fields do not include padding);
+    // the padding is still written and counted in the outer RIFF
+    // size. Readers take the payload from the declared size, so
+    // counting the padding here would append a phantom zero sample
+    // (mono) or a partial frame (odd channel counts) on read-back.
+    let data_chunk_size =
+        24u64.checked_add(payload_bytes).ok_or(WavExportError::FileTooLarge)?;
+    let data_chunk = data_chunk_size
+        .checked_add((8 - (data_chunk_size % 8)) % 8)
         .ok_or(WavExportError::FileTooLarge)?;
     let file_size = 40u64
         .checked_add(40)
@@ -88,7 +95,7 @@ pub fn write_wave64_float32(
             .map_err(io_error)?;
         file.write_all(&32u16.to_le_bytes()).map_err(io_error)?;
         file.write_all(&DATA_GUID).map_err(io_error)?;
-        file.write_all(&data_chunk.to_le_bytes())
+        file.write_all(&data_chunk_size.to_le_bytes())
             .map_err(io_error)?;
         for sample in samples {
             file.write_all(&sample.to_le_bytes()).map_err(io_error)?;
@@ -342,6 +349,32 @@ mod wave64_tests {
         assert_eq!((rate, channels), (48_000, 3));
         assert_eq!(restored, samples);
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn odd_payloads_round_trip_without_padding_samples() {
+        // Payloads that are not 8-byte multiples carry alignment
+        // padding on disk (mono 1 frame: 4 bytes + 4 pad; 3-channel
+        // 1 frame: 12 + 4). The declared data chunk size excludes it,
+        // so neither a phantom sample nor a partial frame comes back.
+        for (name, channels, samples) in [
+            ("mono1", 1u16, vec![0.5f32]),
+            ("mono3", 1, vec![0.5, -0.25, 0.75]),
+            ("tri1", 3, vec![0.5, -0.25, 0.75]),
+        ] {
+            let path = temp_path(name);
+            write_wave64_float32(&path, &samples, 48_000, channels).expect("write");
+            let (rate, restored_channels, restored) =
+                read_wave64_float32(&path).expect("read");
+            assert_eq!((rate, restored_channels), (48_000, channels), "{name}");
+            assert_eq!(restored, samples, "{name}");
+            // Data chunk: after the 40-byte RIFF header and the
+            // 40-byte fmt chunk, its size field sits at offset 96.
+            let bytes = fs::read(&path).expect("read bytes");
+            let declared = u64::from_le_bytes(bytes[96..104].try_into().unwrap());
+            assert_eq!(declared, 24 + samples.len() as u64 * 4, "{name}");
+            let _ = fs::remove_file(path);
+        }
     }
 
     #[test]

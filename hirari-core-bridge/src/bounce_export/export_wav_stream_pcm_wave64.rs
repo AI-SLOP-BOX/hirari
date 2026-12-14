@@ -396,7 +396,9 @@ impl Wave64FloatStream {
             byte_rate,
             channels,
             bytes_per_frame as u16,
-            padded_payload_bytes,
+            // Declared chunk size excludes the alignment padding the
+            // stream appends at finish (counted in the file size).
+            payload_bytes,
         );
         if let Err(error) = header {
             drop(file);
@@ -522,7 +524,7 @@ pub(crate) fn write_wave64_stream_header(
     byte_rate: u32,
     channels: u16,
     block_align: u16,
-    padded_payload_bytes: u64,
+    payload_bytes: u64,
 ) -> Result<(), WavExportError> {
     const RIFF_GUID: [u8; 16] = [
         0x52, 0x49, 0x46, 0x46, 0x2e, 0x91, 0xcf, 0x11, 0xa5, 0xd6, 0x28, 0xdb, 0x04, 0xc1, 0x00,
@@ -554,7 +556,7 @@ pub(crate) fn write_wave64_stream_header(
         .map_err(io_error)?;
     file.write_all(&32u16.to_le_bytes()).map_err(io_error)?;
     file.write_all(&DATA_GUID).map_err(io_error)?;
-    file.write_all(&(24u64 + padded_payload_bytes).to_le_bytes())
+    file.write_all(&(24u64 + payload_bytes).to_le_bytes())
         .map_err(io_error)?;
     Ok(())
 }
@@ -621,5 +623,38 @@ pub unsafe extern "C" fn hirari_wav_wave64_stream_frames(stream: *const std::ffi
 pub unsafe extern "C" fn hirari_wav_wave64_stream_free(stream: *mut std::ffi::c_void) {
     if !stream.is_null() {
         drop(Box::from_raw(stream.cast::<Wave64FloatStream>()));
+    }
+}
+
+#[cfg(test)]
+mod wave64_stream_padding_tests {
+    use super::*;
+
+    #[test]
+    fn mono_stream_round_trips_without_padding_sample() {
+        // One mono frame is a 4-byte payload plus 4 alignment
+        // padding bytes; the declared chunk size excludes it, so
+        // read-back yields exactly the written sample.
+        let path = std::env::temp_dir().join(format!(
+            "hirari-wave64-stream-pad-{}-mono.w64",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let bytes = path.to_str().unwrap().as_bytes();
+        let stream = unsafe {
+            hirari_wav_wave64_stream_create(bytes.as_ptr().cast(), bytes.len(), 1, 48_000, 1)
+        };
+        assert!(!stream.is_null());
+        let channel = [0.5f32];
+        let channels = [channel.as_ptr()];
+        assert_eq!(unsafe { hirari_wav_wave64_stream_write(stream, channels.as_ptr(), 1) }, 1);
+        assert_eq!(unsafe { hirari_wav_wave64_stream_finish(stream) }, 1);
+        unsafe { hirari_wav_wave64_stream_free(stream) };
+
+        let (rate, channels, samples) =
+            crate::export::read_wave64_float32(&path).expect("wave64 round trip");
+        assert_eq!((rate, channels), (48_000, 1));
+        assert_eq!(samples, [0.5]);
+        let _ = std::fs::remove_file(path);
     }
 }
