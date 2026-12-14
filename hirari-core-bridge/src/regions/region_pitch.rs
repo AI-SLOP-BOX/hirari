@@ -19,8 +19,6 @@ use crate::region_warp::HirariWarpMarker;
 
 /// Matches the host's buffer bound for offline analysis.
 const MAX_ANALYSIS_SAMPLES: u64 = 16_000_000;
-/// Sample rates below this are treated as unset, like the native analysis did.
-const MIN_SOURCE_RATE: f64 = 8000.0;
 const MAX_CHANNELS: usize = 32;
 
 /// Analyzer tuning retained from the native analyzer's defaults.
@@ -42,8 +40,13 @@ impl Drop for RetainedAudio {
     }
 }
 
+/// Rates outside the shared supported range are treated as unset, like
+/// the native analysis did below its floor, so the caller's rate stands.
+/// The range matches the job dispatcher's own admission gate, so a
+/// stored rate past its ceiling falls back instead of reaching the
+/// analysis kernel as-is.
 fn rate_or(default: f64, candidate: f64) -> f64 {
-    if candidate.is_finite() && candidate >= MIN_SOURCE_RATE {
+    if crate::dsp_limits::is_supported_sample_rate(candidate) {
         candidate
     } else {
         default
@@ -60,7 +63,7 @@ pub unsafe extern "C" fn hirari_region_pitch_analyze(
     region_id: u32,
     sample_rate: f64,
 ) -> bool {
-    if host.is_null() || !sample_rate.is_finite() || sample_rate <= 0.0 {
+    if host.is_null() || !crate::dsp_limits::is_supported_sample_rate(sample_rate) {
         return false;
     }
     let Some(ops) = host_ops() else {
@@ -186,9 +189,24 @@ mod tests {
     }
 
     #[test]
+    fn rate_or_falls_back_above_the_ceiling_and_keeps_the_bounds() {
+        for rejected in [384_000.1, 1_000_000.0, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(rate_or(44_100.0, rejected), 44_100.0, "{rejected}");
+        }
+        for accepted in [
+            crate::dsp_limits::MIN_SAMPLE_RATE,
+            crate::dsp_limits::MAX_SAMPLE_RATE,
+        ] {
+            assert_eq!(rate_or(44_100.0, accepted), accepted, "{accepted}");
+        }
+    }
+
+    #[test]
     fn null_host_and_invalid_rate_are_rejected() {
         assert!(!unsafe { hirari_region_pitch_analyze(ptr::null_mut(), 1, 1, 48_000.0) });
         assert!(!unsafe { hirari_region_pitch_analyze(1usize as *mut c_void, 1, 1, 0.0) });
         assert!(!unsafe { hirari_region_pitch_analyze(1usize as *mut c_void, 1, 1, f64::NAN) });
+        assert!(!unsafe { hirari_region_pitch_analyze(1usize as *mut c_void, 1, 1, 1.0) });
+        assert!(!unsafe { hirari_region_pitch_analyze(1usize as *mut c_void, 1, 1, 384_001.0) });
     }
 }
