@@ -147,6 +147,15 @@ pub(crate) unsafe fn render_bounce_request(
     let repeat_sections = plan_result.repeat_follow.clone();
     let mut repeat_latched = vec![false; repeat_sections.len()];
     let mut timeline_pos = plan_result.playhead_start;
+    // Batch 588: the stage filter reads the engine block's
+    // latches, which the offline path otherwise never sets —
+    // reset them at render start and mirror each jump below.
+    let repeat_block = unsafe { store(host, STORE_ENGINE_BLOCK) };
+    let published_sections = bounce_repeat_sections(host, store);
+    if !repeat_block.is_null() {
+        // SAFETY: the block handle is the engine's own.
+        unsafe { crate::engine_block_host::hirari_engine_block_reset_repeat_latches(repeat_block) };
+    }
     while offset < total {
         let bits = session.control_bits();
         if bits & CONTROL_CANCEL != 0 {
@@ -197,14 +206,34 @@ pub(crate) unsafe fn render_bounce_request(
         offset += u64::from(frames);
         timeline_pos += u64::from(frames);
         if !repeat_sections.is_empty() {
-            if let Some(target) = crate::engine_clock::repeat_jump_target(
-                timeline_pos,
-                &repeat_sections,
-                &mut repeat_latched,
-            ) {
+            if let Some((section_index, target)) =
+                crate::engine_clock::repeat_jump_target_indexed(
+                    timeline_pos,
+                    &repeat_sections,
+                    &mut repeat_latched,
+                )
+            {
                 // SAFETY: the host owns the offline transport this
                 // bounce set at the start (and restores at the end).
                 unsafe { set_transport(host, target, 1) };
+                // Batch 588: mirror the latch into the engine
+                // window (by published-window index) so the
+                // stage filter mutes volta endings per pass.
+                if !repeat_block.is_null() {
+                    if let Some(published_index) = published_sections
+                        .iter()
+                        .position(|section| *section == repeat_sections[section_index])
+                    {
+                        // SAFETY: the block handle is the engine's own.
+                        unsafe {
+                            crate::engine_block_host::hirari_engine_block_set_repeat_latched(
+                                repeat_block,
+                                published_index as u32,
+                                1,
+                            )
+                        };
+                    }
+                }
                 timeline_pos = target;
             }
         }

@@ -606,6 +606,47 @@ pub unsafe extern "C" fn hirari_engine_block_repeat_sections(
     count as u32
 }
 
+/// Sets one published section's already-jumped latch
+/// (batch 588): the offline bounce loop mirrors its jumps
+/// here so the stage filter sees the same pass state the
+/// realtime chunk planner would have produced. Returns zero
+/// when the index is outside the published window.
+///
+/// # Safety
+/// `state` must be null or a pointer from [`hirari_engine_block_create`].
+#[no_mangle]
+pub unsafe extern "C" fn hirari_engine_block_set_repeat_latched(
+    state: *mut c_void,
+    index: u32,
+    latched: u8,
+) -> u8 {
+    let Some(state) = block(state) else {
+        return 0;
+    };
+    let count = state.repeat_count.load(Ordering::Acquire) as usize;
+    if index as usize >= count.min(MAX_REPEAT_SECTIONS) {
+        return 0;
+    }
+    state.repeat_latched[index as usize].store(latched != 0, Ordering::Release);
+    1
+}
+
+/// Clears every published section latch (batch 588): the
+/// bounce loop calls this at render start so a previous
+/// realtime session's latches cannot leak into the render.
+///
+/// # Safety
+/// `state` must be null or a pointer from [`hirari_engine_block_create`].
+#[no_mangle]
+pub unsafe extern "C" fn hirari_engine_block_reset_repeat_latches(state: *mut c_void) {
+    let Some(state) = block(state) else {
+        return;
+    };
+    for slot in &state.repeat_latched {
+        slot.store(false, Ordering::Release);
+    }
+}
+
 /// Snapshot of the published repeat window plus latch states
 /// for one callback-side evaluation (batch 574).
 pub(super) fn repeat_snapshot(state: &EngineBlockState) -> (Vec<(u64, u64)>, Vec<bool>) {

@@ -217,6 +217,18 @@ pub fn repeat_jump_target(
     sections: &[(u64, u64)],
     latched: &mut [bool],
 ) -> Option<u64> {
+    repeat_jump_target_indexed(playhead, sections, latched).map(|(_, target)| target)
+}
+
+/// Indexed twin of [`repeat_jump_target`] (batch 588): returns
+/// the jumped section's index so callers can mirror the latch
+/// into driver-visible state (the bounce loop's jump must be
+/// visible to the block stage filter, which owns the latches).
+pub fn repeat_jump_target_indexed(
+    playhead: u64,
+    sections: &[(u64, u64)],
+    latched: &mut [bool],
+) -> Option<(usize, u64)> {
     for (index, (start, _)) in sections.iter().enumerate() {
         if playhead < *start {
             if let Some(slot) = latched.get_mut(index) {
@@ -230,7 +242,7 @@ pub fn repeat_jump_target(
             if let Some(slot) = latched.get_mut(index) {
                 *slot = true;
             }
-            return Some(*start);
+            return Some((index, *start));
         }
     }
     None

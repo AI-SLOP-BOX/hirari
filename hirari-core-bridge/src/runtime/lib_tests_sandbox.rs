@@ -379,6 +379,98 @@ fn midi_only_bounce_uses_scheduled_note_end_instead_of_silent_fallback_tail() {
 }
 
 #[test]
+fn bounce_volta_notes_sound_only_on_their_pass() {
+    // Batch 588: rendered-audio proof of volta playback (batch
+    // 585 filter + batch 575 bounce following). Inside the
+    // authored section (beats 4..20), the volta-1 note sounds
+    // only on pass 1 and the volta-2 note only on the repeat
+    // pass; the plain in-section note sounds on both.
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core must initialize");
+    let path = std::env::temp_dir().join(format!(
+        "hirari-volta-bounce-{}-{}.wav",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    core.clear_midi_notes();
+    let at = |beat: f64| core.beats_to_samples(beat);
+    let mut common = midi_contract(0, 60, at(0.0), "");
+    common.length_samples = at(2.0) - at(0.0);
+    let mut volta1 = midi_contract(0, 64, at(8.0), "");
+    volta1.length_samples = at(12.0) - at(8.0);
+    volta1.volta = 1;
+    let mut plain = midi_contract(0, 62, at(12.0), "");
+    plain.length_samples = at(16.0) - at(12.0);
+    let mut volta2 = midi_contract(0, 67, at(16.0), "");
+    volta2.length_samples = at(20.0) - at(16.0);
+    volta2.volta = 2;
+    assert!(core.replace_midi_note_contracts(vec![common, volta1, plain, volta2], false));
+    assert!(core.upsert_repeat_section(1, 4.0, 20.0));
+    assert!(core.bounce_project(path.to_str().unwrap(), 0), "bounce must succeed");
+
+    let bytes = std::fs::read(&path).expect("bounce output exists");
+    let _ = std::fs::remove_file(path);
+    assert_eq!(&bytes[0..4], b"RIFF");
+    let channels = u16::from_le_bytes([bytes[22], bytes[23]]) as usize;
+    let bits = u16::from_le_bytes([bytes[34], bytes[35]]) as usize;
+    assert_eq!(bits, 16, "PCM16 bounce expected");
+    let sample_rate = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]) as f64;
+    let data_size = u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]) as usize;
+    let frames = data_size / (channels * 2);
+    let mono: Vec<f64> = (0..frames)
+        .map(|frame| {
+            let base = 44 + frame * channels * 2;
+            let mut sum = 0.0f64;
+            for channel in 0..channels {
+                let raw = i16::from_le_bytes([bytes[base + channel * 2], bytes[base + channel * 2 + 1]]);
+                sum += f64::from(raw) / 32_768.0;
+            }
+            sum / channels as f64
+        })
+        .collect();
+    let spb = (at(1.0) - at(0.0)) as usize;
+    assert!(spb > 0);
+    // Output layout (120 bpm): beats 0..20 pass 1 (section
+    // 4..20 inside), then the section repeats: pass 2 starts
+    // at output beat 20, so timeline beat b maps to output
+    // beat 20 + (b - 4) on pass 2. Total content beats = 36.
+    assert!(
+        frames >= spb * 35,
+        "bounce must include the repeated pass: {frames} frames at {spb}/beat"
+    );
+    let goertzel = |start_beat: f64, pitch: u8| -> f64 {
+        let freq = 440.0 * 2f64.powf((f64::from(pitch) - 69.0) / 12.0);
+        let lo = ((start_beat + 1.0) * spb as f64) as usize;
+        let hi = ((start_beat + 3.0) * spb as f64) as usize;
+        let mut re = 0.0f64;
+        let mut im = 0.0f64;
+        for (index, sample) in mono[lo..hi.min(frames)].iter().enumerate() {
+            let phase = 2.0 * std::f64::consts::PI * freq * index as f64 / sample_rate;
+            re += sample * phase.cos();
+            im -= sample * phase.sin();
+        }
+        re * re + im * im
+    };
+    let db = |present: f64, absent: f64| 10.0 * (present / absent.max(1.0e-30)).log10();
+    let common_db = goertzel(0.0, 60);
+    let pass1_v1 = db(goertzel(8.0, 64), goertzel(8.0, 67));
+    let pass1_plain = goertzel(12.0, 62);
+    let pass2_plain = goertzel(28.0, 62);
+    let pass2_v2 = db(goertzel(32.0, 67), goertzel(32.0, 64));
+    eprintln!(
+        "volta-bounce: common {common_db:.3e}, pass1 v1/v2 {pass1_v1:.1} dB, pass2 v2/v1 {pass2_v2:.1} dB, plain p1 {pass1_plain:.3e} p2 {pass2_plain:.3e}"
+    );
+    assert!(common_db > 1.0e-3, "common note must sound: {common_db:e}");
+    assert!(pass1_plain > 1.0e-3, "plain note sounds on pass 1: {pass1_plain:e}");
+    assert!(pass2_plain > 1.0e-3, "plain note sounds on pass 2: {pass2_plain:e}");
+    assert!(pass1_v1 > 12.0, "volta 1 sounds and volta 2 is muted on pass 1: {pass1_v1} dB");
+    assert!(pass2_v2 > 12.0, "volta 2 sounds and volta 1 is muted on pass 2: {pass2_v2} dB");
+}
+
+#[test]
 fn midi_note_edit_history_roundtrips_native_and_project_mirrors() {
     let _guard = native_engine_test_guard();
     let core = crate::HirariCore::new().expect("core must initialize");
