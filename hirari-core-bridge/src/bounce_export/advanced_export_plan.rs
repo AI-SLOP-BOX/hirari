@@ -212,8 +212,14 @@ fn output_channel_count(source: u16, mode: ExportChannelMode) -> Result<u16, Str
 }
 
 fn valid_bit_depth(codec: CodecRust, depth: u16) -> bool {
-    match codec { CodecRust::Wav | CodecRust::Aiff => matches!(depth, 16 | 24 | 32),
-        CodecRust::Flac => matches!(depth, 16 | 24), CodecRust::Mp3 | CodecRust::Aac => depth == 16 }
+    // Mirror the depths the advanced renderer actually writes
+    // (`ExportFormatRust::validate` + `publish_rendered_stem`): the
+    // AIFF writer takes 8-bit samples, while the FLAC encoder's
+    // intermediate is PCM16, so a 24-bit FLAC plan would promise a
+    // depth the render cannot deliver.
+    match codec { CodecRust::Wav => matches!(depth, 16 | 24 | 32),
+        CodecRust::Aiff => matches!(depth, 8 | 16 | 24 | 32),
+        CodecRust::Flac | CodecRust::Mp3 | CodecRust::Aac => depth == 16 }
 }
 
 fn codec_extension(codec: CodecRust) -> &'static str {

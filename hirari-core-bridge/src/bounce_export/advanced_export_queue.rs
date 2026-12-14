@@ -265,6 +265,21 @@ mod export_plan_tests {
     }
 
     #[test]
+    fn plan_bit_depths_match_the_writers() {
+        // The AIFF writer takes 8-bit samples, so an 8-bit AIFF plan
+        // must not be refused; the FLAC encoder writes PCM16 only, so
+        // a 24-bit FLAC plan must not promise a depth it cannot render.
+        let mut request = request(); request.channel_ids = vec![1];
+        request.codec = CodecRust::Aiff; request.bit_depth = 8;
+        let plan = plan_export(&request, &channels(), &[]).unwrap();
+        assert!(plan.files.iter().all(|file| file.filename.ends_with(".aiff")));
+        request.codec = CodecRust::Flac; request.bit_depth = 24;
+        assert!(plan_export(&request, &channels(), &[]).is_err());
+        request.bit_depth = 16;
+        assert!(plan_export(&request, &channels(), &[]).is_ok());
+    }
+
+    #[test]
     fn overwrite_allows_disk_replacement_but_not_duplicate_plan_outputs() {
         let mut request = request();
         request.channel_ids = vec![1];
