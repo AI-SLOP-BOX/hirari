@@ -482,8 +482,22 @@ pub(in crate::dawproject) fn build_project_xml(
         .markers
         .iter()
         .map(|marker| {
+            // Standard marker attributes carry only id/time/name: a
+            // non-empty color and a range end ride as custom
+            // color/endBeat attributes (only when set, so plain
+            // markers keep the historical byte shape; re-import
+            // defaults to no color and a point marker when absent).
+            let color_attr = if marker.color.is_empty() {
+                String::new()
+            } else {
+                format!(" color=\"{}\"", escape_xml(&marker.color))
+            };
+            let end_beat_attr = match marker.end_beat {
+                Some(end_beat) => format!(" endBeat=\"{end_beat:.9}\""),
+                None => String::new(),
+            };
             format!(
-                "<Marker id=\"marker-{}\" time=\"{:.9}\" name=\"{}\"/>",
+                "<Marker id=\"marker-{}\" time=\"{:.9}\" name=\"{}\"{color_attr}{end_beat_attr}/>",
                 marker.id,
                 marker.beat,
                 escape_xml(&marker.label)

@@ -213,12 +213,57 @@ pub fn import_dawproject_file(
         let label = marker.attribute("name").unwrap_or("Marker").trim();
         if !label.is_empty() {
             let label = bounded_utf8(label, 128);
+            let beat = beat.max(0.0);
+            // Custom color/endBeat attributes (see export): forgiving
+            // parse — absent, unparseable, over-long, or non-ranging
+            // values read as the defaults (no color / point marker),
+            // matching files written by other DAWs. The end follows
+            // the marker's own time unit, like the start above.
+            let color = marker
+                .attribute("color")
+                .filter(|value| value.len() <= 32 && !value.contains('\0'))
+                .unwrap_or_default()
+                .to_owned();
+            let end_beat = optional_number(&marker, "endBeat")
+                .and_then(|end| match marker_unit {
+                    "beats" => Some(end),
+                    "seconds" if end >= 0.0 => {
+                        let sample = (end * sample_rate).round();
+                        (sample.is_finite() && sample <= u64::MAX as f64)
+                            .then(|| sample as u64)
+                            .and_then(|sample| {
+                                samples_to_beats(sample, sample_rate, &tempo_events, base_bpm)
+                                    .ok()
+                            })
+                    }
+                    _ => None,
+                })
+                .filter(|end| *end > beat);
+            // The exported id is `marker-<n>` (see export): keep it
+            // when present and unused, otherwise fall back to the
+            // next free id above the largest seen so far, mirroring
+            // the repeat-section import below.
+            let parsed_id = marker
+                .attribute("id")
+                .and_then(|id| id.strip_prefix("marker-"))
+                .and_then(|id| id.parse::<u32>().ok())
+                .filter(|id| *id > 0);
+            let id = match parsed_id {
+                Some(id) if !markers.iter().any(|existing: &MarkerContract| existing.id == id) => id,
+                _ => markers
+                    .iter()
+                    .map(|existing: &MarkerContract| existing.id)
+                    .max()
+                    .unwrap_or(0)
+                    .checked_add(1)
+                    .context("marker id range exceeded")?,
+            };
             markers.push(MarkerContract {
-                id: u32::try_from(markers.len() + 1).context("marker id range exceeded")?,
+                id,
                 label,
-                beat: beat.max(0.0),
-                color: String::new(),
-                end_beat: None,
+                beat,
+                color,
+                end_beat,
             });
         }
     }

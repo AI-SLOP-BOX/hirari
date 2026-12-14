@@ -711,13 +711,25 @@ mod tests {
                 end_beat: 32.0,
             },
         ];
-        document.markers = vec![MarkerContract {
-            id: 1,
-            label: "Intro".to_string(),
-            beat: 0.0,
-            color: "#ff8800".to_string(),
-            end_beat: None,
-        }];
+        // Arrangement markers: the authored one carries a color, a
+        // range end, and a non-sequential id (all must round-trip);
+        // the plain one stays attribute-free on export.
+        document.markers = vec![
+            MarkerContract {
+                id: 4,
+                label: "Intro".to_string(),
+                beat: 0.0,
+                color: "#ff8800".to_string(),
+                end_beat: Some(4.0),
+            },
+            MarkerContract {
+                id: 9,
+                label: "Verse".to_string(),
+                beat: 8.0,
+                color: String::new(),
+                end_beat: None,
+            },
+        ];
         document.validate().unwrap();
 
         let archive = root.join("roundtrip.dawproject");
@@ -725,6 +737,29 @@ mod tests {
             .expect("export must succeed");
         assert_eq!(report.audio_clip_count, 1);
         assert_eq!(report.embedded_media_count, 1);
+
+        // The authored marker rides as custom color/endBeat
+        // attributes; the plain marker keeps the historical
+        // attribute-free byte shape.
+        let mut exported_project_xml = String::new();
+        ZipArchive::new(File::open(&archive).unwrap())
+            .unwrap()
+            .by_name("project.xml")
+            .unwrap()
+            .read_to_string(&mut exported_project_xml)
+            .unwrap();
+        assert!(
+            exported_project_xml.contains(
+                "<Marker id=\"marker-4\" time=\"0.000000000\" name=\"Intro\" \
+                 color=\"#ff8800\" endBeat=\"4.000000000\"/>"
+            ),
+            "authored marker attributes must export: {exported_project_xml}"
+        );
+        assert!(
+            exported_project_xml
+                .contains("<Marker id=\"marker-9\" time=\"8.000000000\" name=\"Verse\"/>"),
+            "plain marker must stay attribute-free: {exported_project_xml}"
+        );
 
         let destination = root.join("imported.hirari");
         let report = import_dawproject_file(&archive, &destination, 48_000.0)
@@ -804,9 +839,26 @@ mod tests {
         assert_eq!(plain.string_number, 0, "plain note stays string-free: {plain:?}");
         assert!(!plain.parenthesized, "plain note stays paren-free: {plain:?}");
         assert_eq!(plain.volta, 2, "second ending must round-trip: {plain:?}");
-        assert_eq!(loaded.markers.len(), 1);
-        assert_eq!(loaded.markers[0].label, "Intro");
-        assert_eq!(loaded.markers[0].beat, 0.0);
+        assert_eq!(
+            loaded.markers,
+            vec![
+                MarkerContract {
+                    id: 4,
+                    label: "Intro".to_string(),
+                    beat: 0.0,
+                    color: "#ff8800".to_string(),
+                    end_beat: Some(4.0),
+                },
+                MarkerContract {
+                    id: 9,
+                    label: "Verse".to_string(),
+                    beat: 8.0,
+                    color: String::new(),
+                    end_beat: None,
+                },
+            ],
+            "marker ids, colors, and range ends must round-trip"
+        );
         assert!(loaded.cycle_enabled, "cycle must round-trip: {loaded:?}");
         assert_eq!(loaded.cycle_start_sample, 96_000, "cycle start must round-trip");
         assert_eq!(loaded.cycle_end_sample, 288_000, "cycle end must round-trip");
@@ -834,6 +886,10 @@ mod tests {
         let destination2 = root.join("imported2.hirari");
         import_dawproject_file(&archive2, &destination2, 48_000.0).unwrap();
         let loaded2 = ProjectDocument::load(destination2.to_str().unwrap()).unwrap();
+        assert_eq!(
+            loaded2.markers, loaded.markers,
+            "markers must be unchanged by the second cycle"
+        );
         let archive3 = root.join("third.dawproject");
         export_dawproject_file(&loaded2, &destination2, &archive3).unwrap();
         assert_eq!(
