@@ -1,16 +1,78 @@
-//! Session mixer snapshots for the AmeUI shell.
+//! Mixer snapshots for the AmeUI shell.
 //!
 //! Cubase's MixConsole snapshots: capture the whole mixer state (faders,
 //! pans, mutes, solos, sends, VCA groups) under a name and restore it later.
-//! These live in the session (not the project archive): the card labels say
-//! "session" so nothing pretends to be persisted.
+//! The engine store is authoritative and rides the project document, so
+//! snapshots saved with a project are still there after a reload: the card
+//! enumerates the engine store (by index, the order apply/remove address)
+//! instead of only what this session captured. The UI mirror remains as a
+//! fallback for paints with no engine.
 use crate::ameui::*;
+
+/// The snapshot name carried by one `recall_mix_snapshot_json` envelope,
+/// or `None` for a refusal (out-of-range index, malformed JSON) and for an
+/// ok envelope without a name. Pure so the enumeration policy is testable.
+fn mix_snapshot_name_from_recall(recall_json: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(recall_json).ok()?;
+    if value.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+        return None;
+    }
+    value
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .map(|name| name.to_owned())
+}
+
+/// Engine snapshot names in store (index) order, by probing the recall
+/// envelope at successive indices until it refuses. The catalog/names
+/// envelopes are sorted by name, but apply/remove address snapshots by
+/// store index — enumerating those would pair the wrong name with an
+/// index whenever the two orders differ. Recall-by-index is the only
+/// enumeration that matches the indices the row buttons dispatch.
+fn mix_snapshot_store_order_names(core: &HirariCore) -> Vec<String> {
+    let mut names = Vec::new();
+    while let Some(name) =
+        mix_snapshot_name_from_recall(&core.recall_mix_snapshot_json(names.len()))
+    {
+        names.push(name);
+    }
+    names
+}
+
+/// Next capture name not already taken (case-insensitively, matching the
+/// engine store's duplicate handling, which overwrites a same-name
+/// snapshot in place). Counting alone reuses a live name after a reload
+/// or a delete-then-capture, silently replacing that snapshot.
+fn next_mix_snapshot_name(existing: &[String]) -> String {
+    let mut next = existing.len() + 1;
+    loop {
+        let candidate = format!("SNAP {:02}", next);
+        if !existing
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(&candidate))
+        {
+            return candidate;
+        }
+        next += 1;
+    }
+}
 
 impl HirariAmeApp {
     pub(crate) fn mixer_snapshots_card_view(&self) -> View {
         let snapshots = self.mixer_snapshots.get();
+        // Engine rows win when an engine is attached: the store survives
+        // save/reload, so snapshots captured in an earlier session (or
+        // before this mirror existed) must still list and restore. The
+        // mirror only paints when there is no engine to enumerate.
+        let snapshot_names: Vec<String> = match self.core.as_ref() {
+            Some(core) => mix_snapshot_store_order_names(core),
+            None => snapshots
+                .iter()
+                .map(|(name, _payload)| name.clone())
+                .collect(),
+        };
         let mut rows: Vec<View> = Vec::new();
-        for (index, (name, _payload)) in snapshots.iter().enumerate() {
+        for (index, name) in snapshot_names.iter().enumerate() {
             let restore_core = self.core.clone();
             let restore_tracks = self.tracks.clone();
             let restore_vca = self.vca_groups.clone();
@@ -61,7 +123,7 @@ impl HirariAmeApp {
                 .small()
                 .ghost()
                 .action_id(format!("mixer.snapshot.delete.{index}"))
-                .tooltip("Delete this session snapshot")
+                .tooltip("Delete this snapshot")
                 .on_press(move |_| {
                     let Some(core) = &delete_core else {
                         delete_status.set("MIXER SNAPSHOT FAILED: ENGINE UNAVAILABLE".to_owned());
@@ -104,7 +166,7 @@ impl HirariAmeApp {
             .small()
             .secondary()
             .action_id("mixer.snapshot.capture")
-            .tooltip("Capture the current mixer state as a session snapshot")
+            .tooltip("Capture the current mixer state as a snapshot")
             .on_press(move |_| {
                 let Some(core) = &capture_core else {
                     capture_status.set("MIXER SNAPSHOT FAILED: ENGINE UNAVAILABLE".to_owned());
@@ -138,8 +200,7 @@ impl HirariAmeApp {
                 let states_json = serde_json::to_string(&states).unwrap_or_default();
                 let plugins_json = serde_json::to_string(&plugins).unwrap_or_default();
                 let routing_json = core.audio_routes_json();
-                let count = capture_snapshots.get().len();
-                let name = format!("SNAP {:02}", count + 1);
+                let name = next_mix_snapshot_name(&mix_snapshot_store_order_names(core));
                 let result = core.take_mix_snapshot_with_plugins_and_routing_json(
                     &name,
                     &states_json,
@@ -161,13 +222,13 @@ impl HirariAmeApp {
             });
         let mut body = vec![View::HStack(vec![
             icon("save"),
-            View::Text("MIXER SNAPSHOTS (SESSION)".to_owned()).font_size(14),
+            View::Text("MIXER SNAPSHOTS".to_owned()).font_size(14),
             View::Spacer,
             View::from(capture_button).frame(Some(78), Some(24)),
         ])];
-        if snapshots.is_empty() {
+        if snapshot_names.is_empty() {
             body.push(View::Caption(
-                "No session snapshots. Capture the desk before a rough balance so you can return to it."
+                "No mixer snapshots. Capture the desk before a rough balance so you can return to it."
                     .to_owned(),
             ));
         } else {
@@ -285,6 +346,123 @@ mod tests {
                 assert!(
                     (applied - 0.75).abs() < 0.01,
                     "restore after delete must apply B's fader 0.75, got {applied}"
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn snapshot_recall_name_parses_only_ok_named_envelopes() {
+        assert_eq!(
+            mix_snapshot_name_from_recall(r#"{"ok":true,"index":0,"name":"SNAP 01"}"#).as_deref(),
+            Some("SNAP 01")
+        );
+        // Refusals and malformed envelopes end the store-order probe.
+        assert_eq!(
+            mix_snapshot_name_from_recall(r#"{"ok":false,"code":"snapshot_not_found"}"#),
+            None
+        );
+        assert_eq!(mix_snapshot_name_from_recall(r#"{"ok":true}"#), None);
+        assert_eq!(mix_snapshot_name_from_recall("not json"), None);
+        assert_eq!(mix_snapshot_name_from_recall(""), None);
+    }
+
+    #[test]
+    fn next_snapshot_name_never_reuses_a_live_name() {
+        assert_eq!(next_mix_snapshot_name(&[]), "SNAP 01");
+        assert_eq!(
+            next_mix_snapshot_name(&["SNAP 01".to_owned(), "SNAP 02".to_owned()]),
+            "SNAP 03"
+        );
+        // Delete-then-capture: the count alone would reuse SNAP 02 and
+        // overwrite the surviving snapshot in place.
+        assert_eq!(next_mix_snapshot_name(&["SNAP 02".to_owned()]), "SNAP 03");
+        // The engine dedups case-insensitively, so the check must too.
+        assert_eq!(next_mix_snapshot_name(&["snap 01".to_owned()]), "SNAP 02");
+    }
+
+    #[test]
+    fn engine_only_snapshot_paints_and_restores_after_mirror_loss() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                app.show_genesis.set(false);
+                app.workspace_screen.set("MASTER".to_owned());
+                app.show_snapshots.set(true);
+                // The spectrum panel defaults on and would push the
+                // snapshots card below the test viewport fold.
+                app.show_spectrum.set(false);
+                let track = core.add_audio_track();
+                assert_ne!(track, 0);
+
+                let fader_of = |app: &HirariAmeApp| {
+                    app.tracks
+                        .get()
+                        .iter()
+                        .find(|item| item.id == track)
+                        .map(|item| item.volume)
+                        .expect("track must be mirrored")
+                };
+
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1240,
+                        height: 1400,
+                    },
+                )
+                .unwrap();
+
+                // Capture SNAP 01 at fader 0.3 through the card button.
+                core.set_track_fader(track, 0.3);
+                harness.app().refresh_arrange_state(&core);
+                let _ = harness.refresh();
+                let capture = harness
+                    .find_button_by_action("mixer.snapshot.capture")
+                    .expect("capture button must paint");
+                // The click may error rebuilding the retained layout
+                // with the new row inserted (same pattern as the
+                // delete/restore test above); assert the result instead.
+                let _ = harness.click_button(capture);
+                let _ = harness.refresh();
+                assert_eq!(
+                    mix_snapshot_store_order_names(&core),
+                    vec!["SNAP 01".to_owned()]
+                );
+
+                // Simulate a UI restart/reload: the session mirror is
+                // gone, but the engine store still holds the snapshot.
+                harness.app().mixer_snapshots.set(Vec::new());
+                core.set_track_fader(track, 0.9);
+                harness.app().refresh_arrange_state(&core);
+                let _ = harness.refresh();
+                let restore = harness
+                    .find_button_by_action("mixer.snapshot.restore.0")
+                    .expect("engine-only snapshot must paint a restore row");
+                let _ = harness.click_button(restore);
+                let _ = harness.refresh();
+                let applied = fader_of(harness.app());
+                assert!(
+                    (applied - 0.3).abs() < 0.01,
+                    "restore must apply the engine-only snapshot's fader 0.3, got {applied}"
+                );
+
+                // Capturing again must not reuse SNAP 01 (which would
+                // overwrite it in place): the engine name derives from
+                // the store, not the empty mirror.
+                let capture = harness
+                    .find_button_by_action("mixer.snapshot.capture")
+                    .expect("capture button must still paint");
+                let _ = harness.click_button(capture);
+                let _ = harness.refresh();
+                assert_eq!(
+                    mix_snapshot_store_order_names(&core),
+                    vec!["SNAP 01".to_owned(), "SNAP 02".to_owned()]
                 );
             })
             .unwrap()
