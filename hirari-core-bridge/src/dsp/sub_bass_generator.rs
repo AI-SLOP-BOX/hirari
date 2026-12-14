@@ -41,8 +41,8 @@ impl SubBassGeneratorEngine {
     }
 
     pub fn prepare_to_play(&mut self, sample_rate: f64) {
-        self.sample_rate = if sample_rate.is_finite() {
-            sample_rate.clamp(1_000.0, 384_000.0)
+        self.sample_rate = if crate::dsp_limits::is_supported_sample_rate(sample_rate) {
+            sample_rate
         } else {
             44_100.0
         };
@@ -230,5 +230,50 @@ pub unsafe extern "C" fn hirari_sub_bass_process(
         state.process(left, None);
     } else {
         state.process(left, Some(std::slice::from_raw_parts_mut(right, frames)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SubBassGeneratorEngine;
+
+    #[test]
+    fn unsupported_sample_rates_fall_back_to_the_module_default() {
+        for rejected in [
+            0.0,
+            -1.0,
+            100.0,
+            1_000.0,
+            7_999.9,
+            384_000.1,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            assert_eq!(
+                SubBassGeneratorEngine::new(rejected).sample_rate,
+                44_100.0,
+                "{rejected} must fall back"
+            );
+        }
+    }
+
+    #[test]
+    fn supported_sample_rates_are_kept_exactly() {
+        for accepted in [8_000.0, 44_100.0, 48_000.0, 96_000.0, 384_000.0] {
+            assert_eq!(SubBassGeneratorEngine::new(accepted).sample_rate, accepted);
+        }
+    }
+
+    #[test]
+    fn prepare_uses_the_same_gate_as_the_constructor() {
+        let mut engine = SubBassGeneratorEngine::new(48_000.0);
+        engine.prepare_to_play(96_000.0);
+        assert_eq!(engine.sample_rate, 96_000.0);
+        for rejected in [1_000.0, 7_999.9, 384_000.1, f64::NAN] {
+            engine.prepare_to_play(48_000.0);
+            engine.prepare_to_play(rejected);
+            assert_eq!(engine.sample_rate, 44_100.0, "{rejected} must fall back");
+        }
     }
 }
