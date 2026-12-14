@@ -387,8 +387,7 @@ fn validate_regions_and_midi_action(action: &CommandAction) -> Result<(), String
                     || source_path.trim().is_empty()
                     || source_path.len() > 4096
                     || source_path.contains('\0')
-                    || *sample_rate == 0
-                    || *sample_rate > 384_000
+                    || !crate::dsp_limits::is_supported_sample_rate(f64::from(*sample_rate))
                     || *ticks_per_beat == 0
                     || *ticks_per_beat > 32_768 =>
                 {
@@ -481,4 +480,30 @@ fn validate_regions_and_midi_action(action: &CommandAction) -> Result<(), String
             _ => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod openutau_import_midi_validation_tests {
+    fn import_midi(sample_rate: u32) -> Result<(), String> {
+        super::validate_regions_and_midi_action(&super::CommandAction::OpenUtauImportMidi {
+            track_id: 1,
+            source_path: "notes.ust".into(),
+            sample_rate,
+            ticks_per_beat: 480,
+        })
+    }
+
+    #[test]
+    fn openutau_import_midi_uses_the_shared_sample_rate_gate() {
+        // The recording arms in this module admit only the shared
+        // 8000..=384000 Hz range, and imported note positions land on
+        // the project timeline at this rate, so sub-floor rates must
+        // be rejected here rather than converted as-is downstream.
+        for rejected in [0, 1, 7_999, 384_001] {
+            assert!(import_midi(rejected).is_err(), "{rejected} must be rejected");
+        }
+        for accepted in [8_000, 44_100, 384_000] {
+            assert!(import_midi(accepted).is_ok(), "{accepted} must be accepted");
+        }
+    }
 }
