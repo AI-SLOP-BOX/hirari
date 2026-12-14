@@ -494,8 +494,36 @@ pub(in crate::dawproject) fn build_project_xml(
     } else {
         format!("<RepeatSections id=\"repeat-sections\" timeUnit=\"beats\">{repeats}</RepeatSections>")
     };
+    // Batch 584: the enabled transport cycle rides along as a
+    // custom <Cycle> in the Transport section (only when set,
+    // so plain exports stay byte-identical).
+    let cycle_xml = if document.cycle_enabled
+        && document.cycle_end_sample > document.cycle_start_sample
+    {
+        match (
+            samples_to_beats(
+                document.cycle_start_sample,
+                document.sample_rate,
+                &tempo_events,
+                base_tempo,
+            ),
+            samples_to_beats(
+                document.cycle_end_sample,
+                document.sample_rate,
+                &tempo_events,
+                base_tempo,
+            ),
+        ) {
+            (Ok(start), Ok(end)) if end > start => {
+                format!("<Cycle timeUnit=\"beats\" start=\"{start:.9}\" end=\"{end:.9}\"/>")
+            }
+            _ => String::new(),
+        }
+    } else {
+        String::new()
+    };
     let project_xml = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Project version=\"1.0\"><Application name=\"Hirari\" version=\"{}\"/><Transport><Tempo id=\"tempo-base\" name=\"Tempo\" unit=\"bpm\" min=\"20\" max=\"666\" value=\"{base_tempo:.9}\"/><TimeSignature id=\"time-signature-base\" name=\"Time Signature\" numerator=\"{numerator}\" denominator=\"{denominator}\"/></Transport><Structure>{structure}</Structure><Arrangement id=\"arrangement\"><Lanes id=\"arrangement-lanes\" timeUnit=\"beats\">{lanes}</Lanes>{markers_xml}{repeats_xml}<TempoAutomation id=\"tempo-automation\" timeUnit=\"beats\"><Target parameter=\"tempo-base\"/>{tempo_points}</TempoAutomation><TimeSignatureAutomation id=\"time-signature-automation\" timeUnit=\"beats\"><Target parameter=\"time-signature-base\"/>{signature_points}</TimeSignatureAutomation></Arrangement></Project>",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Project version=\"1.0\"><Application name=\"Hirari\" version=\"{}\"/><Transport><Tempo id=\"tempo-base\" name=\"Tempo\" unit=\"bpm\" min=\"20\" max=\"666\" value=\"{base_tempo:.9}\"/><TimeSignature id=\"time-signature-base\" name=\"Time Signature\" numerator=\"{numerator}\" denominator=\"{denominator}\"/>{cycle_xml}</Transport><Structure>{structure}</Structure><Arrangement id=\"arrangement\"><Lanes id=\"arrangement-lanes\" timeUnit=\"beats\">{lanes}</Lanes>{markers_xml}{repeats_xml}<TempoAutomation id=\"tempo-automation\" timeUnit=\"beats\"><Target parameter=\"tempo-base\"/>{tempo_points}</TempoAutomation><TimeSignatureAutomation id=\"time-signature-automation\" timeUnit=\"beats\"><Target parameter=\"time-signature-base\"/>{signature_points}</TimeSignatureAutomation></Arrangement></Project>",
         env!("CARGO_PKG_VERSION")
     );
     Ok((project_xml, media))

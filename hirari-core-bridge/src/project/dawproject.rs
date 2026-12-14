@@ -690,6 +690,11 @@ mod tests {
         // Batch 566: volta ending role on the authored note only.
         document.midi_notes[0].volta = 1;
         document.midi_notes[1].volta = 2;
+        // Batch 584: the enabled transport cycle rides along
+        // too (beats 4..12 at the fixture's 120 bpm / 48 kHz).
+        document.cycle_start_sample = 96_000;
+        document.cycle_end_sample = 288_000;
+        document.cycle_enabled = true;
         // Batch 580: authored repeat sections ride along too.
         document.repeat_sections = vec![
             crate::project_contracts::RepeatSectionContract {
@@ -794,6 +799,9 @@ mod tests {
         assert_eq!(loaded.markers.len(), 1);
         assert_eq!(loaded.markers[0].label, "Intro");
         assert_eq!(loaded.markers[0].beat, 0.0);
+        assert!(loaded.cycle_enabled, "cycle must round-trip: {loaded:?}");
+        assert_eq!(loaded.cycle_start_sample, 96_000, "cycle start must round-trip");
+        assert_eq!(loaded.cycle_end_sample, 288_000, "cycle end must round-trip");
         assert_eq!(
             loaded.repeat_sections,
             vec![

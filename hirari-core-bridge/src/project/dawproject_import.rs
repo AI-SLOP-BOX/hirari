@@ -284,6 +284,31 @@ pub fn import_dawproject_file(
         }
         repeat_sections = accepted;
     }
+    // Batch 584: transport cycle (custom element, beats or
+    // seconds); the first valid range wins.
+    let mut cycle_start_sample = 0u64;
+    let mut cycle_end_sample = 0u64;
+    let mut cycle_enabled = false;
+    if let Some(cycle_node) = root
+        .descendants()
+        .find(|node| node.has_tag_name("Cycle"))
+    {
+        let unit = cycle_node.attribute("timeUnit").unwrap_or("beats");
+        if let (Some(start), Some(end)) = (
+            optional_number(&cycle_node, "start"),
+            optional_number(&cycle_node, "end"),
+        ) {
+            let start_sample =
+                timeline_position_to_samples(start, unit, sample_rate, &tempo_events, base_bpm)?;
+            let end_sample =
+                timeline_position_to_samples(end, unit, sample_rate, &tempo_events, base_bpm)?;
+            if end_sample > start_sample {
+                cycle_start_sample = start_sample;
+                cycle_end_sample = end_sample;
+                cycle_enabled = true;
+            }
+        }
+    }
     // Canonical Hirari region order is track document order, then start.
     // A DAWproject lists clips in file order, which need not agree, and
     // the document validator would refuse the unsorted table.
@@ -329,9 +354,9 @@ pub fn import_dawproject_file(
         },
         sample_rate,
         master_gain: 1.0,
-        cycle_start_sample: 0,
-        cycle_end_sample: 0,
-        cycle_enabled: false,
+        cycle_start_sample,
+        cycle_end_sample,
+        cycle_enabled,
         punch_start_sample: None,
         punch_end_sample: None,
         punch_enabled: false,
