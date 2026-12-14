@@ -78,10 +78,15 @@ impl AnalysisCore {
     }
 
     fn update_loudness(&mut self, left: &[f32], right: &[f32], sample_rate: f64) {
+        // Admission mirrors the shared supported-rate range
+        // (8_000..=384_000 Hz, finite): the spectrum paths fed below
+        // already refuse out-of-range rates, so the loudness
+        // statistics (and the 3-second window sized from the rate)
+        // must refuse them too instead of computing on an absurd
+        // rate. Out-of-range rates leave every statistic untouched.
         if left.is_empty()
             || left.len() != right.len()
-            || !sample_rate.is_finite()
-            || sample_rate <= 0.0
+            || !crate::dsp_limits::is_supported_sample_rate(sample_rate)
         {
             return;
         }
@@ -424,6 +429,60 @@ mod tests {
             [-70.0, -70.0, -70.0, -100.0],
             "reset must restore freshly-created stats"
         );
+    }
+
+    #[test]
+    fn unsupported_sample_rates_leave_loudness_stats_untouched() {
+        let loud: Vec<f32> = (0..512)
+            .map(|i| {
+                (2.0 * std::f64::consts::PI * 1_000.0 * i as f64 / 48_000.0).sin() as f32 * 0.5
+            })
+            .collect();
+        for rejected in [
+            0.0,
+            -1.0,
+            1.0,
+            100.0,
+            7_999.9,
+            384_000.1,
+            1.0e9,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let handle = StatsHandle::new();
+            unsafe {
+                hirari_analysis_engine_update(
+                    handle.0,
+                    loud.as_ptr(),
+                    loud.as_ptr(),
+                    loud.len() as u32,
+                    rejected,
+                )
+            };
+            assert_eq!(
+                handle.stats(),
+                [-70.0, -70.0, -70.0, -100.0],
+                "rate {rejected} must leave the loudness stats untouched"
+            );
+        }
+        for accepted in [8_000.0, 48_000.0, 384_000.0] {
+            let handle = StatsHandle::new();
+            unsafe {
+                hirari_analysis_engine_update(
+                    handle.0,
+                    loud.as_ptr(),
+                    loud.as_ptr(),
+                    loud.len() as u32,
+                    accepted,
+                )
+            };
+            let stats = handle.stats();
+            assert!(
+                stats[0] > -70.0 && stats[1] > -70.0,
+                "rate {accepted} must still update momentary/short-term loudness: {stats:?}"
+            );
+        }
     }
 
     #[test]
