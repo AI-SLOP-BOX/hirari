@@ -5937,7 +5937,8 @@ fn score_pdf_bytes_multi_paper(
 // draw objects in draw-tag order consuming one path each
 // (BEGIN_CLIP consumes the clip shape, END_CLIP its dummy).
 // Linear and radial gradients decode to PDF shadings
-// (batch 586, Pad extend only); sweep gradients, blur rects
+// (batch 586, Pad extend only); sweep gradients decode as
+// angular wedge slices (batch 591, Pad only); blur rects
 // and glyph runs remain unsupported and fail loudly (declared).
 
 #[derive(Debug, Clone, PartialEq)]
@@ -6543,6 +6544,31 @@ fn ramp_stop_colors(
     out
 }
 
+/// Samples a resolved stop list at fraction `f` (batch 591,
+/// for sweep wedge fills).
+fn ramp_color_at(stops: &[(f64, [f64; 3])], f: f64) -> [f64; 3] {
+    let f = f.clamp(0.0, 1.0);
+    if stops.is_empty() {
+        return [0.0, 0.0, 0.0];
+    }
+    if f <= stops[0].0 {
+        return stops[0].1;
+    }
+    for pair in stops.windows(2) {
+        let (o0, c0) = pair[0];
+        let (o1, c1) = pair[1];
+        if f <= o1 {
+            let t = if o1 > o0 { (f - o0) / (o1 - o0) } else { 0.0 };
+            return [
+                c0[0] + (c1[0] - c0[0]) * t,
+                c0[1] + (c1[1] - c0[1]) * t,
+                c0[2] + (c1[2] - c0[2]) * t,
+            ];
+        }
+    }
+    stops[stops.len() - 1].1
+}
+
 fn score_pdf_vector_bytes(
     scene: &vello::Scene,
     canvas_w: f64,
@@ -6910,7 +6936,154 @@ fn decode_vector_page_rect(
                     "f\n"
                 });
             }
-            0x254 | 0x2D4 => {
+            0x254 => {
+                // Batch 591: sweep gradients have no native PDF
+                // shading; approximate with angular wedge slices
+                // (solid mid-angle colors, Pad extend only).
+                let offset = word_ix;
+                let f32word = |ix: usize| -> Result<f64, String> {
+                    Ok(f64::from(f32::from_bits(draw_word(ix)?)))
+                };
+                let path = paths
+                    .get(path_ix)
+                    .ok_or_else(|| "vector export: path/draw mismatch".to_owned())?;
+                path_ix += 1;
+                let flags = path.style_flags;
+                let stroke = flags & 0x8000_0000 != 0;
+                let even_odd = flags & 0x4000_0000 != 0;
+                let center = (f32word(word_ix + 1)?, f32word(word_ix + 2)?);
+                let t0 = f32word(word_ix + 3)?;
+                let t1 = f32word(word_ix + 4)?;
+                word_ix += 5;
+                let ramp = enc
+                    .resources
+                    .patches
+                    .iter()
+                    .find_map(|patch| match patch {
+                        Patch::Ramp {
+                            draw_data_offset,
+                            stops,
+                            extend,
+                            ..
+                        } if *draw_data_offset == offset => Some((stops.clone(), *extend)),
+                        _ => None,
+                    })
+                    .ok_or_else(|| "vector export: gradient ramp patch not found".to_owned())?;
+                if ramp.1 != vello::peniko::Extend::Pad {
+                    return Err(format!(
+                        "vector export: unsupported gradient extend {:?}",
+                        ramp.1
+                    ));
+                }
+                let stops = ramp_stop_colors(enc, ramp.0);
+                if stops.is_empty() {
+                    return Err("vector export: gradient ramp has no stops".to_owned());
+                }
+                let span = t1 - t0;
+                if span.is_finite() && span != 0.0 {
+                    // Coverage radius from the path's own points.
+                    let mut radius = 1.0f64;
+                    let mut visit = |x: f64, y: f64, radius: &mut f64| {
+                        let d = ((x - center.0).powi(2) + (y - center.1).powi(2)).sqrt();
+                        if d > *radius {
+                            *radius = d;
+                        }
+                    };
+                    for seg in &path.segs {
+                        match *seg {
+                            VectorSeg::Move(x, y) | VectorSeg::Line(x, y) => {
+                                visit(x, y, &mut radius)
+                            }
+                            VectorSeg::Quad(x1, y1, x2, y2) => {
+                                visit(x1, y1, &mut radius);
+                                visit(x2, y2, &mut radius);
+                            }
+                            VectorSeg::Cubic(x1, y1, x2, y2, x3, y3) => {
+                                visit(x1, y1, &mut radius);
+                                visit(x2, y2, &mut radius);
+                                visit(x3, y3, &mut radius);
+                            }
+                            VectorSeg::Close => {}
+                        }
+                    }
+                    let radius = radius * 1.05 + 1.0;
+                    let wedges = ((span.abs() * 72.0).ceil() as i32).clamp(8, 360) as usize;
+                    let sector = |content: &mut String, a0: f64, a1: f64| {
+                        let mut segs = vec![VectorSeg::Move(center.0, center.1)];
+                        for step in 0..=2 {
+                            let angle =
+                                (a0 + (a1 - a0) * (step as f64 / 2.0)) * std::f64::consts::TAU;
+                            segs.push(VectorSeg::Line(
+                                center.0 + radius * angle.cos(),
+                                center.1 + radius * angle.sin(),
+                            ));
+                        }
+                        segs.push(VectorSeg::Close);
+                        emit_vector_path(content, &segs, path.transform, &to_page);
+                    };
+                    let mut paint_wedge = |content: &mut String, a0: f64, a1: f64, color: [f64; 3]| {
+                        content.push_str("q\n");
+                        sector(content, a0, a1);
+                        content.push_str("W n\n");
+                        if stroke {
+                            content.push_str(&format!(
+                                "{:.4} {:.4} {:.4} RG\n",
+                                color[0], color[1], color[2]
+                            ));
+                            content.push_str(&format!("{:.2} w\n", path.line_width * sx));
+                            let cap = match flags & 0x0C00_0000 {
+                                0x0800_0000 => 1,
+                                0x0400_0000 => 2,
+                                _ => 0,
+                            };
+                            content.push_str(&format!("{cap} J\n"));
+                            let join_bits = flags & 0x3000_0000;
+                            let join = match join_bits {
+                                0x1000_0000 => 0,
+                                0x2000_0000 => 1,
+                                _ => 2,
+                            };
+                            content.push_str(&format!("{join} j\n"));
+                            if join_bits == 0x1000_0000 {
+                                let miter = f16_bits_to_f64((flags & 0xFFFF) as u16);
+                                content.push_str(&format!("{miter:.2} M\n"));
+                            }
+                        } else {
+                            content.push_str(&format!(
+                                "{:.4} {:.4} {:.4} rg\n",
+                                color[0], color[1], color[2]
+                            ));
+                        }
+                        emit_vector_path(content, &path.segs, path.transform, &to_page);
+                        content.push_str(if stroke {
+                            "S\n"
+                        } else if even_odd {
+                            "f*\n"
+                        } else {
+                            "f\n"
+                        });
+                        content.push_str("Q\n");
+                    };
+                    for index in 0..wedges {
+                        let f0 = index as f64 / wedges as f64;
+                        let f1 = (index + 1) as f64 / wedges as f64;
+                        let mid = (f0 + f1) / 2.0;
+                        paint_wedge(
+                            &mut content,
+                            t0 + span * f0,
+                            t0 + span * f1,
+                            ramp_color_at(&stops, mid),
+                        );
+                    }
+                    // Pad remainder: the rest of the turn past
+                    // the sweep end takes the end color.
+                    if span.abs() < 1.0 {
+                        let remainder_end = if span > 0.0 { t0 + 1.0 } else { t0 - 1.0 };
+                        paint_wedge(&mut content, t1, remainder_end, ramp_color_at(&stops, 1.0));
+                    }
+                }
+            }
+            0x2D4 => {
                 return Err(format!(
                     "vector export: unsupported brush tag {:#x}",
                     tag.0
@@ -8407,7 +8580,7 @@ impl HirariAmeApp {
     /// operators; text strips become traced outline paths
     /// (batch 550 — the painter's draw_text rasterizes first).
     /// Unsupported brushes
-    /// (sweep gradients/blur/glyphs) fail loudly; linear/radial gradients decode to shadings (batch 586).
+    /// (blur/glyphs) fail loudly; linear/radial gradients decode to shadings (batch 586) and sweep gradients to wedge slices (batch 591).
     pub(in crate::ameui) fn export_score_pdf_vector(
         &self,
         path: &std::path::Path,
@@ -10347,7 +10520,8 @@ mod tests {
         assert!(contains(b"/C0 [1.0000 0.0000 0.0000]"), "red stop");
         assert!(contains(b"/C1 [0.0000 0.0000 1.0000]"), "blue stop");
 
-        // Sweep gradients remain unsupported (declared).
+        // Batch 591: sweep gradients decode as wedge slices
+        // (solid mid-angle colors); non-Pad extend still fails.
         let mut sweep_scene = vello::Scene::new();
         let sweep = vello::peniko::Gradient::new_sweep((50.0, 50.0), 0.0, 6.283_185_5)
             .with_stops([
@@ -10361,11 +10535,57 @@ mod tests {
             None,
             &Rect::new(0.0, 0.0, 100.0, 100.0),
         );
-        let error = score_pdf_vector_bytes(&sweep_scene, 1280.0, 520.0)
-            .expect_err("sweep gradients fail loudly");
+        let sweep_pdf = score_pdf_vector_bytes(&sweep_scene, 1280.0, 520.0)
+            .expect("sweep gradients decode as wedges");
+        let sweep_contains = |needle: &[u8]| {
+            sweep_pdf.windows(needle.len()).any(|window| window == needle)
+        };
+        assert!(sweep_contains(b" rg\n"), "wedge fills paint");
+        let sweep_text = String::from_utf8_lossy(&sweep_pdf);
+        let wedge_colors: Vec<[f64; 3]> = sweep_text
+            .lines()
+            .filter_map(|line| {
+                let numbers = line.strip_suffix(" rg")?;
+                let parts: Vec<f64> = numbers
+                    .split_whitespace()
+                    .filter_map(|part| part.parse().ok())
+                    .collect();
+                (parts.len() == 3).then_some([parts[0], parts[1], parts[2]])
+            })
+            .collect();
         assert!(
-            error.contains("unsupported brush tag"),
-            "sweep refusal names the tag: {error}"
+            wedge_colors.first().is_some_and(|c| c[0] > 0.98 && c[2] < 0.02),
+            "first wedge samples near the red stop: {wedge_colors:?}"
+        );
+        assert!(
+            wedge_colors.last().is_some_and(|c| c[2] > 0.98 && c[0] < 0.02),
+            "last wedge samples near the blue stop: {wedge_colors:?}"
+        );
+        assert!(
+            sweep_pdf.windows(3).filter(|w| *w == b"rg\n").count() >= 8,
+            "many wedges: {}",
+            sweep_pdf.windows(3).filter(|w| *w == b"rg\n").count()
+        );
+
+        let mut repeat_sweep = vello::peniko::Gradient::new_sweep((50.0, 50.0), 0.0, 3.0)
+            .with_stops([
+                (0.0, Color::from_rgba8(255, 0, 0, 255)),
+                (1.0, Color::from_rgba8(0, 0, 255, 255)),
+            ]);
+        repeat_sweep.extend = vello::peniko::Extend::Repeat;
+        let mut repeat_scene = vello::Scene::new();
+        repeat_scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            &repeat_sweep,
+            None,
+            &Rect::new(0.0, 0.0, 100.0, 100.0),
+        );
+        let error = score_pdf_vector_bytes(&repeat_scene, 1280.0, 520.0)
+            .expect_err("repeat-extend sweeps fail loudly");
+        assert!(
+            error.contains("unsupported gradient extend"),
+            "repeat refusal names the extend mode: {error}"
         );
     }
 
