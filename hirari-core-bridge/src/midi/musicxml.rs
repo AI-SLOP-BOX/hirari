@@ -48,7 +48,8 @@ pub struct MusicXmlNote {
     pub ottava: u8,
     /// Ornament mark from `<ornaments>` notations (batch 512):
     /// 0 none, 1 trill-mark, 2 turn, 3 inverted-turn,
-    /// 4 mordent, 5 inverted-mordent (the contract's codes).
+    /// 4 mordent, 5 inverted-mordent, 6 shake, 7 schleifer
+    /// (the contract's codes).
     pub ornament: u8,
     /// Arpeggio mark from `<arpeggiate/>` notations (batch 514).
     pub arpeggio: bool,
@@ -529,7 +530,7 @@ fn tie_types(note: Node<'_, '_>) -> (bool, bool) {
 /// `<articulations>`, ornaments under `<ornaments>`; slur and
 /// glissando start/stop read the `type` attribute. Placement
 /// attributes are ignored (declared); unknown ornament
-/// elements (shake, schleifer, ...) read as none (declared).
+/// elements read as none (declared).
 /// Tremolo: `type="single"` reads its slash-count text
 /// (default 1), `double` reads 2, start/stop read none.
 fn notation_flags(
@@ -601,6 +602,8 @@ fn notation_flags(
                         "inverted-turn" => 3,
                         "mordent" => 4,
                         "inverted-mordent" => 5,
+                        "shake" => 6,
+                        "schleifer" => 7,
                         _ => 0,
                     };
                     if code != 0 {
@@ -1354,7 +1357,7 @@ pub struct MusicXmlExportNote {
     pub ottava: u8,
     /// Emit an `<ornaments>` notation (batch 512): 0 none,
     /// 1 trill-mark, 2 turn, 3 inverted-turn, 4 mordent,
-    /// 5 inverted-mordent.
+    /// 5 inverted-mordent, 6 shake, 7 schleifer.
     pub ornament: u8,
     /// Emit `<arpeggiate/>` (batch 514).
     pub arpeggio: bool,
@@ -1898,13 +1901,15 @@ fn export_musicxml_inner(
                         ));
                     }
                     // Batch 512: ornament marks (unknown codes
-                    // above 5 emit nothing — declared).
+                    // above 7 emit nothing — declared).
                     let ornament_xml = match note.ornament {
                         1 => "<ornaments><trill-mark/></ornaments>",
                         2 => "<ornaments><turn/></ornaments>",
                         3 => "<ornaments><inverted-turn/></ornaments>",
                         4 => "<ornaments><mordent/></ornaments>",
                         5 => "<ornaments><inverted-mordent/></ornaments>",
+                        6 => "<ornaments><shake/></ornaments>",
+                        7 => "<ornaments><schleifer/></ornaments>",
                         _ => "",
                     };
                     inner.push_str(ornament_xml);
@@ -3442,6 +3447,60 @@ mod tests {
                     slash_head: false,
                     string_number: 0,
                 },
+                MusicXmlExportNote {
+                    start_beat: 2.0,
+                    length_beats: 1.0,
+                    pitch: 52,
+                    velocity: 84,
+                    voice: 0,
+                    lyric: String::new(),
+                    grace: false,
+                    hairpin: 0,
+                    fermata: false,
+                    volta: 0,
+                    breath: false,
+                    slur_start: false,
+                    slur_end: false,
+                    ottava: 0,
+                    ornament: 6,
+                    arpeggio: false,
+                    tremolo: 0,
+                    gliss_start: false,
+                    gliss_end: false,
+                    cue: false,
+                    harmonic: false,
+                    fingering: 0,
+                    let_ring: false,
+                    slash_head: false,
+                    string_number: 0,
+                },
+                MusicXmlExportNote {
+                    start_beat: 3.0,
+                    length_beats: 1.0,
+                    pitch: 53,
+                    velocity: 84,
+                    voice: 0,
+                    lyric: String::new(),
+                    grace: false,
+                    hairpin: 0,
+                    fermata: false,
+                    volta: 0,
+                    breath: false,
+                    slur_start: false,
+                    slur_end: false,
+                    ottava: 0,
+                    ornament: 7,
+                    arpeggio: false,
+                    tremolo: 0,
+                    gliss_start: false,
+                    gliss_end: false,
+                    cue: false,
+                    harmonic: false,
+                    fingering: 0,
+                    let_ring: false,
+                    slash_head: false,
+                    string_number: 0,
+                },
             ],
         });
         let xml = export_musicxml(&parts, &[], &[], "Ornaments", &[], &KeySignatureContract::default(), &[]).unwrap();
@@ -3451,6 +3510,8 @@ mod tests {
             "<ornaments><inverted-turn/></ornaments>",
             "<ornaments><mordent/></ornaments>",
             "<ornaments><inverted-mordent/></ornaments>",
+            "<ornaments><shake/></ornaments>",
+            "<ornaments><schleifer/></ornaments>",
         ] {
             assert!(xml.contains(needle), "{needle} missing:\n{xml}");
         }
@@ -3463,7 +3524,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(ornaments(0), vec![1, 2, 3]);
-        assert_eq!(ornaments(1), vec![4, 5]);
+        assert_eq!(ornaments(1), vec![4, 5, 6, 7]);
 
         let plain = export_musicxml(&export_part(), &[], &[], "Plain", &[], &KeySignatureContract::default(), &[]).unwrap();
         assert!(!plain.contains("ornaments"), "ornament-free export:\n{plain}");
@@ -3478,7 +3539,9 @@ mod tests {
 <note><pitch><step>C</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><notations><ornaments><trill-mark/></ornaments></notations></note>
 <note><pitch><step>D</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><notations><ornaments><turn/></ornaments></notations></note>
 <note><pitch><step>E</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><notations><ornaments><shake/></ornaments></notations></note>
-<note><pitch><step>F</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice></note>
+<note><pitch><step>F</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><notations><ornaments><schleifer/></ornaments></notations></note>
+<note><pitch><step>G</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><notations><ornaments><wavy-line/></ornaments></notations></note>
+<note><pitch><step>A</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice></note>
 </measure>
 </part></score-partwise>"#;
         let score = parse_musicxml(xml).unwrap();
@@ -3487,7 +3550,7 @@ mod tests {
             .iter()
             .map(|note| note.ornament)
             .collect();
-        assert_eq!(ornaments, vec![1, 2, 0, 0]);
+        assert_eq!(ornaments, vec![1, 2, 6, 7, 0, 0]);
     }
 
     #[test]

@@ -802,7 +802,7 @@ impl HirariCore {
                     hairpin: note.hairpin.min(4),
                     breath: note.breath,
                     ottava: note.ottava.min(4),
-                    ornament: note.ornament.min(5),
+                    ornament: note.ornament.min(7),
                     arpeggio: note.arpeggio,
                     tremolo: note.tremolo,
                     gliss_start: note.gliss_start,

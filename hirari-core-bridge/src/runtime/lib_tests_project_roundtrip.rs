@@ -8998,7 +8998,7 @@ fn note_ottava_role_persists_validates_bounds_and_legacy_loads_none() {
 // Batch 511: the ornament mark persists on the note contract
 // (additive field): nonzero marks serialize, zero stays
 // byte-identical, legacy documents load as none, and validate
-// bounds the mark to 0..=5.
+// bounds the mark to 0..=7.
 #[test]
 fn note_ornament_persists_validates_bounds_and_legacy_loads_none() {
     let mut note = crate::project_contracts::MidiNoteContract {
@@ -9059,7 +9059,11 @@ fn note_ornament_persists_validates_bounds_and_legacy_loads_none() {
         serde_json::from_str(&legacy).unwrap();
     assert_eq!(legacy_note.ornament, 0);
     note.ornament = 6;
-    assert!(note.validate().is_err(), "ornament 6 must refuse validation");
+    assert!(note.validate().is_ok(), "ornament 6 (shake) must validate");
+    note.ornament = 7;
+    assert!(note.validate().is_ok(), "ornament 7 (schleifer) must validate");
+    note.ornament = 8;
+    assert!(note.validate().is_err(), "ornament 8 must refuse validation");
 }
 
 // Batch 514: the arpeggio flag persists on the note contract

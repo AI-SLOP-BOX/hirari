@@ -916,7 +916,8 @@ pub struct MidiNoteContract {
     pub ottava: u8,
     /// Ornament mark (batch 511): 0 = none, 1 = trill,
     /// 2 = turn, 3 = inverted turn, 4 = mordent (with stroke),
-    /// 5 = inverted mordent. Notation authorship only
+    /// 5 = inverted mordent, 6 = shake, 7 = schleifer.
+    /// Notation authorship only
     /// (playback ignores it, like `voice`). Serialized only
     /// when nonzero, so legacy documents stay byte-identical.
     #[serde(default, skip_serializing_if = "is_zero_u8")]
@@ -1320,8 +1321,8 @@ impl MidiNoteContract {
         if self.ottava > 8 {
             bail!("MIDI note ottava role is outside the supported range (0..=8)");
         }
-        if self.ornament > 5 {
-            bail!("MIDI note ornament is outside the supported range (0..=5)");
+        if self.ornament > 7 {
+            bail!("MIDI note ornament is outside the supported range (0..=7)");
         }
         if self.tremolo > 3 {
             bail!("MIDI note tremolo count is outside the supported range (0..=3)");

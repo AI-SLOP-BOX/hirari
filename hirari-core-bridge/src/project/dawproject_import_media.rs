@@ -628,12 +628,12 @@ let mut media_path_by_source = HashMap::<String, String>::new();
                             .and_then(|value| value.parse::<u8>().ok())
                             .map(|value| value.min(8))
                             .unwrap_or(0);
-                        // Batch 513: ornament clamps to 0..=5 (the
+                        // Batch 513: ornament clamps to 0..=7 (the
                         // shared role closure caps at 4).
                         let ornament = note
                             .attribute("ornament")
                             .and_then(|value| value.parse::<u8>().ok())
-                            .map(|value| value.min(5))
+                            .map(|value| value.min(7))
                             .unwrap_or(0);
                         // Batch 515: arpeggio mark, same truthy parse.
                         let arpeggio = note
