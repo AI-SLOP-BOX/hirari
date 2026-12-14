@@ -10,6 +10,13 @@ use crate::ameui::*;
 /// from), so at and above 100px the lane is exactly this tall.
 pub(in crate::ameui) const PIANO_VELOCITY_LANE: f32 = 40.0;
 
+/// Velocity a freshly created note carries (the piano-roll insert
+/// and step-sequencer defaults) and the target the velocity
+/// lane's CLEAR resets to: a velocity lane holds no removable
+/// points (each note owns its velocity), so clearing the lane
+/// returns the track to this default.
+pub(in crate::ameui) const PIANO_DEFAULT_VELOCITY: u8 = 100;
+
 /// The controller lane's rectangle within a piano-roll canvas of a
 /// given height, canvas-local (y grows downward from the canvas top).
 /// `top` is the lane divider the paint draws and the pointer gate
@@ -2026,6 +2033,144 @@ pub(in crate::ameui) fn toggle_breath_on_selected_notes(
         } else {
             format!(
                 "{verb} {changed_count} NOTES; \
+                 {skipped_note} SELECTED ON OTHER TRACKS SKIPPED"
+            )
+        });
+    }
+}
+
+/// Outcome of [`clear_velocity_on_track`]: the new list plus
+/// the indexes whose velocity actually changed.
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::ameui) struct PianoVelocityClearOutcome {
+    pub notes: Vec<PianoNote>,
+    pub changed_indexes: Vec<usize>,
+}
+
+/// Resets every note on `track_id` to [`PIANO_DEFAULT_VELOCITY`]
+/// — the velocity lane's clear: a velocity lane carries no
+/// removable points (each note owns its velocity), so clearing
+/// returns the whole track to the creation default. Other
+/// tracks pass through untouched. Returns `None` when no note
+/// on the track differs from the default (the fermata
+/// precedent: a no-change edit mints no undo entry).
+pub(in crate::ameui) fn clear_velocity_on_track(
+    notes: &[PianoNote],
+    track_id: u32,
+) -> Option<PianoVelocityClearOutcome> {
+    if track_id == 0 {
+        return None;
+    }
+    let mut out: Vec<PianoNote> = notes.to_vec();
+    let mut changed_indexes: Vec<usize> = Vec::new();
+    for (index, note) in out.iter_mut().enumerate() {
+        if note.track_id == track_id && note.velocity != PIANO_DEFAULT_VELOCITY {
+            note.velocity = PIANO_DEFAULT_VELOCITY;
+            changed_indexes.push(index);
+        }
+    }
+    if changed_indexes.is_empty() {
+        None
+    } else {
+        Some(PianoVelocityClearOutcome {
+            notes: out,
+            changed_indexes,
+        })
+    }
+}
+
+/// Clears the velocity lane on the piano track through the
+/// shared whole-list `replace_notes` commit — one undo
+/// transaction (the breath sibling): every note on the track
+/// returns to [`PIANO_DEFAULT_VELOCITY`], and the effective
+/// selection is retained across the republish. Unlike the
+/// controller-lane CLEAR (a non-undo core mirror swap), this
+/// edits note data, so it is undoable and the status says so.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::ameui) fn clear_velocity_lane(
+    core: &HirariCore,
+    notes_state: &State<Vec<PianoNote>>,
+    selected_note: &State<Option<usize>>,
+    selected_notes: &State<Vec<usize>>,
+    piano_track: &State<u32>,
+    arrange_locked: &State<bool>,
+    feedback: &State<Option<String>>,
+    status: &State<String>,
+) {
+    if arrange_locked.get() {
+        feedback.set(Some("Arrange locked: velocity clear refused".to_owned()));
+        return;
+    }
+    let track_id = piano_track.get();
+    if track_id == 0 {
+        return;
+    }
+    let mut indexes = selected_notes.get();
+    if let Some(primary) = selected_note.get() {
+        if !indexes.contains(&primary) {
+            indexes.push(primary);
+        }
+    }
+    indexes.sort_unstable();
+    indexes.dedup();
+    let notes = notes_state.get();
+    let skipped_note = selected_other_track_indexes(&notes, track_id, &indexes).len();
+    let Some(outcome) = clear_velocity_on_track(&notes, track_id) else {
+        feedback.set(Some("Velocity lane already at default".to_owned()));
+        return;
+    };
+    let changed_count = outcome.changed_indexes.len();
+    let primary_before = selected_note.get();
+    let retained_indexes: Vec<usize> = indexes
+        .iter()
+        .copied()
+        .filter(|index| *index < notes.len())
+        .collect();
+    let retained_expected: Vec<PianoNote> = retained_indexes
+        .iter()
+        .map(|index| outcome.notes[*index].clone())
+        .collect();
+    let feedback_before = feedback.get();
+    let applied = replace_notes(core, notes_state, outcome.notes, Some(feedback));
+    let undo_commit_failed = !applied
+        && feedback.get() != feedback_before
+        && feedback
+            .get()
+            .is_some_and(|msg| msg.contains("applied but undo commit FAILED"));
+    if !applied && !undo_commit_failed {
+        if feedback.get() == feedback_before {
+            feedback.set(Some(if skipped_note == 0 {
+                "Velocity clear FAILED".to_owned()
+            } else {
+                format!(
+                    "Velocity clear FAILED; \
+                     {skipped_note} selected on other tracks skipped"
+                )
+            }));
+        }
+        return;
+    }
+    let republished = notes_state.get();
+    let located = locate_notes_by_value(&republished, &retained_expected);
+    let new_primary = primary_before.and_then(|primary| {
+        retained_indexes
+            .iter()
+            .position(|index| *index == primary)
+            .and_then(|position| located[position])
+    });
+    let retained_new: Vec<usize> = located
+        .into_iter()
+        .flatten()
+        .filter(|index| Some(*index) != new_primary)
+        .collect();
+    selected_note.set(new_primary);
+    selected_notes.set(retained_new);
+    if applied {
+        status.set(if skipped_note == 0 {
+            format!("VELOCITY CLEARED: {changed_count} NOTES RESET TO {PIANO_DEFAULT_VELOCITY}")
+        } else {
+            format!(
+                "VELOCITY CLEARED: {changed_count} NOTES RESET TO {PIANO_DEFAULT_VELOCITY}; \
                  {skipped_note} SELECTED ON OTHER TRACKS SKIPPED"
             )
         });
@@ -6116,6 +6261,30 @@ mod tests {
         assert_eq!(set_breath_on_selection(&notes, 1, &[], true), None);
         assert_eq!(set_breath_on_selection(&notes, 0, &[0], true), None);
         assert_eq!(set_breath_on_selection(&notes, 1, &[9], true), None);
+    }
+
+    #[test]
+    fn clear_velocity_on_track_resets_only_that_track_to_the_default() {
+        let mut first = piano_note(1, 60);
+        first.velocity = 64;
+        let mut already = piano_note(1, 64);
+        already.velocity = PIANO_DEFAULT_VELOCITY;
+        let mut foreign = piano_note(2, 67);
+        foreign.velocity = 32;
+        let notes = vec![first, already, foreign];
+
+        let cleared = clear_velocity_on_track(&notes, 1).expect("one note resets");
+        assert_eq!(cleared.changed_indexes, vec![0]);
+        assert_eq!(cleared.notes[0].velocity, PIANO_DEFAULT_VELOCITY);
+        assert_eq!(cleared.notes[1], notes[1]);
+        assert_eq!(cleared.notes[2], notes[2]);
+
+        // Already-default track, unknown track, and the zero
+        // track change nothing (no empty undo entry downstream).
+        assert_eq!(clear_velocity_on_track(&cleared.notes, 1), None);
+        assert_eq!(clear_velocity_on_track(&notes, 9), None);
+        assert_eq!(clear_velocity_on_track(&notes, 0), None);
+        assert_eq!(clear_velocity_on_track(&[], 1), None);
     }
 
     #[test]

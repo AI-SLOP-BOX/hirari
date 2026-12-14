@@ -165,28 +165,52 @@ impl HirariAmeApp {
             piano_tool_buttons.push(lane_button.into());
         }
         // CLEAR empties the selected controller lane through the core
-        // whole-lane replace. There is no clear affordance in the
-        // velocity lane gestures, so the velocity lane has no clear
-        // (button disabled there). The core write is a non-undo mirror
-        // swap (see the host docs), so feedback says so outright.
+        // whole-lane replace; on the VELOCITY lane it instead resets
+        // every note on the track to the default velocity through
+        // the shared whole-list `replace_notes` commit (one undo
+        // entry — velocities are note data, unlike the core lanes'
+        // non-undo mirror swap, so the feedback says so outright).
         let clear_lane_core = self.core.clone();
         let clear_lane_notes = self.piano_notes.clone();
+        let clear_lane_selected = self.selected_note.clone();
+        let clear_lane_multi = self.selected_notes.clone();
         let clear_lane_track = self.piano_track.clone();
         let clear_lane_locked = self.arrange_locked.clone();
+        let clear_lane_feedback = self.transport_feedback.clone();
         let clear_lane_status = self.status.clone();
         let clear_lane_button = ButtonView::new("CLEAR")
             .action_id("piano.controller_lane_clear")
             .secondary()
-            .disabled(
-                selected_lane == crate::ameui::shell::draw_piano::PianoControllerLane::Velocity
-                    || self.arrange_locked.get(),
+            .disabled(self.arrange_locked.get())
+            .tooltip(
+                if selected_lane == crate::ameui::shell::draw_piano::PianoControllerLane::Velocity {
+                    format!(
+                        "Reset every note on this track to velocity {} (one undo entry)",
+                        crate::ameui::shell::draw_piano::PIANO_DEFAULT_VELOCITY
+                    )
+                } else {
+                    "Clear the selected controller lane (not undoable)".to_owned()
+                },
             )
-            .tooltip("Clear the selected controller lane (not undoable)")
             .on_press(move |_| {
                 if clear_lane_locked.get() {
                     return;
                 }
                 let lane = crate::ameui::shell::draw_piano::piano_controller_lane();
+                if lane == crate::ameui::shell::draw_piano::PianoControllerLane::Velocity {
+                    let Some(core) = &clear_lane_core else { return };
+                    crate::ameui::shell::draw_piano::clear_velocity_lane(
+                        core,
+                        &clear_lane_notes,
+                        &clear_lane_selected,
+                        &clear_lane_multi,
+                        &clear_lane_track,
+                        &clear_lane_locked,
+                        &clear_lane_feedback,
+                        &clear_lane_status,
+                    );
+                    return;
+                }
                 let Some(kind) = lane.kind() else {
                     return;
                 };
@@ -2859,9 +2883,22 @@ mod tests {
                 );
                 harness.refresh().unwrap();
 
-                // Back on VELOCITY, CLEAR is a no-op: the velocity lane
-                // has no clear affordance this wave.
+                // Back on VELOCITY, CLEAR resets every note on the
+                // track to the default velocity in one undo entry
+                // (the velocity lane has no removable points), and
+                // the controller lanes survive untouched.
                 seed_bend(&core);
+                for (pitch, velocity, beat) in [(60u8, 64u8, 0.0f64), (64u8, 32u8, 1.0)] {
+                    let start = core.beats_to_samples(beat);
+                    core.set_midi_note(
+                        track,
+                        pitch,
+                        velocity,
+                        start,
+                        core.beats_to_samples(beat + 1.0) - start,
+                    );
+                }
+                harness.app().refresh_arrange_state(&core);
                 let velocity_button = harness
                     .find_button("VELOCITY")
                     .expect("velocity lane button must paint");
@@ -2874,15 +2911,31 @@ mod tests {
                 let clear_button = harness
                     .find_button_by_action("piano.controller_lane_clear")
                     .expect("clear lane button must paint");
-                // Disabled on the velocity lane: the click may be
-                // swallowed by the harness, and either way the bend
-                // lane must survive.
-                let _ = harness.click_button(clear_button).unwrap();
+                assert!(harness.click_button(clear_button).unwrap());
                 assert_eq!(
                     bend_lane(&core).len(),
                     1,
                     "CLEAR with the velocity lane selected must not touch controller lanes"
                 );
+                let velocities_of = |app: &HirariAmeApp| {
+                    let mut velocities: Vec<u8> = app
+                        .piano_notes
+                        .get()
+                        .iter()
+                        .filter(|note| note.track_id == track)
+                        .map(|note| note.velocity)
+                        .collect();
+                    velocities.sort_unstable();
+                    velocities
+                };
+                assert_eq!(velocities_of(harness.app()), vec![100, 100]);
+                assert_eq!(
+                    harness.app().status.get(),
+                    "VELOCITY CLEARED: 2 NOTES RESET TO 100"
+                );
+                core.undo();
+                harness.app().refresh_arrange_state(&core);
+                assert_eq!(velocities_of(harness.app()), vec![32, 64]);
 
                 crate::ameui::shell::draw_piano::set_piano_controller_lane(lane_before);
             })
