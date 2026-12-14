@@ -73,7 +73,12 @@ impl StretchState {
     }
 
     fn prepare(&mut self, sample_rate: f64, max_block_size: u32) -> bool {
-        if !sample_rate.is_finite() || sample_rate < 8000.0 || max_block_size == 0 {
+        // Mirror the shared supported-rate range (8_000..=384_000 Hz,
+        // the same gate project/import admission applies): the former
+        // inline floor-only check accepted any rate above 8 kHz, so an
+        // absurd rate reached the kernel preset and sized its STFT
+        // buffers from it.
+        if !crate::dsp_limits::is_supported_sample_rate(sample_rate) || max_block_size == 0 {
             return false;
         }
         if self.prepared
@@ -405,10 +410,20 @@ mod tests {
     fn prepare_rejects_invalid_rates_and_blocks() {
         let mut state = StretchState::new();
         assert!(!state.prepare(f64::NAN, 512));
+        assert!(!state.prepare(f64::INFINITY, 512));
+        assert!(!state.prepare(7_999.9, 512));
+        assert!(!state.prepare(384_000.1, 512));
         assert!(!state.prepare(48_000.0, 0));
         assert!(state.prepare(48_000.0, 512));
         assert_eq!(state.output_left.len(), 512);
         assert_eq!(state.output_right.len(), 512);
+        // Both ends of the shared supported range prepare; a refused
+        // rate in between leaves the prepared state untouched.
+        assert!(state.prepare(crate::dsp_limits::MIN_SAMPLE_RATE, 512));
+        assert!(state.prepare(crate::dsp_limits::MAX_SAMPLE_RATE, 512));
+        assert!(!state.prepare(crate::dsp_limits::MAX_SAMPLE_RATE + 1.0, 512));
+        assert_eq!(state.sample_rate, crate::dsp_limits::MAX_SAMPLE_RATE);
+        assert_eq!(state.output_left.len(), 512);
     }
 
     #[test]
