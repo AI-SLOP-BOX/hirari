@@ -314,6 +314,67 @@ fn send_route_can_be_restored_to_disabled_for_snapshot_restore() {
 }
 
 #[test]
+fn mixer_snapshot_full_restore_keeps_send_gain_above_unity() {
+    // Pin: the full snapshot restore must not re-issue captured routes
+    // through a second, clamped path. The base apply re-issues sends
+    // with their captured gain (valid up to 2.0); a second pass clamped
+    // to 1.0 would silently turn a 1.5 send into 1.0.
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core must initialize");
+    assert!(core.apply_audio_config(48_000, 1_024));
+    let source = core.add_audio_track();
+    assert_ne!(source, 0);
+    let bus = core.add_bus_track();
+    assert_ne!(bus, 0);
+    assert!(core.set_send_route(source, bus, 1.5, false, true));
+    let routing = core.audio_routes_json();
+    let result =
+        core.take_mix_snapshot_with_plugins_and_routing_json("GAIN PIN", "{}", "[]", &routing);
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&result)
+            .ok()
+            .and_then(|value| value.get("ok").and_then(serde_json::Value::as_bool))
+            .unwrap_or(false),
+        "{result}"
+    );
+    assert!(core.set_send_route(source, bus, 0.25, false, true));
+    let applied = core.apply_mix_snapshot_full_json(0);
+    let applied_value: serde_json::Value =
+        serde_json::from_str(&applied).expect("full apply must return JSON");
+    assert_eq!(
+        applied_value.get("ok").and_then(serde_json::Value::as_bool),
+        Some(true),
+        "{applied}"
+    );
+    assert!(
+        applied_value
+            .get("routes_applied")
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|count| count >= 1),
+        "the captured send route must be reported applied: {applied}"
+    );
+    let routes: serde_json::Value =
+        serde_json::from_str(&core.audio_routes_json()).expect("routing snapshot must be JSON");
+    let gain = routes
+        .as_array()
+        .expect("routing snapshot must be an array")
+        .iter()
+        .find(|route| {
+            route.get("source_id").and_then(serde_json::Value::as_u64) == Some(u64::from(source))
+                && route.get("destination_id").and_then(serde_json::Value::as_u64)
+                    == Some(u64::from(bus))
+                && route.get("send").and_then(serde_json::Value::as_bool) == Some(true)
+        })
+        .and_then(|route| route.get("gain").and_then(serde_json::Value::as_f64))
+        .expect("captured send route must be restored");
+    assert!(
+        (gain - 1.5).abs() < 1e-6,
+        "full restore must keep the captured 1.5 send gain, got {gain}: {}",
+        core.audio_routes_json()
+    );
+}
+
+#[test]
 fn debug_print_routing_snapshot_for_fresh_track() {
     let _guard = native_engine_test_guard();
     let core = crate::HirariCore::new().expect("core");
