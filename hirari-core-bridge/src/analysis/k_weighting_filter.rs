@@ -52,7 +52,7 @@ impl LegacyKWeightingFilter {
     }
 
     fn setup_coefficients(&mut self) {
-        let safe_rate = if self.sample_rate.is_finite() && self.sample_rate > 1000.0 {
+        let safe_rate = if crate::dsp_limits::is_supported_sample_rate(self.sample_rate) {
             self.sample_rate
         } else {
             44_100.0
@@ -95,7 +95,10 @@ pub struct KWeightingFilterEngine {
 
 impl KWeightingFilterEngine {
     pub fn new(sample_rate: f64) -> Self {
-        let sample_rate = if sample_rate.is_finite() && sample_rate > 1.0 {
+        // Coefficients are shaped from the rate, so acceptance mirrors
+        // the shared supported-rate gate; out-of-range rates fall back
+        // instead of deriving a filter for a rate never run here.
+        let sample_rate = if crate::dsp_limits::is_supported_sample_rate(sample_rate) {
             sample_rate
         } else {
             48_000.0
@@ -126,7 +129,7 @@ impl KWeightingFilterEngine {
     }
 
     pub fn set_sample_rate(&mut self, sr: f64) {
-        self.sample_rate = if sr.is_finite() && sr > 1.0 {
+        self.sample_rate = if crate::dsp_limits::is_supported_sample_rate(sr) {
             sr
         } else {
             48_000.0
@@ -260,7 +263,7 @@ impl KWeightingFilterEngine {
         ]
         .iter()
         .all(|v| v.is_finite())
-            && self.sample_rate > 1.0;
+            && crate::dsp_limits::is_supported_sample_rate(self.sample_rate);
         let stable = |a1: f32, a2: f32| {
             // Jury conditions for a(z)=1+a1*z^-1+a2*z^-2.
             a2.abs() < 1.0 && 1.0 + a1 + a2 > 0.0 && 1.0 - a1 + a2 > 0.0
@@ -271,7 +274,7 @@ impl KWeightingFilterEngine {
 
 #[cfg(test)]
 mod tests {
-    use super::KWeightingFilterEngine;
+    use super::{KWeightingFilterEngine, LegacyKWeightingFilter};
 
     #[test]
     fn transposed_df2_remains_finite_for_impulse_and_silence() {
@@ -289,6 +292,62 @@ mod tests {
         let mut filter = KWeightingFilterEngine::new(48_000.0);
         filter.a2_stage1 = 1.0;
         assert!(!filter.audit_k_weighting_filter());
+    }
+
+    #[test]
+    fn unsupported_sample_rates_fall_back_instead_of_shaping_coefficients() {
+        let reference = KWeightingFilterEngine::new(48_000.0);
+        for rejected in [100.0, 7_999.9, 384_000.1, 1.0e9, f64::NAN, f64::INFINITY] {
+            let filter = KWeightingFilterEngine::new(rejected);
+            assert_eq!(filter.sample_rate, 48_000.0, "{rejected} must fall back");
+            assert_eq!(filter.b0_stage1, reference.b0_stage1, "{rejected}");
+            assert_eq!(filter.b2_stage2, reference.b2_stage2, "{rejected}");
+            assert!(filter.audit_k_weighting_filter(), "{rejected}");
+
+            let mut reconfigured = KWeightingFilterEngine::new(96_000.0);
+            reconfigured.set_sample_rate(rejected);
+            assert_eq!(reconfigured.sample_rate, 48_000.0, "{rejected} must fall back");
+            assert_eq!(reconfigured.b0_stage1, reference.b0_stage1, "{rejected}");
+            assert!(reconfigured.audit_k_weighting_filter(), "{rejected}");
+        }
+    }
+
+    #[test]
+    fn supported_bounds_are_accepted_and_the_audit_uses_the_shared_gate() {
+        for accepted in [
+            crate::dsp_limits::MIN_SAMPLE_RATE,
+            crate::dsp_limits::MAX_SAMPLE_RATE,
+        ] {
+            let filter = KWeightingFilterEngine::new(accepted);
+            assert_eq!(filter.sample_rate, accepted);
+            assert!(filter.audit_k_weighting_filter(), "{accepted}");
+        }
+
+        let mut filter = KWeightingFilterEngine::new(48_000.0);
+        filter.sample_rate = 100.0;
+        assert!(
+            !filter.audit_k_weighting_filter(),
+            "audit must use the shared supported-rate gate"
+        );
+        filter.sample_rate = 384_000.1;
+        assert!(!filter.audit_k_weighting_filter());
+    }
+
+    #[test]
+    fn legacy_coefficients_use_the_shared_gate_with_the_44100_fallback() {
+        let reference = LegacyKWeightingFilter::new(44_100.0);
+        for rejected in [100.0, 5_000.0, 384_000.1, f64::NAN, f64::INFINITY] {
+            let legacy = LegacyKWeightingFilter::new(rejected);
+            assert_eq!(legacy.hp_a, reference.hp_a, "{rejected}");
+            assert_eq!(legacy.shelf_a, reference.shelf_a, "{rejected}");
+        }
+
+        let low = LegacyKWeightingFilter::new(crate::dsp_limits::MIN_SAMPLE_RATE);
+        let expected_hp =
+            (-2.0 * std::f64::consts::PI * 38.1358 / crate::dsp_limits::MIN_SAMPLE_RATE).exp()
+                as f32;
+        assert_eq!(low.hp_a, expected_hp);
+        assert_ne!(low.hp_a, reference.hp_a);
     }
 
     #[test]
