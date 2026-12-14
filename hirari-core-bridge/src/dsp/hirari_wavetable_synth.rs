@@ -57,6 +57,10 @@ impl HirariWavetableSynthEngine {
         // default rate before the synth applied the requested playback rate.
         let mut osc = WavetableOscillatorEngine::new(44_100.0);
         osc.set_sample_rate(sample_rate);
+        // The oscillator refuses unsupported rates and keeps its current
+        // one; mirror that rate so this engine's own gate sees the same
+        // rate the oscillator will actually run at.
+        let sample_rate = osc.sample_rate;
         Self {
             sample_rate,
             osc,
@@ -186,3 +190,37 @@ pub struct HirariWavetableMidiEvent {
     pub(crate) _padding: [u8; 3],
 }
 const _: () = assert!(std::mem::size_of::<HirariWavetableMidiEvent>() == 272);
+
+#[cfg(test)]
+mod tests {
+    use super::HirariWavetableSynthEngine;
+
+    #[test]
+    fn constructor_rate_matches_the_oscillator_it_delegates_to() {
+        for rejected in [
+            0.0,
+            -48_000.0,
+            100.0,
+            7_999.9,
+            384_000.1,
+            1.0e9,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let synth = HirariWavetableSynthEngine::new(rejected);
+            assert_eq!(synth.sample_rate, 44_100.0, "{rejected} must fall back");
+            assert_eq!(
+                synth.sample_rate, synth.osc.sample_rate,
+                "{rejected} must match the oscillator rate"
+            );
+            assert!(synth.audit_hirari_wavetable_synth(), "{rejected}");
+        }
+        for accepted in [8_000.0, 44_100.0, 48_000.0, 384_000.0] {
+            let synth = HirariWavetableSynthEngine::new(accepted);
+            assert_eq!(synth.sample_rate, accepted, "{accepted} must be kept");
+            assert_eq!(synth.osc.sample_rate, accepted);
+            assert!(synth.audit_hirari_wavetable_synth(), "{accepted}");
+        }
+    }
+}
