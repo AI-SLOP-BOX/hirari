@@ -254,6 +254,31 @@ pub fn repeat_next_boundary(
         .min()
 }
 
+/// Volta-aware note suppression (batch 585): inside an
+/// authored repeat section, second-ending notes (volta 2) are
+/// muted on the first pass (section not yet latched) and
+/// first-ending notes (volta 1) on the repeat pass (latched).
+/// Notes outside every section, and plain notes inside one,
+/// always play. Pure; `latched` mirrors
+/// [`repeat_jump_target`]'s per-section state.
+pub fn volta_note_suppressed(
+    note_start: u64,
+    volta: u8,
+    sections: &[(u64, u64)],
+    latched: &[bool],
+) -> bool {
+    if volta == 0 || volta > 2 {
+        return false;
+    }
+    for (index, (start, end)) in sections.iter().enumerate() {
+        if note_start >= *start && note_start < *end {
+            let repeated = latched.get(index).copied().unwrap_or(false);
+            return (volta == 2 && !repeated) || (volta == 1 && repeated);
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod chunk_plan_tests {
     use super::*;
@@ -319,6 +344,21 @@ mod chunk_plan_tests {
         let latched = [true, false];
         assert_eq!(repeat_next_boundary(150, &sections, &latched), Some(400));
         assert_eq!(repeat_next_boundary(400, &sections, &latched), None);
+    }
+
+    #[test]
+    fn volta_notes_mute_on_the_wrong_pass_only_inside_sections() {
+        // Batch 585: first pass mutes volta 2, repeat pass
+        // mutes volta 1; outside sections nothing mutes.
+        let sections = [(100u64, 400u64)];
+        assert!(volta_note_suppressed(200, 2, &sections, &[false]));
+        assert!(!volta_note_suppressed(200, 2, &sections, &[true]));
+        assert!(!volta_note_suppressed(200, 1, &sections, &[false]));
+        assert!(volta_note_suppressed(200, 1, &sections, &[true]));
+        assert!(!volta_note_suppressed(200, 0, &sections, &[true]));
+        assert!(!volta_note_suppressed(50, 1, &sections, &[true]), "before section");
+        assert!(!volta_note_suppressed(400, 1, &sections, &[true]), "at end is outside");
+        assert!(!volta_note_suppressed(200, 3, &sections, &[true]), "invalid role passes");
     }
 
     #[test]

@@ -16,6 +16,7 @@ fn note(track_id: u32, pitch: u8, start_sample: u64) -> ScheduledMidiNoteFfi {
         length_samples: 480,
         probability: 100,
         region_id: 0,
+        volta: 0,
     }
 }
 

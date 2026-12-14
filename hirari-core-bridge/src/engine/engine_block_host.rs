@@ -462,6 +462,20 @@ unsafe extern "C" fn stage_note(
         return;
     };
     let state = unsafe { &*stage.state };
+    // Batch 585: volta-aware pass filtering — ending notes
+    // mute on the wrong pass inside authored repeat sections
+    // (shared by realtime and offline staging).
+    if note.volta > 0 {
+        let (sections, latched) = block_ffi::repeat_snapshot(state);
+        if crate::engine_clock::volta_note_suppressed(
+            note.start_sample,
+            note.volta,
+            &sections,
+            &latched,
+        ) {
+            return;
+        }
+    }
     let channel = note.midi_channel + 1;
     let target = stage.view.track_id(note.track_id);
     if !target.is_null() {

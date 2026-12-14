@@ -109,6 +109,7 @@ impl HirariCore {
                     u64::from(note.probability),
                     u64::from(note.region_id),
                     u64::from(note.articulation),
+                    u64::from(note.volta),
                 ]
             })
             .collect();

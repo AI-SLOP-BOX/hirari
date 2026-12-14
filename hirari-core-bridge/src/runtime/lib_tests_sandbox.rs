@@ -384,10 +384,10 @@ fn midi_note_edit_history_roundtrips_native_and_project_mirrors() {
     let core = crate::HirariCore::new().expect("core must initialize");
     core.clear_midi_notes();
     core.set_midi_note(0, 60, 100, 0, 480);
-    assert_eq!(core.midi_notes_snapshot().len(), 9);
+    assert_eq!(core.midi_notes_snapshot().len(), 10);
     assert_eq!(core.scheduled_midi_notes.lock().unwrap().len(), 1);
     core.set_midi_note(0, 60, 80, 0, 960);
-    assert_eq!(core.midi_notes_snapshot().len(), 9);
+    assert_eq!(core.midi_notes_snapshot().len(), 10);
     assert_eq!(core.scheduled_midi_notes.lock().unwrap().len(), 1);
     assert!(core.set_midi_note_lyric(0, 60, 90, 0, 1_440, "la"));
     let notes = core.scheduled_midi_notes.lock().unwrap();
@@ -404,7 +404,7 @@ fn midi_note_edit_history_roundtrips_native_and_project_mirrors() {
     assert!(core.undo_depth() > 0);
     core.undo();
     core.undo();
-    assert_eq!(core.midi_notes_snapshot().len(), 9);
+    assert_eq!(core.midi_notes_snapshot().len(), 10);
     assert_eq!(core.scheduled_midi_notes.lock().unwrap().len(), 1);
     core.undo();
     assert!(core.midi_notes_snapshot().is_empty());
@@ -413,7 +413,7 @@ fn midi_note_edit_history_roundtrips_native_and_project_mirrors() {
     core.redo();
     core.redo();
     core.redo();
-    assert_eq!(core.midi_notes_snapshot().len(), 9);
+    assert_eq!(core.midi_notes_snapshot().len(), 10);
     let restored = core.scheduled_midi_notes.lock().unwrap();
     assert_eq!(restored.len(), 1);
     assert_eq!(restored[0].lyric, "la");
@@ -624,7 +624,7 @@ fn midi_capacity_rejection_does_not_create_authoring_ghosts() {
     let before = core.midi_notes_json();
     assert!(!core.set_midi_note_lyric(1, 61, 100, 100_000 * 480, 480, "ghost"));
     assert_eq!(core.midi_notes_json(), before);
-    assert_eq!(core.midi_notes_snapshot().len(), 100_000 * 9);
+    assert_eq!(core.midi_notes_snapshot().len(), 100_000 * 10);
 
     // Updating an existing note remains valid at capacity, including a
     // metadata-only lyric change on an otherwise unchanged native note.
@@ -677,7 +677,7 @@ fn clear_midi_notes_restores_complete_authoring_state_on_undo() {
     assert_eq!(core.undo_depth(), depth);
     core.undo();
     assert_eq!(core.midi_notes_json(), before);
-    assert_eq!(core.midi_notes_snapshot().len(), 9);
+    assert_eq!(core.midi_notes_snapshot().len(), 10);
     core.redo();
     assert_eq!(core.midi_notes_json(), "[]");
 }
@@ -745,7 +745,7 @@ fn merged_midi_import_preserves_lyrics_and_rejects_overflow_atomically() {
         Err("midi_note_capacity_exceeded")
     );
     assert_eq!(core.midi_notes_json(), before);
-    assert_eq!(core.midi_notes_snapshot().len(), 100_000 * 9);
+    assert_eq!(core.midi_notes_snapshot().len(), 100_000 * 10);
 }
 
 #[test]

@@ -2,13 +2,13 @@
 //! of midi_note_edit.rs.
 use super::*;
 
-pub(crate) const PACKED_NOTE_FIELDS: usize = 9;
+pub(crate) const PACKED_NOTE_FIELDS: usize = 10;
 pub(crate) const MAX_PACKED_NOTES: usize = 100_000;
 
 pub(crate) fn decode_packed_note(fields: &[u64]) -> Option<ScheduledMidiNoteFfi> {
-    let [track, pitch, velocity, midi_channel, start, length, probability, region, articulation] = [
+    let [track, pitch, velocity, midi_channel, start, length, probability, region, articulation, volta] = [
         fields[0], fields[1], fields[2], fields[3], fields[4], fields[5], fields[6], fields[7],
-        fields[8],
+        fields[8], fields[9],
     ];
     if track > u64::from(u32::MAX)
         || pitch > 127
@@ -23,6 +23,7 @@ pub(crate) fn decode_packed_note(fields: &[u64]) -> Option<ScheduledMidiNoteFfi>
         // as u8, so the packed codec must accept the whole range too. Rejecting
         // 128..=255 here made a saved note fail the entire project load.
         || articulation > u64::from(u8::MAX)
+        || volta > 2
         || start.checked_add(length).is_none()
     {
         return None;
@@ -37,6 +38,7 @@ pub(crate) fn decode_packed_note(fields: &[u64]) -> Option<ScheduledMidiNoteFfi>
         length_samples: length,
         probability: probability as u8,
         region_id: region as u32,
+        volta: volta as u8,
     })
 }
 
@@ -126,6 +128,7 @@ pub unsafe extern "C" fn hirari_midi_notes_pack(
         fields[6] = u64::from(note.probability);
         fields[7] = u64::from(note.region_id);
         fields[8] = u64::from(note.articulation_id);
+        fields[9] = u64::from(note.volta);
     }
     required
 }

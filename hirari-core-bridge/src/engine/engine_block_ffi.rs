@@ -608,7 +608,7 @@ pub unsafe extern "C" fn hirari_engine_block_repeat_sections(
 
 /// Snapshot of the published repeat window plus latch states
 /// for one callback-side evaluation (batch 574).
-fn repeat_snapshot(state: &EngineBlockState) -> (Vec<(u64, u64)>, Vec<bool>) {
+pub(super) fn repeat_snapshot(state: &EngineBlockState) -> (Vec<(u64, u64)>, Vec<bool>) {
     let count = (state.repeat_count.load(Ordering::Acquire) as usize).min(MAX_REPEAT_SECTIONS);
     let mut sections = Vec::with_capacity(count);
     let mut latched = Vec::with_capacity(count);

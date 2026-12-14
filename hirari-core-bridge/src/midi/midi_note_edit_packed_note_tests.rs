@@ -3,11 +3,11 @@
 use super::*;
 
 fn valid() -> Vec<u64> {
-    vec![3, 60, 100, 2, 960, 480, 100, 7, 4]
+    vec![3, 60, 100, 2, 960, 480, 100, 7, 4, 2]
 }
 
 fn unpack(packed: &[u64]) -> Result<Vec<ScheduledMidiNoteFfi>, usize> {
-    let mut notes = vec![ScheduledMidiNoteFfi::default(); packed.len() / 9 + 1];
+    let mut notes = vec![ScheduledMidiNoteFfi::default(); packed.len() / 10 + 1];
     let count = unsafe {
         hirari_midi_notes_unpack(
             packed.as_ptr(),
@@ -38,6 +38,7 @@ fn decodes_every_field() {
             length_samples: 480,
             probability: 100,
             region_id: 7,
+            volta: 2,
         }]
     );
 }

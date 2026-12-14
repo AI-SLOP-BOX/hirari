@@ -262,6 +262,7 @@ mod tests {
             length_samples: length,
             probability: 100,
             region_id: 0,
+            volta: 0,
         }
     }
 

@@ -10,6 +10,9 @@ pub struct ScheduledMidiNoteFfi {
     pub length_samples: u64,
     pub probability: u8,
     pub region_id: u32,
+    /// Volta ending role (batch 585): 0 none, 1 first ending,
+    /// 2 second ending; the block stage filter mutes per pass.
+    pub volta: u8,
 }
 
 use std::cell::UnsafeCell;
@@ -245,6 +248,7 @@ fn upsert_note(
         length_samples,
         probability: 100,
         region_id: 0,
+        volta: 0,
     });
     MidiNoteUpsertResult::Accepted
 }
@@ -342,6 +346,7 @@ pub unsafe extern "C" fn hirari_midi_note_upsert(
         length_samples,
         probability: 100,
         region_id: 0,
+        volta: 0,
     };
     (count + 1) as i64
 }

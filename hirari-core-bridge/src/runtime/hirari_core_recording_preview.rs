@@ -2650,7 +2650,7 @@ mod midi_recording_tests {
                 .expect("stop diagnostic must be JSON");
         assert_eq!(diagnostic["passes"], 2, "diagnostic: {diagnostic}");
 
-        let audible_count = |core: &HirariCore| core.midi_notes_snapshot().len() / 9;
+        let audible_count = |core: &HirariCore| core.midi_notes_snapshot().len() / 10;
         assert_eq!(audible_count(&core), 3, "no segments yet: every pass plays");
 
         let landed = notes_on(&core, track);

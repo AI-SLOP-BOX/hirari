@@ -195,7 +195,7 @@ fn new_project_clears_unfinished_midi_authoring_transaction() {
     assert!(core.set_midi_note_lyric(1, 60, 100, 0, 480, "old undo entry"));
     assert_eq!(core.undo_depth(), 1);
     assert_eq!(core.midi_lyric_history.lock().unwrap().len(), 1);
-    assert_eq!(core.midi_notes_snapshot().len(), 9);
+    assert_eq!(core.midi_notes_snapshot().len(), 10);
     core.begin_undo_transaction("Edit MIDI Notes");
     assert!(core.midi_note_transaction_before.lock().unwrap().is_some());
 
@@ -342,7 +342,7 @@ fn identical_contracts_reconcile_diverged_native_midi_state() {
     let authored = vec![midi_contract(1, 60, 0, "authored")];
     assert!(core.replace_midi_note_contracts(authored.clone(), false));
 
-    let diverged = vec![1_u64, 64, 100, 0, 0, 480, 100, 0, 0];
+    let diverged = vec![1_u64, 64, 100, 0, 0, 480, 100, 0, 0, 0];
     assert!(core.replace_midi_notes(diverged, false));
     assert_eq!(core.midi_notes_snapshot()[1], 64);
     assert_eq!(*core.scheduled_midi_notes.lock().unwrap(), authored);
@@ -486,10 +486,10 @@ fn repeat_count_expands_in_packed_snapshot() {
     note.repeat_count = 4;
     assert!(core.replace_midi_note_contracts(vec![note], false));
     let packed = core.midi_notes_snapshot();
-    assert_eq!(packed.len(), 36, "four strikes of nine fields: {packed:?}");
-    let starts: Vec<u64> = packed.chunks_exact(9).map(|chunk| chunk[4]).collect();
+    assert_eq!(packed.len(), 40, "four strikes of ten fields: {packed:?}");
+    let starts: Vec<u64> = packed.chunks_exact(10).map(|chunk| chunk[4]).collect();
     assert_eq!(starts, vec![0, 1200, 2400, 3600]);
-    assert!(packed.chunks_exact(9).all(|chunk| chunk[5] == 1200));
+    assert!(packed.chunks_exact(10).all(|chunk| chunk[5] == 1200));
     let notes: serde_json::Value =
         serde_json::from_str(&core.midi_notes_json()).expect("notes JSON");
     let notes = notes.as_array().expect("notes array");
@@ -500,7 +500,7 @@ fn repeat_count_expands_in_packed_snapshot() {
     let mut single = midi_contract(0, 65, 9600, "");
     single.length_samples = 4800;
     assert!(core.replace_midi_note_contracts(vec![single], false));
-    assert_eq!(core.midi_notes_snapshot().len(), 9);
+    assert_eq!(core.midi_notes_snapshot().len(), 10);
 }
 
 #[test]

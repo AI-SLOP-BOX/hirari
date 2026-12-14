@@ -108,6 +108,7 @@ fn pack_midi_note_contracts_filtered(
                 u64::from(note.probability),
                 u64::from(note.region_id),
                 u64::from(note.articulation),
+                u64::from(note.volta),
             ]);
         }
     }
@@ -118,11 +119,11 @@ fn midi_contracts_from_packed(
     packed: &[u64],
     previous: &[MidiNoteContract],
 ) -> Option<Vec<MidiNoteContract>> {
-    if packed.len() % 9 != 0 {
+    if packed.len() % 10 != 0 {
         return None;
     }
-    let mut synced = Vec::with_capacity(packed.len() / 9);
-    for chunk in packed.chunks_exact(9) {
+    let mut synced = Vec::with_capacity(packed.len() / 10);
+    for chunk in packed.chunks_exact(10) {
         let previous = previous
             .iter()
             .find(|note| {
@@ -176,7 +177,7 @@ fn midi_contracts_from_packed(
             grace: false,
             stem_up: None,
             fermata: false,
-            volta: 0,
+            volta: chunk[9].min(2) as u8,
             slur_start: false,
             slur_end: false,
             hairpin: 0,
