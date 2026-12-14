@@ -51,7 +51,9 @@ impl MasterClock {
     }
 
     pub fn samples(self, sample_rate: f64) -> Option<u64> {
-        if !sample_rate.is_finite() || sample_rate <= 0.0 {
+        // Mirror TimelineRate::validate: only the shared supported
+        // sample-rate range converts to an audio sample position.
+        if !crate::dsp_limits::is_supported_sample_rate(sample_rate) {
             return None;
         }
         Some((self.seconds() * sample_rate).round().min(u64::MAX as f64) as u64)
@@ -204,6 +206,27 @@ mod tests {
             frame_rate: 24.0,
         }
         .validate());
+    }
+
+    #[test]
+    fn clock_samples_refuses_rates_outside_the_shared_range() {
+        let clock = MasterClock::from_seconds(5.25, 1_000_000).unwrap();
+        for rejected in [
+            0.0,
+            -1.0,
+            1.0,
+            100.0,
+            7_999.9,
+            384_000.1,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            assert_eq!(clock.samples(rejected), None, "{rejected} must be refused");
+        }
+        assert_eq!(clock.samples(8_000.0), Some(42_000));
+        assert_eq!(clock.samples(48_000.0), Some(252_000));
+        assert_eq!(clock.samples(384_000.0), Some(2_016_000));
     }
 
     #[test]
