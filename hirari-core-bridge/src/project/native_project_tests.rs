@@ -33,6 +33,76 @@ fn inspects_version_28_header_and_crc() {
 }
 
 #[test]
+fn inspects_current_container_versions_and_counts() {
+    use crate::ffi::{NativeAutomationPoint, NativeBlob, NativePluginAutomationLane};
+
+    // The layout stamper writes v42 and non-default fade shapes force
+    // v43; `inspect` must accept every version the codec writes and
+    // still walk the versioned track records to the region count.
+    let mut state = v42_document();
+    // Exercise the post-v28 track fields the count walker must skip:
+    // delay samples/automation (v29/v30), GUI states (v32) and plugin
+    // automation lanes (v37).
+    state.tracks[0].trackDelaySamples = 17;
+    state.tracks[0].volumeAutomation = vec![NativeAutomationPoint {
+        time: 0.0,
+        value: 0.5,
+        curve: 0.0,
+    }];
+    state.tracks[0].trackDelayAutomation = vec![NativeAutomationPoint {
+        time: 0.0,
+        value: 17.0,
+        curve: 0.0,
+    }];
+    state.tracks[1].pluginStates = vec![NativeBlob { bytes: vec![1, 2, 3] }];
+    state.tracks[1].pluginGuiStates = vec![NativeBlob { bytes: vec![4, 5] }];
+    state.tracks[1].pluginAutomation = vec![NativePluginAutomationLane {
+        pluginIndex: 0,
+        parameterId: 9,
+        points: vec![
+            NativeAutomationPoint {
+                time: 0.0,
+                value: 0.25,
+                curve: 0.0,
+            },
+            NativeAutomationPoint {
+                time: 480.0,
+                value: 0.75,
+                curve: 0.0,
+            },
+        ],
+    }];
+
+    let path = native_project_path("inspect-current");
+    let path_text = path.to_string_lossy().into_owned();
+    assert!(native_project_save(&path_text, &state));
+    let result = inspect(&path).unwrap();
+    assert_eq!(result.version, 42);
+    assert_eq!(result.track_count, Some(3));
+    assert_eq!(result.region_count, Some(1));
+    assert!(result.checksum_valid);
+
+    // A non-default fade shape forces v43, which inspect accepts too.
+    state.regions[0].fadeInShape = 3;
+    assert!(native_project_save(&path_text, &state));
+    let result = inspect(&path).unwrap();
+    assert_eq!(result.version, 43);
+    assert_eq!(result.track_count, Some(3));
+    assert_eq!(result.region_count, Some(1));
+
+    // Past the codec maximum is still refused.
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[4..8].copy_from_slice(&(MAX_PROJECT_VERSION + 1).to_le_bytes());
+    let checksum = crc32(&bytes[..bytes.len() - 4]);
+    let tail_start = bytes.len() - 4;
+    bytes[tail_start..].copy_from_slice(&checksum.to_le_bytes());
+    std::fs::write(&path, &bytes).unwrap();
+    assert!(inspect(&path).is_err());
+
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
 fn rejects_torn_native_container() {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(&MAGIC.to_le_bytes());

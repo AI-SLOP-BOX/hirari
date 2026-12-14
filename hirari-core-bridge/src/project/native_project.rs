@@ -440,7 +440,7 @@ pub fn inspect(path: impl AsRef<Path>) -> Result<NativeProjectInspection> {
     }
 
     let version = read_u32(&bytes, 4).context("native project header is truncated")?;
-    if !(1..=28).contains(&version) {
+    if !(1..=MAX_PROJECT_VERSION).contains(&version) {
         bail!("unsupported native project version {version}");
     }
     let sample_rate = read_u32(&bytes, 8).context("native project sample rate is truncated")?;
@@ -543,6 +543,9 @@ fn parse_counts(bytes: &[u8], version: u32, track_offset: usize) -> Option<(u32,
             if version >= 23 {
                 cursor.skip(1)?; // record armed
             }
+            if version >= 29 {
+                cursor.skip(4)?; // track delay samples
+            }
         }
         cursor.skip_blob()?; // plugin name
         cursor.skip_blob()?; // plugin data
@@ -557,6 +560,15 @@ fn parse_counts(bytes: &[u8], version: u32, track_offset: usize) -> Option<(u32,
             if version >= 25 {
                 let bypass_count = cursor.u32()?;
                 cursor.skip(bypass_count as usize)?;
+            }
+            if version >= 32 {
+                let gui_count = cursor.u32()?;
+                if gui_count > 1_000_000 {
+                    return None;
+                }
+                for _ in 0..gui_count {
+                    cursor.skip_blob()?;
+                }
             }
         }
         if version >= 16 {
@@ -580,6 +592,19 @@ fn parse_counts(bytes: &[u8], version: u32, track_offset: usize) -> Option<(u32,
         if version >= 13 {
             skip_automation(&mut cursor)?;
             skip_automation(&mut cursor)?;
+            if version >= 30 {
+                skip_automation(&mut cursor)?;
+            }
+        }
+        if version >= 37 {
+            let lane_count = cursor.u32()?;
+            if lane_count > 1_000_000 {
+                return None;
+            }
+            for _ in 0..lane_count {
+                cursor.skip(8)?; // plugin index + parameter id
+                skip_automation(&mut cursor)?;
+            }
         }
     }
     let region_count = cursor.u32()?;
