@@ -918,6 +918,60 @@ mod tests {
     }
 
     #[test]
+    fn wav_file_loudness_helper_normalizes_wave64_in_place_as_wave64_float() {
+        // A WAVE64 bounce (format 3) must take the same in-place
+        // loudness settle as a RIFF bounce instead of being refused
+        // by the shared RIFF decoder, and must stay WAVE64 float32:
+        // the bounded WAVE64 reader re-reading it (rate/channels and
+        // landed loudness) is the round-trip proof.
+        let unique = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let path = std::env::temp_dir().join(format!("hirari-lufs-wave64-{unique}.w64"));
+        write_wave64_float32(&path, &sine_programme(0.05), 48_000, 2).unwrap();
+        let outcome = normalize_wav_file_loudness(&path, -14.0, -1.0).unwrap();
+        assert!(
+            outcome.applied_db > 1.0,
+            "quiet programme must gain up, got {}",
+            outcome.applied_db
+        );
+        assert!(!outcome.ceiling_capped, "outcome: {outcome:?}");
+        assert!(!outcome.peak_normalized_fallback, "outcome: {outcome:?}");
+        let achieved = outcome
+            .achieved_lufs
+            .expect("measurable programme must report achieved loudness");
+        assert!(
+            (achieved - (-14.0)).abs() < 0.5,
+            "reported achieved {achieved} LUFS"
+        );
+        let (rate, channels, samples) = read_wave64_float32(&path).unwrap();
+        assert_eq!((rate, channels), (48_000, 2), "rewrite keeps WAVE64 float32");
+        let after = integrated_lufs_for_export(&samples, 2, rate).unwrap();
+        assert!(
+            (after - (-14.0)).abs() < 0.5,
+            "published WAVE64 landed at {after} LUFS"
+        );
+        let _ = fs::remove_file(&path);
+
+        // Silence in WAVE64: refused, and the published bytes are
+        // untouched exactly like the RIFF path.
+        let silent_path = std::env::temp_dir().join(format!("hirari-lufs-wave64-silent-{unique}.w64"));
+        write_wave64_float32(&silent_path, &vec![0.0f32; 96_000], 48_000, 2).unwrap();
+        let before = fs::read(&silent_path).unwrap();
+        assert_eq!(
+            normalize_wav_file_loudness(&silent_path, -14.0, -1.0),
+            Err(WavExportError::SilentBuffer)
+        );
+        assert_eq!(fs::read(&silent_path).unwrap(), before);
+        let _ = fs::remove_file(silent_path);
+    }
+
+    #[test]
     fn loudness_normalize_outcome_reports_ceiling_capped_achieved_lufs() {
         // Same peaky programme as the ceiling-cap test above: quiet
         // body, one hot peak. The outcome must say the gain was

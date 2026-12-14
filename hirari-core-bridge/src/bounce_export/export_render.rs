@@ -603,15 +603,17 @@ fn prepare_loudness_normalized_export_buffer_inner(
 /// normalization gain lands on the exported file only and never on
 /// project/master state.
 ///
-/// Declared container semantics: the rewrite is always RIFF PCM via
+/// Container semantics: a RIFF/RF64 file is rewritten as RIFF PCM via
 /// [`write_wav_pcm`] at the decoded depth — a 32-bit IEEE-float bounce
 /// therefore republishes as PCM32 (samples preserved through the gain;
 /// post-gain peaks sit at or below the ceiling, so no float-only
-/// range is lost) and any container the shared decoder cannot re-read
-/// (e.g. WAVE64) is refused with [`WavExportError::Io`] before
-/// anything is written. A [`WavExportError::SilentBuffer`] refusal
-/// likewise writes nothing: the published file is left byte-identical
-/// for the caller to report or remove.
+/// range is lost). A WAVE64 file, detected by its RIFF/WAVE GUIDs
+/// rather than by suffix, is decoded with [`read_wave64_float32`] and
+/// rewritten in place as WAVE64 float32 via [`write_wave64_float32`],
+/// keeping the 64-bit container the bounce published instead of
+/// refusing the settle step. A [`WavExportError::SilentBuffer`]
+/// refusal likewise writes nothing: the published file is left
+/// byte-identical for the caller to report or remove.
 ///
 /// The returned `achieved_lufs` is the estimate form
 /// (`integrated_before + applied_db`); see
@@ -654,15 +656,45 @@ pub fn normalize_wav_file_loudness_measured(
     normalize_wav_file_loudness_inner(path, target_lufs, ceiling_dbtp, true)
 }
 
+/// True when `path` opens with the WAVE64 RIFF/WAVE GUID pair. The
+/// shared RIFF decoder cannot re-read WAVE64, so the loudness settle
+/// sniffs the GUIDs (never the suffix) and routes such files through
+/// the bounded WAVE64 reader/writer instead. An unreadable or short
+/// file reads as false, leaving the generic decode to report it.
+fn path_is_wave64_container(path: &Path) -> bool {
+    use std::io::Read as _;
+    const RIFF_GUID: [u8; 16] = [
+        0x52, 0x49, 0x46, 0x46, 0x2e, 0x91, 0xcf, 0x11, 0xa5, 0xd6, 0x28, 0xdb, 0x04, 0xc1, 0x00,
+        0x00,
+    ];
+    const WAVE_GUID: [u8; 16] = [
+        0x57, 0x41, 0x56, 0x45, 0x2e, 0x91, 0xcf, 0x11, 0xa5, 0xd6, 0x28, 0xdb, 0x04, 0xc1, 0x00,
+        0x00,
+    ];
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 40];
+    if file.read_exact(&mut header).is_err() {
+        return false;
+    }
+    header[0..16] == RIFF_GUID && header[24..40] == WAVE_GUID
+}
+
 fn normalize_wav_file_loudness_inner(
     path: &Path,
     target_lufs: f32,
     ceiling_dbtp: f32,
     remeasure_achieved: bool,
 ) -> Result<LoudnessNormalizeOutcome, WavExportError> {
-    let (samples, decoded_rate, decoded_channels, bits_per_sample) =
+    let wave64_container = path_is_wave64_container(path);
+    let (samples, decoded_rate, decoded_channels, bits_per_sample) = if wave64_container {
+        let (rate, channels, samples) = read_wave64_float32(path)?;
+        (samples, f64::from(rate), u32::from(channels), 32)
+    } else {
         crate::preview_audio_runtime::decode_audio_channels(path)
-            .map_err(WavExportError::Io)?;
+            .map_err(WavExportError::Io)?
+    };
     if !decoded_rate.is_finite()
         || decoded_rate.round() < 8_000.0
         || decoded_rate.round() > 384_000.0
@@ -684,7 +716,11 @@ fn normalize_wav_file_loudness_inner(
         false,
         remeasure_achieved,
     )?;
-    write_wav_pcm(path, &prepared, sample_rate, channels, bits_per_sample)?;
+    if wave64_container {
+        write_wave64_float32(path, &prepared, sample_rate, channels)?;
+    } else {
+        write_wav_pcm(path, &prepared, sample_rate, channels, bits_per_sample)?;
+    }
     Ok(outcome)
 }
 
