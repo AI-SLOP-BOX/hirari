@@ -60,7 +60,7 @@ impl WavetableOscillatorEngine {
     }
 
     pub fn set_sample_rate(&mut self, sample_rate: f64) {
-        if !sample_rate.is_finite() || sample_rate <= 0.0 { return; }
+        if !crate::dsp_limits::is_supported_sample_rate(sample_rate) { return; }
         let frequency = self.phase_inc * self.sample_rate;
         self.sample_rate = sample_rate;
         self.set_frequency(frequency);
@@ -136,6 +136,32 @@ mod tests {
     fn invalid_sample_rate_uses_safe_default() {
         let oscillator = WavetableOscillatorEngine::new(f64::NAN);
         assert_eq!(oscillator.sample_rate, 48_000.0);
+        assert!(oscillator.audit_wavetable_oscillator());
+    }
+
+    #[test]
+    fn set_sample_rate_keeps_previous_rate_outside_the_shared_range() {
+        let mut oscillator = WavetableOscillatorEngine::new(48_000.0);
+        oscillator.set_frequency(480.0);
+        for rejected in [7_999.9, 384_000.1, 0.0, -1.0, f64::NAN, f64::INFINITY] {
+            oscillator.set_sample_rate(rejected);
+            assert_eq!(oscillator.sample_rate, 48_000.0, "{rejected} must be refused");
+            assert!(oscillator.audit_wavetable_oscillator(), "{rejected}");
+            assert!(oscillator.process(0.5).is_finite(), "{rejected}");
+        }
+    }
+
+    #[test]
+    fn set_sample_rate_accepts_the_shared_bounds_and_preserves_frequency() {
+        let mut oscillator = WavetableOscillatorEngine::new(48_000.0);
+        oscillator.set_frequency(480.0);
+        assert!((oscillator.phase_inc - 0.01).abs() < 1.0e-12);
+        oscillator.set_sample_rate(crate::dsp_limits::MIN_SAMPLE_RATE);
+        assert_eq!(oscillator.sample_rate, crate::dsp_limits::MIN_SAMPLE_RATE);
+        assert!((oscillator.phase_inc - 480.0 / 8_000.0).abs() < 1.0e-12);
+        oscillator.set_sample_rate(crate::dsp_limits::MAX_SAMPLE_RATE);
+        assert_eq!(oscillator.sample_rate, crate::dsp_limits::MAX_SAMPLE_RATE);
+        assert!((oscillator.phase_inc - 480.0 / 384_000.0).abs() < 1.0e-12);
         assert!(oscillator.audit_wavetable_oscillator());
     }
 }
