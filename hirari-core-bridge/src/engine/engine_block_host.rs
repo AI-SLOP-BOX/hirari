@@ -1917,6 +1917,71 @@ mod freeze_send_pdc_seed_tests {
     }
 }
 
+#[cfg(test)]
+mod volta_stage_filter_tests {
+    use super::*;
+
+    #[test]
+    fn stage_note_suppresses_volta_notes_on_the_wrong_pass() {
+        // Batch 587: block-level proof of the batch-585 filter —
+        // inside a published repeat section, volta-2 notes are
+        // suppressed on the first pass and volta-1 notes on the
+        // latched repeat pass; outside the section they play.
+        // Notes address an unmapped track, so staging takes the
+        // preview-voice branch and lands in the block MIDI buffer.
+        let raw = unsafe { hirari_engine_block_create(HirariEngineBlockHandles::default()) };
+        assert!(!raw.is_null(), "block state must be created");
+        let state_ptr = raw.cast::<EngineBlockState>();
+        let starts = [4_000u64];
+        let ends = [8_000u64];
+        let stored = unsafe {
+            hirari_engine_block_set_repeat_sections(raw, starts.as_ptr(), ends.as_ptr(), 1)
+        };
+        assert_eq!(stored, 1);
+        let note = |volta: u8, start_sample: u64| ScheduledMidiNoteFfi {
+            track_id: 99,
+            pitch: 60,
+            velocity: 100,
+            midi_channel: 0,
+            articulation_id: 0,
+            start_sample,
+            length_samples: 480,
+            probability: 100,
+            region_id: 0,
+            volta,
+        };
+        let mut stage = MidiStage {
+            state: state_ptr,
+            view: View::default(),
+            sample_rate: 48_000.0,
+            playhead: 4_000,
+        };
+        let ctx = std::ptr::from_mut(&mut stage).cast::<std::ffi::c_void>();
+        let events = |raw: *mut std::ffi::c_void| unsafe {
+            hirari_midi_buffer_event_count((*raw.cast::<EngineBlockState>()).block_midi)
+        };
+        // First pass (latch clear): volta 2 suppressed, volta 1 plays.
+        unsafe { stage_note(ctx, &note(2, 6_000), 0, 0) };
+        assert_eq!(events(raw), 0, "volta 2 must not stage on the first pass");
+        unsafe { stage_note(ctx, &note(1, 6_000), 0, 0) };
+        assert_eq!(events(raw), 1, "volta 1 stages on the first pass");
+        // Repeat pass (latch set, as after the jump): volta 1
+        // suppressed, volta 2 plays.
+        unsafe { (*state_ptr).repeat_latched[0].store(true, Ordering::Release) };
+        unsafe { stage_note(ctx, &note(1, 6_000), 0, 0) };
+        assert_eq!(events(raw), 1, "volta 1 must not stage on the repeat pass");
+        unsafe { stage_note(ctx, &note(2, 6_000), 0, 0) };
+        assert_eq!(events(raw), 2, "volta 2 stages on the repeat pass");
+        // Outside the section both endings always play.
+        unsafe { stage_note(ctx, &note(1, 9_000), 0, 0) };
+        assert_eq!(events(raw), 3, "outside-section notes are never suppressed");
+        unsafe { stage_note(ctx, &note(0, 6_000), 0, 0) };
+        assert_eq!(events(raw), 4, "plain notes always play");
+
+        unsafe { hirari_engine_block_destroy(raw) };
+    }
+}
+
 #[path = "engine_block_midi.rs"]
 mod block_midi;
 
