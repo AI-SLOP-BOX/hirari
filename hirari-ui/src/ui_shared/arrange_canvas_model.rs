@@ -217,8 +217,12 @@ pub fn arrange_canvas_geometry(
 
 /// The clip under a canvas point, as `(track_id, clip_id)`. Returns `None`
 /// in the lane header, ruler band, below the last lane, on empty lane space,
-/// or for non-finite coordinates. This is the hit-test half of clip selection;
-/// the drag/trim mutations still belong to a later slice.
+/// or for non-finite coordinates. This is the hit-test half of clip selection:
+/// the arrange canvas arms move/trim drags from hits like this one (trim
+/// edges via [`trim_edge_at`] below), and the shell committers
+/// (`commit_clip_move` / `commit_clip_trim`) commit those drags, so the
+/// drag/trim mutations are live in the shell — this pure model helper is
+/// hit-testing only.
 pub fn clip_at(
     tracks: &[ArrangeTrack],
     geometry: &ArrangeCanvasGeometry,
