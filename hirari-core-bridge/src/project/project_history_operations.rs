@@ -139,8 +139,11 @@ impl ProjectHistoryStore {
             "markers",
             "repeat_sections",
             "drum_lane_names",
+            "key_signature_events",
             "arranger_sections",
             "groove_templates",
+            "hitpoints",
+            "clip_controller_events",
             "vca_groups",
             "hardware_inserts",
             "control_room",
@@ -235,11 +238,18 @@ impl ProjectHistoryStore {
                 "drum_lane_names" => {
                     result.drum_lane_names = source.drum_lane_names.clone()
                 }
+                "key_signature_events" => {
+                    result.key_signature_events = source.key_signature_events.clone()
+                }
                 "arranger_sections" => {
                     result.arranger_sections = source.arranger_sections.clone()
                 }
                 "groove_templates" => {
                     result.groove_templates = source.groove_templates.clone()
+                }
+                "hitpoints" => result.hitpoints = source.hitpoints.clone(),
+                "clip_controller_events" => {
+                    result.clip_controller_events = source.clip_controller_events.clone()
                 }
                 "vca_groups" => result.vca_groups = source.vca_groups.clone(),
                 "hardware_inserts" => result.hardware_inserts = source.hardware_inserts.clone(),

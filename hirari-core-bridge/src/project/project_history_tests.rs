@@ -248,7 +248,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let project_file = root.join("Song.hirari");
         let store = ProjectHistoryStore::open_project_file(&project_file).unwrap();
-        let layout = r#"[{"id":7,"name":"Vocal","regions":[]}]"#;
+        let layout = r#"[{"id":7,"name":"Vocal","regions":[{"id":3,"name":"Take","start":0,"len":2048,"path":"audio/take.wav"}]}]"#;
         let first = ProjectDocument::from_layout_json("Sections", 120.0, 48_000.0, layout).unwrap();
         let first_commit = store.commit(&first, "initial").unwrap();
 
@@ -279,6 +279,26 @@ mod tests {
             plugin_states: Vec::new(),
             routing_state: "[]".to_string(),
         }];
+        second.key_signature_events =
+            vec![crate::project_contracts::KeySignatureEventContract {
+                beat: 8.0,
+                fifths: 2,
+                minor: false,
+            }];
+        second.hitpoints = vec![crate::project_contracts::HitpointContract {
+            region_id: 3,
+            source_sample: 1024,
+            strength: 1.5,
+            manual: true,
+        }];
+        second.clip_controller_events =
+            vec![crate::project_contracts::ClipControllerEventContract {
+                track_id: 7,
+                region_id: 0,
+                kind: crate::project_contracts::ClipControllerKind::Cc { number: 1 },
+                sample: 4800,
+                value: 64,
+            }];
         let second_commit = store.commit(&second, "sections edit").unwrap();
 
         let diff = store
@@ -291,6 +311,9 @@ mod tests {
             "arranger_sections",
             "vca_groups",
             "mix_snapshots",
+            "key_signature_events",
+            "hitpoints",
+            "clip_controller_events",
         ] {
             assert!(
                 diff.changed_sections.contains(&section.to_owned()),
@@ -313,12 +336,22 @@ mod tests {
             .cherry_pick(
                 &first,
                 &second_commit.commit_id,
-                &["markers".into(), "master_gain".into(), "vca_groups".into()],
+                &[
+                    "markers".into(),
+                    "master_gain".into(),
+                    "vca_groups".into(),
+                    "key_signature_events".into(),
+                    "hitpoints".into(),
+                    "clip_controller_events".into(),
+                ],
             )
             .unwrap();
         assert_eq!(picked.markers, second.markers);
         assert_eq!(picked.master_gain, second.master_gain);
         assert_eq!(picked.vca_groups, second.vca_groups);
+        assert_eq!(picked.key_signature_events, second.key_signature_events);
+        assert_eq!(picked.hitpoints, second.hitpoints);
+        assert_eq!(picked.clip_controller_events, second.clip_controller_events);
         assert_eq!(picked.mix_snapshots, first.mix_snapshots);
 
         let _ = std::fs::remove_dir_all(root);
