@@ -826,6 +826,63 @@
     }
 
     #[test]
+    fn chord_follow_range_applies_only_inside_the_range() {
+        let _guard = native_engine_test_guard();
+        let core = crate::HirariCore::new().expect("core must initialize");
+        assert!(core.apply_audio_config(48_000, 1_024));
+        let track = core.add_midi_track();
+        assert_ne!(track, 0);
+        assert!(core.add_chord_event(0, 60, vec![0, 4, 7], "C"));
+        let beat1 = core.beats_to_samples(1.0);
+        core.set_midi_note(track, 61, 100, 0, 480);
+        core.set_midi_note(track, 65, 90, beat1, 480);
+        core.set_midi_note(track, 67, 80, beat1, 480);
+        let pitches = |track: u32| -> Vec<serde_json::Value> {
+            let notes: serde_json::Value = serde_json::from_str(&core.midi_notes_json()).unwrap();
+            notes
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|note| note["track_id"].as_u64() == Some(track as u64))
+                .map(|note| note["pitch"].clone())
+                .collect()
+        };
+
+        // An empty range refuses by code and leaves every note untouched.
+        let before = core.midi_notes_json();
+        assert!(!core.apply_chord_follow_to_midi_range(track, beat1, beat1));
+        let rejected: serde_json::Value = serde_json::from_str(
+            &core.apply_chord_follow_to_midi_range_diagnostic_json(track, beat1, beat1),
+        )
+        .unwrap();
+        assert_eq!(rejected["ok"], false, "rejected report: {rejected}");
+        assert_eq!(rejected["code"], "invalid_chord_follow_range");
+        assert_eq!(core.midi_notes_json(), before);
+
+        // Only the two notes at beat 1 overlap the range: 65 -> 64 snaps,
+        // 67 is already a chord tone, and the beat-0 note keeps its pitch.
+        let report: serde_json::Value = serde_json::from_str(
+            &core.apply_chord_follow_to_midi_range_diagnostic_json(track, beat1, beat1 + 480),
+        )
+        .unwrap();
+        assert_eq!(report["ok"], true, "apply report: {report}");
+        assert_eq!(report["operation"], "apply_chord_follow_midi_range");
+        assert_eq!(report["matched"].as_u64(), Some(2));
+        assert_eq!(report["changed"].as_u64(), Some(1));
+        assert_eq!(
+            pitches(track),
+            vec![serde_json::json!(61), serde_json::json!(64), serde_json::json!(67)]
+        );
+
+        // One undo step restores the pre-apply pitches exactly.
+        core.undo();
+        assert_eq!(
+            pitches(track),
+            vec![serde_json::json!(61), serde_json::json!(65), serde_json::json!(67)]
+        );
+    }
+
+    #[test]
     fn chord_follow_refuses_without_chord_events_and_unknown_tracks() {
         let _guard = native_engine_test_guard();
         let core = crate::HirariCore::new().expect("core must initialize");

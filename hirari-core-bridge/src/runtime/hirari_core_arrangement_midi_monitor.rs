@@ -261,8 +261,9 @@ impl HirariCore {
     // playback harmonization: nothing re-voices notes while the transport
     // runs. `apply_chord_follow_to_track` snaps the track's already
     // written notes onto the active chord, in one native undo step,
-    // mirroring `apply_groove_to_track_midi`. A range variant is a
-    // follow-up; v1 is whole-track only.
+    // mirroring `apply_groove_to_track_midi`; `apply_chord_follow_to_midi_range`
+    // snaps only the notes overlapping `[start_sample, end_sample)`,
+    // mirroring `apply_groove_to_midi_range`.
 
     fn chord_follow_track_exists(&self, track_id: u32) -> bool {
         if track_id == 0 {
@@ -380,9 +381,13 @@ impl HirariCore {
     fn apply_chord_follow_counts(
         &self,
         track_id: u32,
+        range: Option<(u64, u64)>,
     ) -> Result<(usize, usize), &'static str> {
         if track_id == 0 {
             return Err("invalid_track_id");
+        }
+        if range.is_some_and(|(start, end)| start >= end) {
+            return Err("invalid_chord_follow_range");
         }
         if !self.chord_follow_track_exists(track_id) {
             return Err("track_not_found");
@@ -410,7 +415,13 @@ impl HirariCore {
         let matched = std::cell::Cell::new(0usize);
         let changed = std::cell::Cell::new(0usize);
         let applied = self.transform_scheduled_midi_notes(|notes| {
-            for note in notes.iter_mut().filter(|note| note.track_id == track_id) {
+            for note in notes.iter_mut().filter(|note| {
+                note.track_id == track_id
+                    && range.is_none_or(|(start, end)| {
+                        note.start_sample < end
+                            && note.start_sample.saturating_add(note.length_samples) > start
+                    })
+            }) {
                 matched.set(matched.get() + 1);
                 let tick = self.samples_to_beats(note.start_sample) * ppqn;
                 if !tick.is_finite() || tick < 0.0 || tick > u64::MAX as f64 {
@@ -457,11 +468,11 @@ impl HirariCore {
     /// tone in one native undo step (apply-on-demand; see the section
     /// note above). Succeeds as a no-op when the track has no notes.
     pub fn apply_chord_follow_to_track(&self, track_id: u32) -> bool {
-        self.apply_chord_follow_counts(track_id).is_ok()
+        self.apply_chord_follow_counts(track_id, None).is_ok()
     }
 
     pub fn apply_chord_follow_to_track_diagnostic_json(&self, track_id: u32) -> String {
-        match self.apply_chord_follow_counts(track_id) {
+        match self.apply_chord_follow_counts(track_id, None) {
             Ok((matched, changed)) => serde_json::json!({
                 "ok": true,
                 "operation": "apply_chord_follow_to_track",
@@ -475,6 +486,51 @@ impl HirariCore {
                 "code": code,
                 "retryable": false,
                 "track_id": track_id,
+            })
+            .to_string(),
+        }
+    }
+
+    /// Snaps the scheduled notes of one track overlapping
+    /// `[start_sample, end_sample)` onto the active chord tone in one
+    /// native undo step (the range form of
+    /// `apply_chord_follow_to_track`; notes outside the range
+    /// keep their pitches). Succeeds as a no-op when no note of the
+    /// track overlaps the range; an empty or inverted range refuses.
+    pub fn apply_chord_follow_to_midi_range(
+        &self,
+        track_id: u32,
+        start_sample: u64,
+        end_sample: u64,
+    ) -> bool {
+        self.apply_chord_follow_counts(track_id, Some((start_sample, end_sample)))
+            .is_ok()
+    }
+
+    pub fn apply_chord_follow_to_midi_range_diagnostic_json(
+        &self,
+        track_id: u32,
+        start_sample: u64,
+        end_sample: u64,
+    ) -> String {
+        match self.apply_chord_follow_counts(track_id, Some((start_sample, end_sample))) {
+            Ok((matched, changed)) => serde_json::json!({
+                "ok": true,
+                "operation": "apply_chord_follow_midi_range",
+                "track_id": track_id,
+                "start_sample": start_sample,
+                "end_sample": end_sample,
+                "matched": matched,
+                "changed": changed,
+            })
+            .to_string(),
+            Err(code) => serde_json::json!({
+                "ok": false,
+                "code": code,
+                "retryable": false,
+                "track_id": track_id,
+                "start_sample": start_sample,
+                "end_sample": end_sample,
             })
             .to_string(),
         }
