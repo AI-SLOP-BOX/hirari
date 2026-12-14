@@ -9,6 +9,10 @@
 pub const MAX_PREVIEW_SAMPLES: usize = 16_777_216;
 pub const MIN_RECORDING_SAMPLE_RATE: f32 = 8_000.0;
 pub const MAX_RECORDING_SAMPLE_RATE: f32 = 384_000.0;
+/// Channel ceiling shared with the spool writer and batch importer
+/// that consume preview regions: a wider take could be recorded here
+/// only to be refused when the spool is opened or imported.
+pub const MAX_RECORDING_CHANNELS: u16 = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecordingPreviewError {
@@ -43,7 +47,7 @@ impl RecordingPreviewRegion {
     pub fn audit(&self) -> bool {
         self.sample_rate.is_finite()
             && (MIN_RECORDING_SAMPLE_RATE..=MAX_RECORDING_SAMPLE_RATE).contains(&self.sample_rate)
-            && self.channels > 0
+            && (1..=MAX_RECORDING_CHANNELS).contains(&self.channels)
             && !self.samples.is_empty()
             && self.samples.len().is_multiple_of(self.channels as usize)
             && self.is_finite()
@@ -73,7 +77,7 @@ impl RecordingPreview {
         {
             return Err(RecordingPreviewError::InvalidSampleRate);
         }
-        if channels == 0 {
+        if !(1..=MAX_RECORDING_CHANNELS).contains(&channels) {
             return Err(RecordingPreviewError::InvalidChannelCount);
         }
         if max_frames == 0 {
@@ -179,7 +183,7 @@ impl RecordingPreview {
     }
 
     pub fn audit(&self) -> bool {
-        self.channels > 0
+        (1..=MAX_RECORDING_CHANNELS).contains(&self.channels)
             && self.sample_rate.is_finite()
             && (MIN_RECORDING_SAMPLE_RATE..=MAX_RECORDING_SAMPLE_RATE).contains(&self.sample_rate)
             && self.samples.len().is_multiple_of(self.channels as usize)
@@ -190,7 +194,10 @@ impl RecordingPreview {
 
 #[cfg(test)]
 mod tests {
-    use super::{RecordingPreview, RecordingPreviewError, MAX_PREVIEW_SAMPLES};
+    use super::{
+        RecordingPreview, RecordingPreviewError, RecordingPreviewRegion, MAX_PREVIEW_SAMPLES,
+        MAX_RECORDING_CHANNELS,
+    };
 
     #[test]
     fn records_interleaved_input_and_returns_non_destructive_region() {
@@ -252,5 +259,33 @@ mod tests {
         assert!(RecordingPreview::try_new(48_000.0, 0, 4).is_err());
         assert!(RecordingPreview::try_new(48_000.0, 2, 0).is_err());
         assert!(RecordingPreview::try_new(48_000.0, 2, MAX_PREVIEW_SAMPLES).is_err());
+    }
+
+    #[test]
+    fn channel_count_matches_the_spool_and_batch_ceiling() {
+        // The spool writer and the batch importer admit 1..=32 channels;
+        // the preview entrance must refuse wider takes up front instead
+        // of recording a region they will refuse later.
+        assert!(RecordingPreview::try_new(48_000.0, 1, 4).is_ok());
+        assert!(RecordingPreview::try_new(48_000.0, MAX_RECORDING_CHANNELS, 4).is_ok());
+        for rejected in [MAX_RECORDING_CHANNELS + 1, u16::MAX] {
+            assert!(
+                matches!(
+                    RecordingPreview::try_new(48_000.0, rejected, 4),
+                    Err(RecordingPreviewError::InvalidChannelCount)
+                ),
+                "channel count {rejected} must be refused"
+            );
+        }
+        // Region audit mirrors the same ceiling for hand-built regions.
+        let region = |channels: u16| RecordingPreviewRegion {
+            sample_rate: 48_000.0,
+            channels,
+            start_sample: 0,
+            samples: vec![0.0; channels as usize],
+        };
+        assert!(region(1).audit());
+        assert!(region(MAX_RECORDING_CHANNELS).audit());
+        assert!(!region(MAX_RECORDING_CHANNELS + 1).audit());
     }
 }
