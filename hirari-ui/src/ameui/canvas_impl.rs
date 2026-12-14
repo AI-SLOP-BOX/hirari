@@ -1392,10 +1392,19 @@ impl HirariAmeApp {
                                         }
                                     }
                                     Some(clip) => {
-                                        // Edge zones trim (Audio/Vocal only, as
-                                        // in the dock); the body moves.
+                                        // Fade/gain handles stay Audio/Vocal-
+                                        // only; edge zones trim on those lanes
+                                        // plus Video (the generic region trim
+                                        // committer is kind-agnostic); the body
+                                        // moves.
                                         let audio_lane = track.is_some_and(|track| {
                                             matches!(track.kind.as_str(), "Audio" | "Vocal")
+                                        });
+                                        let trim_lane = track.is_some_and(|track| {
+                                            matches!(
+                                                track.kind.as_str(),
+                                                "Audio" | "Vocal" | "Video"
+                                            )
                                         });
                                         let lane = if self.arrange_geometry.lane_height > 0.0 {
                                             (((event.y as f32
@@ -1461,7 +1470,7 @@ impl HirariAmeApp {
                                                 return true;
                                             }
                                         }
-                                        let edge = audio_lane.then(|| {
+                                        let edge = trim_lane.then(|| {
                                             trim_edge_at(
                                                 &self.arrange_geometry,
                                                 clip,

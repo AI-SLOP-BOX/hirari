@@ -5639,9 +5639,9 @@ impl App for HirariAmeApp {
     /// dirty-canvas API: the waveform always animates (meters), while
     /// arrange/piano replay their cached scenes when idle. Geometry and
     /// scale changes re-record regardless (framework behavior).
-    /// Position-aware cursor: resize over Audio/Vocal trim edges, pointer
-    /// over clips/notes, default elsewhere. Uses the landed per-region
-    /// cursor API (previously a static per-slot icon).
+    /// Position-aware cursor: resize over Audio/Vocal/Video trim edges,
+    /// pointer over clips/notes, default elsewhere. Uses the landed
+    /// per-region cursor API (previously a static per-slot icon).
     fn canvas_cursor(&self, canvas_id: &str, x: f64, y: f64) -> Option<ame_ui::CursorIcon> {
         // While loading or freezing, pointer interaction with the
         // workspace is suspended: report the default cursor instead
@@ -5715,6 +5715,9 @@ impl App for HirariAmeApp {
                         ame_ui::CursorIcon::Pointer
                     });
                 }
+                // Fade/gain cursors stay Audio/Vocal-only (matching the
+                // draw and hit-test gates); the trim-edge cursor also
+                // covers Video lanes, whose edge zones trim.
                 if track.kind == "Audio" || track.kind == "Vocal" {
                     let handles_visible = self.selected_clip.get() == Some((track.id, clip.id))
                         || (self.selected_clip.get().is_none()
@@ -5745,9 +5748,11 @@ impl App for HirariAmeApp {
                             return Some(ame_ui::CursorIcon::NsResize);
                         }
                     }
-                    if trim_edge_at(&geometry, clip, x as f32).is_some() {
-                        return Some(ame_ui::CursorIcon::EwResize);
-                    }
+                }
+                if (track.kind == "Audio" || track.kind == "Vocal" || track.kind == "Video")
+                    && trim_edge_at(&geometry, clip, x as f32).is_some()
+                {
+                    return Some(ame_ui::CursorIcon::EwResize);
                 }
                 Some(ame_ui::CursorIcon::Pointer)
             }
