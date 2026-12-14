@@ -8932,8 +8932,11 @@ fn note_ottava_role_persists_validates_bounds_and_legacy_loads_none() {
     let legacy_note: crate::project_contracts::MidiNoteContract =
         serde_json::from_str(&legacy).unwrap();
     assert_eq!(legacy_note.ottava, 0);
-    note.ottava = 5;
-    assert!(note.validate().is_err(), "role 5 must refuse validation");
+    // Batch 600: two-octave roles 5..=8 are valid; 9 refuses.
+    note.ottava = 8;
+    assert!(note.validate().is_ok(), "role 8 (15mb end) must validate");
+    note.ottava = 9;
+    assert!(note.validate().is_err(), "role 9 must refuse validation");
 }
 
 // Batch 511: the ornament mark persists on the note contract

@@ -1317,8 +1317,8 @@ impl MidiNoteContract {
         if self.hairpin > 4 {
             bail!("MIDI note hairpin role is outside the supported range (0..=4)");
         }
-        if self.ottava > 4 {
-            bail!("MIDI note ottava role is outside the supported range (0..=4)");
+        if self.ottava > 8 {
+            bail!("MIDI note ottava role is outside the supported range (0..=8)");
         }
         if self.ornament > 5 {
             bail!("MIDI note ornament is outside the supported range (0..=5)");

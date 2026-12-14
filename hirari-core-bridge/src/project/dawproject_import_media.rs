@@ -622,7 +622,12 @@ let mut media_path_by_source = HashMap::<String, String>::new();
                                 .unwrap_or(0)
                         };
                         let hairpin = role("hairpin");
-                        let ottava = role("ottava");
+                        // Batch 600: ottava roles reach 8 (15ma/15mb).
+                        let ottava = note
+                            .attribute("ottava")
+                            .and_then(|value| value.parse::<u8>().ok())
+                            .map(|value| value.min(8))
+                            .unwrap_or(0);
                         // Batch 513: ornament clamps to 0..=5 (the
                         // shared role closure caps at 4).
                         let ornament = note

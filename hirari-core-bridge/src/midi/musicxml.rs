@@ -860,17 +860,27 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
                             _ => {}
                         }
                         match direction_octave_change_type(element) {
-                            Some("up") => {
+                            // Batch 600: eighth forms alias the
+                            // 8va/8vb codes; 15ma/15mb are the
+                            // two-octave codes 5/7 (ends are +1).
+                            Some("up") | Some("eighth-up") => {
                                 ottava_open = Some(1);
                                 pending_ottava_start = Some(1);
                             }
-                            Some("down") => {
+                            Some("15ma") => {
+                                ottava_open = Some(5);
+                                pending_ottava_start = Some(5);
+                            }
+                            Some("down") | Some("eighth-down") => {
                                 ottava_open = Some(3);
                                 pending_ottava_start = Some(3);
                             }
+                            Some("15mb") => {
+                                ottava_open = Some(7);
+                                pending_ottava_start = Some(7);
+                            }
                             Some("stop") => {
-                                pending_ottava_stop =
-                                    ottava_open.map(|start| if start == 1 { 2 } else { 4 });
+                                pending_ottava_stop = ottava_open.map(|start| start + 1);
                                 ottava_open = None;
                             }
                             _ => {}
@@ -1948,6 +1958,11 @@ fn export_musicxml_inner(
                         2 => "<direction><direction-type><octave-change type=\"stop\"/></direction-type></direction>".to_owned(),
                         3 => "<direction><direction-type><octave-change type=\"down\"/></direction-type></direction>".to_owned(),
                         4 => "<direction><direction-type><octave-change type=\"stop\"/></direction-type></direction>".to_owned(),
+                        // Batch 600: two-octave forms.
+                        5 => "<direction><direction-type><octave-change type=\"15ma\"/></direction-type></direction>".to_owned(),
+                        6 => "<direction><direction-type><octave-change type=\"stop\"/></direction-type></direction>".to_owned(),
+                        7 => "<direction><direction-type><octave-change type=\"15mb\"/></direction-type></direction>".to_owned(),
+                        8 => "<direction><direction-type><octave-change type=\"stop\"/></direction-type></direction>".to_owned(),
                         _ => String::new(),
                     }
                 };
@@ -3013,8 +3028,8 @@ mod tests {
                 .map(|note| note.hairpin)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(roles(0), vec![1, 0, 2]);
-        assert_eq!(roles(1), vec![3, 4]);
+        assert_eq!(roles(0), vec![5, 0, 6]);
+        assert_eq!(roles(1), vec![7, 8]);
 
         let plain = export_musicxml(&export_part(), &[], &[], "Plain", &[], &KeySignatureContract::default(), &[]).unwrap();
         assert!(!plain.contains("wedge"), "hairpin-free export:\n{plain}");
@@ -3121,8 +3136,8 @@ mod tests {
         // Batch 503: ottava roles export as <octave-change>
         // directions and parse back onto the same notes.
         let mut parts = export_part();
-        parts[0].notes[0].ottava = 1;
-        parts[0].notes[2].ottava = 2;
+        parts[0].notes[0].ottava = 5;
+        parts[0].notes[2].ottava = 6;
         parts.push(MusicXmlExportPart {
             name: "Bass".to_owned(),
             notes: vec![
@@ -3140,7 +3155,7 @@ mod tests {
                     breath: false,
                     slur_start: false,
                     slur_end: false,
-                    ottava: 3,
+                    ottava: 7,
                     ornament: 0,
                     arpeggio: false,
                     tremolo: 0,
@@ -3167,7 +3182,7 @@ mod tests {
                     breath: false,
                     slur_start: false,
                     slur_end: false,
-                    ottava: 4,
+                    ottava: 8,
                     ornament: 0,
                     arpeggio: false,
                     tremolo: 0,
@@ -3183,8 +3198,8 @@ mod tests {
             ],
         });
         let xml = export_musicxml(&parts, &[], &[], "Ottava", &[], &KeySignatureContract::default(), &[]).unwrap();
-        assert!(xml.contains("<octave-change type=\"up\"/>"), "{xml}");
-        assert!(xml.contains("<octave-change type=\"down\"/>"), "{xml}");
+        assert!(xml.contains("<octave-change type=\"15ma\"/>"), "{xml}");
+        assert!(xml.contains("<octave-change type=\"15mb\"/>"), "{xml}");
         assert_eq!(xml.matches("<octave-change type=\"stop\"/>").count(), 2, "{xml}");
         let score = parse_musicxml(&xml).unwrap();
         let roles = |part: usize| {
@@ -3194,8 +3209,8 @@ mod tests {
                 .map(|note| note.ottava)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(roles(0), vec![1, 0, 2]);
-        assert_eq!(roles(1), vec![3, 4]);
+        assert_eq!(roles(0), vec![5, 0, 6]);
+        assert_eq!(roles(1), vec![7, 8]);
 
         let plain = export_musicxml(&export_part(), &[], &[], "Plain", &[], &KeySignatureContract::default(), &[]).unwrap();
         assert!(!plain.contains("octave-change"), "ottava-free export:\n{plain}");

@@ -3373,6 +3373,8 @@ struct NotationOttavaSpan {
     to: usize,
     above: bool,
     on_treble: bool,
+    /// Octave magnitude (batch 600): 1 = 8va/8vb, 2 = 15ma/15mb.
+    octaves: u8,
 }
 
 /// Pairs ottava starts with the next same-direction end per
@@ -3400,34 +3402,46 @@ fn notation_ottava_analysis(
                     .total_cmp(&inputs[b].start_beat)
                     .then_with(|| inputs[b].steps.cmp(&inputs[a].steps))
             });
-            let mut open_above: Vec<usize> = Vec::new();
-            let mut open_below: Vec<usize> = Vec::new();
+            let mut open_above: Vec<(usize, u8)> = Vec::new();
+            let mut open_below: Vec<(usize, u8)> = Vec::new();
             for (pos, &index) in order.iter().enumerate() {
+                // Batch 600: codes 5/6 = 15ma (two octaves up),
+                // 7/8 = 15mb; any above end closes the oldest
+                // open above span (FIFO, declared).
                 let queue = match inputs[index].ottava {
                     1 => {
-                        open_above.push(pos);
+                        open_above.push((pos, 1));
+                        continue;
+                    }
+                    5 => {
+                        open_above.push((pos, 2));
                         continue;
                     }
                     3 => {
-                        open_below.push(pos);
+                        open_below.push((pos, 1));
                         continue;
                     }
-                    2 => &mut open_above,
-                    4 => &mut open_below,
+                    7 => {
+                        open_below.push((pos, 2));
+                        continue;
+                    }
+                    2 | 6 => &mut open_above,
+                    4 | 8 => &mut open_below,
                     _ => continue,
                 };
                 if queue.is_empty() {
                     continue;
                 }
-                let from_pos = queue.remove(0);
-                let above = inputs[index].ottava == 2;
+                let (from_pos, octaves) = queue.remove(0);
+                let above = matches!(inputs[index].ottava, 2 | 6);
                 spans.push(NotationOttavaSpan {
                     from: order[from_pos],
                     to: index,
                     above,
                     on_treble,
+                    octaves,
                 });
-                let delta = if above { -7 } else { 7 };
+                let delta = i32::from(octaves) * if above { -7 } else { 7 };
                 for &spanned in &order[from_pos..=pos] {
                     shifts[spanned] += delta;
                 }
@@ -3516,7 +3530,12 @@ fn paint_notation_ottava_spans(
         context.draw_text(
             scene,
             bounds,
-            if span.above { "8va" } else { "8vb" },
+            match (span.above, span.octaves) {
+                (true, 2) => "15ma",
+                (false, 2) => "15mb",
+                (true, _) => "8va",
+                (false, _) => "8vb",
+            },
             a.x.max(geometry.x0),
             label_y,
             9.0,
@@ -13114,6 +13133,29 @@ mod tests {
             notation_ottava_line_y(false, false, &geometry),
             geometry.bass_top + 4.0 * geometry.line_w + 16.0
         );
+    }
+
+    #[test]
+    fn ottava_15ma_shifts_two_octaves_with_octaves_tagged() {
+        // Batch 600: codes 5/6 (15ma) shift -14 steps and tag
+        // the span with octaves=2 for the label.
+        let input = |steps: i32, start_beat: f64, ottava: u8| NotationOttavaInput {
+            steps,
+            start_beat,
+            voice: 0,
+            ottava,
+        };
+        let inputs = vec![
+            input(16, 0.0, 5),
+            input(18, 1.0, 0),
+            input(20, 2.0, 6),
+            input(18, 3.0, 0),
+        ];
+        let (spans, shifts) = notation_ottava_analysis(&inputs);
+        assert_eq!(shifts, vec![-14, -14, -14, 0]);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].octaves, 2);
+        assert!(spans[0].above);
     }
 
     #[test]
