@@ -275,9 +275,10 @@ impl HirariAmeApp {
     }
 
     /// Draws the arrangement (ruler, lanes, clips, markers, playhead) as
-    /// vector shapes. This is the read-only parity step: geometry matches
-    /// the dock, but there is no zoom/scroll, selection or drag yet,
-    /// and no text inside the canvas (lane names live in the list below).
+    /// vector shapes, honoring the current zoom/scroll window, clip
+    /// selection, and live drag previews (move/trim/slip). Text is
+    /// painted inside the canvas: section and segment labels, lane
+    /// numbers and names, M/S/arm controls, and clip badges.
     /// Scene coordinates are absolute window pixels, offset by `bounds`.
     pub(in crate::ameui) fn draw_arrange(
         &mut self,
