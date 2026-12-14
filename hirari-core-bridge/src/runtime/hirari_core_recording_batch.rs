@@ -79,8 +79,11 @@ fn prepare_recording_batch(
     project_path: Option<&str>,
 ) -> BatchResult {
     let region = take.region;
+    // The spool header check below admits only the shared
+    // 8_000..=384_000 Hz range (as does the preview recorder that produced
+    // the region), so this gate must not admit rates that check refuses.
     if !region.sample_rate.is_finite()
-        || !(1.0..=384_000.0).contains(&region.sample_rate)
+        || !(8_000.0..=384_000.0).contains(&region.sample_rate)
         || region.channels == 0
         || region.channels > 32
         || track_input_channels
@@ -817,5 +820,80 @@ impl HirariCore {
             });
         }
         Ok(recorded_takes)
+    }
+}
+
+#[cfg(test)]
+mod recording_batch_sample_rate_tests {
+    use super::*;
+
+    const FORMAT_ERROR: &str = "multi-track recording input format is invalid";
+
+    /// Runs the batch preparation up to the first failure for a fabricated
+    /// take at `sample_rate` and returns that failure's message. Rates the
+    /// format gate admits proceed to the spool open, which fails because
+    /// the fabricated spool file was never written.
+    fn prepare_failure(sample_rate: f32) -> String {
+        let dir = std::env::temp_dir().join(format!(
+            "hirari-recording-batch-rate-{}-{}",
+            std::process::id(),
+            sample_rate.to_bits()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("rate test directory must be creatable");
+        let spool_path = dir.join("hirari-capture-pending-rate-test.wav");
+        let lease =
+            crate::recording_stream::lease_managed_capture(&spool_path)
+                .expect("rate test spool lease must be acquirable");
+        let take = super::super::preview_methods::StoppedRecordingTake {
+            region: crate::recording_session::RecordingPreviewRegion {
+                sample_rate,
+                channels: 1,
+                start_sample: 0,
+                samples: vec![0.0],
+            },
+            path: spool_path,
+            frames: 1,
+            cycle_range: None,
+            lease,
+        };
+        let project_path = dir
+            .join("project.hirari")
+            .to_str()
+            .expect("temp path must be UTF-8")
+            .to_owned();
+        let result = prepare_recording_batch(
+            take,
+            &[(1, vec![0])],
+            Vec::new(),
+            Some(project_path.as_str()),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        match result {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("a fabricated take without a spool file must not prepare"),
+        }
+    }
+
+    #[test]
+    fn region_gate_matches_the_spool_and_shared_rate_range() {
+        // Below the shared range the region gate itself refuses, exactly
+        // like the spool header check further down the same function.
+        for rejected in [1.0, 4_000.0, 7_999.9, 384_000.1, f32::NAN, f32::INFINITY] {
+            assert_eq!(
+                prepare_failure(rejected),
+                FORMAT_ERROR,
+                "rate {rejected} must fail the format gate"
+            );
+        }
+        // Both ends of the shared range pass the format gate and fail
+        // later, at the missing spool file.
+        for accepted in [8_000.0, 384_000.0] {
+            assert_ne!(
+                prepare_failure(accepted),
+                FORMAT_ERROR,
+                "rate {accepted} must pass the format gate"
+            );
+        }
     }
 }
