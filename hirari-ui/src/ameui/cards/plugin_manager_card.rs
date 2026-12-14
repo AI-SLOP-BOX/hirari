@@ -1277,7 +1277,10 @@ fn scan_path_row_label(path: &str) -> String {
 /// Effective-root slots (defaults + env + persisted), fixed for the
 /// same reason as [`MISSING_VISIBLE_ROWS`]. Eight covers every
 /// platform's default list (macOS/Linux: six) plus a couple of
-/// env/persisted roots inline; the footer names any overflow.
+/// env/persisted roots inline; the slots paint one page of roots at
+/// a time (see [`effective_roots_page_range`]), so any further
+/// env/persisted roots stay reachable through the NEXT / PREVIOUS
+/// buttons instead of being cut off below the first page.
 const EFFECTIVE_SCAN_ROOT_VISIBLE_ROWS: usize = 8;
 
 /// Scan-failure slots from the most recent scan, fixed like
@@ -1301,13 +1304,69 @@ fn scan_failure_row_label(row: &ScanFailureRow) -> String {
     elide_plugin_label(&format!("{} · {}", row.path, reason), 88)
 }
 
-fn effective_roots_footer(roots: &Option<Vec<EffectiveScanRootRow>>) -> String {
+/// The page the fixed slots paint: `[start, end)` global indexes into
+/// the effective-root listing, at most one page long. An unaligned or
+/// stale `page_start` aligns down and clamps to the last page, so a
+/// stored page can never point past the end of the listing.
+fn effective_roots_page_range(page_start: usize, total: usize) -> (usize, usize) {
+    if total == 0 {
+        return (0, 0);
+    }
+    let last_start =
+        (total - 1) / EFFECTIVE_SCAN_ROOT_VISIBLE_ROWS * EFFECTIVE_SCAN_ROOT_VISIBLE_ROWS;
+    let start =
+        (page_start / EFFECTIVE_SCAN_ROOT_VISIBLE_ROWS * EFFECTIVE_SCAN_ROOT_VISIBLE_ROWS)
+            .min(last_start);
+    (start, (start + EFFECTIVE_SCAN_ROOT_VISIBLE_ROWS).min(total))
+}
+
+/// Page start for the NEXT button: the page after the current one in
+/// the listed (defaults, then env, then persisted) order, or `None`
+/// when already on the last page (the button stays disabled).
+fn effective_roots_next_page_start(page_start: usize, total: usize) -> Option<usize> {
+    let (start, _) = effective_roots_page_range(page_start, total);
+    let next = start + EFFECTIVE_SCAN_ROOT_VISIBLE_ROWS;
+    (next < total).then_some(next)
+}
+
+/// Page start for the PREVIOUS button: the page before the current
+/// one, or `None` when already on the first page (disabled then).
+fn effective_roots_previous_page_start(page_start: usize, total: usize) -> Option<usize> {
+    let (start, _) = effective_roots_page_range(page_start, total);
+    (start > 0).then(|| start - EFFECTIVE_SCAN_ROOT_VISIBLE_ROWS)
+}
+
+// First index of the effective-root page the fixed slots paint. Like
+// the scan-path draft above, the card has no app-owned state slot for
+// this, so the page lives in a thread-local side table and survives
+// view rebuilds; NEXT / PREVIOUS move it by one page.
+// [`effective_roots_page_range`] clamps a stale start (roots removed
+// from the env/persisted lists) to the last page.
+thread_local! {
+    static EFFECTIVE_SCAN_ROOT_PAGE_START: std::cell::RefCell<usize> =
+        std::cell::RefCell::new(0);
+}
+
+fn effective_scan_root_page_start() -> usize {
+    EFFECTIVE_SCAN_ROOT_PAGE_START.with(|page_start| *page_start.borrow())
+}
+
+fn set_effective_scan_root_page_start(page_start: usize) {
+    EFFECTIVE_SCAN_ROOT_PAGE_START.with(|slot| *slot.borrow_mut() = page_start);
+}
+
+fn effective_roots_footer(
+    roots: &Option<Vec<EffectiveScanRootRow>>,
+    page_start: usize,
+    page_end: usize,
+) -> String {
     match roots {
         None => "Effective scan roots unavailable — engine not ready.".to_owned(),
         Some(rows) if rows.is_empty() => "No effective scan roots.".to_owned(),
         Some(rows) if rows.len() > EFFECTIVE_SCAN_ROOT_VISIBLE_ROWS => format!(
-            "Showing the first {EFFECTIVE_SCAN_ROOT_VISIBLE_ROWS} of {} effective \
-             scan root(s) — defaults, then HIRARI_PLUGIN_PATHS, then persisted folders.",
+            "Showing effective scan roots {}–{page_end} of {} — defaults, then \
+             HIRARI_PLUGIN_PATHS, then persisted folders.",
+            page_start + 1,
             rows.len()
         ),
         Some(rows) => format!(
@@ -1589,8 +1648,12 @@ impl HirariAmeApp {
         rows.push(View::Caption("EFFECTIVE ROOTS".to_owned()));
         let effective_root_rows: &[EffectiveScanRootRow] =
             effective_roots.as_deref().unwrap_or(&[]);
+        let (page_start, page_end) = effective_roots_page_range(
+            effective_scan_root_page_start(),
+            effective_root_rows.len(),
+        );
         for slot in 0..EFFECTIVE_SCAN_ROOT_VISIBLE_ROWS {
-            let label = match effective_root_rows.get(slot) {
+            let label = match effective_root_rows.get(page_start + slot) {
                 Some(entry) => effective_root_row_label(entry),
                 None => String::new(),
             };
@@ -1599,7 +1662,57 @@ impl HirariAmeApp {
                     .frame(None, Some(PLUGIN_MANAGER_ROW_HEIGHT)),
             );
         }
-        rows.push(View::Caption(effective_roots_footer(&effective_roots)));
+        rows.push(View::Caption(effective_roots_footer(
+            &effective_roots,
+            page_start,
+            page_end,
+        )));
+
+        // Page navigation over the fixed slots. The row always paints
+        // (each button disabled at its end of the listing), so paging
+        // changes only slot contents, never the node census. Paging is
+        // view-only: the listing is read-only, so no row action can be
+        // retargeted by a page turn.
+        let page_tooltip = if effective_root_rows.is_empty() {
+            "No effective scan roots".to_owned()
+        } else {
+            format!(
+                "Showing effective scan roots {}–{} of {} (in listed order)",
+                page_start + 1,
+                page_end,
+                effective_root_rows.len()
+            )
+        };
+        let previous_target =
+            effective_roots_previous_page_start(page_start, effective_root_rows.len());
+        let previous_button = ButtonView::new("PREVIOUS ROOTS")
+            .small()
+            .secondary()
+            .action_id("plugin_manager.effective_roots_previous")
+            .tooltip(page_tooltip.clone())
+            .disabled(previous_target.is_none())
+            .on_press(move |_| {
+                if let Some(target) = previous_target {
+                    set_effective_scan_root_page_start(target);
+                }
+            });
+        let next_target =
+            effective_roots_next_page_start(page_start, effective_root_rows.len());
+        let next_button = ButtonView::new("NEXT ROOTS")
+            .small()
+            .secondary()
+            .action_id("plugin_manager.effective_roots_next")
+            .tooltip(page_tooltip)
+            .disabled(next_target.is_none())
+            .on_press(move |_| {
+                if let Some(target) = next_target {
+                    set_effective_scan_root_page_start(target);
+                }
+            });
+        rows.push(View::HStack(vec![
+            previous_button.into(),
+            next_button.into(),
+        ]));
 
         // SCAN FAILURES: unreadable roots/folders and unreadable-or-
         // empty candidates from the most recent scan, with reasons.
@@ -3078,26 +3191,32 @@ mod tests {
         );
 
         assert_eq!(
-            effective_roots_footer(&None),
+            effective_roots_footer(&None, 0, 0),
             "Effective scan roots unavailable — engine not ready."
         );
         assert_eq!(
-            effective_roots_footer(&Some(Vec::new())),
+            effective_roots_footer(&Some(Vec::new()), 0, 0),
             "No effective scan roots."
         );
-        let overflow = effective_roots_footer(&Some(
-            roots
-                .clone()
-                .into_iter()
-                .chain((0..EFFECTIVE_SCAN_ROOT_VISIBLE_ROWS + 1).map(|index| {
-                    EffectiveScanRootRow {
-                        path: format!("/extra-{index}"),
-                        source: "env".to_owned(),
-                    }
-                }))
-                .collect::<Vec<_>>(),
-        ));
-        assert!(overflow.contains("Showing the first"), "{overflow}");
+        let overflow_rows: Vec<EffectiveScanRootRow> = roots
+            .clone()
+            .into_iter()
+            .chain((0..EFFECTIVE_SCAN_ROOT_VISIBLE_ROWS + 1).map(|index| {
+                EffectiveScanRootRow {
+                    path: format!("/extra-{index}"),
+                    source: "env".to_owned(),
+                }
+            }))
+            .collect();
+        let overflow_total = overflow_rows.len();
+        let (page_start, page_end) = effective_roots_page_range(0, overflow_total);
+        let overflow = effective_roots_footer(&Some(overflow_rows), page_start, page_end);
+        assert!(
+            overflow.contains(&format!(
+                "Showing effective scan roots 1–{page_end} of {overflow_total}"
+            )),
+            "{overflow}"
+        );
 
         assert_eq!(
             scan_failures_footer(&None),
@@ -3117,6 +3236,71 @@ mod tests {
         assert!(
             failure_overflow.contains("Showing the first"),
             "{failure_overflow}"
+        );
+    }
+
+    #[test]
+    fn effective_roots_page_navigation_matrix() {
+        let total = 2 * EFFECTIVE_SCAN_ROOT_VISIBLE_ROWS + 3;
+        // First page by default: NEXT reaches page two, PREVIOUS stays
+        // disabled.
+        assert_eq!(
+            effective_roots_page_range(0, total),
+            (0, EFFECTIVE_SCAN_ROOT_VISIBLE_ROWS)
+        );
+        assert_eq!(
+            effective_roots_next_page_start(0, total),
+            Some(EFFECTIVE_SCAN_ROOT_VISIBLE_ROWS)
+        );
+        assert_eq!(effective_roots_previous_page_start(0, total), None);
+        // An unaligned stored start aligns down to its page.
+        assert_eq!(
+            effective_roots_page_range(EFFECTIVE_SCAN_ROOT_VISIBLE_ROWS + 2, total),
+            (
+                EFFECTIVE_SCAN_ROOT_VISIBLE_ROWS,
+                2 * EFFECTIVE_SCAN_ROOT_VISIBLE_ROWS
+            )
+        );
+        // The last page clamps its end to the total and PREVIOUS
+        // re-enables back to the previous page start.
+        let last = 2 * EFFECTIVE_SCAN_ROOT_VISIBLE_ROWS;
+        assert_eq!(effective_roots_page_range(last, total), (last, total));
+        assert_eq!(effective_roots_next_page_start(last, total), None);
+        assert_eq!(
+            effective_roots_previous_page_start(last, total),
+            Some(EFFECTIVE_SCAN_ROOT_VISIBLE_ROWS)
+        );
+        // A stale start past the end falls back to the last page
+        // instead of paging into the void.
+        assert_eq!(effective_roots_page_range(usize::MAX, total), (last, total));
+        assert_eq!(effective_roots_page_range(total, total), (last, total));
+        // Empty listing: empty range and no navigation either way.
+        assert_eq!(effective_roots_page_range(0, 0), (0, 0));
+        assert_eq!(effective_roots_next_page_start(0, 0), None);
+        assert_eq!(effective_roots_previous_page_start(0, 0), None);
+        // A single page holds everything: navigation stays disabled.
+        assert_eq!(effective_roots_page_range(0, 3), (0, 3));
+        assert_eq!(effective_roots_next_page_start(0, 3), None);
+        assert_eq!(effective_roots_previous_page_start(0, 3), None);
+        // The overflow footer names the painted page, not the first
+        // page alone, on later pages too.
+        let last_footer = effective_roots_footer(
+            &Some(vec![
+                EffectiveScanRootRow {
+                    path: "/x".to_owned(),
+                    source: "env".to_owned(),
+                };
+                total
+            ]),
+            last,
+            total,
+        );
+        assert!(
+            last_footer.contains(&format!(
+                "Showing effective scan roots {}–{total} of {total}",
+                last + 1
+            )),
+            "{last_footer}"
         );
     }
 
