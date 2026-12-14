@@ -1598,6 +1598,34 @@ fn notation_tuplet_label_for(length_beats: f64) -> Option<u32> {
 /// abutting triplet-eighths label 3 on the first). `stem_up`
 /// follows the run's beam group when beamed (passed in as
 /// `beam_groups`), else the middle-line rule of the middle member.
+/// Tuplet digit side (batches 446/507): the beam group's
+/// direction when beamed (the first member's stem override
+/// speaks for the digit too), else the middle-line rule of
+/// the middle member.
+fn tuplet_stem_up(
+    first: usize,
+    members: &[usize],
+    notes: &[NotationRenderNote],
+    beam_groups: &[Vec<usize>],
+    group_of: &std::collections::HashMap<usize, usize>,
+) -> bool {
+    match group_of.get(&first) {
+        Some(&gi) => {
+            if let Some(override_up) = notes[first].stem_up {
+                override_up
+            } else {
+                let group_steps: Vec<i32> =
+                    beam_groups[gi].iter().map(|&idx| notes[idx].steps).collect();
+                notation_beam_group_stem_up(&group_steps)
+            }
+        }
+        None => {
+            let mid = members[members.len() / 2];
+            notation_stem_up_for_steps(notes[mid].steps)
+        }
+    }
+}
+
 fn notation_tuplets(
     notes: &[NotationRenderNote],
     bar_starts: &[f64],
@@ -1677,23 +1705,7 @@ fn notation_tuplets(
                 // Label the first `label` members; advance past them
                 // only (a longer run's tail is the next event).
                 let members: Vec<usize> = run.iter().take(label as usize).copied().collect();
-                let stem_up = match group_of.get(&first) {
-                    Some(&gi) => {
-                        // Batch 507: the tuplet run's first member
-                        // speaks for the digit side too.
-                        if let Some(override_up) = notes[first].stem_up {
-                            override_up
-                        } else {
-                            let group_steps: Vec<i32> =
-                                beam_groups[gi].iter().map(|&idx| notes[idx].steps).collect();
-                            notation_beam_group_stem_up(&group_steps)
-                        }
-                    }
-                    None => {
-                        let mid = members[members.len() / 2];
-                        notation_stem_up_for_steps(notes[mid].steps)
-                    }
-                };
+                let stem_up = tuplet_stem_up(first, &members, notes, beam_groups, &group_of);
                 out.insert(
                     first,
                     NotationTuplet {
@@ -1709,6 +1721,136 @@ fn notation_tuplets(
         }
      }
         let _ = barline_inside;
+    }
+    // Batch 601: mixed-length tuplets (e.g. a triplet quarter +
+    // eighth). A run qualifies when every member's duration,
+    // scaled by n/m, is a binary (plain or dotted) base, the
+    // scaled total is itself a binary total, and at least one
+    // member's actual length is non-binary (otherwise plain
+    // binary figures would false-positive). The longest valid
+    // prefix of the maximal scaled-binary chain wins.
+    let is_binary_total = |value: f64| -> bool {
+        [0.125, 0.1875, 0.25, 0.375, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
+            .iter()
+            .any(|&base| (value - base).abs() <= NOTATION_JOIN_TOLERANCE_BEATS.max(0.02 * base))
+    };
+    // Members already grouped by the equal-length pass are not
+    // re-labeled by the mixed pass.
+    let mut covered: std::collections::HashSet<usize> = out
+        .values()
+        .flat_map(|tuplet| tuplet.members.iter().copied())
+        .collect();
+    for on_treble in [true, false] {
+        for voice in 0..=3u8 {
+            let mut order: Vec<usize> = (0..notes.len())
+                .filter(|&index| {
+                    (notes[index].steps >= 2) == on_treble
+                        && notes[index].voice == voice
+                        && !notes[index].grace
+                })
+                .collect();
+            order.sort_by(|&a, &b| {
+                notes[a]
+                    .start_beat
+                    .total_cmp(&notes[b].start_beat)
+                    .then_with(|| notes[b].steps.cmp(&notes[a].steps))
+            });
+            let mut i = 0usize;
+            while i < order.len() {
+                let first = order[i];
+                if out.contains_key(&first) || covered.contains(&first) {
+                    i += 1;
+                    continue;
+                }
+                let mut found: Option<(u32, Vec<usize>)> = None;
+                'shapes: for (m, n) in [(2.0f64, 3.0f64), (4.0, 5.0), (4.0, 6.0)] {
+                    let mut members: Vec<usize> = Vec::new();
+                    let mut scaled_total = 0.0f64;
+                    let mut any_nonbinary = false;
+                    let mut j = i;
+                    while j < order.len() {
+                        let idx = order[j];
+                        if covered.contains(&idx) {
+                            break;
+                        }
+                        let len = notes[idx].length_beats;
+                        if !len.is_finite() || len <= 0.0 {
+                            break;
+                        }
+                        let scaled = len * n / m;
+                        if !is_binary_total(scaled) {
+                            break;
+                        }
+                        if j > i {
+                            let prev = order[j - 1];
+                            if !notation_abuts(
+                                notes[prev].start_beat,
+                                notes[prev].length_beats,
+                                notes[idx].start_beat,
+                            ) {
+                                break;
+                            }
+                            if barline_inside(
+                                notes[prev].start_beat,
+                                notes[idx].start_beat + len,
+                            ) {
+                                break;
+                            }
+                        }
+                        members.push(idx);
+                        scaled_total += scaled;
+                        if !is_binary_total(len) {
+                            any_nonbinary = true;
+                        }
+                        j += 1;
+                    }
+                    // Largest binary-total prefix of the chain.
+                    let mut acc = 0.0f64;
+                    let mut best: Option<usize> = None;
+                    let mut best_nonbinary = false;
+                    let mut seen_nonbinary = false;
+                    for (pos, &idx) in members.iter().enumerate() {
+                        let len = notes[idx].length_beats;
+                        acc += len * n / m;
+                        if !is_binary_total(len) {
+                            seen_nonbinary = true;
+                        }
+                        // Completeness guard: the scaled total must
+                        // exceed one quarter (a lone pair of
+                        // triplet eighths totalling a quarter is
+                        // an incomplete group — never labels).
+                        if pos + 1 >= 2 && seen_nonbinary && acc > 1.0 + 1.0e-6 && is_binary_total(acc) {
+                            best = Some(pos + 1);
+                            best_nonbinary = true;
+                        }
+                    }
+                    let _ = any_nonbinary;
+                    if best.is_some() && best_nonbinary {
+                        found = Some((n as u32, members[..best.unwrap()].to_vec()));
+                        break 'shapes;
+                    }
+                }
+                match found {
+                    Some((label, members)) => {
+                        let stem_up =
+                            tuplet_stem_up(first, &members, notes, beam_groups, &group_of);
+                        covered.extend(members.iter().copied());
+                        i += members.len();
+                        out.insert(
+                            first,
+                            NotationTuplet {
+                                label,
+                                stem_up,
+                                members,
+                            },
+                        );
+                    }
+                    None => {
+                        i += 1;
+                    }
+                }
+            }
+        }
     }
     out
 }
@@ -14256,6 +14398,27 @@ mod tests {
         let found = notation_tuplets(&triplet, &[], &[]);
         assert_eq!(found.len(), 1);
         assert_eq!(found[&0].label, 3);
+        // Batch 601: mixed-length triplet (quarter + eighth in
+        // the time of a dotted quarter) labels 3 on the first.
+        let mixed = vec![
+            render_test_note(64, 0.0, 2.0 / 3.0),
+            render_test_note(65, 2.0 / 3.0, 1.0 / 3.0),
+        ];
+        let found_mixed = notation_tuplets(&mixed, &[], &[]);
+        assert_eq!(found_mixed.len(), 1, "mixed triplet: {found_mixed:?}");
+        assert_eq!(found_mixed[&0].label, 3);
+        assert_eq!(found_mixed[&0].members, vec![0, 1]);
+        // Plain binary figures never label.
+        let binary = vec![
+            render_test_note(64, 0.0, 0.75),
+            render_test_note(65, 0.75, 0.25),
+            render_test_note(67, 1.0, 0.5),
+            render_test_note(69, 1.5, 0.5),
+        ];
+        assert!(
+            notation_tuplets(&binary, &[], &[]).is_empty(),
+            "dotted-eighth + sixteenth + eighths stay binary"
+        );
         // Two triplet eighths only: no label (run too short).
         let short = vec![
             render_test_note(64, 0.0, 1.0 / 3.0),
