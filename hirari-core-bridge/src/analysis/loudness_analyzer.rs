@@ -36,7 +36,10 @@ pub struct LoudnessAnalyzerEngine {
 }
 
 fn safe_sample_rate(sr: f64) -> f64 {
-    if sr.is_finite() && sr > 1.0 {
+    // Window buffers are sized from the rate, so acceptance mirrors the
+    // shared supported-rate gate rather than merely requiring sr > 1.0;
+    // out-of-range rates fall back instead of sizing unbounded buffers.
+    if crate::dsp_limits::is_supported_sample_rate(sr) {
         sr
     } else {
         48_000.0
@@ -307,8 +310,7 @@ impl LoudnessAnalyzerEngine {
 
     /// INDUSTRIAL: Performs a forensic audit of the project-wide Loudness Analyzer state.
     pub fn audit_loudness_analyzer(&self) -> bool {
-        self.sample_rate.is_finite()
-            && self.sample_rate > 1.0
+        crate::dsp_limits::is_supported_sample_rate(self.sample_rate)
             && !self.energy_buffer.is_empty()
             && self.energy_buffer.len().is_power_of_two()
             && self.write_idx < usize::MAX
@@ -440,5 +442,45 @@ mod tests {
         let shared = loudness_range_from_block_energies(&analyzer.gated_blocks).unwrap();
         assert_eq!(shared, analyzer.loudness_range_lu());
         assert!(shared > 10.0, "got {shared}");
+    }
+
+    #[test]
+    fn unsupported_sample_rates_fall_back_without_sizing_windows_from_them() {
+        for rejected in [7_999.9, 384_000.1, 1.0e9, f64::NAN, f64::INFINITY] {
+            let analyzer = LoudnessAnalyzerEngine::new(rejected);
+            assert_eq!(analyzer.sample_rate, 48_000.0, "{rejected} must fall back");
+            assert_eq!(analyzer.momentary_window_size, 19_200);
+            assert_eq!(analyzer.short_term_window_size, 144_000);
+            assert_eq!(analyzer.energy_buffer.len(), 262_144);
+            assert_eq!(analyzer.gated_window.len(), 19_200);
+            assert!(analyzer.audit_loudness_analyzer());
+        }
+    }
+
+    #[test]
+    fn supported_sample_rate_bounds_drive_the_windows_and_audit() {
+        let low = LoudnessAnalyzerEngine::new(8_000.0);
+        assert_eq!(low.sample_rate, 8_000.0);
+        assert_eq!(low.momentary_window_size, 3_200);
+        assert_eq!(low.short_term_window_size, 24_000);
+        assert!(low.audit_loudness_analyzer());
+
+        let high = LoudnessAnalyzerEngine::new(384_000.0);
+        assert_eq!(high.sample_rate, 384_000.0);
+        assert_eq!(high.momentary_window_size, 153_600);
+        assert_eq!(high.short_term_window_size, 1_152_000);
+        assert!(high.audit_loudness_analyzer());
+
+        let mut analyzer = LoudnessAnalyzerEngine::new(48_000.0);
+        analyzer.prepare_to_play(1.0e9);
+        assert_eq!(analyzer.sample_rate, 48_000.0);
+        analyzer.prepare_to_play(8_000.0);
+        assert_eq!(analyzer.sample_rate, 8_000.0);
+        assert!(analyzer.audit_loudness_analyzer());
+        analyzer.sample_rate = 100.0;
+        assert!(
+            !analyzer.audit_loudness_analyzer(),
+            "audit must use the shared supported-rate gate"
+        );
     }
 }
