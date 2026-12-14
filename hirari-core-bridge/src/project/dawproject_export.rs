@@ -178,6 +178,11 @@ pub(in crate::dawproject) fn build_project_xml(
             } else {
                 String::new()
             };
+            // DAWproject v1 carries no per-clip lock: a locked clip
+            // rides as a custom locked="true" clip attribute (only
+            // when set, so unlocked clips keep the historical byte
+            // shape; re-import defaults to editable when absent).
+            let locked_attr = if region.locked { " locked=\"true\"" } else { "" };
             let mut region_warps = document
                 .warp_markers
                 .iter()
@@ -217,7 +222,7 @@ pub(in crate::dawproject) fn build_project_xml(
                 ));
             }
             lanes.push_str(&format!(
-                "<Clips id=\"clips-{}-{}\" timeUnit=\"beats\"><Clip name=\"{}\" time=\"{clip_start:.9}\" duration=\"{clip_duration:.9}\" contentTimeUnit=\"seconds\" playStart=\"{source_offset:.9}\" enable=\"{}\" fadeTimeUnit=\"seconds\" fadeInTime=\"{fade_in:.9}\" fadeOutTime=\"{fade_out:.9}\"{fade_in_shape_attr}{fade_out_shape_attr}>{audio_warps}<Lanes id=\"clip-lanes-{}-{}\" timeUnit=\"beats\">{clip_lanes}</Lanes></Clip></Clips>",
+                "<Clips id=\"clips-{}-{}\" timeUnit=\"beats\"><Clip name=\"{}\" time=\"{clip_start:.9}\" duration=\"{clip_duration:.9}\" contentTimeUnit=\"seconds\" playStart=\"{source_offset:.9}\" enable=\"{}\" fadeTimeUnit=\"seconds\" fadeInTime=\"{fade_in:.9}\" fadeOutTime=\"{fade_out:.9}\"{fade_in_shape_attr}{fade_out_shape_attr}{locked_attr}>{audio_warps}<Lanes id=\"clip-lanes-{}-{}\" timeUnit=\"beats\">{clip_lanes}</Lanes></Clip></Clips>",
                 track.id,
                 region.id,
                 escape_xml(&region.name),

@@ -607,7 +607,8 @@ mod tests {
             base_length: 4_800,
             base_start: Some(0),
             muted: false,
-            locked: false,
+            // A locked clip must survive the DAWproject round trip.
+            locked: true,
             clip_gain: 0.5,
             // Batch 610: non-default fade shapes (+ lengths)
             // must survive the DAWproject round trip.
@@ -748,6 +749,7 @@ mod tests {
         assert_eq!(region.fade_out_samples, 2_400);
         assert_eq!(region.fade_in_shape, 3, "fade-in shape must round-trip: {region:?}");
         assert_eq!(region.fade_out_shape, 1, "fade-out shape must round-trip: {region:?}");
+        assert!(region.locked, "clip lock must round-trip: {region:?}");
         assert_eq!(loaded.warp_markers.len(), 2);
         assert!(loaded
             .warp_markers

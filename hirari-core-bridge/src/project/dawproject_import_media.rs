@@ -367,6 +367,13 @@ let mut media_path_by_source = HashMap::<String, String>::new();
                             .and_then(|value| value.parse::<u8>().ok())
                             .map(|value| value.min(3))
                             .unwrap_or(0);
+                        // Custom locked attribute (see export):
+                        // absent or unparseable reads as editable,
+                        // matching clips written by other DAWs.
+                        let locked = clip
+                            .attribute("locked")
+                            .and_then(parse_bool)
+                            .unwrap_or(false);
                         let source_offset_seconds =
                             optional_number(&clip, "playStart").unwrap_or(0.0).max(0.0);
                         let source_offset =
@@ -515,9 +522,9 @@ let mut media_path_by_source = HashMap::<String, String>::new();
                                 .attribute("enable")
                                 .and_then(parse_bool)
                                 .is_some_and(|enabled| !enabled),
-                            // DAWproject has no per-clip lock, so an imported
-                            // clip always arrives editable.
-                            locked: false,
+                            // Custom locked="true" attribute above
+                            // (editable when the file carries none).
+                            locked,
                             clip_gain: parse_clip_expression_value(clip, "gain", "linear")?
                                 .map(|value| value.clamp(0.0, 2.0))
                                 .unwrap_or(1.0),
