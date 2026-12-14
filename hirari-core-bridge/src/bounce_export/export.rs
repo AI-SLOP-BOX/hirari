@@ -31,9 +31,23 @@ pub struct ExportJob {
 }
 impl ExportJob {
     pub fn validate(&self) -> bool {
+        // Mirror the front-queue admission depths (`add_job` /
+        // `execute_jobs_with_buffers`): the AIFF writer publishes
+        // PCM16 only and the FLAC encoder's intermediate is PCM16,
+        // so a 24/32-bit AIFF or FLAC job could never be queued —
+        // validating it here (as this used to) let
+        // `with_broadcast_preset` build a job the queue silently
+        // drops. WAV and the lossy codecs (float intermediates)
+        // keep the generic 16/24/32 table the queue admits.
+        let depth_admitted = match &self.codec {
+            Codec::AIFF | Codec::FLAC => self.bit_depth == 16,
+            Codec::WAV | Codec::MP3 | Codec::AAC => {
+                matches!(self.bit_depth, 16 | 24 | 32)
+            }
+        };
         !self.name.trim().is_empty()
             && self.name.len() <= 256
-            && matches!(self.bit_depth, 16 | 24 | 32)
+            && depth_admitted
             && (8_000..=384_000).contains(&self.sample_rate)
             && self.lufs_target.is_finite()
             && (-120.0..=0.0).contains(&self.lufs_target)
@@ -155,3 +169,73 @@ pub fn write_wav_pcm16(
 #[path = "export_writers.rs"]
 mod writers;
 pub use writers::*;
+
+#[cfg(test)]
+mod export_job_validate_tests {
+    use super::ExportOrchestrator;
+    use super::{Codec, ExportJob};
+
+    fn job(codec: Codec, bit_depth: u32) -> ExportJob {
+        ExportJob {
+            name: "delivery".into(),
+            codec,
+            bit_depth,
+            sample_rate: 48_000,
+            normalize: false,
+            lufs_target: -14.0,
+            bitrate_kbps: 0,
+        }
+    }
+
+    #[test]
+    fn validate_depths_match_the_front_queue_writers() {
+        // WAV keeps the generic table the PCM writer accepts;
+        // AIFF (PCM16 writer) and FLAC (PCM16 intermediate) admit
+        // 16-bit only, exactly like queue admission — a wider
+        // depth must not validate into a preset the queue drops.
+        assert!(job(Codec::WAV, 24).validate());
+        assert!(job(Codec::AIFF, 16).validate());
+        assert!(!job(Codec::AIFF, 24).validate());
+        assert!(job(Codec::FLAC, 16).validate());
+        assert!(!job(Codec::FLAC, 24).validate());
+        assert!(!job(Codec::FLAC, 32).validate());
+        // Lossy front jobs ride float intermediates, so their
+        // admission table stays the generic one (see add_job).
+        assert!(job(Codec::MP3, 24).validate());
+        assert!(job(Codec::AAC, 32).validate());
+        assert!(!job(Codec::WAV, 8).validate());
+    }
+
+    #[test]
+    fn broadcast_preset_refuses_depths_the_queue_cannot_admit() {
+        assert!(
+            ExportJob::with_broadcast_preset("mix", Codec::FLAC, 48_000, 24, "STREAMING")
+                .is_none()
+        );
+        assert!(
+            ExportJob::with_broadcast_preset("mix", Codec::AIFF, 48_000, 24, "STREAMING")
+                .is_none()
+        );
+        assert!(
+            ExportJob::with_broadcast_preset("mix", Codec::FLAC, 48_000, 16, "STREAMING")
+                .is_some()
+        );
+        assert!(
+            ExportJob::with_broadcast_preset("mix", Codec::WAV, 48_000, 24, "STREAMING")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn audit_refuses_a_manually_queued_wide_aiff_job() {
+        // `jobs` is a public field, so admission can be bypassed by
+        // pushing directly; the audit must not bless a depth the
+        // execution path refuses.
+        let mut orchestrator = ExportOrchestrator::new();
+        orchestrator.jobs.push(job(Codec::AIFF, 24));
+        assert!(!orchestrator.audit_export());
+        let mut orchestrator = ExportOrchestrator::new();
+        orchestrator.jobs.push(job(Codec::AIFF, 16));
+        assert!(orchestrator.audit_export());
+    }
+}

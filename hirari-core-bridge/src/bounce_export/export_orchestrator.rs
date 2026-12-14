@@ -273,9 +273,19 @@ impl ExportOrchestrator {
     /// INDUSTRIAL: Performs a forensic audit of the project-wide export data integrity.
     pub fn audit_export(&self) -> bool {
         self.jobs.iter().all(|job| {
+            // Same per-codec depth table as admission (AIFF/FLAC
+            // publish PCM16 only): `jobs` is public, so a direct
+            // push can bypass `add_job`, and the audit must not
+            // bless a depth execution refuses.
+            let depth_admitted = match &job.codec {
+                Codec::AIFF | Codec::FLAC => job.bit_depth == 16,
+                Codec::WAV | Codec::MP3 | Codec::AAC => {
+                    matches!(job.bit_depth, 16 | 24 | 32)
+                }
+            };
             !job.name.trim().is_empty()
                 && (8_000..=384_000).contains(&job.sample_rate)
-                && matches!(job.bit_depth, 16 | 24 | 32)
+                && depth_admitted
                 && job.lufs_target.is_finite()
         }) && self.last_error.is_none()
     }
