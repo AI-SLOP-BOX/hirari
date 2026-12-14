@@ -6037,29 +6037,47 @@ fn notation_pdf_page_starts(
 }
 
 /// Engraved system windows for all-pages exports (batch 551
-/// whole-bar tiling; batch 569 paper-aware breaks): systems
-/// accumulate whole bars until the span reaches
+/// whole-bar tiling; batch 569 paper-aware breaks; DP
+/// whole-score optimisation replaces the batch 569/570/579
+/// greedy fill): candidate breaks are unit boundaries only —
+/// whole bars, plus the batch-565 128-beat continuations of a
+/// single bar longer than the clamp, each continuation forced
+/// to be its own system. A dynamic program then tiles every
+/// unit into consecutive systems minimising, per non-final
+/// system, the squared deviation of its span from
 /// [`notation_pdf_system_target_beats`] for the paper (so a
-/// full system fills the slot width at constant spacing),
-/// fewer when the 128-beat span clamp would break. The last
-/// system is naturally short and left-aligned, like an
-/// engraved final system. Bar starts extrapolate past the
-/// measure list at the last bar length. Without a measure
-/// map this falls back to the batch-546 snapped span
-/// multiples. Systems tile without overlap or gaps; coverage
-/// extends past the measure list until `end_beat` is reached.
-/// Capped so pages stay within [`NOTATION_PDF_MAX_PAGES`] at 2
-/// systems per page. Pure so pagination is pinned in tests.
+/// full system fills the slot width at constant spacing). The
+/// final system is weakened, not free: a short final system
+/// costs nothing (the engraved last system, naturally short
+/// and left-aligned), but its over-target excess is still
+/// squared, so one oversized final system cannot absorb the
+/// whole score for free. A segment still respects the
+/// 128-beat clamp and [`NOTATION_PDF_MAX_BARS_PER_SYSTEM`].
 ///
-/// Batch 570 phrase breaks: a break beat (from `break_beats`,
-/// canonicalized here — rehearsal marks, and since batch 579
-/// also meter/key change beats) that lands exactly on a bar
-/// start also breaks the system before that bar, but only
-/// once the current system spans at least half the paper
-/// target — earlier breaks are passed through so phrases
-/// group into near-full systems. Breaks inside a bar never
-/// break a system (declared v1), and neither do chunk
-/// continuations of over-clamp bars.
+/// Batch 570/579 desired breaks (from `break_beats`,
+/// canonicalized here — rehearsal marks plus meter/key change
+/// beats) become a soft discount instead of the former
+/// half-target gate: a system starting exactly at a marked
+/// bar start subtracts `(target / 2)^2` from its cost, so an
+/// isolated mark wins its break roughly when the preceding
+/// system would cover at least half the target — the old
+/// rule as an emergent trade-off, now weighed against every
+/// other system. Breaks inside a bar never apply (declared
+/// v1; candidate breaks are bar/unit boundaries only), and
+/// forced chunk continuations earn no discount.
+///
+/// Coverage runs to the first bar boundary at-or-after
+/// `end_beat` (bar starts extrapolate past the measure list
+/// at the last bar length), so systems tile without overlap
+/// or gaps and the final system ends at the music instead of
+/// being padded to the target as the greedy fill did.
+/// Without a measure map this falls back to the batch-546
+/// snapped span multiples. Unit generation is bounded by
+/// `max_systems * NOTATION_PDF_MAX_BARS_PER_SYSTEM` units and
+/// the output truncated to `max_systems`, so pages stay
+/// within [`NOTATION_PDF_MAX_PAGES`] at 2 systems per page
+/// even for pathological inputs. Pure so pagination is
+/// pinned in tests.
 fn notation_pdf_system_windows(
     end_beat: f64,
     measure_starts: &[MeasureStart],
@@ -6114,63 +6132,140 @@ fn notation_pdf_system_windows(
         .collect();
     marks.sort_by(f64::total_cmp);
     marks.dedup_by(|a, b| (*a - *b).abs() < 1.0e-6);
-    let is_marker = |beat: f64| marks.iter().any(|mark| (mark - beat).abs() < 1.0e-6);
-    let mut systems: Vec<(f64, f64)> = Vec::new();
-    let mut i = 0usize;
-    while systems.len() < max_systems {
-        let start = bar_at(i);
-        if start >= end {
+    let is_marker = |beat: f64| {
+        // Sorted marks: probe the insertion neighbourhood.
+        let probe = marks.binary_search_by(|mark| mark.total_cmp(&beat));
+        let index = probe.unwrap_or_else(|index| index);
+        [index.wrapping_sub(1), index, index + 1]
+            .iter()
+            .filter_map(|&candidate| marks.get(candidate))
+            .any(|mark| (mark - beat).abs() < 1.0e-6)
+    };
+    // Atomic units: whole bars, with a bar longer than the
+    // 128-beat clamp cut into 128-beat continuations (batch
+    // 565; chunks starting at/after `end` are dropped, as
+    // before). Each tuple is (start, end, bar_index,
+    // is_chunk_piece). Generation stops at the first bar
+    // starting at/after `end`, so the last unit ends at the
+    // first boundary at-or-after `end` (or at the last chunk
+    // containing `end`), and after `max_systems *
+    // NOTATION_PDF_MAX_BARS_PER_SYSTEM` units — the most
+    // units the capped greedy could ever consume.
+    let max_units = max_systems * NOTATION_PDF_MAX_BARS_PER_SYSTEM;
+    let mut units: Vec<(f64, f64, usize, bool)> = Vec::new();
+    let mut bar_index = 0usize;
+    while units.len() < max_units {
+        let start = bar_at(bar_index);
+        if !(start < end) {
             break;
         }
-        // Take whole bars until the paper target span is
-        // reached, staying within the 128-beat clamp (at
-        // least one bar always; a single over-clamp bar is
-        // chunked below).
-        let target = notation_pdf_system_target_beats(paper);
-        // Batch 570: a bar-aligned rehearsal mark breaks the
-        // system early once half the target span is covered.
-        let phrase_min = target * 0.5;
-        let mut k = 1usize;
-        while k < NOTATION_PDF_MAX_BARS_PER_SYSTEM
-            && bar_at(i + k) - start < target
-            && !(bar_at(i + k) - start >= phrase_min && is_marker(bar_at(i + k)))
-            && bar_at(i + k + 1) - start <= 128.0
-        {
-            k += 1;
+        let bar_end = bar_at(bar_index + 1);
+        let bar_len = bar_end - start;
+        if !bar_end.is_finite() || !bar_len.is_finite() || bar_len <= 0.0 {
+            break;
         }
-        let j = i + k;
-        let span = bar_at(j) - start;
-        // Batch 565: a single bar longer than the 128-beat
-        // clamp is windowed in 128-beat continuations so its
-        // tail is not lost past the clamp.
-        if span > 128.0 {
+        if bar_len > 128.0 {
             let mut chunk_start = start;
-            while chunk_start < start + span
-                && chunk_start < end
-                && systems.len() < max_systems
-            {
-                let chunk_span = (start + span - chunk_start).min(128.0);
-                systems.push((chunk_start, chunk_span.max(f64::EPSILON)));
-                chunk_start += chunk_span;
+            while chunk_start < bar_end && chunk_start < end && units.len() < max_units {
+                let chunk_end = (chunk_start + 128.0).min(bar_end);
+                units.push((chunk_start, chunk_end, bar_index, true));
+                chunk_start = chunk_end;
             }
         } else {
-            systems.push((start, span.max(f64::EPSILON)));
+            units.push((start, bar_end, bar_index, false));
         }
-        i = j;
+        bar_index += 1;
     }
-    if systems.is_empty() {
+    if units.is_empty() {
         return vec![(0.0, fallback)];
     }
-    // Coverage past the measure list (notes beyond the last bar).
-    while systems.len() < max_systems {
-        let (last_start, last_span) = *systems.last().unwrap();
-        let covered_end = last_start + last_span;
-        if covered_end >= end {
-            break;
+    let unit_count = units.len();
+    // Boundary positions; units are contiguous by construction.
+    let mut positions: Vec<f64> = Vec::with_capacity(unit_count + 1);
+    positions.push(units[0].0);
+    positions.extend(units.iter().map(|unit| unit.1));
+    // Forced-break groups: consecutive ordinary bars share a
+    // group; every chunk piece is a singleton group (a piece
+    // can neither join the previous bar nor be joined by the
+    // next), so no DP segment crosses a group boundary.
+    let mut group_of: Vec<usize> = Vec::with_capacity(unit_count);
+    let mut group = 0usize;
+    for (index, unit) in units.iter().enumerate() {
+        if index > 0 && (units[index - 1].3 || unit.3) {
+            group += 1;
         }
-        let span = (end - covered_end).min(128.0);
-        systems.push((covered_end, span.max(f64::EPSILON)));
+        group_of.push(group);
     }
+    let target = notation_pdf_system_target_beats(paper);
+    // Desired-break discount, attributed to the segment that
+    // starts at the marked boundary (never at the score start,
+    // never across a forced chunk boundary).
+    let phrase_bonus = (target * 0.5) * (target * 0.5);
+    let mut bonus_at: Vec<f64> = vec![0.0; unit_count];
+    for index in 1..unit_count {
+        if group_of[index] == group_of[index - 1] && is_marker(positions[index]) {
+            bonus_at[index] = phrase_bonus;
+        }
+    }
+    // Shortest-path DP over unit boundaries. Predecessors are
+    // scanned nearest-first and only a strictly better cost
+    // (past a small epsilon) replaces the incumbent, so ties
+    // keep the nearest predecessor and resolve deterministically.
+    // Candidate segments shrink monotonically as the start
+    // retreats, so the 128-beat, bar-count and group limits
+    // each stop the inner scan. Singleton segments always
+    // satisfy every limit, so the terminal is always reached.
+    let mut best: Vec<f64> = vec![f64::INFINITY; unit_count + 1];
+    let mut predecessor: Vec<usize> = vec![usize::MAX; unit_count + 1];
+    best[0] = 0.0;
+    for end_unit in 1..=unit_count {
+        let mut start_unit = end_unit;
+        while start_unit > 0 {
+            start_unit -= 1;
+            if group_of[start_unit] != group_of[end_unit - 1] {
+                break;
+            }
+            let span = positions[end_unit] - positions[start_unit];
+            if span > 128.0 {
+                break;
+            }
+            if units[end_unit - 1].2 + 1 - units[start_unit].2
+                > NOTATION_PDF_MAX_BARS_PER_SYSTEM
+            {
+                break;
+            }
+            if !best[start_unit].is_finite() {
+                continue;
+            }
+            let segment_cost = if end_unit == unit_count {
+                let excess = (span - target).max(0.0);
+                excess * excess
+            } else {
+                let deviation = span - target;
+                deviation * deviation
+            };
+            let candidate = best[start_unit] + segment_cost - bonus_at[start_unit];
+            if candidate < best[end_unit] - 1.0e-9 {
+                best[end_unit] = candidate;
+                predecessor[end_unit] = start_unit;
+            }
+        }
+    }
+    let mut systems: Vec<(f64, f64)> = Vec::new();
+    let mut end_unit = unit_count;
+    while end_unit > 0 {
+        let start_unit = predecessor[end_unit];
+        assert_ne!(
+            start_unit,
+            usize::MAX,
+            "DP predecessor chain reaches the first unit"
+        );
+        let span = positions[end_unit] - positions[start_unit];
+        systems.push((positions[start_unit], span.max(f64::EPSILON)));
+        end_unit = start_unit;
+    }
+    systems.reverse();
+    systems.truncate(max_systems);
     systems
 }
 
@@ -9463,8 +9558,8 @@ impl HirariAmeApp {
 
     /// System break beats for all-pages exports (batch 570/579):
     /// labelled rehearsal marks plus meter/key change beats
-    /// (the same beats the painter doubles bars at), merged for
-    /// [`notation_pdf_system_windows`]' half-target rule.
+    /// (the same beats the painter doubles bars at), merged as
+    /// the desired-break set for [`notation_pdf_system_windows`]' DP.
     fn notation_pdf_break_beats(&self) -> Vec<f64> {
         let mut beats: Vec<f64> = self
             .markers
@@ -9509,7 +9604,7 @@ impl HirariAmeApp {
         let measure_starts = self.measure_starts.get();
         let paper = notation_pdf_paper(view.pdf_paper);
         // Batch 570/579: rehearsal marks and meter/key changes
-        // break systems early.
+        // are desired system breaks (DP discount).
         let break_beats = self.notation_pdf_break_beats();
         let systems =
             notation_pdf_system_windows(end_beat, &measure_starts, span, paper, &break_beats);
@@ -9622,7 +9717,7 @@ impl HirariAmeApp {
         let measure_starts = self.measure_starts.get();
         let paper = notation_pdf_paper(view.pdf_paper);
         // Batch 570/579: rehearsal marks and meter/key changes
-        // break systems early.
+        // are desired system breaks (DP discount).
         let break_beats = self.notation_pdf_break_beats();
         let systems =
             notation_pdf_system_windows(end_beat, &measure_starts, span, paper, &break_beats);
@@ -11275,6 +11370,11 @@ mod tests {
         // paper slot at constant spacing — A4 landscape targets
         // ~78.4 beats (20 bars of 4/4 = 80), portrait ~54.7
         // (14 bars of 4/4 = 56); the final system stays short.
+        // DP optimisation: squared-deviation costs pick the
+        // boundary nearest the target (3/4: 78 beats, not the
+        // greedy overshoot to 81) and the final system ends at
+        // the first bar boundary at-or-after the end beat
+        // instead of being padded out to the target.
         let a4l = notation_pdf_paper(0);
         let a4p = notation_pdf_paper(1);
         let target_l = notation_pdf_system_target_beats(a4l);
@@ -11284,15 +11384,15 @@ mod tests {
         let windows_3_4 = notation_pdf_system_windows(100.0, &measures_3_4, 64.0, a4l, &[]);
         assert_eq!(
             windows_3_4,
-            vec![(0.0, 81.0), (81.0, 81.0)],
-            "3/4 fills 27 bars per A4L system: {windows_3_4:?}"
+            vec![(0.0, 78.0), (78.0, 24.0)],
+            "3/4 DP picks the 78-beat boundary nearest target: {windows_3_4:?}"
         );
         let windows_4_4 = notation_pdf_system_windows(130.0, &measures_4_4, 64.0, a4l, &[]);
-        assert_eq!(windows_4_4, vec![(0.0, 80.0), (80.0, 80.0)]);
+        assert_eq!(windows_4_4, vec![(0.0, 80.0), (80.0, 52.0)]);
         let windows_4_4p = notation_pdf_system_windows(130.0, &measures_4_4, 64.0, a4p, &[]);
         assert_eq!(
             windows_4_4p,
-            vec![(0.0, 56.0), (56.0, 56.0), (112.0, 56.0)],
+            vec![(0.0, 56.0), (56.0, 56.0), (112.0, 20.0)],
             "portrait takes fewer bars per system: {windows_4_4p:?}"
         );
         // A bar longer than the 128 clamp takes a 1-bar system.
@@ -11313,29 +11413,71 @@ mod tests {
             vec![(0.0, 128.0), (128.0, 72.0), (200.0, 128.0)]
         );
 
-        // Batch 570 phrase breaks: bar-aligned rehearsal marks
-        // break systems early once half the target is covered
-        // (marks every 32 beats -> 64-beat systems on A4L);
-        // without marks the same span tiles at the 80 target.
+        // DP vs greedy (synthetic mixed meters): bars repeat
+        // 8+8+4+6 = 26 beats, so bar boundaries hit exact
+        // multiples of 78 every third repeat (78 vs the ~78.36
+        // A4L target). The greedy fill-to-target took the
+        // first boundary at-or-after the target (86, 86, 82,
+        // 84); the DP keeps every non-final system at the
+        // uniform 78 beats.
+        let mut mixed_starts: Vec<MeasureStart> = Vec::new();
+        let mut mixed_beat = 0.0f64;
+        for bar in 0usize..52 {
+            mixed_starts.push(MeasureStart {
+                beat: mixed_beat as f32,
+                number: (bar + 1) as i32,
+            });
+            mixed_beat += [8.0, 8.0, 4.0, 6.0][bar % 4];
+        }
+        mixed_starts.push(MeasureStart {
+            beat: mixed_beat as f32,
+            number: 53,
+        });
+        let mixed = notation_pdf_system_windows(mixed_beat, &mixed_starts, 64.0, a4l, &[]);
+        assert_eq!(
+            mixed,
+            vec![
+                (0.0, 78.0),
+                (78.0, 78.0),
+                (156.0, 78.0),
+                (234.0, 78.0),
+                (312.0, 26.0)
+            ],
+            "DP uniform 78-beat systems: {mixed:?}"
+        );
+        // Invariant: continuous tiling (no overlap or gaps),
+        // coverage reaching the end beat.
+        assert_eq!(mixed[0].0, 0.0);
+        for pair in mixed.windows(2) {
+            assert_eq!(pair[1].0, pair[0].0 + pair[0].1, "systems tile: {mixed:?}");
+        }
+        let (mixed_last_start, mixed_last_span) = *mixed.last().unwrap();
+        assert!(mixed_last_start + mixed_last_span >= mixed_beat);
+
+        // Batch 570 phrase breaks as a DP discount: marks every
+        // 32 beats still break systems at 64-beat spans on A4L
+        // (the (target/2)^2 discount outweighs the deviation),
+        // while without marks the same span tiles at the 80s.
+        // The final system now ends at the end beat (200)
+        // instead of padding to the target.
         let phrase_marks = [32.0, 64.0, 96.0, 128.0, 160.0, 192.0];
         let phrased = notation_pdf_system_windows(200.0, &measures_4_4, 64.0, a4l, &phrase_marks);
         assert_eq!(
-            phrased[..3],
-            [(0.0, 64.0), (64.0, 64.0), (128.0, 64.0)],
+            phrased,
+            vec![(0.0, 64.0), (64.0, 64.0), (128.0, 64.0), (192.0, 8.0)],
             "phrase breaks precede each later mark: {phrased:?}"
         );
-        assert_eq!(phrased.len(), 4, "final system runs to target: {phrased:?}");
         let unphrased = notation_pdf_system_windows(200.0, &measures_4_4, 64.0, a4l, &[]);
-        assert_eq!(unphrased, vec![(0.0, 80.0), (80.0, 80.0), (160.0, 80.0)]);
+        assert_eq!(unphrased, vec![(0.0, 80.0), (80.0, 80.0), (160.0, 40.0)]);
         // A mark inside a bar never breaks (declared v1); a
         // mark at beat 0 is the first system start anyway.
         let mid_bar = notation_pdf_system_windows(130.0, &measures_4_4, 64.0, a4l, &[0.0, 66.0]);
-        assert_eq!(mid_bar, vec![(0.0, 80.0), (80.0, 80.0)], "mid-bar mark: {mid_bar:?}");
+        assert_eq!(mid_bar, vec![(0.0, 80.0), (80.0, 52.0)], "mid-bar mark: {mid_bar:?}");
         // Batch 579: meter/key change beats join the same break
         // set (composed through the painter's change helper):
-        // a 3/4 change at beat 64 breaks the system there once
-        // half the target is covered; a key change at beat 32
-        // is passed through.
+        // the discount breaks the system at the beat-64 meter
+        // change; the beat-32 key change's discount cannot
+        // outweigh its deviation, so it is passed through.
         let meters = [(0.0, 4u8, 4u8), (64.0, 3, 4)];
         let key_events = [hirari_core_bridge::project_contracts::KeySignatureEventContract {
             beat: 32.0,
@@ -11347,7 +11489,7 @@ mod tests {
         let changed = notation_pdf_system_windows(200.0, &measures_4_4, 64.0, a4l, &change_beats);
         assert_eq!(
             changed,
-            vec![(0.0, 64.0), (64.0, 80.0), (144.0, 80.0)],
+            vec![(0.0, 64.0), (64.0, 80.0), (144.0, 56.0)],
             "meter change at 64 starts a new system: {changed:?}"
         );
 
@@ -11426,7 +11568,7 @@ mod tests {
             return;
         };
         let track = core.add_midi_track();
-        // Batch 569: A4L systems span 80 beats, so a beat-330
+        // Batch 569/DP: A4L systems span 80 beats, so a beat-330
         // note lands in the fifth system (3 pages at 2/page).
         let s = core.beats_to_samples(330.0);
         core.set_midi_note(track, 64, 90, s, core.beats_to_samples(331.0) - s);
@@ -12000,7 +12142,8 @@ mod tests {
             return;
         };
         let track = core.add_midi_track();
-        // Batch 569: beat 330 lands in the fifth 80-beat system.
+        // Batch 569/DP: beat 330 lands in the fifth system
+        // (four 80-beat systems, then the short final).
         let s = core.beats_to_samples(330.0);
         core.set_midi_note(track, 64, 90, s, core.beats_to_samples(331.0) - s);
         app.piano_track.set(track);
@@ -12194,9 +12337,9 @@ mod tests {
                 .unwrap_or_default()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        // 500 beats in 4/4 (batch 569 paper-filled breaks):
-        // systems of 80 beats start 0,80,...,480 = 7 systems
-        // -> 4 pages at 2 per landscape page.
+        // 500 beats in 4/4 (batch 569 paper-filled breaks, DP
+        // tiling): six 80-beat systems then the short final at
+        // 480 = 7 systems -> 4 pages at 2 per landscape page.
         for (label, raster) in [("raster", true), ("vector", false)] {
             let path = dir.join(format!("soak-{label}.pdf"));
             let result = if raster {
