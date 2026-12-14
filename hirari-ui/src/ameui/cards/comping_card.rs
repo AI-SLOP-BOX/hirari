@@ -2,10 +2,13 @@
 use crate::ameui::*;
 
 /// One comp segment row parsed from `comping_snapshot_json` (`current_comp`).
-/// The arrange canvas renders no per-take comp lanes (see
-/// `shell/draw_arrange.rs`: one lane per track, `clip_lane` only splits
-/// audio/MIDI rows), so the card is where range comping lives: each segment
-/// is offered to every take as a `SWIPE #<take> <start>..<end>` button.
+/// The arrange canvas paints one sub-lane row per take inside the clip body
+/// (`shell/draw_arrange.rs`, partitioned by `comp_take_rows`) and commits a
+/// drag-to-swipe through the same `swipe_comp_take_region` core call, so
+/// this card is the segment-exact surface: it lists the active segments and
+/// offers each one to every take as a `SWIPE #<take> <start>..<end>` button
+/// (also the path when a squashed lane's rows stay below the gesture's
+/// hit-test floor).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CompSegmentRow {
     take_id: u32,
