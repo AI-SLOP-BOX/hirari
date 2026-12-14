@@ -221,8 +221,9 @@ impl HirariAmeApp {
         // Independent punch locators, next to the Cycle/loop toggle: the
         // toggle arms punch recording on the punch points (never the
         // cycle range), and Set In/Set Out stamp the points at the
-        // playhead. There is no punch brace on the ruler yet, so the
-        // points are named in the transport feedback text only.
+        // playhead. When punch is on and both points form a valid
+        // range, the arrange canvas paints it as a display-only locator
+        // in its ruler band; the feedback text names both points too.
         let punch_core = self.core.clone();
         let punch_feedback = self.transport_feedback.clone();
         let punch_on = self
