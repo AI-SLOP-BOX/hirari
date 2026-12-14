@@ -6440,7 +6440,10 @@ fn score_pdf_bytes_multi_paper(
 // draw objects in draw-tag order consuming one path each
 // (BEGIN_CLIP consumes the clip shape, END_CLIP its dummy).
 // Linear and radial gradients decode to PDF shadings
-// (batch 586, Pad extend only); sweep gradients decode as
+// (batch 586; Repeat/Reflect extend via axis/circle
+// extrapolation over the page rect plus a periodic
+// stitching function, declared limits at
+// register_gradient_pattern); sweep gradients decode as
 // angular wedge slices (batch 591; Repeat/Reflect
 // remainders cycle/mirror the ramp); blur rects
 // and image-brush glyph runs decode via clip + image
@@ -7183,12 +7186,212 @@ fn compose_transform(lhs: [f64; 6], rhs: [f64; 6]) -> [f64; 6] {
     ]
 }
 
+/// Maps an unclamped gradient parameter through a
+/// Repeat/Reflect extend to a ramp fraction in `[0, 1]`
+/// (Repeat wraps, Reflect mirrors), for the
+/// extended-axis stitching in `extended_gradient_stops`.
+fn gradient_extend_fraction(extend: vello::peniko::Extend, t: f64) -> f64 {
+    match extend {
+        vello::peniko::Extend::Repeat => t - t.floor(),
+        vello::peniko::Extend::Reflect => {
+            let u = t.rem_euclid(2.0);
+            if u <= 1.0 {
+                u
+            } else {
+                2.0 - u
+            }
+        }
+        _ => t.clamp(0.0, 1.0),
+    }
+}
+
+/// Left-limit fraction at `t`: Repeat jumps at integers,
+/// so a range ending exactly on a boundary must close at
+/// the ramp's end color; Reflect is continuous and
+/// shares the plain map.
+fn gradient_extend_fraction_before(extend: vello::peniko::Extend, t: f64) -> f64 {
+    match extend {
+        vello::peniko::Extend::Repeat => {
+            let f = t - t.floor();
+            if f == 0.0 {
+                1.0
+            } else {
+                f
+            }
+        }
+        _ => gradient_extend_fraction(extend, t),
+    }
+}
+
+/// Builds the stop list (offsets normalized to `u` over
+/// `[t0, t1]`) for a Repeat/Reflect ramp painted by a
+/// shading whose axis/circles are extrapolated over
+/// `t ∈ [t0, t1]`: the ramp repeats (or mirrors) once
+/// per integer period, so one shading with an extended
+/// axis/circles and a stitching function spanning the
+/// whole range reproduces the periodic ramp with no
+/// clip bands at paint time (fill, stroke, and glyph
+/// brushes all share the registration). Repeat's
+/// period-boundary jumps become `MIN_GAP`-wide blend
+/// segments. Declared limits: spans needing more than
+/// 1024 periods or 4096 stitching stops fail loudly
+/// instead of emitting an unbounded function.
+fn extended_gradient_stops(
+    stops: &[(f64, [f64; 3])],
+    extend: vello::peniko::Extend,
+    t0: f64,
+    t1: f64,
+) -> Result<Vec<(f64, [f64; 3])>, String> {
+    const MAX_PERIODS: f64 = 1024.0;
+    const MAX_STOPS: usize = 4096;
+    const MIN_GAP: f64 = 3.0e-4;
+    if stops.is_empty() {
+        return Err("vector export: gradient ramp has no stops".to_owned());
+    }
+    if !t0.is_finite() || !t1.is_finite() || t1 <= t0 {
+        return Err("vector export: bad gradient extend range".to_owned());
+    }
+    // One normalized period (ramp clamped inside the
+    // period, matching fraction clamping in the ramp).
+    let mut period: Vec<(f64, [f64; 3])> = Vec::with_capacity(stops.len() + 2);
+    if stops[0].0 > 0.0 {
+        period.push((0.0, stops[0].1));
+    }
+    period.extend_from_slice(stops);
+    if stops[stops.len() - 1].0 < 1.0 {
+        period.push((1.0, stops[stops.len() - 1].1));
+    }
+    let span = t1 - t0;
+    if span > MAX_PERIODS || (span.ceil() as usize + 2) * period.len() > MAX_STOPS {
+        return Err("vector export: gradient repeat/reflect extent is too large".to_owned());
+    }
+    let mut raw: Vec<(f64, [f64; 3])> = vec![
+        (
+            t0,
+            ramp_color_at(stops, gradient_extend_fraction(extend, t0)),
+        ),
+        (
+            t1,
+            ramp_color_at(stops, gradient_extend_fraction_before(extend, t1)),
+        ),
+    ];
+    let k_min = t0.floor() as i64 - 1;
+    let k_max = t1.ceil() as i64 + 1;
+    for k in k_min..=k_max {
+        let mirrored = extend == vello::peniko::Extend::Reflect && k.rem_euclid(2) == 1;
+        for &(s, _) in &period {
+            let tb = if mirrored {
+                k as f64 + 1.0 - s
+            } else {
+                k as f64 + s
+            };
+            if tb > t0 && tb < t1 {
+                // The breakpoint sits at ramp fraction `s`
+                // in its period (mirrored or not), so its
+                // color is the ramp color at `s` — at period
+                // boundaries this keeps both sided colors,
+                // which the pass below turns into the jump.
+                let color = ramp_color_at(stops, s);
+                raw.push((tb, color));
+            }
+        }
+    }
+    raw.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let colors_close = |a: [f64; 3], b: [f64; 3]| {
+        (a[0] - b[0]).abs() < 1.0e-3
+            && (a[1] - b[1]).abs() < 1.0e-3
+            && (a[2] - b[2]).abs() < 1.0e-3
+    };
+    let mut out: Vec<(f64, [f64; 3])> = Vec::with_capacity(raw.len());
+    for (t, color) in raw {
+        let u = ((t - t0) / span).clamp(0.0, 1.0);
+        match out.last().copied() {
+            None => out.push((u, color)),
+            Some((last_u, last_color)) => {
+                if u <= last_u + MIN_GAP {
+                    if colors_close(color, last_color) {
+                        continue;
+                    }
+                    if last_u + MIN_GAP >= 1.0 {
+                        if let Some(last) = out.last_mut() {
+                            last.0 = 1.0;
+                            last.1 = color;
+                        }
+                        continue;
+                    }
+                    out.push((last_u + MIN_GAP, color));
+                } else {
+                    out.push((u, color));
+                }
+            }
+        }
+    }
+    if let Some(last) = out.last_mut() {
+        if last.0 < 1.0 {
+            last.0 = 1.0;
+        }
+    }
+    if out.len() < 2 {
+        return Err("vector export: gradient repeat/reflect extent is too large".to_owned());
+    }
+    Ok(out)
+}
+
+/// Gradient parameters `t` solving
+/// `|p - (c0 + t·dc)| = r0 + t·dr` (both roots; only
+/// roots whose interpolated radius is non-negative are
+/// kept), for radial Repeat/Reflect span sizing.
+fn radial_gradient_ts(
+    p: (f64, f64),
+    c0: (f64, f64),
+    dc: (f64, f64),
+    r0: f64,
+    dr: f64,
+) -> Vec<f64> {
+    let dx = p.0 - c0.0;
+    let dy = p.1 - c0.1;
+    let a = dc.0 * dc.0 + dc.1 * dc.1 - dr * dr;
+    let b = -2.0 * (dx * dc.0 + dy * dc.1) - 2.0 * r0 * dr;
+    let c = dx * dx + dy * dy - r0 * r0;
+    let mut roots = Vec::new();
+    let keep = |t: f64, roots: &mut Vec<f64>| {
+        if t.is_finite() && r0 + t * dr >= -1.0e-9 {
+            roots.push(t);
+        }
+    };
+    if a.abs() <= 1.0e-12 {
+        if b.abs() > 1.0e-12 {
+            keep(-c / b, &mut roots);
+        }
+    } else {
+        let disc = b * b - 4.0 * a * c;
+        if disc >= 0.0 {
+            let sq = disc.sqrt();
+            keep((-b + sq) / (2.0 * a), &mut roots);
+            keep((-b - sq) / (2.0 * a), &mut roots);
+        }
+    }
+    roots
+}
+
 /// Registers one linear/radial gradient draw as an inline
 /// Type-2 Pattern and returns its 1-based slot (batch 594:
 /// shared by path fills and glyph-run brushes). `word_ix` is
 /// the draw-data offset of the gradient's first word (the
 /// ramp patch key); `transform` maps gradient space into the
-/// scene space `to_page` expects.
+/// scene space `to_page` expects; `rect` is the page slot
+/// `(x, y_bottom, w, h)` in PDF points.
+///
+/// Repeat/Reflect extend: the shading axis (linear) or
+/// circles (radial) are extrapolated over `rect` and the
+/// stitching function repeats/mirrors the ramp per period
+/// (`extended_gradient_stops`), so paint emission is
+/// unchanged. Declared limits: radial extrapolation stays
+/// within where the interpolated radius is non-negative
+/// (coverage clamps there, as Pad does at the ramp ends);
+/// period/stop caps in `extended_gradient_stops` fail
+/// loudly; degenerate axis/circle pairs fall back to the
+/// single-period form.
 #[allow(clippy::too_many_arguments)]
 fn register_gradient_pattern(
     enc: &vello::low_level::vello_encoding::Encoding,
@@ -7197,6 +7400,7 @@ fn register_gradient_pattern(
     transform: [f64; 6],
     sx: f64,
     to_page: &dyn Fn([f64; 6], (f64, f64)) -> (f64, f64),
+    rect: (f64, f64, f64, f64),
     patterns: &mut Vec<String>,
 ) -> Result<usize, String> {
     let f32word = |ix: usize| -> Result<f64, String> {
@@ -7205,26 +7409,15 @@ fn register_gradient_pattern(
             .map(|word| f64::from(f32::from_bits(*word)))
             .ok_or_else(|| "vector export: truncated draw data".to_owned())
     };
-    let (shading_type, coords) = if tag == 0x114 {
-        let p0 = to_page(transform, (f32word(word_ix + 1)?, f32word(word_ix + 2)?));
-        let p1 = to_page(transform, (f32word(word_ix + 3)?, f32word(word_ix + 4)?));
-        (2, format!("{:.2} {:.2} {:.2} {:.2}", p0.0, p0.1, p1.0, p1.1))
+    let is_linear = tag == 0x114;
+    let p0 = to_page(transform, (f32word(word_ix + 1)?, f32word(word_ix + 2)?));
+    let p1 = to_page(transform, (f32word(word_ix + 3)?, f32word(word_ix + 4)?));
+    let (r0_page, r1_page) = if is_linear {
+        (0.0, 0.0)
     } else {
-        let p0 = to_page(transform, (f32word(word_ix + 1)?, f32word(word_ix + 2)?));
-        let p1 = to_page(transform, (f32word(word_ix + 3)?, f32word(word_ix + 4)?));
-        let r0 = f32word(word_ix + 5)?;
-        let r1 = f32word(word_ix + 6)?;
         (
-            3,
-            format!(
-                "{:.2} {:.2} {:.2} {:.2} {:.2} {:.2}",
-                p0.0,
-                p0.1,
-                (r0 * sx).abs(),
-                p1.0,
-                p1.1,
-                (r1 * sx).abs()
-            ),
+            (f32word(word_ix + 5)? * sx).abs(),
+            (f32word(word_ix + 6)? * sx).abs(),
         )
     };
     let ramp = enc
@@ -7241,17 +7434,117 @@ fn register_gradient_pattern(
             _ => None,
         })
         .ok_or_else(|| "vector export: gradient ramp patch not found".to_owned())?;
-    if ramp.1 != vello::peniko::Extend::Pad {
-        return Err(format!(
-            "vector export: unsupported gradient extend {:?}",
-            ramp.1
-        ));
-    }
     let stops = ramp_stop_colors(enc, ramp.0);
     if stops.is_empty() {
         return Err("vector export: gradient ramp has no stops".to_owned());
     }
-    patterns.push(gradient_pattern_dict(shading_type, &coords, &stops));
+    let (rect_x, rect_y, rect_w, rect_h) = rect;
+    let shading_type = if is_linear { 2 } else { 3 };
+    let single_coords = if is_linear {
+        format!("{:.2} {:.2} {:.2} {:.2}", p0.0, p0.1, p1.0, p1.1)
+    } else {
+        format!(
+            "{:.2} {:.2} {:.2} {:.2} {:.2} {:.2}",
+            p0.0, p0.1, r0_page, p1.0, p1.1, r1_page
+        )
+    };
+    match ramp.1 {
+        vello::peniko::Extend::Pad => {
+            patterns.push(gradient_pattern_dict(shading_type, &single_coords, &stops));
+        }
+        vello::peniko::Extend::Repeat | vello::peniko::Extend::Reflect => {
+            let extend = ramp.1;
+            if is_linear {
+                let d = (p1.0 - p0.0, p1.1 - p0.1);
+                let len2 = d.0 * d.0 + d.1 * d.1;
+                if len2 <= 1.0e-12 {
+                    let ext_stops = extended_gradient_stops(&stops, extend, 0.0, 1.0)?;
+                    patterns.push(gradient_pattern_dict(2, &single_coords, &ext_stops));
+                } else {
+                    let corners = [
+                        (rect_x, rect_y),
+                        (rect_x + rect_w, rect_y),
+                        (rect_x, rect_y + rect_h),
+                        (rect_x + rect_w, rect_y + rect_h),
+                    ];
+                    let mut t_min = f64::INFINITY;
+                    let mut t_max = f64::NEG_INFINITY;
+                    for &(x, y) in &corners {
+                        let t = ((x - p0.0) * d.0 + (y - p0.1) * d.1) / len2;
+                        t_min = t_min.min(t);
+                        t_max = t_max.max(t);
+                    }
+                    let t0 = t_min.floor() - 1.0;
+                    let t1 = t_max.ceil() + 1.0;
+                    let ext_stops = extended_gradient_stops(&stops, extend, t0, t1)?;
+                    let a0 = (p0.0 + t0 * d.0, p0.1 + t0 * d.1);
+                    let a1 = (p0.0 + t1 * d.0, p0.1 + t1 * d.1);
+                    let coords = format!("{:.2} {:.2} {:.2} {:.2}", a0.0, a0.1, a1.0, a1.1);
+                    patterns.push(gradient_pattern_dict(2, &coords, &ext_stops));
+                }
+            } else {
+                let dc = (p1.0 - p0.0, p1.1 - p0.1);
+                let dr = r1_page - r0_page;
+                if dc.0 * dc.0 + dc.1 * dc.1 <= 1.0e-12 && dr.abs() <= 1.0e-12 {
+                    let ext_stops = extended_gradient_stops(&stops, extend, 0.0, 1.0)?;
+                    patterns.push(gradient_pattern_dict(3, &single_coords, &ext_stops));
+                } else {
+                    let mut t_min = f64::INFINITY;
+                    let mut t_max = f64::NEG_INFINITY;
+                    let mut seen = false;
+                    let mut samples: Vec<(f64, f64)> = vec![p0, p1];
+                    for i in 0..=8 {
+                        for j in 0..=8 {
+                            samples.push((
+                                rect_x + rect_w * f64::from(i) / 8.0,
+                                rect_y + rect_h * f64::from(j) / 8.0,
+                            ));
+                        }
+                    }
+                    for &(x, y) in &samples {
+                        for t in radial_gradient_ts((x, y), p0, dc, r0_page, dr) {
+                            seen = true;
+                            t_min = t_min.min(t);
+                            t_max = t_max.max(t);
+                        }
+                    }
+                    if !seen {
+                        let ext_stops = extended_gradient_stops(&stops, extend, 0.0, 1.0)?;
+                        patterns.push(gradient_pattern_dict(3, &single_coords, &ext_stops));
+                    } else {
+                        let mut t0 = t_min.floor() - 1.0;
+                        let mut t1 = t_max.ceil() + 1.0;
+                        if dr > 0.0 {
+                            t0 = t0.max(-r0_page / dr);
+                        } else if dr < 0.0 {
+                            t1 = t1.min(-r0_page / dr);
+                        }
+                        if !(t1 > t0) || t0 > t_min || t1 < t_max {
+                            return Err(
+                                "vector export: unsupported radial gradient extend range"
+                                    .to_owned(),
+                            );
+                        }
+                        let ext_stops = extended_gradient_stops(&stops, extend, t0, t1)?;
+                        let ca = (p0.0 + t0 * dc.0, p0.1 + t0 * dc.1);
+                        let cb = (p0.0 + t1 * dc.0, p0.1 + t1 * dc.1);
+                        let ra = (r0_page + t0 * dr).max(0.0);
+                        let rb = (r0_page + t1 * dr).max(0.0);
+                        let coords = format!(
+                            "{:.2} {:.2} {:.2} {:.2} {:.2} {:.2}",
+                            ca.0, ca.1, ra, cb.0, cb.1, rb
+                        );
+                        patterns.push(gradient_pattern_dict(3, &coords, &ext_stops));
+                    }
+                }
+            }
+        }
+        other => {
+            return Err(format!(
+                "vector export: unsupported gradient extend {other:?}"
+            ));
+        }
+    }
     Ok(patterns.len())
 }
 
@@ -7432,6 +7725,7 @@ fn decode_vector_page_rect(
                         paint_transform,
                         sx,
                         &to_page,
+                        rect,
                         &mut patterns,
                     )?);
                     word_ix += if tag.0 == 0x114 { 5 } else { 7 };
@@ -7848,7 +8142,9 @@ fn decode_vector_page_rect(
             }
             0x114 | 0x29C => {
                 // Batch 586: linear/radial gradient fill/stroke
-                // via an inline Type-2 Pattern (Pad extend only).
+                // via an inline Type-2 Pattern (Repeat/Reflect
+                // via extended stitching; see
+                // register_gradient_pattern).
                 let path = paths
                     .get(path_ix)
                     .ok_or_else(|| "vector export: path/draw mismatch".to_owned())?;
@@ -7863,6 +8159,7 @@ fn decode_vector_page_rect(
                     path.transform,
                     sx,
                     &to_page,
+                    rect,
                     &mut patterns,
                 )?;
                 word_ix += if tag.0 == 0x114 { 5 } else { 7 };
@@ -11883,6 +12180,273 @@ mod tests {
     }
 
     #[test]
+    fn vector_gradient_repeat_reflect_extend_decodes() {
+        // Repeat/Reflect linear/radial gradients decode to
+        // single shadings whose axis/circles are
+        // extrapolated over the page rect and whose
+        // stitching function repeats/mirrors the ramp per
+        // period (paint emission itself is unchanged).
+        fn subfunction_colors(pdf: &[u8]) -> Vec<([f64; 3], [f64; 3])> {
+            let text = String::from_utf8_lossy(pdf);
+            let mut out: Vec<([f64; 3], [f64; 3])> = Vec::new();
+            let mut rest: &str = &text;
+            while let Some(i) = rest.find("/C0 [") {
+                let after = &rest[i + "/C0 [".len()..];
+                let Some(end) = after.find(']') else { break };
+                let c0: Vec<f64> = after[..end]
+                    .split_whitespace()
+                    .filter_map(|part| part.parse().ok())
+                    .collect();
+                let after2 = &after[end..];
+                let Some(j) = after2.find("/C1 [") else { break };
+                let after3 = &after2[j + "/C1 [".len()..];
+                rest = after3;
+                let Some(end3) = after3.find(']') else { break };
+                let c1: Vec<f64> = after3[..end3]
+                    .split_whitespace()
+                    .filter_map(|part| part.parse().ok())
+                    .collect();
+                if c0.len() == 3 && c1.len() == 3 {
+                    out.push(([c0[0], c0[1], c0[2]], [c1[0], c1[1], c1[2]]));
+                }
+            }
+            out
+        }
+        fn shading_coords(pdf: &[u8], shading_type: &str) -> Vec<Vec<f64>> {
+            let text = String::from_utf8_lossy(pdf);
+            let needle = format!("/ShadingType {shading_type}");
+            let mut out: Vec<Vec<f64>> = Vec::new();
+            let mut rest: &str = &text;
+            while let Some(i) = rest.find(&needle) {
+                let after = &rest[i + needle.len()..];
+                let Some(j) = after.find("/Coords [") else { break };
+                let after2 = &after[j + "/Coords [".len()..];
+                let Some(end) = after2.find(']') else { break };
+                out.push(
+                    after2[..end]
+                        .split_whitespace()
+                        .filter_map(|part| part.parse().ok())
+                        .collect(),
+                );
+                rest = &after2[end..];
+            }
+            out
+        }
+        fn bounds_widths(pdf: &[u8]) -> Vec<f64> {
+            let text = String::from_utf8_lossy(pdf);
+            let Some(i) = text.find("/Bounds [") else {
+                return Vec::new();
+            };
+            let after = &text[i + "/Bounds [".len()..];
+            let Some(end) = after.find(']') else {
+                return Vec::new();
+            };
+            let bounds: Vec<f64> = after[..end]
+                .split_whitespace()
+                .filter_map(|part| part.parse().ok())
+                .collect();
+            let mut widths = Vec::new();
+            let mut prev = 0.0;
+            for bound in bounds {
+                widths.push(bound - prev);
+                prev = bound;
+            }
+            widths.push(1.0 - prev);
+            widths
+        }
+        let near = |c: [f64; 3], want: [f64; 3]| {
+            (c[0] - want[0]).abs() < 0.02
+                && (c[1] - want[1]).abs() < 0.02
+                && (c[2] - want[2]).abs() < 0.02
+        };
+        let (red, blue, green) = ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]);
+        let fwd = |pair: &([f64; 3], [f64; 3])| near(pair.0, red) && near(pair.1, blue);
+        let rev = |pair: &([f64; 3], [f64; 3])| near(pair.0, blue) && near(pair.1, red);
+
+        for extend in [
+            vello::peniko::Extend::Repeat,
+            vello::peniko::Extend::Reflect,
+        ] {
+            let mut gradient =
+                vello::peniko::Gradient::new_linear((0.0, 0.0), (100.0, 0.0)).with_stops([
+                    (0.0, Color::from_rgba8(255, 0, 0, 255)),
+                    (1.0, Color::from_rgba8(0, 0, 255, 255)),
+                ]);
+            gradient.extend = extend;
+            let mut scene = vello::Scene::new();
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                &gradient,
+                None,
+                &Rect::new(0.0, 0.0, 200.0, 20.0),
+            );
+            let pdf =
+                score_pdf_vector_bytes(&scene, 1280.0, 520.0).expect("repeat/reflect linear PDF");
+            let contains = |needle: &[u8]| pdf.windows(needle.len()).any(|window| window == needle);
+            assert!(contains(b"/ShadingType 2"), "{extend:?} linear shading");
+            assert!(contains(b"/GP1 scn"), "{extend:?} paint emission unchanged");
+            let pairs = subfunction_colors(&pdf);
+            assert!(
+                pairs.len() >= 6,
+                "{extend:?} many period segments: {}",
+                pairs.len()
+            );
+            let coords = shading_coords(&pdf, "2");
+            assert_eq!(coords.len(), 1, "{extend:?} one linear shading");
+            assert_eq!(coords[0].len(), 4, "{extend:?} axial coords");
+            let axis_len = ((coords[0][2] - coords[0][0]).powi(2)
+                + (coords[0][3] - coords[0][1]).powi(2))
+            .sqrt();
+            assert!(
+                axis_len > 240.0,
+                "{extend:?} axis extrapolated over the page: {axis_len}"
+            );
+            let widths = bounds_widths(&pdf);
+            let min_width = widths.iter().copied().fold(f64::INFINITY, f64::min);
+            if extend == vello::peniko::Extend::Repeat {
+                // Integer-aligned periods: red->blue, a narrow
+                // blue->red jump segment, red->blue again.
+                assert!(fwd(&pairs[0]), "repeat first period red->blue: {:?}", pairs[0]);
+                assert!(rev(&pairs[1]), "repeat jump segment blue->red: {:?}", pairs[1]);
+                assert!(fwd(&pairs[2]), "repeat restarts red->blue: {:?}", pairs[2]);
+                assert!(min_width < 0.01, "repeat jump segments are narrow: {min_width}");
+            } else {
+                // Mirrored periods alternate direction (the
+                // first direction depends on the extrapolated
+                // range's parity) with no jump segments.
+                assert!(
+                    fwd(&pairs[0]) || rev(&pairs[0]),
+                    "reflect first segment runs the ramp: {:?}",
+                    pairs[0]
+                );
+                assert!(
+                    fwd(&pairs[1]) != fwd(&pairs[0]),
+                    "reflect mirrors the next period: {:?} then {:?}",
+                    pairs[0],
+                    pairs[1]
+                );
+                assert_eq!(
+                    fwd(&pairs[2]),
+                    fwd(&pairs[0]),
+                    "reflect mirrors back: {:?}",
+                    pairs[2]
+                );
+                assert!(min_width > 0.01, "reflect has no jump segments: {min_width}");
+            }
+        }
+
+        // Multi-stop Repeat: each period runs red->green->
+        // blue, and the restart jump segment follows.
+        let mut gradient =
+            vello::peniko::Gradient::new_linear((0.0, 0.0), (100.0, 0.0)).with_stops([
+                (0.0, Color::from_rgba8(255, 0, 0, 255)),
+                (0.5, Color::from_rgba8(0, 255, 0, 255)),
+                (1.0, Color::from_rgba8(0, 0, 255, 255)),
+            ]);
+        gradient.extend = vello::peniko::Extend::Repeat;
+        let mut scene = vello::Scene::new();
+        scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            &gradient,
+            None,
+            &Rect::new(0.0, 0.0, 200.0, 20.0),
+        );
+        let pdf = score_pdf_vector_bytes(&scene, 1280.0, 520.0).expect("multi-stop repeat PDF");
+        let pairs = subfunction_colors(&pdf);
+        assert!(pairs.len() >= 9, "multi-stop periods: {}", pairs.len());
+        assert!(
+            near(pairs[0].0, red) && near(pairs[0].1, green),
+            "period runs red->green: {:?}",
+            pairs[0]
+        );
+        assert!(
+            near(pairs[1].0, green) && near(pairs[1].1, blue),
+            "period runs green->blue: {:?}",
+            pairs[1]
+        );
+        assert!(rev(&pairs[2]), "restart jump blue->red: {:?}", pairs[2]);
+        assert!(
+            near(pairs[3].0, red) && near(pairs[3].1, green),
+            "next period restarts red->green: {:?}",
+            pairs[3]
+        );
+
+        // Radial Repeat/Reflect: extrapolated end circle and
+        // a stitching function with both ramp directions.
+        for extend in [
+            vello::peniko::Extend::Repeat,
+            vello::peniko::Extend::Reflect,
+        ] {
+            let mut gradient =
+                vello::peniko::Gradient::new_radial((50.0, 50.0), 40.0).with_stops([
+                    (0.0, Color::from_rgba8(255, 0, 0, 255)),
+                    (1.0, Color::from_rgba8(0, 0, 255, 255)),
+                ]);
+            gradient.extend = extend;
+            let mut scene = vello::Scene::new();
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                &gradient,
+                None,
+                &Rect::new(0.0, 0.0, 100.0, 100.0),
+            );
+            let pdf =
+                score_pdf_vector_bytes(&scene, 1280.0, 520.0).expect("repeat/reflect radial PDF");
+            let contains = |needle: &[u8]| pdf.windows(needle.len()).any(|window| window == needle);
+            assert!(contains(b"/ShadingType 3"), "{extend:?} radial shading");
+            assert!(contains(b"/GP1 scn"), "{extend:?} paint emission unchanged");
+            let pairs = subfunction_colors(&pdf);
+            assert!(
+                pairs.iter().any(|pair| fwd(pair)) && pairs.iter().any(|pair| rev(pair)),
+                "{extend:?} radial stitching runs both directions: {} segments",
+                pairs.len()
+            );
+            let coords = shading_coords(&pdf, "3");
+            assert_eq!(coords.len(), 1, "{extend:?} one radial shading");
+            assert_eq!(coords[0].len(), 6, "{extend:?} radial coords");
+            assert!(
+                coords[0][5] > 120.0 && coords[0][5] > coords[0][2],
+                "{extend:?} end circle extrapolated: {:?}",
+                coords[0]
+            );
+            let widths = bounds_widths(&pdf);
+            let min_width = widths.iter().copied().fold(f64::INFINITY, f64::min);
+            if extend == vello::peniko::Extend::Repeat {
+                assert!(min_width < 0.01, "repeat jump segments are narrow: {min_width}");
+            } else {
+                assert!(min_width > 0.01, "reflect has no jump segments: {min_width}");
+            }
+        }
+
+        // Stroke paints share the same registration.
+        let mut gradient =
+            vello::peniko::Gradient::new_linear((0.0, 0.0), (100.0, 0.0)).with_stops([
+                (0.0, Color::from_rgba8(255, 0, 0, 255)),
+                (1.0, Color::from_rgba8(0, 0, 255, 255)),
+            ]);
+        gradient.extend = vello::peniko::Extend::Repeat;
+        let mut scene = vello::Scene::new();
+        scene.stroke(
+            &Stroke::new(2.0),
+            Affine::IDENTITY,
+            &gradient,
+            None,
+            &Rect::new(0.0, 0.0, 100.0, 20.0),
+        );
+        let pdf = score_pdf_vector_bytes(&scene, 1280.0, 520.0).expect("repeat stroke PDF");
+        let contains = |needle: &[u8]| pdf.windows(needle.len()).any(|window| window == needle);
+        assert!(contains(b"/ShadingType 2"), "stroke linear shading");
+        assert!(contains(b"/GP1 SCN"), "stroke paints with the pattern");
+        assert!(
+            subfunction_colors(&pdf).len() >= 6,
+            "stroke stitching repeats the ramp"
+        );
+    }
+
+    #[test]
     fn vector_blur_rect_decodes_to_layered_rounded_rects() {
         // Batch 592: a blurred rounded rect decodes to a
         // q...Q block of concentric rounded-rect layers with
@@ -12033,6 +12597,204 @@ mod tests {
         assert!(icontains(b"/Im1 Do"), "glyphs paint through the image: {image_pdf:?}");
         assert!(icontains(b"W n"), "glyph outline clips the image");
         assert!(icontains(b" cm\n"), "image matrix emitted");
+    }
+
+    #[test]
+    fn vector_glyph_gradient_repeat_reflect_extend_decodes() {
+        // A glyph run brushed with a Repeat/Reflect linear
+        // gradient decodes to glyph outlines painted through
+        // a single extrapolated-axis shading whose stitching
+        // function repeats/mirrors the ramp per period, the
+        // same registration path fills use. Uses a system
+        // font when one is present (skipped silently on
+        // font-less hosts, like the glyph-run tests above).
+        fn subfunction_colors(pdf: &[u8]) -> Vec<([f64; 3], [f64; 3])> {
+            let text = String::from_utf8_lossy(pdf);
+            let mut out: Vec<([f64; 3], [f64; 3])> = Vec::new();
+            let mut rest: &str = &text;
+            while let Some(i) = rest.find("/C0 [") {
+                let after = &rest[i + "/C0 [".len()..];
+                let Some(end) = after.find(']') else { break };
+                let c0: Vec<f64> = after[..end]
+                    .split_whitespace()
+                    .filter_map(|part| part.parse().ok())
+                    .collect();
+                let after2 = &after[end..];
+                let Some(j) = after2.find("/C1 [") else { break };
+                let after3 = &after2[j + "/C1 [".len()..];
+                rest = after3;
+                let Some(end3) = after3.find(']') else { break };
+                let c1: Vec<f64> = after3[..end3]
+                    .split_whitespace()
+                    .filter_map(|part| part.parse().ok())
+                    .collect();
+                if c0.len() == 3 && c1.len() == 3 {
+                    out.push(([c0[0], c0[1], c0[2]], [c1[0], c1[1], c1[2]]));
+                }
+            }
+            out
+        }
+        fn shading_coords(pdf: &[u8], shading_type: &str) -> Vec<Vec<f64>> {
+            let text = String::from_utf8_lossy(pdf);
+            let needle = format!("/ShadingType {shading_type}");
+            let mut out: Vec<Vec<f64>> = Vec::new();
+            let mut rest: &str = &text;
+            while let Some(i) = rest.find(&needle) {
+                let after = &rest[i + needle.len()..];
+                let Some(j) = after.find("/Coords [") else { break };
+                let after2 = &after[j + "/Coords [".len()..];
+                let Some(end) = after2.find(']') else { break };
+                out.push(
+                    after2[..end]
+                        .split_whitespace()
+                        .filter_map(|part| part.parse().ok())
+                        .collect(),
+                );
+                rest = &after2[end..];
+            }
+            out
+        }
+        fn bounds_widths(pdf: &[u8]) -> Vec<f64> {
+            let text = String::from_utf8_lossy(pdf);
+            let Some(i) = text.find("/Bounds [") else {
+                return Vec::new();
+            };
+            let after = &text[i + "/Bounds [".len()..];
+            let Some(end) = after.find(']') else {
+                return Vec::new();
+            };
+            let bounds: Vec<f64> = after[..end]
+                .split_whitespace()
+                .filter_map(|part| part.parse().ok())
+                .collect();
+            let mut widths = Vec::new();
+            let mut prev = 0.0;
+            for bound in bounds {
+                widths.push(bound - prev);
+                prev = bound;
+            }
+            widths.push(1.0 - prev);
+            widths
+        }
+        let near = |c: [f64; 3], want: [f64; 3]| {
+            (c[0] - want[0]).abs() < 0.02
+                && (c[1] - want[1]).abs() < 0.02
+                && (c[2] - want[2]).abs() < 0.02
+        };
+        let (red, blue) = ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        let fwd = |pair: &([f64; 3], [f64; 3])| near(pair.0, red) && near(pair.1, blue);
+        let rev = |pair: &([f64; 3], [f64; 3])| near(pair.0, blue) && near(pair.1, red);
+
+        let font_bytes = [
+            "/usr/share/fonts/aajohan-comfortaa-fonts/Comfortaa-Regular.otf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/System/Library/Fonts/Helvetica.ttc",
+        ]
+        .iter()
+        .find_map(|path| std::fs::read(path).ok());
+        let Some(font_bytes) = font_bytes else {
+            return;
+        };
+        use skrifa::MetadataProvider as _;
+        let font = skrifa::FontRef::from_index(&font_bytes, 0).expect("test font parses");
+        let glyph_a = font.charmap().map('A').expect("'A' must map");
+
+        for extend in [
+            vello::peniko::Extend::Repeat,
+            vello::peniko::Extend::Reflect,
+        ] {
+            let font_data = vello::peniko::FontData::new(
+                vello::peniko::Blob::new(std::sync::Arc::new(font_bytes.clone())),
+                0,
+            );
+            let mut gradient =
+                vello::peniko::Gradient::new_linear((0.0, 0.0), (100.0, 0.0)).with_stops([
+                    (0.0, Color::from_rgba8(255, 0, 0, 255)),
+                    (1.0, Color::from_rgba8(0, 0, 255, 255)),
+                ]);
+            gradient.extend = extend;
+            let mut scene = vello::Scene::new();
+            scene
+                .draw_glyphs(&font_data)
+                .transform(Affine::translate((10.0, 60.0)))
+                .font_size(48.0)
+                .brush(&gradient)
+                .draw(
+                    vello::peniko::Fill::NonZero,
+                    [vello::low_level::vello_encoding::Glyph {
+                        id: glyph_a.to_u32(),
+                        x: 0.0,
+                        y: 0.0,
+                    }]
+                    .into_iter(),
+                );
+            let pdf = score_pdf_vector_bytes(&scene, 1280.0, 520.0)
+                .expect("glyph gradient PDF decodes");
+            let contains = |needle: &[u8]| {
+                pdf.windows(needle.len()).any(|window| window == needle)
+            };
+            assert!(
+                contains(b"/PatternType 2"),
+                "{extend:?} glyph gradient pattern: {pdf:?}"
+            );
+            assert!(
+                contains(b"/ShadingType 2"),
+                "{extend:?} glyph linear shading"
+            );
+            assert!(
+                contains(b"/GP1 scn"),
+                "{extend:?} glyph outlines paint with the pattern"
+            );
+            assert!(contains(b"\nf\n"), "{extend:?} glyph outline fills");
+            let pairs = subfunction_colors(&pdf);
+            assert!(
+                pairs.len() >= 6,
+                "{extend:?} many period segments: {}",
+                pairs.len()
+            );
+            let coords = shading_coords(&pdf, "2");
+            assert_eq!(coords.len(), 1, "{extend:?} one linear shading");
+            assert_eq!(coords[0].len(), 4, "{extend:?} axial coords");
+            let axis_len = ((coords[0][2] - coords[0][0]).powi(2)
+                + (coords[0][3] - coords[0][1]).powi(2))
+            .sqrt();
+            assert!(
+                axis_len > 240.0,
+                "{extend:?} axis extrapolated over the page: {axis_len}"
+            );
+            let widths = bounds_widths(&pdf);
+            let min_width = widths.iter().copied().fold(f64::INFINITY, f64::min);
+            if extend == vello::peniko::Extend::Repeat {
+                // Integer-aligned periods: red->blue, a narrow
+                // blue->red jump segment, red->blue again.
+                assert!(fwd(&pairs[0]), "repeat first period red->blue: {:?}", pairs[0]);
+                assert!(rev(&pairs[1]), "repeat jump segment blue->red: {:?}", pairs[1]);
+                assert!(fwd(&pairs[2]), "repeat restarts red->blue: {:?}", pairs[2]);
+                assert!(min_width < 0.01, "repeat jump segments are narrow: {min_width}");
+            } else {
+                // Mirrored periods alternate direction (the
+                // first direction depends on the extrapolated
+                // range's parity) with no jump segments.
+                assert!(
+                    fwd(&pairs[0]) || rev(&pairs[0]),
+                    "reflect first segment runs the ramp: {:?}",
+                    pairs[0]
+                );
+                assert!(
+                    fwd(&pairs[1]) != fwd(&pairs[0]),
+                    "reflect mirrors the next period: {:?} then {:?}",
+                    pairs[0],
+                    pairs[1]
+                );
+                assert_eq!(
+                    fwd(&pairs[2]),
+                    fwd(&pairs[0]),
+                    "reflect mirrors back: {:?}",
+                    pairs[2]
+                );
+                assert!(min_width > 0.01, "reflect has no jump segments: {min_width}");
+            }
+        }
     }
 
     #[test]
