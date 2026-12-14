@@ -129,10 +129,14 @@ pub unsafe extern "C" fn hirari_channel_strip_set_sample_rate(
     sample_rate: f64,
 ) {
     if let Some(state) = state.cast::<NativeChannelStrip>().as_ref() {
-        state
-            .sample_rate
-            .store(sample_rate.to_bits(), Ordering::Relaxed);
-        if sample_rate.is_finite() && sample_rate > 0.0 {
+        // The stored mirror and the forwarded parameter rates share one
+        // gate: an out-of-range rate must leave both at the previous
+        // value, or the getter (read back for the builtin instrument)
+        // would report a rate the gain/pan smoothing never adopted.
+        if crate::dsp_limits::is_supported_sample_rate(sample_rate) {
+            state
+                .sample_rate
+                .store(sample_rate.to_bits(), Ordering::Relaxed);
             state.gain.set_sample_rate(sample_rate);
             state.pan.set_sample_rate(sample_rate);
         }
@@ -510,7 +514,11 @@ impl ChannelStripEngine {
 
 #[cfg(test)]
 mod tests {
-    use super::ChannelStripEngine;
+    use super::{
+        hirari_channel_strip_create, hirari_channel_strip_destroy,
+        hirari_channel_strip_sample_rate, hirari_channel_strip_set_sample_rate,
+        ChannelStripEngine,
+    };
     #[test]
     fn center_pan_preserves_equal_power_and_short_buffers_are_safe() {
         let mut left = [1.0, 1.0];
@@ -519,5 +527,49 @@ mod tests {
         assert!((left[0] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
         assert!((right[0] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
         assert_eq!(left[1], 1.0);
+    }
+
+    #[test]
+    fn strip_sample_rate_setter_keeps_the_previous_rate_on_refusal() {
+        let strip = hirari_channel_strip_create();
+        assert!(!strip.is_null());
+        // SAFETY: `strip` is the live pointer just returned by create and
+        // is exclusively owned here until destroy below.
+        unsafe {
+            assert_eq!(hirari_channel_strip_sample_rate(strip), 44_100.0);
+            for accepted in [
+                crate::dsp_limits::MIN_SAMPLE_RATE,
+                44_100.0,
+                48_000.0,
+                96_000.0,
+                crate::dsp_limits::MAX_SAMPLE_RATE,
+            ] {
+                hirari_channel_strip_set_sample_rate(strip, accepted);
+                assert_eq!(
+                    hirari_channel_strip_sample_rate(strip),
+                    accepted,
+                    "{accepted} must be adopted exactly"
+                );
+            }
+            for rejected in [
+                0.0,
+                -1.0,
+                1.0,
+                7_999.9,
+                384_000.1,
+                f64::NAN,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+            ] {
+                hirari_channel_strip_set_sample_rate(strip, 48_000.0);
+                hirari_channel_strip_set_sample_rate(strip, rejected);
+                assert_eq!(
+                    hirari_channel_strip_sample_rate(strip),
+                    48_000.0,
+                    "{rejected} must leave the previous rate untouched"
+                );
+            }
+        }
+        unsafe { hirari_channel_strip_destroy(strip) };
     }
 }
