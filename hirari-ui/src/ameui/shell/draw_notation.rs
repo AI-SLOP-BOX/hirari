@@ -6324,7 +6324,8 @@ fn score_pdf_bytes_multi_paper(
 // (BEGIN_CLIP consumes the clip shape, END_CLIP its dummy).
 // Linear and radial gradients decode to PDF shadings
 // (batch 586, Pad extend only); sweep gradients decode as
-// angular wedge slices (batch 591, Pad only); blur rects
+// angular wedge slices (batch 591; Repeat/Reflect
+// remainders cycle/mirror the ramp); blur rects
 // and image-brush glyph runs decode via clip + image
 // XObject (batch 595, fill style only); solid and gradient
 // glyph runs decode via skrifa outlines (batches 593/594).
@@ -7783,7 +7784,8 @@ fn decode_vector_page_rect(
             0x254 => {
                 // Batch 591: sweep gradients have no native PDF
                 // shading; approximate with angular wedge slices
-                // (solid mid-angle colors, Pad extend only).
+                // (solid mid-angle colors). Repeat/Reflect
+                // remainders cycle/mirror the ramp (below).
                 let offset = word_ix;
                 let f32word = |ix: usize| -> Result<f64, String> {
                     Ok(f64::from(f32::from_bits(draw_word(ix)?)))
@@ -7813,10 +7815,16 @@ fn decode_vector_page_rect(
                         _ => None,
                     })
                     .ok_or_else(|| "vector export: gradient ramp patch not found".to_owned())?;
-                if ramp.1 != vello::peniko::Extend::Pad {
+                let extend = ramp.1;
+                if !matches!(
+                    extend,
+                    vello::peniko::Extend::Pad
+                        | vello::peniko::Extend::Repeat
+                        | vello::peniko::Extend::Reflect
+                ) {
                     return Err(format!(
                         "vector export: unsupported gradient extend {:?}",
-                        ramp.1
+                        extend
                     ));
                 }
                 let stops = ramp_stop_colors(enc, ramp.0);
@@ -7919,11 +7927,51 @@ fn decode_vector_page_rect(
                             ramp_color_at(&stops, mid),
                         );
                     }
-                    // Pad remainder: the rest of the turn past
-                    // the sweep end takes the end color.
+                    // Remainder past the sweep end (the rest of
+                    // the one-turn window from `t0`): Pad takes
+                    // the end color; Repeat/Reflect subdivide it
+                    // at the main wedges' angular step, sampling
+                    // `u = (angle - t0) / span` at each mid-angle
+                    // through `fract(u)` / the triangle-wave
+                    // mirror `1 - |1 - 2 * fract(u / 2)|`. Spans
+                    // of a full turn or more leave no remainder
+                    // (the wedge loop above covers the turn).
                     if span.abs() < 1.0 {
                         let remainder_end = if span > 0.0 { t0 + 1.0 } else { t0 - 1.0 };
-                        paint_wedge(&mut content, t1, remainder_end, ramp_color_at(&stops, 1.0));
+                        match extend {
+                            vello::peniko::Extend::Pad => {
+                                paint_wedge(
+                                    &mut content,
+                                    t1,
+                                    remainder_end,
+                                    ramp_color_at(&stops, 1.0),
+                                );
+                            }
+                            vello::peniko::Extend::Repeat | vello::peniko::Extend::Reflect => {
+                                let step = span.abs() / wedges as f64;
+                                let remainder_wedges =
+                                    (((remainder_end - t1).abs() / step).ceil() as i32)
+                                        .clamp(1, 360) as usize;
+                                for index in 0..remainder_wedges {
+                                    let f0 = index as f64 / remainder_wedges as f64;
+                                    let f1 = (index + 1) as f64 / remainder_wedges as f64;
+                                    let a0 = t1 + (remainder_end - t1) * f0;
+                                    let a1 = t1 + (remainder_end - t1) * f1;
+                                    let u = ((a0 + a1) / 2.0 - t0) / span;
+                                    let mapped = if extend == vello::peniko::Extend::Repeat {
+                                        u.fract()
+                                    } else {
+                                        1.0 - (1.0 - 2.0 * (u / 2.0).fract()).abs()
+                                    };
+                                    paint_wedge(
+                                        &mut content,
+                                        a0,
+                                        a1,
+                                        ramp_color_at(&stops, mapped),
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -11524,7 +11572,8 @@ mod tests {
         assert!(contains(b"/C1 [0.0000 0.0000 1.0000]"), "blue stop");
 
         // Batch 591: sweep gradients decode as wedge slices
-        // (solid mid-angle colors); non-Pad extend still fails.
+        // (solid mid-angle colors); Repeat/Reflect remainders
+        // cycle/mirror the ramp (asserted below).
         let mut sweep_scene = vello::Scene::new();
         let sweep = vello::peniko::Gradient::new_sweep((50.0, 50.0), 0.0, 6.283_185_5)
             .with_stops([
@@ -11570,26 +11619,103 @@ mod tests {
             sweep_pdf.windows(3).filter(|w| *w == b"rg\n").count()
         );
 
-        let mut repeat_sweep = vello::peniko::Gradient::new_sweep((50.0, 50.0), 0.0, 3.0)
-            .with_stops([
-                (0.0, Color::from_rgba8(255, 0, 0, 255)),
-                (1.0, Color::from_rgba8(0, 0, 255, 255)),
-            ]);
-        repeat_sweep.extend = vello::peniko::Extend::Repeat;
-        let mut repeat_scene = vello::Scene::new();
-        repeat_scene.fill(
-            Fill::NonZero,
-            Affine::IDENTITY,
-            &repeat_sweep,
-            None,
-            &Rect::new(0.0, 0.0, 100.0, 100.0),
-        );
-        let error = score_pdf_vector_bytes(&repeat_scene, 1280.0, 520.0)
-            .expect_err("repeat-extend sweeps fail loudly");
-        assert!(
-            error.contains("unsupported gradient extend"),
-            "repeat refusal names the extend mode: {error}"
-        );
+        // Repeat/Reflect sweeps decode too: with a half-turn
+        // span (π radians) the remainder is the other half of
+        // the turn, painted at the main wedges' angular step
+        // (36 main + 36 remainder wedges). Repeat restarts the
+        // ramp past the sweep end; Reflect mirrors it back.
+        let parse_wedge_colors = |pdf: &[u8]| -> Vec<[f64; 3]> {
+            let text = String::from_utf8_lossy(pdf);
+            text.lines()
+                .filter_map(|line| {
+                    let numbers = line.strip_suffix(" rg")?;
+                    let parts: Vec<f64> = numbers
+                        .split_whitespace()
+                        .filter_map(|part| part.parse().ok())
+                        .collect();
+                    (parts.len() == 3).then_some([parts[0], parts[1], parts[2]])
+                })
+                .collect()
+        };
+        for extend in [
+            vello::peniko::Extend::Repeat,
+            vello::peniko::Extend::Reflect,
+        ] {
+            let mut grad = vello::peniko::Gradient::new_sweep((50.0, 50.0), 0.0, 3.1415927)
+                .with_stops([
+                    (0.0, Color::from_rgba8(255, 0, 0, 255)),
+                    (1.0, Color::from_rgba8(0, 0, 255, 255)),
+                ]);
+            grad.extend = extend;
+            let mut scene = vello::Scene::new();
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                &grad,
+                None,
+                &Rect::new(0.0, 0.0, 100.0, 100.0),
+            );
+            let pdf = score_pdf_vector_bytes(&scene, 1280.0, 520.0)
+                .expect("repeat/reflect sweeps decode as wedges");
+            let colors = parse_wedge_colors(&pdf);
+            assert_eq!(
+                colors.len(),
+                72,
+                "{extend:?} sweep paints 36 main + 36 remainder wedges: {}",
+                colors.len()
+            );
+            // Last main wedge samples near the blue stop.
+            assert!(
+                colors[35][2] > 0.98 && colors[35][0] < 0.02,
+                "{extend:?} last main wedge near blue: {:?}",
+                colors[35]
+            );
+            // Mid-remainder wedge samples mid-ramp in both modes.
+            assert!(
+                colors[53][0] > 0.44
+                    && colors[53][0] < 0.56
+                    && colors[53][2] > 0.44
+                    && colors[53][2] < 0.56,
+                "{extend:?} remainder mid samples mid-ramp: {:?}",
+                colors[53]
+            );
+            if extend == vello::peniko::Extend::Repeat {
+                // Remainder restarts near red and runs to blue.
+                assert!(
+                    colors[36][0] > 0.98 && colors[36][2] < 0.02,
+                    "repeat remainder restarts near red: {:?}",
+                    colors[36]
+                );
+                assert!(
+                    colors[53][0] > colors[53][2],
+                    "repeat remainder mid runs red->blue: {:?}",
+                    colors[53]
+                );
+                assert!(
+                    colors[71][2] > 0.98 && colors[71][0] < 0.02,
+                    "repeat remainder ends near blue: {:?}",
+                    colors[71]
+                );
+            } else {
+                // Remainder continues from blue and mirrors
+                // back to red.
+                assert!(
+                    colors[36][2] > 0.98 && colors[36][0] < 0.02,
+                    "reflect remainder continues from blue: {:?}",
+                    colors[36]
+                );
+                assert!(
+                    colors[53][2] > colors[53][0],
+                    "reflect remainder mid runs blue->red: {:?}",
+                    colors[53]
+                );
+                assert!(
+                    colors[71][0] > 0.98 && colors[71][2] < 0.02,
+                    "reflect remainder ends near red: {:?}",
+                    colors[71]
+                );
+            }
+        }
     }
 
     #[test]
