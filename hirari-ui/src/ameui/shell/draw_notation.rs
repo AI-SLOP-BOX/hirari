@@ -3680,7 +3680,7 @@ fn paint_notation_ottava_spans(
             &Line::new((a.x, y), (b.x, y)),
         );
         let label_y = if span.above { y - 15.0 } else { y + 6.0 };
-        context.draw_text(
+        context.draw_text_glyphs(
             scene,
             bounds,
             match (span.above, span.octaves) {
@@ -5007,7 +5007,7 @@ fn paint_notation_tuplet_label(
     } else {
         note.stem_tip_y + 14.0
     };
-    context.draw_text(
+    context.draw_text_glyphs(
         scene,
         bounds,
         &label.to_string(),
@@ -5209,7 +5209,7 @@ fn paint_notation_ornament(
     let note_color = themed(context.theme().text, 235);
     let (cx, cy) = notation_ornament_center(note.x, note.y, note.stem_up);
     if note.ornament == 1 {
-        context.draw_text(
+        context.draw_text_glyphs(
             scene,
             bounds,
             "tr",
@@ -5516,7 +5516,7 @@ fn paint_notation_fingering(
         return;
     }
     let (cx, cy) = notation_fingering_position(note.x, note.y, note.stem_up);
-    context.draw_text(
+    context.draw_text_glyphs(
         scene,
         bounds,
         &note.fingering.to_string(),
@@ -5594,7 +5594,7 @@ fn paint_notation_string_number(
     let color = themed(context.theme().text, 235);
     let circle = vello::kurbo::Ellipse::new((cx, cy), vello::kurbo::Vec2::new(6.5, 6.5), 0.0);
     scene.stroke(&Stroke::new(1.0), Affine::IDENTITY, color, None, &circle);
-    context.draw_text(
+    context.draw_text_glyphs(
         scene,
         bounds,
         &note.string_number.to_string(),
@@ -5854,7 +5854,7 @@ fn paint_notation_note_model(
     }
     // Batch 533: parentheses around parenthesized heads.
     if note.parenthesized {
-        context.draw_text(
+        context.draw_text_glyphs(
             scene,
             bounds,
             "(",
@@ -5864,7 +5864,7 @@ fn paint_notation_note_model(
             note_color,
             None,
         );
-        context.draw_text(
+        context.draw_text_glyphs(
             scene,
             bounds,
             ")",
@@ -5922,7 +5922,7 @@ fn paint_notation_note_model(
         } else {
             (symbol.to_owned(), 12.0)
         };
-        context.draw_text(
+        context.draw_text_glyphs(
             scene,
             bounds,
             &text,
@@ -6430,9 +6430,11 @@ fn score_pdf_bytes_multi_paper(
 // ---- Vector PDF (batch 544): decode the vello Encoding ----
 //
 // The notation painter emits solid-color fills/strokes plus
-// rasterized-text image strips (CanvasContext::draw_text goes
-// through draw_image); batch 550 traces those strips' alpha
-// silhouettes into outline paths instead of embedding them.
+// glyph runs for plain labels (CanvasContext::draw_text_glyphs
+// goes through Scene::draw_glyphs) and rasterized-text image
+// strips (draw_text_in_rect); the image strips' alpha
+// silhouettes are traced into outline paths instead of
+// embedding them.
 // The Encoding streams pair up as: paths
 // in path-tag order (TRANSFORM/STYLE markers consume the next
 // transform/style entry; move points carry no tag; stroke
@@ -6646,12 +6648,13 @@ fn f16_bits_to_f64(bits: u16) -> f64 {
     }
 }
 
-/// Traces the alpha silhouette of one vello image patch
-/// (batch 550): returns the dominant color and the boundary
-/// loops in image pixel coordinates, Douglas-Peucker
-/// simplified. Text strips rasterized by the painter
-/// (CanvasContext::draw_text) become true outline paths;
+/// Traces the alpha silhouette of one vello image patch:
+/// returns the dominant color and the boundary loops in
+/// image pixel coordinates, Douglas-Peucker simplified.
+/// Rasterized image patches (e.g. text from
+/// draw_text_in_rect) become outline paths;
 /// monochrome-dominant patches trace best (declared).
+/// Plain labels use glyph runs instead (draw_text_glyphs).
 fn trace_image_alpha(
     image: &vello::peniko::ImageData,
     sample_alpha: u8,
@@ -8084,8 +8087,8 @@ fn decode_vector_page_rect(
                         _ => None,
                     })
                     .ok_or_else(|| "vector export: image patch not found".to_owned())?;
-                // Batch 550: text strips become traced outline
-                // paths (even-odd fill) instead of raster images.
+                // Image patches become traced outline paths
+                // (even-odd fill) instead of raster images.
                 let (color, loops) = trace_image_alpha(image, sample_alpha)?;
                 if !loops.is_empty() {
                     content.push_str(&format!(
@@ -9009,7 +9012,7 @@ impl HirariAmeApp {
         // barline in the window (canvas clips on short canvases,
         // declared — the row sits above the chord-symbol row).
         for (beat, number) in notation_measure_numbers(&measure_starts, window_start, window_beats) {
-            context.draw_text(
+            context.draw_text_glyphs(
                 scene,
                 &bounds,
                 &number.to_string(),
@@ -9037,7 +9040,7 @@ impl HirariAmeApp {
                 );
             }
         }
-        context.draw_text(
+        context.draw_text_glyphs(
             scene,
             &bounds,
             "TREBLE",
@@ -9047,7 +9050,7 @@ impl HirariAmeApp {
             context.theme().secondary_text,
             None,
         );
-        context.draw_text(
+        context.draw_text_glyphs(
             scene,
             &bounds,
             "BASS",
@@ -9084,7 +9087,7 @@ impl HirariAmeApp {
                 .iter()
                 .enumerate()
             {
-                context.draw_text(
+                context.draw_text_glyphs(
                     scene,
                     &bounds,
                     glyph.symbol,
@@ -9311,7 +9314,7 @@ impl HirariAmeApp {
                     // signature first, then the new glyphs.
                     let mut index = 0usize;
                     for glyph in notation_signature_glyphs(prev, treble) {
-                        context.draw_text(
+                        context.draw_text_glyphs(
                             scene,
                             &bounds,
                             NotationAccidental::Natural.symbol(),
@@ -9324,7 +9327,7 @@ impl HirariAmeApp {
                         index += 1;
                     }
                     for glyph in notation_signature_glyphs(signature, treble) {
-                        context.draw_text(
+                        context.draw_text_glyphs(
                             scene,
                             &bounds,
                             glyph.symbol,
@@ -9365,7 +9368,7 @@ impl HirariAmeApp {
                     x = x.max(run_start_x + run_glyphs as f64 * 8.0 + 4.0);
                 }
                 for staff_top in [treble_top, bass_top] {
-                    context.draw_text(
+                    context.draw_text_glyphs(
                         scene,
                         &bounds,
                         &numerator.to_string(),
@@ -9375,7 +9378,7 @@ impl HirariAmeApp {
                         context.theme().text,
                         None,
                     );
-                    context.draw_text(
+                    context.draw_text_glyphs(
                         scene,
                         &bounds,
                         &denominator.to_string(),
@@ -9455,7 +9458,7 @@ impl HirariAmeApp {
                     None,
                     &Line::new((x1, y), (x1, y + 7.0)),
                 );
-                context.draw_text(
+                context.draw_text_glyphs(
                     scene,
                     &bounds,
                     &ending.to_string(),
@@ -9669,7 +9672,7 @@ impl HirariAmeApp {
                 None,
                 &Line::new((x, treble_top - 18.0), (x, treble_top - 6.0)),
             );
-            context.draw_text(
+            context.draw_text_glyphs(
                 scene,
                 &bounds,
                 &mark.label,
@@ -9694,7 +9697,7 @@ impl HirariAmeApp {
                 None,
                 &Line::new((x, treble_top - 32.0), (x, treble_top - 20.0)),
             );
-            context.draw_text(
+            context.draw_text_glyphs(
                 scene,
                 &bounds,
                 &mark.label,
@@ -9723,7 +9726,7 @@ impl HirariAmeApp {
                 None,
                 &Line::new((x, treble_top - 48.0), (x, treble_top - 40.0)),
             );
-            context.draw_text(
+            context.draw_text_glyphs(
                 scene,
                 &bounds,
                 &symbol.label,
@@ -9767,7 +9770,7 @@ impl HirariAmeApp {
                     None,
                     &Line::new((x0, pedal_y), (x1, pedal_y)),
                 );
-                context.draw_text(
+                context.draw_text_glyphs(
                     scene,
                     &bounds,
                     "Ped.",
@@ -9777,7 +9780,7 @@ impl HirariAmeApp {
                     themed(context.theme().text, 235),
                     None,
                 );
-                context.draw_text(
+                context.draw_text_glyphs(
                     scene,
                     &bounds,
                     "*",
@@ -9975,8 +9978,8 @@ impl HirariAmeApp {
 
     /// Exports the current notation window as a vector PDF
     /// (batch 544): the captured scene's paths become PDF path
-    /// operators; text strips become traced outline paths
-    /// (batch 550 — the painter's draw_text rasterizes first).
+    /// operators; plain-label glyph runs become font outlines,
+    /// and rasterized image patches are traced to outlines.
     /// Unsupported brushes
     /// linear/radial gradients decode to shadings (batch 586), sweep gradients to wedge slices (batch 591), blur rects to layered rounded rects (batch 592), and solid-brush glyph runs to font outlines (batch 593).
     pub(in crate::ameui) fn export_score_pdf_vector(
@@ -12799,9 +12802,9 @@ mod tests {
 
     #[test]
     fn score_pdf_vector_export_renders_offscreen() {
-        // Batch 544: the capture path renders for real (skips
-        // only without a wgpu adapter): staff geometry is
-        // vector operators, text label strips are images.
+        // The capture path renders for real (skips only
+        // without a wgpu adapter): staff geometry is vector
+        // operators and plain text labels are glyph runs.
         let context = ame_ui::app::StateContext::default();
         let app = create_app(&context, None, None);
         let dir = std::env::temp_dir().join(format!(
