@@ -12,10 +12,12 @@ fn decode_stereo_for_separation(input_path: &str) -> Result<(Vec<f32>, u32), Str
             "separation needs mono or stereo input, got {channels} channels"
         ));
     }
-    let sample_rate = sample_rate_f64.round() as u32;
-    if sample_rate == 0 {
-        return Err("separation: invalid sample rate".to_owned());
+    // Match the shared range the WAV writers below admit, so an
+    // out-of-range input fails here instead of after separation.
+    if !crate::dsp_limits::is_supported_sample_rate(sample_rate_f64) {
+        return Err("separation: sample rate is outside the supported range".to_owned());
     }
+    let sample_rate = sample_rate_f64.round() as u32;
     let stereo: Vec<f32> = if channels == 1 {
         samples.iter().flat_map(|s| [*s, *s]).collect()
     } else {
@@ -478,6 +480,7 @@ impl HirariCore {
         };
         let (vocal, accompaniment) = match crate::center_stem_separation::separate_center_stems(
             &stereo,
+            f64::from(sample_rate),
             &crate::center_stem_separation::CenterSeparationOptions::default(),
         ) {
             Ok(stems) => stems,
