@@ -130,6 +130,24 @@
         assert!(stream.is_null());
     }
 
+    #[test]
+    fn planar_shape_admission_matches_the_writer_channel_cap() {
+        // The writers (`hirari_wav_write_planar` and every stream create)
+        // admit 1..=32 channels; the shape predicate must refuse the same
+        // 33-channel layout instead of admitting it on WAVE field width.
+        let at_cap = vec![1usize; 32];
+        assert!(unsafe { hirari_wav_planar_shapes_valid(at_cap.as_ptr(), 32, 1) });
+        let past_cap = vec![1usize; 33];
+        assert!(
+            !unsafe { hirari_wav_planar_shapes_valid(past_cap.as_ptr(), 33, 1) },
+            "a 33-channel layout must be refused here, where the writer refuses it too"
+        );
+        let mut mismatched_at_cap = vec![1usize; 31];
+        mismatched_at_cap.push(2);
+        assert!(!unsafe { hirari_wav_planar_shapes_valid(mismatched_at_cap.as_ptr(), 32, 1) });
+        assert!(!unsafe { hirari_wav_planar_shapes_valid(at_cap.as_ptr(), 32, 0) });
+    }
+
     fn write_planar(path: &Path, planes: &[Vec<f32>], frames: u64, format: u8) -> u8 {
         let pointers: Vec<*const f32> = planes.iter().map(|plane| plane.as_ptr()).collect();
         let bytes = path.to_str().unwrap().as_bytes();

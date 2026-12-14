@@ -102,15 +102,19 @@ pub unsafe extern "C" fn hirari_wav_write_planar(
 }
 
 /// Channel-layout admission for planar exports. Every plane must hold exactly
-/// `frames` samples and the channel count must fit the WAVE field width, so a
-/// caller never has to re-derive the rule before building its pointer array.
+/// `frames` samples and the channel count must stay within the planar
+/// writers' own bound: `hirari_wav_write_planar` and every stream `create`
+/// below it refuse more than 32 channels, so a layout this predicate admits
+/// is never refused later for its channel count alone (fitting the WAVE
+/// field width, the previous bound, still admitted layouts every writer
+/// rejected).
 #[no_mangle]
 pub unsafe extern "C" fn hirari_wav_planar_shapes_valid(
     sizes: *const usize,
     channel_count: usize,
     frames: u64,
 ) -> bool {
-    if sizes.is_null() || channel_count == 0 || channel_count > u16::MAX as usize || frames == 0 {
+    if sizes.is_null() || channel_count == 0 || channel_count > 32 || frames == 0 {
         return false;
     }
     let sizes = unsafe { std::slice::from_raw_parts(sizes, channel_count) };
