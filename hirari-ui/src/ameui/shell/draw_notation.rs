@@ -5939,9 +5939,9 @@ fn score_pdf_bytes_multi_paper(
 // Linear and radial gradients decode to PDF shadings
 // (batch 586, Pad extend only); sweep gradients decode as
 // angular wedge slices (batch 591, Pad only); blur rects
-// and image-brush glyph runs remain unsupported and fail
-// loudly (declared); solid and gradient glyph runs decode
-// via skrifa outlines (batches 593/594).
+// and image-brush glyph runs decode via clip + image
+// XObject (batch 595, fill style only); solid and gradient
+// glyph runs decode via skrifa outlines (batches 593/594).
 // blur rects approximate the Gaussian falloff with layered
 // rounded rects (batch 592).
 
@@ -6885,6 +6885,8 @@ fn decode_vector_page_rect(
             // brushes paint glyph runs; other brush tags fail.
             let mut gradient_slot: Option<usize> = None;
             let mut solid: Option<(u32, u32, u32, u8)> = None;
+            // Batch 595: image-brush paint (slot, cm matrix).
+            let mut image_paint: Option<(usize, String)> = None;
             match tag.0 {
                 0x44 => {
                     let word = draw_word(word_ix)?;
@@ -6929,6 +6931,111 @@ fn decode_vector_page_rect(
                         &mut patterns,
                     )?);
                     word_ix += if tag.0 == 0x114 { 5 } else { 7 };
+                }
+                0x28C => {
+                    // Batch 595: image brush — register the
+                    // image XObject and clip-paint glyphs with
+                    // it (fill style only; Pad extend only).
+                    let offset = word_ix;
+                    let sample_alpha = draw_word(word_ix + 2)?;
+                    word_ix += 3;
+                    let x_extend = (sample_alpha >> 10) & 3;
+                    let y_extend = (sample_alpha >> 8) & 3;
+                    if x_extend != 0 || y_extend != 0 {
+                        return Err(format!(
+                            "vector export: glyph image extend modes {x_extend}/{y_extend} are unsupported"
+                        ));
+                    }
+                    let image = enc
+                        .resources
+                        .patches
+                        .iter()
+                        .find_map(|patch| match patch {
+                            Patch::Image {
+                                draw_data_offset,
+                                image,
+                            } if *draw_data_offset == offset => Some(image.clone()),
+                            _ => None,
+                        })
+                        .ok_or_else(|| "vector export: image patch not found".to_owned())?;
+                    if image.format != vello::peniko::ImageFormat::Rgba8 {
+                        return Err(format!(
+                            "vector export: unsupported glyph image format {:?}",
+                            image.format
+                        ));
+                    }
+                    let (img_w, img_h) = (image.width as usize, image.height as usize);
+                    let pixels = image.data.as_ref();
+                    if pixels.len() < img_w * img_h * 4 {
+                        return Err("vector export: glyph image data is truncated".to_owned());
+                    }
+                    let mut rgb = Vec::with_capacity(img_w * img_h * 3);
+                    let mut alpha_plane = Vec::with_capacity(img_w * img_h);
+                    let mut any_alpha = false;
+                    for px in pixels[..img_w * img_h * 4].chunks_exact(4) {
+                        rgb.extend_from_slice(&px[..3]);
+                        alpha_plane.push(px[3]);
+                        any_alpha |= px[3] < 255;
+                    }
+                    let smask = (image.alpha_type == vello::peniko::ImageAlphaType::Alpha
+                        && any_alpha)
+                        .then_some(alpha_plane);
+                    // Vector assembly emits these streams under
+                    // /FlateDecode, so compress here (the raster
+                    // path compresses in its own writer).
+                    let compress = |raw: Vec<u8>| -> Result<Vec<u8>, String> {
+                        use std::io::Write as _;
+                        let mut encoder = flate2::write::ZlibEncoder::new(
+                            Vec::new(),
+                            flate2::Compression::best(),
+                        );
+                        encoder
+                            .write_all(&raw)
+                            .and_then(|_| encoder.finish())
+                            .map_err(|error| format!("vector export: image compression failed: {error}"))
+                    };
+                    let rgb = compress(rgb)?;
+                    let smask = smask.map(compress).transpose()?;
+                    images.push((rgb, smask, image.width, image.height));
+                    let slot = images.len();
+                    let run_t = [
+                        f64::from(run.transform.matrix[0]),
+                        f64::from(run.transform.matrix[1]),
+                        f64::from(run.transform.matrix[2]),
+                        f64::from(run.transform.matrix[3]),
+                        f64::from(run.transform.translation[0]),
+                        f64::from(run.transform.translation[1]),
+                    ];
+                    let brush_t = run
+                        .brush_transform
+                        .map(|t| {
+                            [
+                                f64::from(t.matrix[0]),
+                                f64::from(t.matrix[1]),
+                                f64::from(t.matrix[2]),
+                                f64::from(t.matrix[3]),
+                                f64::from(t.translation[0]),
+                                f64::from(t.translation[1]),
+                            ]
+                        })
+                        .unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+                    let paint_transform = compose_transform(run_t, brush_t);
+                    // PDF paints image row 0 at the unit square's
+                    // top edge, so anchor the matrix at the brush
+                    // bottom-left corner (verified via poppler).
+                    let origin = to_page(paint_transform, (0.0, image.height as f64));
+                    let x_corner = to_page(paint_transform, (image.width as f64, image.height as f64));
+                    let y_corner = to_page(paint_transform, (0.0, 0.0));
+                    let cm = format!(
+                        "{:.4} {:.4} {:.4} {:.4} {:.4} {:.4}",
+                        x_corner.0 - origin.0,
+                        x_corner.1 - origin.1,
+                        y_corner.0 - origin.0,
+                        y_corner.1 - origin.1,
+                        origin.0,
+                        origin.1
+                    );
+                    image_paint = Some((slot, cm));
                 }
                 other => {
                     return Err(format!(
@@ -7005,6 +7112,12 @@ fn decode_vector_page_rect(
                 }
                 vello::peniko::Style::Stroke(stroke) => (Some(stroke.clone()), false),
             };
+            if image_paint.is_some() && stroke_style.is_some() {
+                return Err(
+                    "vector export: image-brush glyph runs with stroke style are unsupported"
+                        .to_owned(),
+                );
+            }
             if let Some(stroke_style) = &stroke_style {
                 if let Some(slot) = gradient_slot {
                     content.push_str(&format!("/Pattern CS\n/GP{slot} SCN\n"));
@@ -7052,14 +7165,24 @@ fn decode_vector_page_rect(
                 if let Some(gt) = glyph_transform {
                     transform = compose_transform(transform, gt);
                 }
+                // Batch 595: image brush clips each glyph and
+                // paints the registered image through it.
+                if image_paint.is_some() {
+                    content.push_str("q\n");
+                }
                 emit_vector_path(&mut content, &segs, transform, &to_page);
-                content.push_str(if stroke_style.is_some() {
-                    "S\n"
-                } else if even_odd {
-                    "f*\n"
+                if let Some((slot, cm)) = &image_paint {
+                    content.push_str("W n\n");
+                    content.push_str(&format!("{cm} cm\n/Im{slot} Do\nQ\n"));
                 } else {
-                    "f\n"
-                });
+                    content.push_str(if stroke_style.is_some() {
+                        "S\n"
+                    } else if even_odd {
+                        "f*\n"
+                    } else {
+                        "f\n"
+                    });
+                }
             }
             continue;
         }
@@ -11083,7 +11206,7 @@ mod tests {
         // Batch 594: a gradient brush paints glyph outlines via
         // the same inline Pattern registration as path fills.
         let font_data = vello::peniko::FontData::new(
-            vello::peniko::Blob::new(std::sync::Arc::new(font_bytes)),
+            vello::peniko::Blob::new(std::sync::Arc::new(font_bytes.clone())),
             0,
         );
         let gradient = vello::peniko::Gradient::new_linear((0.0, 0.0), (100.0, 0.0)).with_stops([
@@ -11113,6 +11236,45 @@ mod tests {
         assert!(gcontains(b"/PatternType 2"), "glyph gradient pattern: {gradient_pdf:?}");
         assert!(gcontains(b"/GP1 scn"), "glyph outlines paint with the pattern");
         assert!(gcontains(b"\nf\n"), "glyph outline fills");
+
+        // Batch 595: an image brush paints glyph outlines via
+        // clip + image XObject (fill style only).
+        let font_data = vello::peniko::FontData::new(
+            vello::peniko::Blob::new(std::sync::Arc::new(font_bytes)),
+            0,
+        );
+        let quadrant_image = vello::peniko::ImageData {
+            data: vello::peniko::Blob::new(std::sync::Arc::new(vec![
+                255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 128, 255, 255, 0, 255,
+            ])),
+            format: vello::peniko::ImageFormat::Rgba8,
+            alpha_type: vello::peniko::ImageAlphaType::Alpha,
+            width: 2,
+            height: 2,
+        };
+        let mut image_scene = vello::Scene::new();
+        image_scene
+            .draw_glyphs(&font_data)
+            .transform(Affine::translate((10.0, 60.0)))
+            .font_size(48.0)
+            .brush(&vello::peniko::ImageBrush::new(quadrant_image))
+            .draw(
+                vello::peniko::Fill::NonZero,
+                [vello::low_level::vello_encoding::Glyph {
+                    id: glyph_a.to_u32(),
+                    x: 0.0,
+                    y: 0.0,
+                }]
+                .into_iter(),
+            );
+        let image_pdf =
+            score_pdf_vector_bytes(&image_scene, 1280.0, 520.0).expect("image glyph PDF");
+        let icontains = |needle: &[u8]| {
+            image_pdf.windows(needle.len()).any(|window| window == needle)
+        };
+        assert!(icontains(b"/Im1 Do"), "glyphs paint through the image: {image_pdf:?}");
+        assert!(icontains(b"W n"), "glyph outline clips the image");
+        assert!(icontains(b" cm\n"), "image matrix emitted");
     }
 
     #[test]
