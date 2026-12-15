@@ -1,5 +1,15 @@
 //! View cards for the AmeUI shell.
 use crate::ameui::*;
+
+/// Remote-supplied Moufu strings paint through the same one-line
+/// sanitizer the linked-project preview applies to track names, so a
+/// peer cannot inject extra caption rows, bidi reordering, or flood
+/// text into this card. Display-only: the raw state values remain the
+/// identity keys the Moufu poll compares against.
+fn remote_display_text(value: &str) -> String {
+    crate::ui_shared::moufu_preview::one_line_remote_preview_text(value)
+}
+
 impl HirariAmeApp {
     pub(crate) fn moufu_card_view(&self) -> View {
         // Moufu card (moufu_link_page parity): Hub address,
@@ -112,10 +122,12 @@ impl HirariAmeApp {
                 .moufu_entity_selected
                 .get()
                 .min(entity_count.saturating_sub(1));
-            let entity_name = entity_labels
-                .get(entity_index as usize)
-                .cloned()
-                .unwrap_or_else(|| "no entities".to_owned());
+            let entity_name = remote_display_text(
+                &entity_labels
+                    .get(entity_index as usize)
+                    .cloned()
+                    .unwrap_or_else(|| "no entities".to_owned()),
+            );
             let cycle_label = format!("ENT {entity_index}/{}", entity_count.max(1));
             let entity_selected_state = self.moufu_entity_selected.clone();
             let entity_cycle_button = ButtonView::new(cycle_label)
@@ -176,10 +188,12 @@ impl HirariAmeApp {
                 .moufu_link_selected
                 .get()
                 .min(link_count.saturating_sub(1));
-            let link_name = link_labels
-                .get(link_index as usize)
-                .cloned()
-                .unwrap_or_else(|| "no links".to_owned());
+            let link_name = remote_display_text(
+                &link_labels
+                    .get(link_index as usize)
+                    .cloned()
+                    .unwrap_or_else(|| "no links".to_owned()),
+            );
             let link_cycle = format!("LINK {link_index}/{}", link_count.max(1));
             let link_selected_state = self.moufu_link_selected.clone();
             let link_cycle_button = ButtonView::new(link_cycle)
@@ -210,6 +224,15 @@ impl HirariAmeApp {
                         None => unlink_status.set("MOUFU UNAVAILABLE IN THIS RUN MODE".to_owned()),
                     }
                 });
+            let preview_caption = if self.moufu_remote_source.get().is_empty() {
+                self.moufu_preview.get()
+            } else {
+                format!(
+                    "{}\n{}",
+                    remote_display_text(&self.moufu_remote_source.get()),
+                    self.moufu_preview.get()
+                )
+            };
             View::Card(vec![
                 View::HStack(vec![icon("project"), View::Text("MOUFU HUB".to_owned())]),
                 View::HStack(vec![
@@ -230,12 +253,7 @@ impl HirariAmeApp {
                     link_cycle_button.into(),
                     unlink_button.into(),
                 ]),
-                View::Caption(if self.moufu_remote_source.get().is_empty() {
-                    self.moufu_preview.get()
-                } else {
-                    format!("{}
-{}", self.moufu_remote_source.get(), self.moufu_preview.get())
-                }),
+                View::Caption(preview_caption),
                 View::Caption(
                     "Project names/notes/markers sync both ways; file paths and plugin state stay local. Connect only to a trusted Hub."
                         .to_owned(),
@@ -244,5 +262,106 @@ impl HirariAmeApp {
         };
 
         moufu_card
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn collect_captions(view: &View, out: &mut Vec<String>) {
+        match view {
+            View::Caption(text) | View::Text(text) => out.push(text.clone()),
+            View::Card(children)
+            | View::VStack(children)
+            | View::HStack(children)
+            | View::ZStack(children) => {
+                for child in children {
+                    collect_captions(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn moufu_card_sanitizes_remote_display_strings_only() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(check_moufu_card_display)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn check_moufu_card_display() {
+        let context = ame_ui::app::StateContext::default();
+        let app = create_app(&context, None, None);
+        let raw_source = "moufu://evil\nINJECTED\u{202e}ROW\u{2066}X".to_owned();
+        let raw_entity = "EvilApp · evil\nname\u{202e} · moufu://e1".to_owned();
+        let raw_link = "moufu://a\nb\u{2066} → moufu://c · Active".to_owned();
+        app.moufu_remote_source.set(raw_source.clone());
+        app.moufu_preview.set(
+            "Live preview snapshot · v1 · 1 tracks\nTrackA · 0 regions".to_owned(),
+        );
+        app.moufu_entity_labels.set(vec![raw_entity.clone()]);
+        app.moufu_link_labels.set(vec![raw_link.clone()]);
+
+        let mut captions = Vec::new();
+        collect_captions(&app.moufu_card_view(), &mut captions);
+
+        assert!(
+            captions
+                .iter()
+                .any(|caption| caption == "ENT: EvilApp · evil name · moufu://e1"),
+            "{captions:?}"
+        );
+        assert!(
+            captions
+                .iter()
+                .any(|caption| caption == "LINK: moufu://a b → moufu://c · Active"),
+            "{captions:?}"
+        );
+        assert!(
+            captions.iter().any(|caption| caption
+                == "moufu://evil INJECTEDROWX\nLive preview snapshot · v1 · 1 tracks\nTrackA · 0 regions"),
+            "{captions:?}"
+        );
+        for caption in &captions {
+            assert!(
+                !caption.contains('\u{202e}'),
+                "bidi override must not paint: {caption:?}"
+            );
+            assert!(
+                !caption.contains('\u{2066}'),
+                "bidi isolate must not paint: {caption:?}"
+            );
+        }
+        // Display-only: the raw state still carries the identity keys
+        // the Moufu poll compares incoming sources and links against.
+        assert_eq!(app.moufu_remote_source.get(), raw_source);
+        assert_eq!(app.moufu_entity_labels.get(), vec![raw_entity]);
+        assert_eq!(app.moufu_link_labels.get(), vec![raw_link]);
+
+        // Ordinary peer strings paint unchanged.
+        app.moufu_remote_source
+            .set("moufu://source/companion".to_owned());
+        app.moufu_entity_labels
+            .set(vec!["Hirari · My Song · moufu://source/companion".to_owned()]);
+        app.moufu_link_labels.set(vec![
+            "moufu://source/companion → hirari://project · Active".to_owned(),
+        ]);
+        let mut captions = Vec::new();
+        collect_captions(&app.moufu_card_view(), &mut captions);
+        assert!(
+            captions.iter().any(|caption| caption
+                == "ENT: Hirari · My Song · moufu://source/companion"),
+            "{captions:?}"
+        );
+        assert!(
+            captions.iter().any(|caption| caption
+                == "moufu://source/companion\nLive preview snapshot · v1 · 1 tracks\nTrackA · 0 regions"),
+            "{captions:?}"
+        );
     }
 }
