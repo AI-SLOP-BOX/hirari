@@ -222,10 +222,15 @@ pub unsafe extern "C" fn hirari_tempo_map_clear(
     let Some(state) = (unsafe { state.cast::<NativeTempoMap>().as_ref() }) else {
         return false;
     };
-    if !sample_rate.is_finite()
-        || sample_rate <= 0.0
+    // Clearing commits the replacement base event and records the rate
+    // as the anchor later rescales replay against, so both must admit
+    // the shared ranges every save/load gate requires (rate via
+    // `dsp_limits`, BPM 20..=300 like the project tempo contracts and
+    // `hirari_tempo_replace_events_at_beats`), not merely positive
+    // values a persisted project would later refuse.
+    if !crate::dsp_limits::is_supported_sample_rate(sample_rate)
         || !initial_bpm.is_finite()
-        || initial_bpm <= 0.0
+        || !(20.0..=300.0).contains(&initial_bpm)
     {
         return false;
     }
@@ -807,12 +812,16 @@ pub unsafe extern "C" fn hirari_tempo_add_event_at_sample(
     ramp: bool,
     sample_rate: f64,
 ) -> usize {
+    // This kernel commits the event the map wrapper then anchors at
+    // `sample_rate`, so it admits the shared rate range and the project
+    // BPM range (20..=300) like `hirari_tempo_replace_events_at_beats`,
+    // instead of any positive value the contracts later refuse. The
+    // pure conversion kernels keep their own guards untouched.
     if output.is_null()
         || output_capacity < event_count.saturating_add(1)
         || !bpm.is_finite()
-        || bpm <= 0.0
-        || !sample_rate.is_finite()
-        || sample_rate <= 0.0
+        || !(20.0..=300.0).contains(&bpm)
+        || !crate::dsp_limits::is_supported_sample_rate(sample_rate)
         || (event_count > 0 && source.is_null())
     {
         return 0;
@@ -900,3 +909,131 @@ fn safe_native_sample_offset(base: u64, offset: f64) -> u64 {
 #[path = "tempo_orchestrator.rs"]
 mod orchestrator;
 pub use orchestrator::{TapTempo, TempoOrchestrator};
+
+#[cfg(test)]
+mod commit_gate_tests {
+    use super::*;
+
+    fn sentinel_event() -> NativeTempoMapEvent {
+        NativeTempoMapEvent {
+            sample_pos: 999,
+            bpm: 999.0,
+            ramp: true,
+            world_beats: 9.0,
+        }
+    }
+
+    #[test]
+    fn clear_refuses_out_of_shared_ranges_without_touching_events_or_anchor() {
+        let map = hirari_tempo_map_create();
+        assert!(!map.is_null());
+        unsafe {
+            assert!(hirari_tempo_map_clear(map, 48_000.0, 120.0));
+            for (rate, bpm) in [
+                (100.0, 120.0),
+                (7_999.9, 120.0),
+                (384_000.1, 120.0),
+                (1.0e9, 120.0),
+                (f64::NAN, 120.0),
+                (48_000.0, 0.0),
+                (48_000.0, 19.9),
+                (48_000.0, 300.1),
+                (48_000.0, 1_000.0),
+                (48_000.0, f64::INFINITY),
+            ] {
+                assert!(
+                    !hirari_tempo_map_clear(map, rate, bpm),
+                    "rate {rate} / bpm {bpm} must be refused"
+                );
+                assert_eq!(
+                    hirari_tempo_map_get_event_count(map),
+                    1,
+                    "a refused clear at {rate}/{bpm} must keep the seeded event"
+                );
+                assert_eq!(
+                    recorded_sample_rate(map),
+                    Some(48_000.0),
+                    "a refused clear at {rate}/{bpm} must not re-anchor the rate"
+                );
+                let mut event = sentinel_event();
+                assert!(hirari_tempo_map_get_event_at(
+                    map,
+                    0,
+                    (&mut event as *mut NativeTempoMapEvent).cast::<std::ffi::c_void>(),
+                ));
+                assert_eq!(event.bpm, 120.0, "the seeded base tempo must survive");
+            }
+            // The map wrapper commits through the same ranges.
+            assert!(!hirari_tempo_map_add_tempo(map, 48_000, 1_000.0, 48_000.0, false));
+            assert!(!hirari_tempo_map_add_tempo(map, 48_000, 120.0, 100.0, false));
+            assert_eq!(hirari_tempo_map_get_event_count(map), 1);
+            // Both shared bounds still clear and anchor.
+            assert!(hirari_tempo_map_clear(map, crate::dsp_limits::MIN_SAMPLE_RATE, 20.0));
+            assert_eq!(
+                recorded_sample_rate(map),
+                Some(crate::dsp_limits::MIN_SAMPLE_RATE)
+            );
+            assert!(hirari_tempo_map_clear(map, crate::dsp_limits::MAX_SAMPLE_RATE, 300.0));
+            assert_eq!(
+                recorded_sample_rate(map),
+                Some(crate::dsp_limits::MAX_SAMPLE_RATE)
+            );
+            hirari_tempo_map_destroy(map);
+        }
+    }
+
+    #[test]
+    fn add_event_refuses_out_of_shared_ranges_without_writing() {
+        for (rate, bpm) in [
+            (100.0, 120.0),
+            (7_999.9, 120.0),
+            (384_000.1, 120.0),
+            (f64::NAN, 120.0),
+            (48_000.0, 0.0),
+            (48_000.0, 19.9),
+            (48_000.0, 300.1),
+            (48_000.0, f64::NEG_INFINITY),
+        ] {
+            let mut output = [sentinel_event(), sentinel_event()];
+            let count = unsafe {
+                hirari_tempo_add_event_at_sample(
+                    std::ptr::null(),
+                    0,
+                    output.as_mut_ptr().cast(),
+                    output.len(),
+                    0,
+                    bpm,
+                    false,
+                    rate,
+                )
+            };
+            assert_eq!(count, 0, "rate {rate} / bpm {bpm} must be refused");
+            assert_eq!(
+                (output[0].sample_pos, output[0].bpm, output[0].world_beats),
+                (999, 999.0, 9.0),
+                "a refused add at {rate}/{bpm} must not write the output"
+            );
+        }
+        for (rate, bpm) in [
+            (crate::dsp_limits::MIN_SAMPLE_RATE, 20.0),
+            (48_000.0, 120.0),
+            (crate::dsp_limits::MAX_SAMPLE_RATE, 300.0),
+        ] {
+            let mut output = [sentinel_event(), sentinel_event()];
+            let count = unsafe {
+                hirari_tempo_add_event_at_sample(
+                    std::ptr::null(),
+                    0,
+                    output.as_mut_ptr().cast(),
+                    output.len(),
+                    0,
+                    bpm,
+                    false,
+                    rate,
+                )
+            };
+            assert_eq!(count, 1, "rate {rate} / bpm {bpm} must commit");
+            assert_eq!(output[0].bpm, bpm);
+        }
+    }
+}
