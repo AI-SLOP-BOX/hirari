@@ -449,7 +449,12 @@ impl LoudnessOrchestrator {
         let mut sum = 0.0f64;
         let mut peak = 0.0f32;
         let mut interpolated_peak = 0.0f32;
-        let safe_sample_rate = if sample_rate.is_finite() && sample_rate > 1.0 {
+        // Acceptance mirrors the shared supported-rate gate (as in
+        // `loudness_analyzer::safe_sample_rate`) rather than merely
+        // requiring sr > 1.0; out-of-range rates fall back to the
+        // module default instead of sizing the integration step
+        // from a rate no device in this codebase can run at.
+        let safe_sample_rate = if crate::dsp_limits::is_supported_sample_rate(sample_rate) {
             sample_rate as f32
         } else {
             44_100.0
@@ -502,5 +507,60 @@ impl LoudnessOrchestrator {
             && self.energy_sum.is_finite()
             && self.energy_samples > 0
             && self.state.true_peak <= 24.1
+    }
+}
+
+#[cfg(test)]
+mod orchestrator_tests {
+    use super::LoudnessOrchestrator;
+
+    fn integrated_after_one_block(sample_rate: f64) -> f32 {
+        let mut orchestrator = LoudnessOrchestrator::new();
+        orchestrator.process_signal(&[0.5f32; 441], sample_rate);
+        orchestrator.state.integrated
+    }
+
+    #[test]
+    fn unsupported_rates_fall_back_to_the_module_default() {
+        let fallback = integrated_after_one_block(44_100.0);
+        for rejected in [
+            1.0,
+            100.0,
+            7_999.9,
+            384_000.1,
+            1.0e9,
+            0.0,
+            -48_000.0,
+            f64::NAN,
+            f64::INFINITY,
+        ] {
+            assert_eq!(
+                integrated_after_one_block(rejected),
+                fallback,
+                "{rejected} must fall back to the 44.1 kHz default"
+            );
+        }
+    }
+
+    #[test]
+    fn supported_rates_drive_the_integration_step() {
+        let fallback = integrated_after_one_block(44_100.0);
+        // 8 kHz steps 5.5125x further per block than the fallback, so
+        // the integrated reading lands closer to the block level.
+        let low = integrated_after_one_block(crate::dsp_limits::MIN_SAMPLE_RATE);
+        assert!(
+            low > fallback,
+            "{low} must pass {fallback} at the shared floor"
+        );
+        // 384 kHz steps proportionally less far.
+        let high = integrated_after_one_block(crate::dsp_limits::MAX_SAMPLE_RATE);
+        assert!(
+            high < fallback && high > -70.0,
+            "{high} must trail {fallback} at the shared ceiling"
+        );
+        // An ordinary in-range rate is unchanged: 48 kHz still steps
+        // by block_len / 48_000 rather than the fallback.
+        let ordinary = integrated_after_one_block(48_000.0);
+        assert!(ordinary < fallback && ordinary > high, "{ordinary}");
     }
 }
