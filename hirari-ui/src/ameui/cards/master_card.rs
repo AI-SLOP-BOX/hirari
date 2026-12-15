@@ -3,7 +3,8 @@ use crate::ameui::*;
 
 /// Extracts `loudness_range_lu` from a `master_loudness_range_json`
 /// diagnostic payload. Returns `None` for an unavailable engine, a
-/// missing/null range (the live meter core publishes none today), or a
+/// missing/null range (the live meter publishes null until enough
+/// gated history accumulates, or on programme silence), or a
 /// non-finite/out-of-physical-range value — never an invented number.
 pub(crate) fn loudness_range_from_json(json: &str) -> Option<f32> {
     let value: serde_json::Value = serde_json::from_str(json).ok()?;
@@ -590,7 +591,7 @@ mod loudness_range_label_tests {
             ),
             Some(12.34)
         );
-        // Present-but-null (live meter publishes no range today).
+        // Present-but-null (insufficient live-meter history or silence).
         assert_eq!(
             loudness_range_from_json(
                 r#"{"ok":true,"integrated_lufs":-70.0,"loudness_range_lu":null}"#
