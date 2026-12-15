@@ -63,10 +63,18 @@ impl ProLimiterEngine {
     }
 
     pub fn set_threshold_db(&self, db: f32) {
-        if db.is_finite() {
-            self.threshold
-                .store((10.0_f32.powf(db / 20.0)).to_bits(), Ordering::Relaxed);
+        if !db.is_finite() {
+            return;
         }
+        // Match `restore_threshold_linear`: the saved linear threshold is
+        // written verbatim and only `(0.0, 1.0]` restores, so a positive-dB
+        // (or under/overflowing) value left here could not round-trip.
+        // Refused values keep the previously stored threshold.
+        let threshold = 10.0_f32.powf(db / 20.0);
+        if !threshold.is_finite() || threshold <= 0.0 || threshold > 1.0 {
+            return;
+        }
+        self.threshold.store(threshold.to_bits(), Ordering::Relaxed);
     }
 
     pub fn threshold_linear(&self) -> f32 {
@@ -344,5 +352,36 @@ mod tests {
             .skip(LOOKAHEAD)
             .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
         assert!((out_peak - 0.1).abs() < 0.01, "out peak {out_peak}");
+    }
+
+    #[test]
+    fn threshold_db_refuses_values_the_restore_gate_would_reject() {
+        let engine = ProLimiterEngine::new(48_000.0);
+        engine.set_threshold_db(-6.02);
+        let accepted = engine.threshold_linear();
+        assert!((accepted - 0.5).abs() < 1.0e-4, "accepted {accepted}");
+
+        // Positive dB stores a linear threshold above unity (and extreme
+        // values under/overflow); the restore gate admits only `(0.0, 1.0]`,
+        // so each of these must leave the stored threshold untouched.
+        for rejected_db in [6.02, 24.0, 1_000.0, -1_000.0, f32::INFINITY, f32::NAN] {
+            engine.set_threshold_db(rejected_db);
+            assert_eq!(
+                engine.threshold_linear(),
+                accepted,
+                "db {rejected_db} must be refused"
+            );
+        }
+
+        // The admitted bounds (0 dB here, -24 dB in `set_parameter`) are
+        // unchanged, and every stored value round-trips through restore.
+        for (db, expected) in [(0.0, 1.0), (-24.0, 0.063_095_734)] {
+            engine.set_threshold_db(db);
+            let linear = engine.threshold_linear();
+            assert!((linear - expected).abs() < 1.0e-6, "db {db}: {linear}");
+            let restored = ProLimiterEngine::new(48_000.0);
+            assert!(restored.restore_threshold_linear(linear), "db {db} must restore");
+            assert_eq!(restored.threshold_linear(), linear);
+        }
     }
 }
