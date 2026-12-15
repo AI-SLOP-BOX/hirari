@@ -989,12 +989,12 @@ mod tests {
                 }
 
                 // The audition toggle paints (disabled until a track
-                // is selected — readback asserted below). The harness
-                // cannot press checkboxes (its pointer path only hits
-                // button bounds), so toggle activation is covered
-                // through the same `reference_set_enabled` helper the
-                // checkbox calls, in
-                // `reference_helpers_round_trip_and_refuse_against_engine`.
+                // is selected — readback asserted below). Toggle
+                // activation is covered through the same
+                // `reference_set_enabled` helper the checkbox calls,
+                // in `reference_helpers_round_trip_and_refuse_against_engine`;
+                // the harness checkbox press path itself is covered by
+                // `cue_click_checkbox_toggles_through_harness` above.
                 assert!(
                     harness.find_interactive("AUDITION REFERENCE").is_some(),
                     "audition reference toggle must paint"
