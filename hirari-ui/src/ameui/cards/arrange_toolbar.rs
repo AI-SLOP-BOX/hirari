@@ -529,7 +529,13 @@ impl HirariAmeApp {
             .secondary()
             .on_press(move |_| {
                 let next = (auto_mode_state.get() + 1) % 5;
-                let Some(core) = &auto_mode_core else { return };
+                // Missing engine (init-failed run): report like a
+                // core refusal instead of a silent dead click; the
+                // local mode does not advance either way.
+                let Some(core) = &auto_mode_core else {
+                    auto_mode_status.set("AUTO MODE REJECTED".to_owned());
+                    return;
+                };
                 if core.set_automation_record_mode(next) {
                     auto_mode_state.set(next);
                     auto_mode_status.set(format!("AUTO {}", AUTO_MODES[next as usize]));
@@ -654,5 +660,44 @@ mod clear_lane_button_tests {
             Some(0),
             "a lock refusal must retain the selection"
         );
+    }
+
+    #[test]
+    fn auto_record_mode_button_reports_missing_engine() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                // Engine-init-failed run mode: the button still
+                // paints, so a missing core must report like a core
+                // refusal instead of dead-clicking silently.
+                app.core = None;
+                app.workspace_screen.set("ARRANGE".to_owned());
+                app.show_genesis.set(false);
+                app.auto_mode.set(true);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1586,
+                        height: 984,
+                    },
+                )
+                .unwrap();
+                harness.app().status.set("IDLE".to_owned());
+                let button = harness
+                    .find_button_by_action("arrange.auto_record_mode")
+                    .expect("auto record mode button must paint in AUTO mode");
+                assert!(harness.click_button(button).unwrap());
+                assert_eq!(harness.app().status.get(), "AUTO MODE REJECTED");
+                assert_eq!(
+                    harness.app().auto_record_mode.get(),
+                    0,
+                    "a missing engine must not advance the local mode"
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }
