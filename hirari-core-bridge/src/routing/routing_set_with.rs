@@ -256,6 +256,7 @@ pub(in crate::routing_edit_host) fn set_feedback_route_with(
         || dest_id >= MAX_ROUTING_NODES
         || source_id == dest_id
         || !gain.is_finite()
+        || !(0.0..=2.0).contains(&gain)
     {
         return false;
     }

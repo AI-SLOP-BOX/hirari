@@ -334,6 +334,16 @@ fn feedback_route_rejects_non_finite_and_missing_remove() {
     assert!(!set_feedback_route_with(&ops, host_ptr, 1, 2, 1.0, false));
     assert!(set_feedback_route_with(&ops, host_ptr, 1, 2, 1.5, true));
     assert_eq!(edge(&host, 1, 2).feedback_gain, 1.5);
+    // Outside the shared 0..=2 feedback gain range the edit is refused and
+    // the previous gain stands, whether enabling or disabling.
+    assert!(!set_feedback_route_with(&ops, host_ptr, 1, 2, 3.0, true));
+    assert_eq!(edge(&host, 1, 2).feedback_gain, 1.5);
+    assert!(!set_feedback_route_with(&ops, host_ptr, 1, 2, 3.0, false));
+    assert_eq!(edge(&host, 1, 2).feedback_gain, 1.5);
+    assert!(!set_feedback_route_with(&ops, host_ptr, 1, 2, -0.5, true));
+    assert_eq!(edge(&host, 1, 2).feedback_gain, 1.5);
+    assert!(set_feedback_route_with(&ops, host_ptr, 1, 2, 2.0, true));
+    assert_eq!(edge(&host, 1, 2).feedback_gain, 2.0);
     assert!(set_feedback_route_with(&ops, host_ptr, 1, 2, 0.0, false));
     assert!(edge(&host, 1, 2).feedback_gain < 0.0);
 }

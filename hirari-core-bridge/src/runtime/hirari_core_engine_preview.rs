@@ -152,11 +152,11 @@ impl HirariCore {
         gain: f32,
         enabled: bool,
     ) -> bool {
-        if source_id == dest_id || !gain.is_finite() {
+        if source_id == dest_id || !gain.is_finite() || !(0.0..=2.0).contains(&gain) {
             return false;
         }
         self.engine_opt().is_some_and(|engine| {
-            engine.set_feedback_route(source_id, dest_id, gain.clamp(0.0, 2.0), enabled)
+            engine.set_feedback_route(source_id, dest_id, gain, enabled)
         })
     }
 
