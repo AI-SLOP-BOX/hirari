@@ -57,11 +57,14 @@ fn valid_pcm_or_float_wav(bytes: &[u8]) -> bool {
     let Some(payload) = data else { return false };
     let valid_format = audio_format == 1 || audio_format == 3;
     let valid_depth = matches!(bits_per_sample, 16 | 24 | 32);
-    let valid_channels = channels > 0 && channels <= 2;
+    // The WAV/WAVE64 writers admit 1..=32 channels at 8_000..=384_000 Hz, so
+    // the publication validators must accept every file they can publish.
+    let valid_channels = (1..=32).contains(&channels);
+    let valid_rate = (8_000..=384_000).contains(&sample_rate);
     valid_format
         && valid_depth
         && valid_channels
-        && sample_rate > 0
+        && valid_rate
         && block_align > 0
         && payload.len() % usize::from(block_align) == 0
 }
@@ -182,9 +185,8 @@ fn validate_render_wave_file(path: &std::path::Path, require_audio: bool) -> std
 
     let bytes_per_sample = u64::from(bit_depth / 8);
     if !matches!(format, 1 | 3)
-        || channels == 0
-        || channels > 2
-        || sample_rate == 0
+        || !(1..=32).contains(&channels)
+        || !(8_000..=384_000).contains(&sample_rate)
         || !matches!(bit_depth, 16 | 24 | 32)
         || (format == 3 && bit_depth != 32)
         || u64::from(block_align) != u64::from(channels) * bytes_per_sample
@@ -297,4 +299,112 @@ fn is_wav_output_path(path: &str) -> bool {
         .extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| extension.eq_ignore_ascii_case("wav"))
+}
+
+#[cfg(test)]
+mod lib_runtime_audio_io_validator_tests {
+    use super::{valid_pcm_or_float_wav, validate_render_wave_file};
+
+    fn riff_pcm16(channels: u16, sample_rate: u32, frames: u32) -> Vec<u8> {
+        let block_align = channels.saturating_mul(2);
+        let data_bytes = frames as usize * block_align as usize;
+        let mut bytes = vec![1u8; 44 + data_bytes];
+        bytes[0..4].copy_from_slice(b"RIFF");
+        bytes[4..8].copy_from_slice(&(36 + data_bytes as u32).to_le_bytes());
+        bytes[8..12].copy_from_slice(b"WAVE");
+        bytes[12..16].copy_from_slice(b"fmt ");
+        bytes[16..20].copy_from_slice(&16u32.to_le_bytes());
+        bytes[20..22].copy_from_slice(&1u16.to_le_bytes());
+        bytes[22..24].copy_from_slice(&channels.to_le_bytes());
+        bytes[24..28].copy_from_slice(&sample_rate.to_le_bytes());
+        bytes[28..32].copy_from_slice(&(sample_rate * block_align as u32).to_le_bytes());
+        bytes[32..34].copy_from_slice(&block_align.to_le_bytes());
+        bytes[34..36].copy_from_slice(&16u16.to_le_bytes());
+        bytes[36..40].copy_from_slice(b"data");
+        bytes[40..44].copy_from_slice(&(data_bytes as u32).to_le_bytes());
+        bytes
+    }
+
+    fn wave64_float32(channels: u16, sample_rate: u32, frames: u32) -> Vec<u8> {
+        // The fixed-offset WAVE64 branch reads the fmt fields at 64..80 and
+        // the data chunk size at 96, with the payload starting at 104.
+        let payload = frames as usize * channels as usize * 4;
+        let data_chunk_size = 24 + payload as u64;
+        let file_size = 80 + data_chunk_size as usize;
+        let mut bytes = vec![0u8; file_size];
+        bytes[0..4].copy_from_slice(b"RIFF");
+        bytes[16..24].copy_from_slice(&(file_size as u64).to_le_bytes());
+        bytes[24..28].copy_from_slice(b"WAVE");
+        bytes[40..44].copy_from_slice(b"fmt ");
+        bytes[56..64].copy_from_slice(&40u64.to_le_bytes());
+        bytes[64..66].copy_from_slice(&3u16.to_le_bytes());
+        bytes[66..68].copy_from_slice(&channels.to_le_bytes());
+        bytes[68..72].copy_from_slice(&sample_rate.to_le_bytes());
+        let block_align = channels.saturating_mul(4);
+        bytes[72..76].copy_from_slice(&(sample_rate * block_align as u32).to_le_bytes());
+        bytes[76..78].copy_from_slice(&block_align.to_le_bytes());
+        bytes[78..80].copy_from_slice(&32u16.to_le_bytes());
+        bytes[80..84].copy_from_slice(b"data");
+        bytes[96..104].copy_from_slice(&data_chunk_size.to_le_bytes());
+        bytes
+    }
+
+    fn validate_bytes(bytes: &[u8], name: &str) -> bool {
+        let path = std::env::temp_dir().join(format!(
+            "hirari-render-validator-{name}-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::write(&path, bytes).expect("write validator fixture");
+        let result = validate_render_wave_file(&path, false).expect("validate fixture");
+        let _ = std::fs::remove_file(&path);
+        result
+    }
+
+    #[test]
+    fn publication_validators_accept_every_channel_count_and_rate_the_writers_admit() {
+        for (channels, rate) in [(1u16, 8_000u32), (2, 48_000), (3, 48_000), (32, 384_000)] {
+            let bytes = riff_pcm16(channels, rate, 4);
+            assert!(
+                valid_pcm_or_float_wav(&bytes),
+                "{channels}ch/{rate}Hz RIFF must validate"
+            );
+            assert!(
+                validate_bytes(&bytes, &format!("riff-{channels}-{rate}")),
+                "{channels}ch/{rate}Hz RIFF must validate from disk"
+            );
+        }
+        for (channels, rate, frames) in [(1u16, 8_000u32, 2u32), (3, 48_000, 2), (32, 384_000, 1)] {
+            let bytes = wave64_float32(channels, rate, frames);
+            assert!(
+                validate_bytes(&bytes, &format!("wave64-{channels}-{rate}")),
+                "{channels}ch/{rate}Hz WAVE64 must validate from disk"
+            );
+        }
+    }
+
+    #[test]
+    fn publication_validators_refuse_channels_and_rates_no_writer_admits() {
+        for (channels, rate) in [(0u16, 48_000u32), (33, 48_000), (2, 7_999), (2, 384_001)] {
+            let bytes = riff_pcm16(channels, rate, 4);
+            assert!(
+                !valid_pcm_or_float_wav(&bytes),
+                "{channels}ch/{rate}Hz RIFF must be refused"
+            );
+            assert!(
+                !validate_bytes(&bytes, &format!("riff-bad-{channels}-{rate}")),
+                "{channels}ch/{rate}Hz RIFF must be refused from disk"
+            );
+        }
+        for (channels, rate) in [(33u16, 48_000u32), (3, 7_999), (3, 384_001)] {
+            let bytes = wave64_float32(channels, rate, 2);
+            assert!(
+                !validate_bytes(&bytes, &format!("wave64-bad-{channels}-{rate}")),
+                "{channels}ch/{rate}Hz WAVE64 must be refused from disk"
+            );
+        }
+    }
 }
