@@ -59,6 +59,13 @@ impl RoutingGainState {
     }
 
     pub fn set_route_gain(&self, source: u32, destination: u32, gain: f32) -> bool {
+        // Every writer feeding this table admits only the shared route-gain
+        // range (the runtime/graph clamp to it, the edit layers reject
+        // outside it); an unbounded store would let the fanout kernels
+        // amplify by a gain no admission layer accepted.
+        if !gain.is_finite() || !(0.0..=2.0).contains(&gain) {
+            return false;
+        }
         let Some(index) = Self::index(source, destination) else {
             return false;
         };
@@ -67,6 +74,9 @@ impl RoutingGainState {
     }
 
     pub fn set_send(&self, source: u32, destination: u32, gain: f32, pre_fader: bool) -> bool {
+        if !gain.is_finite() || !(0.0..=2.0).contains(&gain) {
+            return false;
+        }
         let Some(index) = Self::index(source, destination) else {
             return false;
         };
@@ -77,6 +87,9 @@ impl RoutingGainState {
     }
 
     pub(crate) fn set_send_gain(&self, source: u32, destination: u32, gain: f32) {
+        if !gain.is_finite() || !(0.0..=2.0).contains(&gain) {
+            return;
+        }
         if let Some(index) = Self::index(source, destination) {
             self.send_gains[index].store(gain.to_bits(), Ordering::Release);
         }
@@ -453,6 +466,40 @@ mod tests {
             assert_eq!(super::hirari_routing_gains_send(handle, 128, 128), 0.0);
             assert!(!super::hirari_routing_gains_has_send(handle, 128, 0));
             assert!(!super::hirari_routing_gains_send_pre_fader(handle, 0, 128));
+            super::hirari_routing_gains_destroy(handle);
+        }
+    }
+
+    #[test]
+    fn route_and_send_gains_use_the_shared_range() {
+        let state = RoutingGainState::new();
+        for accepted in [0.0, 0.25, 1.0, 2.0] {
+            assert!(state.set_route_gain(4, 9, accepted), "{accepted} must be admitted");
+            assert_eq!(state.route_gain(4, 9), accepted);
+            assert!(state.set_send(4, 9, accepted, true), "{accepted} must be admitted");
+            assert_eq!(state.send_gain(4, 9), accepted);
+        }
+        assert!(state.set_route_gain(4, 9, 0.75));
+        assert!(state.set_send(4, 9, 0.25, false));
+        for rejected in [-1.0, -0.1, 2.001, 100.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(!state.set_route_gain(4, 9, rejected), "{rejected} must be refused");
+            assert!(!state.set_send(4, 9, rejected, true), "{rejected} must be refused");
+            state.set_send_gain(4, 9, rejected);
+        }
+        assert_eq!(state.route_gain(4, 9), 0.75, "a refused gain must leave the stored route untouched");
+        assert_eq!(state.send_gain(4, 9), 0.25, "a refused gain must leave the stored send untouched");
+        assert!(state.has_send(4, 9));
+        assert!(!state.send_is_pre_fader(4, 9), "a refused send must not flip the tap point");
+
+        // The FFI entrances apply the same gate as the Rust setters.
+        let handle = super::hirari_routing_gains_create();
+        assert!(!handle.is_null());
+        unsafe {
+            assert!(super::hirari_routing_gains_set_route(handle, 1, 2, 2.0));
+            assert!(!super::hirari_routing_gains_set_route(handle, 1, 2, 2.5));
+            assert_eq!(super::hirari_routing_gains_route(handle, 1, 2), 2.0);
+            assert!(!super::hirari_routing_gains_set_send(handle, 1, 2, f32::NAN, true));
+            assert!(!super::hirari_routing_gains_has_send(handle, 1, 2));
             super::hirari_routing_gains_destroy(handle);
         }
     }
