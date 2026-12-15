@@ -187,10 +187,12 @@ fn validate_regions_and_midi_action(action: &CommandAction) -> Result<(), String
                     channels,
                     max_frames,
                 } => {
+                    // Channels mirror the recording-preview/spool
+                    // ceiling (32), above which session setup refuses.
                     if !sample_rate.is_finite()
                         || !crate::dsp_limits::is_supported_sample_rate(f64::from(*sample_rate))
-                        || *channels == 0
-                        || *channels > 64
+                        || !(1..=crate::automation_recorder::recording_preview::MAX_RECORDING_CHANNELS)
+                            .contains(channels)
                         || *max_frames == 0
                         || *max_frames > 16_777_216
                     {
@@ -208,8 +210,8 @@ fn validate_regions_and_midi_action(action: &CommandAction) -> Result<(), String
                 } => {
                     if !sample_rate.is_finite()
                         || !crate::dsp_limits::is_supported_sample_rate(f64::from(*sample_rate))
-                        || *channels == 0
-                        || *channels > 64
+                        || !(1..=crate::automation_recorder::recording_preview::MAX_RECORDING_CHANNELS)
+                            .contains(channels)
                         || *max_frames == 0
                         || *max_frames > 16_777_216
                         || *count_in_frames > 16_777_216
@@ -504,6 +506,43 @@ mod openutau_import_midi_validation_tests {
         }
         for accepted in [8_000, 44_100, 384_000] {
             assert!(import_midi(accepted).is_ok(), "{accepted} must be accepted");
+        }
+    }
+}
+
+#[cfg(test)]
+mod recording_channel_validation_tests {
+    fn arm(channels: u16) -> Result<(), String> {
+        super::validate_regions_and_midi_action(&super::CommandAction::RecordArm {
+            sample_rate: 48_000.0,
+            channels,
+            max_frames: 1024,
+        })
+    }
+
+    fn start(channels: u16) -> Result<(), String> {
+        super::validate_regions_and_midi_action(&super::CommandAction::RecordStart {
+            sample_rate: 48_000.0,
+            channels,
+            max_frames: 1024,
+            start_sample: 0,
+            count_in_frames: 0,
+            punch_in_sample: None,
+            punch_out_sample: None,
+        })
+    }
+
+    #[test]
+    fn recording_arms_cap_channels_at_the_preview_ceiling() {
+        // The preview/spool ceiling is 32 channels; 33..64 previously
+        // validated here and only refused at session setup.
+        for rejected in [0, 33, 64, u16::MAX] {
+            assert!(arm(rejected).is_err(), "arm {rejected} must be rejected");
+            assert!(start(rejected).is_err(), "start {rejected} must be rejected");
+        }
+        for accepted in [1, 2, 32] {
+            assert!(arm(accepted).is_ok(), "arm {accepted} must be accepted");
+            assert!(start(accepted).is_ok(), "start {accepted} must be accepted");
         }
     }
 }
