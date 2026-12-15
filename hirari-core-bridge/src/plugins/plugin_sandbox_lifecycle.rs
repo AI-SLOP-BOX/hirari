@@ -1261,8 +1261,11 @@ impl SandboxHost {
         let mut control = lock_control(&self.control);
         let mut state = lock_control(&self.state);
         let _transition = TransitionGuard::enter(&self.state_transition);
-        if !sample_rate.is_finite()
-            || sample_rate <= 0.0
+        // Admission uses the shared rate range, matching the effect-chain
+        // setter that forwards the stored rate here: the worker takes the
+        // rate as its device rate as-is, so an out-of-range rate would run
+        // one chain at two rates (built-ins gate on the shared range).
+        if !crate::dsp_limits::is_supported_sample_rate(sample_rate)
             || max_block_size == 0
             || max_block_size as usize > MAX_FRAMES
         {
@@ -1321,7 +1324,7 @@ impl SandboxHost {
     /// unchanged fast path, the parameter replay and the failure latch are all
     /// lifecycle policy and stay on this side of the boundary.
     pub(crate) fn prepare(&self, sample_rate: f64, max_block_size: u32) -> bool {
-        if !sample_rate.is_finite() || sample_rate <= 0.0 || max_block_size == 0 {
+        if !crate::dsp_limits::is_supported_sample_rate(sample_rate) || max_block_size == 0 {
             self.recovery_failed.store(true, Ordering::Release);
             return false;
         }
@@ -1452,6 +1455,53 @@ mod tests {
             start,
             start + RESTART_BUDGET_STABLE_FOR + Duration::from_millis(1)
         ));
+    }
+
+    // The worker takes the prepared rate as its device rate as-is, while
+    // the built-in nodes sharing the chain gate on the shared dsp_limits
+    // range, so admission here must refuse out-of-range rates and keep the
+    // previously prepared rate instead of reconfiguring the worker to one.
+    #[test]
+    fn prepare_and_reconfigure_refuse_rates_outside_the_shared_range() {
+        let host = new_sandbox_host("unused.clap", 48_000.0, 512, 2, "CLAP");
+        assert!(host.prepare(48_000.0, 512));
+        for rejected in [
+            0.0,
+            -1.0,
+            100.0,
+            7_999.9,
+            384_000.1,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            assert!(!host.prepare(rejected, 512), "{rejected} must be refused");
+            assert!(
+                !host.reconfigure(rejected, 512),
+                "{rejected} must be refused by reconfigure"
+            );
+            assert_eq!(
+                f64::from_bits(host.sample_rate_bits.load(Ordering::Acquire)),
+                48_000.0,
+                "{rejected} must leave the stored rate untouched"
+            );
+            assert_eq!(
+                f64::from_bits(host.prepared_rate_bits.load(Ordering::Acquire)),
+                48_000.0,
+                "{rejected} must leave the prepared rate untouched"
+            );
+        }
+        for accepted in [
+            crate::dsp_limits::MIN_SAMPLE_RATE,
+            44_100.0,
+            crate::dsp_limits::MAX_SAMPLE_RATE,
+        ] {
+            assert!(host.prepare(accepted, 512), "{accepted} must be accepted");
+            assert_eq!(
+                f64::from_bits(host.sample_rate_bits.load(Ordering::Acquire)),
+                accepted
+            );
+        }
     }
 
     // The load-time auto-bind writes the host cache (via
