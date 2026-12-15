@@ -582,6 +582,20 @@ impl HirariAmeApp {
     /// y = gain); grab an HPF/LPF handle and drag its cutoff, which also
     /// switches an inactive filter into circuit.
     pub(in crate::ameui) fn on_eq_dock_pointer(&mut self, event: CanvasPointerEvent) -> bool {
+        // Missing engine (init-failed run): the dock still paints its
+        // nodes from the default parameters, so a press on a painted
+        // node is an edit gesture — report it like a core parameter
+        // refusal instead of dead-clicking silently. Other phases and
+        // presses off a node stay quiet, and the flow below (and its
+        // return values) is unchanged.
+        if self.core.is_none() && event.phase == CanvasPointerPhase::Down {
+            if let Some((_, _, width, height)) = self.eq_dock_bounds {
+                let geometry = EqDockGeometry::local(f64::from(width), f64::from(height));
+                if eq_dock_node_at(&geometry, &[0.0_f32; 20], event.x, event.y).is_some() {
+                    self.note_eq_parameter_result(false);
+                }
+            }
+        }
         let track_id = self
             .selected_clip
             .get()
@@ -764,5 +778,87 @@ impl HirariAmeApp {
                 true
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pointer(phase: CanvasPointerPhase, x: f64, y: f64) -> CanvasPointerEvent {
+        CanvasPointerEvent {
+            phase,
+            kind: ame_ui::app::CanvasPointerKind::Mouse,
+            pointer_id: None,
+            x,
+            y,
+            button: Some(ame_ui::event::PointerButton::Primary),
+            pressure: None,
+            tilt: None,
+            coalesced_samples: Vec::new(),
+            modifiers: Default::default(),
+            click_count: 1,
+            space_pressed: false,
+            delta_x: 0.0,
+            delta_y: 0.0,
+            locked: false,
+        }
+    }
+
+    #[test]
+    fn eq_dock_press_without_core_reports_instead_of_dead_clicking() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        // Engine-init-failed run mode: the dock canvas still receives
+        // presses and paints its nodes from the default parameters, so
+        // a press on a painted node must report on the same feedback
+        // line a core parameter refusal uses.
+        app.core = None;
+        app.eq_dock_bounds = Some((0.0, 0.0, 320.0, 180.0));
+        let geometry = EqDockGeometry::local(320.0, 180.0);
+        let (node_x, node_y) = geometry.band_nodes(&[0.0_f32; 20])[0];
+        assert_eq!(
+            eq_dock_node_at(&geometry, &[0.0_f32; 20], node_x, node_y),
+            Some(EqDockTarget::Band(0)),
+            "band 0's painted center must be the hit target"
+        );
+
+        // Non-press phases are not edits: they stay quiet.
+        for (phase, label) in [
+            (CanvasPointerPhase::Enter, "enter"),
+            (CanvasPointerPhase::Leave, "leave"),
+            (CanvasPointerPhase::Moved, "moved"),
+            (CanvasPointerPhase::Up, "up"),
+            (CanvasPointerPhase::Cancelled, "cancelled"),
+        ] {
+            app.transport_feedback.set(None);
+            assert!(
+                !app.on_eq_dock_pointer(pointer(phase, node_x, node_y)),
+                "a {label} phase without a core must not be handled"
+            );
+            assert_eq!(
+                app.transport_feedback.get(),
+                None,
+                "a {label} phase must stay quiet"
+            );
+            assert!(app.eq_dock_drag.is_none());
+        }
+
+        // A press off every painted node is not an EQ edit either.
+        app.transport_feedback.set(None);
+        assert!(!app.on_eq_dock_pointer(pointer(CanvasPointerPhase::Down, 4.0, 4.0)));
+        assert_eq!(app.transport_feedback.get(), None);
+
+        // A press on a painted node reports like a refusal and starts
+        // no drag.
+        assert!(!app.on_eq_dock_pointer(pointer(CanvasPointerPhase::Down, node_x, node_y)));
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Plugin parameter FAILED")
+        );
+        assert!(
+            app.eq_dock_drag.is_none(),
+            "a press without a core must not start a drag"
+        );
     }
 }
