@@ -438,7 +438,21 @@ impl HirariAmeApp {
                         velocity_keys(&engine) == velocity_keys(&notes)
                     });
                     if !unchanged {
-                        self.replace_notes(notes);
+                        // Missing engine (init-failed run): the mirror
+                        // preview above already moved, but there is no
+                        // engine to commit it to, and `replace_notes`
+                        // would swallow the release silently. Report on
+                        // the same feedback line a core-present refusal
+                        // uses (and the controller-lane commit in this
+                        // file reports a missing core the same way). The
+                        // engine comparison above cannot run without a
+                        // core, so a release reports whenever a drag was
+                        // armed, a no-change click included.
+                        if self.core.is_none() {
+                            self.set_transport_feedback("MIDI edit FAILED".to_owned());
+                        } else {
+                            self.replace_notes(notes);
+                        }
                     }
                     return true;
                 }
@@ -824,6 +838,51 @@ mod tests {
         assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Down, 10.0, 188.0)));
         assert!(app.piano_velocity_drag.is_none());
         assert_eq!(mirror_velocities(&app), vec![90, 80, 70]);
+
+        set_piano_controller_lane(lane_before);
+    }
+
+    #[test]
+    fn velocity_lane_release_without_core_reports_instead_of_silently_swallowing() {
+        let (mut app, _core, _track) = velocity_test_app();
+        let lane_before = piano_controller_lane();
+        set_piano_controller_lane(PianoControllerLane::Velocity);
+        // Engine-init-failed run mode: the roll still paints and the
+        // lane still previews in the mirror, so the release commit
+        // must report on the feedback line a core-present refusal
+        // uses instead of silently swallowing the edit (the
+        // controller-lane commit reports a missing core the same way).
+        app.core = None;
+        app.transport_feedback.set(None);
+
+        assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Down, 10.0, 188.0)));
+        assert_eq!(mirror_velocities(&app), vec![32, 80, 70]);
+        assert_eq!(
+            app.transport_feedback.get(),
+            None,
+            "the press is a preview only; the report belongs to the release"
+        );
+
+        assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Up, 10.0, 188.0)));
+        assert!(app.piano_velocity_drag.is_none());
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("MIDI edit FAILED")
+        );
+
+        // A click exactly at the pressed bar's current velocity also
+        // reports: without a core there is no engine list to prove
+        // the release a no-change, unlike the core-present skip.
+        app.transport_feedback.set(None);
+        let y = f64::from(crate::ameui::shell::draw_piano::lane_y_for_velocity(
+            200.0, 32,
+        ));
+        assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Down, 10.0, y)));
+        assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Up, 10.0, y)));
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("MIDI edit FAILED")
+        );
 
         set_piano_controller_lane(lane_before);
     }
