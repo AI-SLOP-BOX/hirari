@@ -159,6 +159,11 @@ impl HirariAmeApp {
             let tracks_state = self.tracks.clone();
             let status = self.status.clone();
             let track_id = track.id;
+            // The plugin strip refuses bypass while the arrange is
+            // locked and reports refusals in the status line; this
+            // duplicate surface mirrors it instead of silently
+            // applying (or silently dropping) the toggle.
+            let toggle_locked = self.arrange_locked.get();
             let button = ButtonView::new("Toggle parametric EQ")
                 .content(icon("eq_power"))
                 .small()
@@ -169,7 +174,14 @@ impl HirariAmeApp {
                 })
                 .action_id(format!("mixer.eq.toggle.{track_id}"))
                 .on_press(move |_| {
-                    let Some(core) = &core else { return };
+                    if toggle_locked {
+                        status.set("PARAMETRIC EQ REJECTED".to_owned());
+                        return;
+                    }
+                    let Some(core) = &core else {
+                        status.set("PARAMETRIC EQ REJECTED".to_owned());
+                        return;
+                    };
                     if core.set_plugin_bypass(track_id, plugin_index as u32, !bypassed) {
                         tracks_state.set(HirariAmeApp::read_arrange_tracks(&core));
                         status.set(if bypassed {
@@ -177,6 +189,8 @@ impl HirariAmeApp {
                         } else {
                             "PARAMETRIC EQ BYPASSED".to_owned()
                         });
+                    } else {
+                        status.set("PARAMETRIC EQ REJECTED".to_owned());
                     }
                 });
             // Filled = active, matching every other toggle in the shell:
@@ -194,13 +208,25 @@ impl HirariAmeApp {
             let status = self.status.clone();
             let track_id = track.id;
             let plugin_index = track.plugin_types.len() as u32;
+            // Plugin-strip parity (see the toggle above): a locked
+            // insert refuses with the same status wording a core
+            // refusal uses, instead of silently mutating the chain.
+            let insert_locked = self.arrange_locked.get();
             ButtonView::new("Insert parametric EQ")
                 .content(icon("power"))
                 .small()
                 .secondary()
                 .tooltip("Insert a parametric EQ on this track")
+                .action_id(format!("mixer.eq.insert.{track_id}"))
                 .on_press(move |_| {
-                    let Some(core) = &core else { return };
+                    if insert_locked {
+                        status.set("EQ INSERT FAILED".to_owned());
+                        return;
+                    }
+                    let Some(core) = &core else {
+                        status.set("EQ INSERT FAILED".to_owned());
+                        return;
+                    };
                     if core.add_plugin(track_id, eq_type) {
                         selected_track.set(track_id);
                         selected_plugin.set(plugin_index);
@@ -896,6 +922,153 @@ mod eq_dock_tests {
                     "the copied fader must paste: {}",
                     pasted_track.volume
                 );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// EQ dock toggle parity with the plugin strip: while the arrange
+    /// is locked the toggle refuses in the status line without
+    /// touching the bypass flag, and a core refusal (the track
+    /// removed under the painted button) reports the same way
+    /// instead of vanishing.
+    #[test]
+    fn eq_dock_toggle_refuses_while_locked_and_reports_core_refusal() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let app = crate::ameui::create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let eq_type =
+                    hirari_core_bridge::internal_plugin_catalog::PARAMETRIC_EQ_PLUGIN_TYPE;
+                let track = core.add_audio_track();
+                assert_ne!(track, 0);
+                assert!(core.add_plugin(track, eq_type), "EQ slot must seed");
+                app.workspace_screen.set("ARRANGE".to_owned());
+                app.show_genesis.set(false);
+                app.viewport_height.set(1400);
+                app.piano_track.set(track);
+                app.selected_clip.set(None);
+                app.arrange_locked.set(true);
+                app.tracks
+                    .set(crate::ameui::HirariAmeApp::read_arrange_tracks(&core));
+                let eq_bypassed = || {
+                    crate::ameui::HirariAmeApp::read_arrange_tracks(&core)
+                        .iter()
+                        .find(|item| item.id == track)
+                        .and_then(|item| item.plugin_bypass.first().copied())
+                        .unwrap_or(false)
+                };
+                assert!(!eq_bypassed());
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1400,
+                    },
+                )
+                .unwrap();
+
+                harness.app().status.set("IDLE".to_owned());
+                let toggle = harness
+                    .find_button_by_action(&format!("mixer.eq.toggle.{track}"))
+                    .expect("EQ toggle must paint in the dock");
+                assert!(harness.click_button(toggle).unwrap());
+                assert_eq!(harness.app().status.get(), "PARAMETRIC EQ REJECTED");
+                assert!(
+                    !eq_bypassed(),
+                    "a locked toggle must not touch the bypass flag"
+                );
+
+                harness.app().arrange_locked.set(false);
+                let _ = harness.refresh();
+                harness.app().status.set("IDLE".to_owned());
+                let toggle = harness
+                    .find_button_by_action(&format!("mixer.eq.toggle.{track}"))
+                    .expect("EQ toggle must repaint after unlock");
+                assert!(harness.click_button(toggle).unwrap());
+                assert_eq!(harness.app().status.get(), "PARAMETRIC EQ BYPASSED");
+                assert!(eq_bypassed(), "an unlocked toggle must flip the flag");
+
+                // Core refusal: drop the track under the painted
+                // button; the same click must now report instead of
+                // vanishing (no refresh, so the stale button resolves).
+                assert!(core.remove_track(track));
+                harness.app().status.set("IDLE".to_owned());
+                let toggle = harness
+                    .find_button_by_action(&format!("mixer.eq.toggle.{track}"))
+                    .expect("painted toggle must still resolve before any refresh");
+                let _ = harness.click_button(toggle);
+                assert_eq!(harness.app().status.get(), "PARAMETRIC EQ REJECTED");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// EQ dock insert parity with the plugin strip: while the arrange
+    /// is locked the insert refuses with the same status wording a
+    /// core refusal uses and leaves the chain empty; unlocked it
+    /// inserts as before.
+    #[test]
+    fn eq_dock_insert_refuses_while_arrange_is_locked() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let app = crate::ameui::create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let eq_type =
+                    hirari_core_bridge::internal_plugin_catalog::PARAMETRIC_EQ_PLUGIN_TYPE;
+                let track = core.add_audio_track();
+                assert_ne!(track, 0);
+                app.workspace_screen.set("ARRANGE".to_owned());
+                app.show_genesis.set(false);
+                app.viewport_height.set(1400);
+                app.piano_track.set(track);
+                app.selected_clip.set(None);
+                app.arrange_locked.set(true);
+                app.tracks
+                    .set(crate::ameui::HirariAmeApp::read_arrange_tracks(&core));
+                let chain = || {
+                    crate::ameui::HirariAmeApp::read_arrange_tracks(&core)
+                        .iter()
+                        .find(|item| item.id == track)
+                        .map(|item| item.plugin_types.clone())
+                        .unwrap_or_default()
+                };
+                assert!(chain().is_empty());
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1400,
+                    },
+                )
+                .unwrap();
+
+                harness.app().status.set("IDLE".to_owned());
+                let insert = harness
+                    .find_button_by_action(&format!("mixer.eq.insert.{track}"))
+                    .expect("EQ insert must paint in the dock");
+                assert!(harness.click_button(insert).unwrap());
+                assert_eq!(harness.app().status.get(), "EQ INSERT FAILED");
+                assert!(chain().is_empty(), "a locked insert must not add EQ");
+
+                harness.app().arrange_locked.set(false);
+                let _ = harness.refresh();
+                harness.app().status.set("IDLE".to_owned());
+                let insert = harness
+                    .find_button_by_action(&format!("mixer.eq.insert.{track}"))
+                    .expect("EQ insert must repaint after unlock");
+                // The insert swaps this button for the toggle, so a
+                // rebuild error after dispatch is acceptable; the
+                // status and chain assertions below are the check.
+                let _ = harness.click_button(insert);
+                assert_eq!(harness.app().status.get(), "PARAMETRIC EQ INSERTED");
+                assert_eq!(chain(), vec![eq_type]);
             })
             .unwrap()
             .join()
