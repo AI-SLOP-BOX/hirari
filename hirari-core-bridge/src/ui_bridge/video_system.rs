@@ -287,7 +287,11 @@ impl VideoOrchestrator {
         }
     }
     pub fn set_video_present(&mut self, present: bool) { self.has_video = present; if !present { self.current_frame = 0; } }
-    pub fn set_fps(&mut self, fps: f64) -> bool { if !fps.is_finite() || !(1.0..=120.0).contains(&fps) { return false; } self.fps = fps; true }
+    // Frame-rate admission mirrors the shared timeline contract
+    // (`production_timeline::TimelineRate::validate`, 1..=240 fps) the
+    // production session and CLI already enforce, so a rate they admit
+    // can be held here; refusal leaves the stored fps untouched.
+    pub fn set_fps(&mut self, fps: f64) -> bool { if !fps.is_finite() || !(1.0..=240.0).contains(&fps) { return false; } self.fps = fps; true }
     pub fn seek_frame(&mut self, frame: u64) -> bool { if !self.has_video || !self.audit_video_system() { return false; } self.current_frame = frame; true }
     pub fn seek_timecode(&mut self, timecode: &str) -> bool { self.frame_from_timecode(timecode).is_some_and(|frame| self.seek_frame(frame)) }
     pub fn frame_for_samples(&self, samples: u64, sample_rate: f64) -> Option<u64> { if !sample_rate.is_finite() || sample_rate <= 0.0 || !self.fps.is_finite() || self.fps <= 0.0 { return None; } let frame = samples as f64 / sample_rate * self.fps; (frame.is_finite() && frame >= 0.0 && frame <= u64::MAX as f64).then_some(frame.round() as u64) }
@@ -352,7 +356,7 @@ impl VideoOrchestrator {
     }
 
     pub fn audit_video_system(&self) -> bool {
-        self.fps.is_finite() && (1.0..=120.0).contains(&self.fps)
+        self.fps.is_finite() && (1.0..=240.0).contains(&self.fps)
     }
 }
 
@@ -737,6 +741,24 @@ mod tests {
         video.set_video_present(true);
         assert!(video.seek_frame(240));
         assert!(video.audit_video_system());
+    }
+    #[test]
+    fn frame_rate_bounds_match_the_shared_timeline_range() {
+        // The shared timeline contract (`TimelineRate::validate`) admits
+        // 1..=240 fps; the setter and the audit must hold the same range.
+        let mut video = VideoOrchestrator::new();
+        for accepted in [1.0, 24.0, 29.97, 120.0, 240.0] {
+            assert!(video.set_fps(accepted), "fps {accepted} must stay admitted");
+            assert_eq!(video.fps, accepted);
+            assert!(video.audit_video_system());
+        }
+        for rejected in [0.0, 0.9, 240.1, f64::NAN, f64::INFINITY] {
+            assert!(!video.set_fps(rejected), "fps {rejected} must be refused");
+            assert_eq!(video.fps, 240.0, "a refused fps leaves the stored rate untouched");
+        }
+        assert!(video.audit_video_system());
+        video.set_video_present(true);
+        assert!(video.seek_frame(240));
     }
     #[test]
     fn drop_frame_parser_rejects_invalid_frame_field() {
