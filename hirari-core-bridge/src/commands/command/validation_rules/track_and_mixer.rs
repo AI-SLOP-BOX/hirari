@@ -8,9 +8,9 @@ fn validate_track_and_mixer_action(action: &CommandAction) -> Result<(), String>
                     }
                 }
                 CommandAction::SetVolume { value, .. }
-                    if !value.is_finite() || !(-2.0..=2.0).contains(value) =>
+                    if !value.is_finite() || !(0.0..=2.0).contains(value) =>
                 {
-                    return Err("volume must be finite and within -2..=2".into());
+                    return Err("volume must be finite and within 0..=2".into());
                 }
                 CommandAction::ApplyGainStaging { gain_db, .. }
                     if !gain_db.is_finite() || !(-24.0..=24.0).contains(gain_db) =>
@@ -455,4 +455,27 @@ fn validate_track_and_mixer_action(action: &CommandAction) -> Result<(), String>
             _ => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod track_volume_validation_tests {
+    fn volume(value: f32) -> Result<(), String> {
+        super::validate_track_and_mixer_action(&super::CommandAction::SetVolume {
+            track_id: 1,
+            value,
+        })
+    }
+
+    #[test]
+    fn set_volume_uses_the_shared_volume_range() {
+        // The volume setter and project validation admit 0..=2 (like the
+        // track-stack gain above); negative values previously validated
+        // here and were only refused when the command executed.
+        for rejected in [-2.0, -1.0, -0.001, 2.0001, f32::NAN, f32::INFINITY] {
+            assert!(volume(rejected).is_err(), "{rejected} must be rejected");
+        }
+        for accepted in [0.0, 1.0, 2.0] {
+            assert!(volume(accepted).is_ok(), "{accepted} must be accepted");
+        }
+    }
 }
