@@ -1,5 +1,43 @@
 //! View cards for the AmeUI shell.
 use crate::ameui::*;
+
+/// Applies the SYNC GROUP field text (trimmed `u32`, 0=unlinked).
+/// Unparseable text is rejected with feedback and leaves the engine
+/// region and the tracks mirror untouched; a valid id goes through
+/// `set_region_sync_group` and refreshes the mirror only on success,
+/// exactly as the inline submit did before.
+fn apply_sync_group_text(
+    core: &Option<std::rc::Rc<HirariCore>>,
+    tracks: &State<Vec<crate::ui_shared::arrange_model::ArrangeTrack>>,
+    feedback: &State<Option<String>>,
+    track_id: u32,
+    clip_id: u32,
+    raw_text: &str,
+) -> bool {
+    let group = match raw_text.trim().parse::<u32>() {
+        Ok(group) => group,
+        Err(_) => {
+            feedback.set(Some(
+                "Sync group rejected: enter a whole number (0=unlinked)".to_owned(),
+            ));
+            return false;
+        }
+    };
+    let Some(core) = core.as_ref() else {
+        return false;
+    };
+    let report = feedback.clone();
+    if !engine_checked(
+        core.set_region_sync_group(track_id, clip_id, group),
+        "Set sync group",
+        move |msg| report.set(Some(msg)),
+    ) {
+        return false;
+    }
+    tracks.set(HirariAmeApp::read_arrange_tracks(core));
+    true
+}
+
 impl HirariAmeApp {
     pub(crate) fn flex_card_view(&self) -> View {
         // Flex & Pitch card (P8): warp/pitch preservation + sync group + sync-group quantize.
@@ -105,17 +143,14 @@ impl HirariAmeApp {
                         sync_text.set(value);
                     })
                     .on_submit(move || {
-                        let parsed = sync_text_submit.get().trim().parse::<u32>().ok();
-                        let Some(group) = parsed else { return };
-                        let Some(core) = &sync_apply_core else { return };
-                        let report = sync_feedback.clone();
-                        if engine_checked(
-                            core.set_region_sync_group(track_id, clip_id as u32, group),
-                            "Set sync group",
-                            move |msg| report.set(Some(msg)),
-                        ) {
-                            sync_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
-                        }
+                        let _ = apply_sync_group_text(
+                            &sync_apply_core,
+                            &sync_refresh,
+                            &sync_feedback,
+                            track_id,
+                            clip_id as u32,
+                            &sync_text_submit.get(),
+                        );
                     });
                 const GRID_NAMES: [&str; 13] = [
                     "1/4", "1/8", "1/16", "1/32", "1/64", "1/4T", "1/8T", "1/16T", "1/32T", "1/4D",
@@ -404,6 +439,78 @@ mod tests {
                     0,
                     "quantize groove job must have started on the engine"
                 );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn sync_group_text_rejects_invalid_input_and_applies_valid() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let track = core.add_audio_track();
+                assert_ne!(track, 0);
+                let media = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("resources/demo_audio/drums_short.wav");
+                assert!(core.add_region_at_beat(track, media.to_str().unwrap(), 0.0));
+                app.show_genesis.set(false);
+                app.workspace_screen.set("AUDIO".to_owned());
+                app.refresh_arrange_state(&core);
+                let clip_id = {
+                    let tracks = app.tracks.get();
+                    tracks
+                        .iter()
+                        .find(|item| item.id == track)
+                        .and_then(|item| item.clips.first())
+                        .map(|clip| clip.id)
+                        .expect("audio clip must exist")
+                };
+                assert!(clip_id > 0);
+                let sync_group = |app: &HirariAmeApp| -> u32 {
+                    app.tracks
+                        .get()
+                        .iter()
+                        .find(|item| item.id == track)
+                        .and_then(|item| item.clips.iter().find(|clip| clip.id == clip_id))
+                        .map(|clip| clip.sync_group)
+                        .expect("audio clip must exist in mirror")
+                };
+                let before = sync_group(&app);
+
+                // Unparseable text: refused with the reason in the
+                // feedback, engine region and mirror unchanged.
+                for invalid in ["abc", "", "-1", "1.5"] {
+                    app.transport_feedback.set(None);
+                    assert!(!apply_sync_group_text(
+                        &app.core,
+                        &app.tracks,
+                        &app.transport_feedback,
+                        track,
+                        clip_id as u32,
+                        invalid,
+                    ));
+                    assert_eq!(
+                        app.transport_feedback.get().as_deref(),
+                        Some("Sync group rejected: enter a whole number (0=unlinked)")
+                    );
+                    assert_eq!(sync_group(&app), before);
+                }
+
+                // Valid text (trimmed, as before): applied and mirrored.
+                assert!(apply_sync_group_text(
+                    &app.core,
+                    &app.tracks,
+                    &app.transport_feedback,
+                    track,
+                    clip_id as u32,
+                    " 5 ",
+                ));
+                assert_eq!(sync_group(&app), 5);
             })
             .unwrap()
             .join()
