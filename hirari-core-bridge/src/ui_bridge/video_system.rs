@@ -92,7 +92,10 @@ impl VideoRuntime {
         let Some((duration, fps)) = self.shared.source.open(path, generation) else {
             return false;
         };
-        if !(fps > 0.0) { return false; }
+        // Admission mirrors `set_fps`/`audit_video_system` below (the shared
+        // timeline contract, 1..=240 fps): a merely positive rate from the
+        // source must not load a video the setter/audit would refuse.
+        if !fps.is_finite() || !(1.0..=240.0).contains(&fps) { return false; }
         let mut state = self.state();
         // Loading is synchronous, so a second load can already have taken the
         // generation while this one was reading the file header.
@@ -464,6 +467,25 @@ mod tests {
         assert!(!runtime.load("silent.mp4"));
         assert!(!runtime.has_video());
         assert!(!runtime.request_frame(0.0));
+    }
+
+    #[test]
+    fn load_refuses_frame_rates_outside_the_shared_timeline_range() {
+        // `set_fps`/`audit_video_system` admit only 1..=240 fps (the shared
+        // timeline contract); the load path must refuse the same rates
+        // instead of holding a video whose frame rate they would reject.
+        let source = Arc::new(ScriptedSource::default());
+        let runtime = VideoRuntime::new(source.clone()).unwrap();
+        for rejected in [0.0, 0.9, 240.1, -24.0, f64::NAN, f64::INFINITY] {
+            source.with_metadata(4.0, rejected);
+            assert!(!runtime.load("clip.mp4"), "fps {rejected} must be refused");
+            assert!(!runtime.has_video(), "fps {rejected} must not load a video");
+        }
+        for accepted in [1.0, 24.0, 29.97, 240.0] {
+            source.with_metadata(4.0, accepted);
+            assert!(runtime.load("clip.mp4"), "fps {accepted} must stay admitted");
+            assert!(runtime.has_video());
+        }
     }
 
     #[test]
