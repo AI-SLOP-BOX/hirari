@@ -24,8 +24,7 @@ pub unsafe extern "C" fn hirari_stem_split_process(
         || channels == 0
         || channels as usize > MAX_CHANNELS
         || samples == 0
-        || !sample_rate.is_finite()
-        || sample_rate <= 0.0
+        || !crate::dsp_limits::is_supported_sample_rate(sample_rate)
     {
         return false;
     }
@@ -89,11 +88,17 @@ pub struct StemPlanes {
 
 /// Safe channel/sample validation and buffer ownership for the kernel above.
 /// Mirrors the former C++ `StemSplitter::split` contract: it rejects empty or
-/// oversized layouts and non-positive rates instead of allocating partials.
+/// oversized layouts instead of allocating partials. Rates use the shared
+/// supported range, like the registry's model branch and the STFT heuristic
+/// this kernel backs as a fallback, so a rate those branches refuse is not
+/// silently accepted here.
 pub fn split_stems(input: &[Vec<f32>], sample_rate: f64) -> Option<StemPlanes> {
     let channels = input.len();
     let samples = input.first()?.len();
-    if channels > MAX_CHANNELS || samples == 0 || !sample_rate.is_finite() || sample_rate <= 0.0 {
+    if channels > MAX_CHANNELS
+        || samples == 0
+        || !crate::dsp_limits::is_supported_sample_rate(sample_rate)
+    {
         return None;
     }
     if input.iter().any(|plane| plane.len() != samples) {
@@ -125,6 +130,107 @@ pub fn split_stems(input: &[Vec<f32>], sample_rate: f64) -> Option<StemPlanes> {
         )
     };
     ok.then_some(output)
+}
+
+#[cfg(test)]
+mod rate_gate_tests {
+    use super::{hirari_stem_split_process, split_stems};
+
+    #[test]
+    fn split_stems_uses_the_shared_sample_rate_gate() {
+        let input = vec![vec![0.25_f32; 8]];
+        for rejected in [
+            0.0,
+            -1.0,
+            1.0,
+            100.0,
+            7_999.9,
+            384_000.1,
+            1.0e9,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            assert!(
+                split_stems(&input, rejected).is_none(),
+                "{rejected} must be refused"
+            );
+        }
+        for accepted in [
+            crate::dsp_limits::MIN_SAMPLE_RATE,
+            44_100.0,
+            48_000.0,
+            crate::dsp_limits::MAX_SAMPLE_RATE,
+        ] {
+            let planes = split_stems(&input, accepted)
+                .unwrap_or_else(|| panic!("{accepted} must be admitted"));
+            assert_eq!(planes.drums.len(), 1);
+            assert_eq!(planes.drums[0].len(), 8);
+            let sum =
+                planes.drums[0][0] + planes.bass[0][0] + planes.vocals[0][0] + planes.other[0][0];
+            assert!((sum - 0.25).abs() < 1.0e-6, "{accepted} sum {sum}");
+        }
+    }
+
+    #[test]
+    fn stem_split_ffi_uses_the_shared_sample_rate_gate() {
+        for rejected in [0.0, 100.0, 7_999.9, 384_000.1, f64::NAN] {
+            let input = vec![0.5_f32; 4];
+            let mut drums = vec![9.0_f32; 4];
+            let mut bass = vec![9.0_f32; 4];
+            let mut vocals = vec![9.0_f32; 4];
+            let mut other = vec![9.0_f32; 4];
+            let input_ptrs = [input.as_ptr()];
+            let drum_ptrs = [drums.as_mut_ptr()];
+            let bass_ptrs = [bass.as_mut_ptr()];
+            let vocal_ptrs = [vocals.as_mut_ptr()];
+            let other_ptrs = [other.as_mut_ptr()];
+            let ok = unsafe {
+                hirari_stem_split_process(
+                    input_ptrs.as_ptr(),
+                    drum_ptrs.as_ptr(),
+                    bass_ptrs.as_ptr(),
+                    vocal_ptrs.as_ptr(),
+                    other_ptrs.as_ptr(),
+                    1,
+                    4,
+                    rejected,
+                )
+            };
+            assert!(!ok, "{rejected} must be refused");
+            assert!(drums.iter().all(|value| *value == 9.0), "{rejected}");
+        }
+        for accepted in [
+            crate::dsp_limits::MIN_SAMPLE_RATE,
+            48_000.0,
+            crate::dsp_limits::MAX_SAMPLE_RATE,
+        ] {
+            let input = vec![0.5_f32; 4];
+            let mut drums = vec![9.0_f32; 4];
+            let mut bass = vec![9.0_f32; 4];
+            let mut vocals = vec![9.0_f32; 4];
+            let mut other = vec![9.0_f32; 4];
+            let input_ptrs = [input.as_ptr()];
+            let drum_ptrs = [drums.as_mut_ptr()];
+            let bass_ptrs = [bass.as_mut_ptr()];
+            let vocal_ptrs = [vocals.as_mut_ptr()];
+            let other_ptrs = [other.as_mut_ptr()];
+            let ok = unsafe {
+                hirari_stem_split_process(
+                    input_ptrs.as_ptr(),
+                    drum_ptrs.as_ptr(),
+                    bass_ptrs.as_ptr(),
+                    vocal_ptrs.as_ptr(),
+                    other_ptrs.as_ptr(),
+                    1,
+                    4,
+                    accepted,
+                )
+            };
+            assert!(ok, "{accepted} must be admitted");
+            assert_eq!(drums[0], 0.5, "{accepted}");
+        }
+    }
 }
 
 #[cfg(all(test, feature = "dsp-differential-reference"))]
