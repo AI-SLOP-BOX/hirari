@@ -45,26 +45,39 @@ impl HirariAmeApp {
         // A retrospective insert was requested by the card; perform it here so
         // this borrows `self` freely.
         if let Some(track_id) = self.midi_insert_pending.borrow_mut().take() {
-            let is_midi = self.tracks.get().iter().any(|track| {
-                track.id == track_id
-                    && matches!(track.kind.as_str(), "Midi" | "MIDI" | "Instrument")
-            });
-            match midi_learn::insert_retrospective_notes(
-                track_id,
-                &self.midi_retrospective,
-                core,
-                is_midi,
-            ) {
-                Ok(count) => {
-                    self.midi_retrospective.borrow_mut().clear();
-                    self.midi_status
-                        .set(format!("INSERTED {count} NOTES · UNDO AVAILABLE"));
-                    self.refresh_arrange_state(core);
-                }
-                Err(message) => {
-                    self.midi_status.set(message);
-                    if is_midi {
+            // Like the MIDI/MusicXML/OpenUTAU import drains in
+            // `poll_project_dialogs`, a locked arrange refuses the queued
+            // insert at drain time: the request is consumed (already taken)
+            // and reported on the card status the INSERT button answers to
+            // plus the shared transport feedback, instead of writing notes
+            // while locked. The retrospective buffer is kept, so an unlock
+            // followed by a fresh INSERT press inside the 30 s window can
+            // still land the same notes.
+            if self.arrange_locked.get() {
+                self.midi_status.set("Arrange is locked".to_owned());
+                self.set_transport_feedback("Arrange is locked".to_owned());
+            } else {
+                let is_midi = self.tracks.get().iter().any(|track| {
+                    track.id == track_id
+                        && matches!(track.kind.as_str(), "Midi" | "MIDI" | "Instrument")
+                });
+                match midi_learn::insert_retrospective_notes(
+                    track_id,
+                    &self.midi_retrospective,
+                    core,
+                    is_midi,
+                ) {
+                    Ok(count) => {
                         self.midi_retrospective.borrow_mut().clear();
+                        self.midi_status
+                            .set(format!("INSERTED {count} NOTES · UNDO AVAILABLE"));
+                        self.refresh_arrange_state(core);
+                    }
+                    Err(message) => {
+                        self.midi_status.set(message);
+                        if is_midi {
+                            self.midi_retrospective.borrow_mut().clear();
+                        }
                     }
                 }
             }
@@ -173,5 +186,99 @@ impl HirariAmeApp {
         }
         self.midi_armed_macro.set(0);
         self.midi_retrospective.borrow_mut().clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Retrospective-insert drain parity with the import drains: while
+    /// the arrange is locked the queued INSERT RECENT MIDI request is
+    /// consumed and refused with feedback instead of writing notes,
+    /// and the buffered events survive for an unlocked retry.
+    #[test]
+    fn retrospective_insert_refuses_while_arrange_is_locked() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        let track = core.add_midi_track();
+        assert_ne!(track, 0);
+        app.refresh_arrange_state(&core);
+        // Skip the CoreMIDI start at the poll head: headless has no
+        // device, and this test drives the insert drain directly.
+        app.midi_input_started = true;
+
+        // One complete note at the current host time: both events sit
+        // inside the 30 s retrospective window whenever the drain runs.
+        let now = core.midi_host_time_now();
+        app.midi_retrospective.borrow_mut().extend([
+            crate::ameui::midi_learn::BufferedMidiEvent {
+                source_id: 999,
+                host_time: now,
+                message: crate::ameui::midi_learn::MidiMessage::NoteOn {
+                    channel: 0,
+                    pitch: 60,
+                    velocity: 100,
+                },
+            },
+            crate::ameui::midi_learn::BufferedMidiEvent {
+                source_id: 999,
+                host_time: now,
+                message: crate::ameui::midi_learn::MidiMessage::NoteOff {
+                    channel: 0,
+                    pitch: 60,
+                },
+            },
+        ]);
+        let notes_before = core.midi_notes_json();
+        let note_count = |json: &str| {
+            serde_json::from_str::<serde_json::Value>(json)
+                .expect("notes JSON must parse")
+                .as_array()
+                .expect("notes must be a list")
+                .len()
+        };
+        let queue_insert = |app: &HirariAmeApp| {
+            *app.midi_insert_pending.borrow_mut() = Some(track);
+        };
+
+        app.arrange_locked.set(true);
+        queue_insert(&app);
+        app.poll_midi_learn(&core);
+        assert_eq!(app.midi_status.get(), "Arrange is locked");
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Arrange is locked")
+        );
+        assert!(
+            app.midi_insert_pending.borrow().is_none(),
+            "the queued insert is consumed on the refused drain"
+        );
+        assert_eq!(
+            core.midi_notes_json(),
+            notes_before,
+            "a locked insert must not write notes"
+        );
+        assert_eq!(
+            app.midi_retrospective.borrow().len(),
+            2,
+            "the refused drain keeps the buffered events for a retry"
+        );
+
+        // Unlocked, the same buffered note inserts as before.
+        app.arrange_locked.set(false);
+        queue_insert(&app);
+        app.poll_midi_learn(&core);
+        assert_eq!(
+            app.midi_status.get(),
+            "INSERTED 1 NOTES · UNDO AVAILABLE",
+            "unlocked insert must land the buffered note"
+        );
+        assert_eq!(
+            note_count(&core.midi_notes_json()),
+            note_count(&notes_before) + 1,
+            "the unlocked insert must add exactly the buffered note"
+        );
     }
 }
