@@ -199,7 +199,13 @@ impl StemSeparatorRegistry {
                 split_stems(input, sample_rate)
             }
             Provider::Model(provider) => {
-                if !provider.available() || !sample_rate.is_finite() || sample_rate <= 0.0 {
+                // The model's configured rate is already validated against
+                // the shared supported range at install; refuse runtime
+                // rates outside that range here too instead of feeding an
+                // absurd rate (100 Hz, 1 GHz) to the provider callback.
+                if !provider.available()
+                    || !crate::dsp_limits::is_supported_sample_rate(sample_rate)
+                {
                     return None;
                 }
                 (provider.split)(input, sample_rate)
@@ -470,6 +476,64 @@ mod tests {
         assert!(registry.split(&two_plane_tone(8), 0.0).is_none());
         registry.reset_to_heuristic();
         assert_eq!(registry.status().backend, StemSeparatorBackend::Heuristic);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn model_provider_refuses_rates_outside_the_shared_range() {
+        let registry = StemSeparatorRegistry::new();
+        let path = temp_model_path("rate-gate.onnx");
+        std::fs::write(&path, b"test").unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&calls);
+        let split: Arc<SplitFunction> = Arc::new(move |input, _| {
+            observed.fetch_add(1, Ordering::Relaxed);
+            split_stems(input, 44_100.0)
+        });
+        registry
+            .install_oss_provider(
+                StemSeparatorConfig {
+                    backend: StemSeparatorBackend::OnnxRuntime,
+                    model_path: path.to_string_lossy().into_owned(),
+                    ..StemSeparatorConfig::default()
+                },
+                Some(split),
+            )
+            .unwrap();
+
+        for rejected in [
+            0.0,
+            -1.0,
+            100.0,
+            7_999.9,
+            384_000.1,
+            1.0e9,
+            f64::NAN,
+            f64::INFINITY,
+        ] {
+            let before = calls.load(Ordering::Relaxed);
+            assert!(
+                registry.split(&two_plane_tone(8), rejected).is_none(),
+                "{rejected} must be refused"
+            );
+            assert_eq!(
+                calls.load(Ordering::Relaxed),
+                before,
+                "{rejected} must not reach the provider callback"
+            );
+        }
+        for accepted in [
+            crate::dsp_limits::MIN_SAMPLE_RATE,
+            44_100.0,
+            crate::dsp_limits::MAX_SAMPLE_RATE,
+        ] {
+            let before = calls.load(Ordering::Relaxed);
+            assert!(
+                registry.split(&two_plane_tone(8), accepted).is_some(),
+                "{accepted} must be accepted"
+            );
+            assert_eq!(calls.load(Ordering::Relaxed), before + 1);
+        }
         std::fs::remove_file(path).unwrap();
     }
 }
