@@ -104,7 +104,12 @@ impl HirariAmeApp {
                 self.place_video_file_at(path, start_seconds, preferred_track);
                 return;
             }
-            DropImportKind::Audio => {}
+            DropImportKind::Audio => {
+                if self.arrange_locked.get() {
+                    self.set_transport_feedback("Arrange is locked".to_owned());
+                    return;
+                }
+            }
         }
         let (bounds_x, bounds_y, _, _) = self.arrange_bounds;
         let geometry = self.arrange_geometry;
@@ -325,6 +330,42 @@ mod tests {
             "start {start} must sit at drop beat 8 ({expected} samples)"
         );
         let _ = std::fs::remove_file(&clip);
+    }
+
+    #[test]
+    fn dropped_audio_refuses_while_arrange_is_locked() {
+        let (mut app, core) = drop_app();
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        app.piano_track.set(track);
+        app.arrange_locked.set(true);
+
+        app.on_file_dropped("/nonexistent/hirari-drop-locked.wav", None, None);
+
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Arrange is locked"),
+            "locked audio drop must refuse like the MIDI/MusicXML/video drops"
+        );
+        assert!(
+            app.pending_import.is_none(),
+            "locked audio drop must not queue an import"
+        );
+        assert!(
+            !app.status.get().starts_with("IMPORTING"),
+            "locked audio drop must not report an import: {}",
+            app.status.get()
+        );
+
+        // Unlocked, the same drop keeps the historical queued-import path.
+        app.arrange_locked.set(false);
+        app.on_file_dropped("/nonexistent/hirari-drop-locked.wav", None, None);
+        assert!(
+            app.status.get().starts_with("IMPORTING:"),
+            "unlocked audio drop must queue the import: {}",
+            app.status.get()
+        );
+        assert!(app.pending_import.is_some());
     }
 
     #[test]
