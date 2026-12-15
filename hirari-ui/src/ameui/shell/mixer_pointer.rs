@@ -686,10 +686,26 @@ impl HirariAmeApp {
                             self.mixer_linked_toggle_partners(track.id)
                         };
                         if partners.is_empty() {
+                            // The checked facades are what the legacy
+                            // void setters wrap, so a live toggle is
+                            // unchanged; a refusal (e.g. the track left
+                            // the engine since the mirror was published)
+                            // reports like the linked toggle above and
+                            // the record-arm sibling below instead of
+                            // dying silently.
+                            let report = self.transport_feedback.clone();
                             if mute {
-                                core.set_mute(track.id, target);
+                                engine_checked(
+                                    core.set_mute_checked(track.id, target),
+                                    "Mute track",
+                                    move |msg| report.set(Some(msg)),
+                                );
                             } else {
-                                core.set_solo(track.id, target);
+                                engine_checked(
+                                    core.set_solo_checked(track.id, target),
+                                    "Solo track",
+                                    move |msg| report.set(Some(msg)),
+                                );
                             }
                         } else {
                             self.apply_linked_mute_solo_toggle(
@@ -1866,6 +1882,74 @@ mod tests {
             app.transport_feedback.get().as_deref(),
             Some("Toggle send pre-fader FAILED")
         );
+    }
+
+    #[test]
+    fn unlinked_mute_solo_toggles_report_engine_refusal() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().unwrap();
+        let first = core.add_audio_track();
+        let second = core.add_audio_track();
+        assert_ne!(first, 0);
+        assert_ne!(second, 0);
+        app.refresh_arrange_state(&core);
+        let scale = 1.6_f64;
+        app.mixer_canvas_scale_x = scale as f32;
+        app.mixer_canvas_height = 700.0;
+        let column_of = |app: &HirariAmeApp, id: u32| {
+            mixer_columns(&app.tracks.get())
+                .iter()
+                .position(|(_, track)| track.id == id)
+                .expect("track has a column")
+        };
+        // M/S centres: local 13/30 on the y 21..=39 row (linked-toggle
+        // test geometry).
+        let press = |app: &mut HirariAmeApp, id: u32, local: f64| {
+            let x = 2.0 + (column_of(app, id) as f64 * 63.0 + local) * scale;
+            assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Down, x, 30.0)));
+        };
+        // Read the core truth directly, like the linked-toggle test:
+        // a bare core edit below moves the engine without refreshing
+        // the app mirror.
+        let flags = |id: u32| {
+            HirariAmeApp::read_arrange_tracks(&core)
+                .iter()
+                .find(|track| track.id == id)
+                .map(|track| (track.muted, track.solo))
+        };
+
+        // Live unlinked toggles apply and stay silent: engine_checked
+        // reports only on failure, like the record-arm sibling.
+        app.transport_feedback.set(None);
+        press(&mut app, first, 13.0);
+        assert_eq!(flags(first), Some((true, false)));
+        assert_eq!(app.transport_feedback.get(), None);
+        press(&mut app, first, 30.0);
+        assert_eq!(flags(first), Some((true, true)));
+        assert_eq!(app.transport_feedback.get(), None);
+
+        // The second strip leaves the engine while its mirror row
+        // stays: the unlinked solo refusal must report like the
+        // linked toggle's checked setters, not vanish.
+        assert!(core.remove_track(second));
+        app.transport_feedback.set(None);
+        press(&mut app, second, 30.0);
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Solo track FAILED")
+        );
+        assert_eq!(flags(second), None);
+
+        // Same for mute on the first strip once it leaves the engine.
+        assert!(core.remove_track(first));
+        app.transport_feedback.set(None);
+        press(&mut app, first, 13.0);
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Mute track FAILED")
+        );
+        assert_eq!(flags(first), None);
     }
 
     #[test]
