@@ -202,7 +202,7 @@ impl TruePeakLimiterEngine {
     }
 
     pub fn get_tail_samples(&self) -> u32 {
-        let rate = if self.sample_rate.is_finite() && self.sample_rate > 0.0 {
+        let rate = if crate::dsp_limits::is_supported_sample_rate(self.sample_rate) {
             self.sample_rate
         } else {
             44_100.0
@@ -319,6 +319,39 @@ mod tests {
         assert!(left.iter().all(|sample| sample.is_finite()));
         limiter.current_gain = f32::NAN;
         assert!(!limiter.audit_true_peak_limiter());
+    }
+
+    #[test]
+    fn tail_samples_fall_back_to_the_module_default_for_an_unsupported_stored_rate() {
+        // prepare/audit gate on the shared dsp_limits range, so a stored
+        // rate outside it must use the same 44_100 fallback here instead of
+        // sizing the tail from the unsupported rate.
+        for accepted in [8_000.0, 48_000.0, 384_000.0] {
+            let limiter = TruePeakLimiterEngine::new(accepted);
+            let expected = ((limiter.delay_samples as f64 + 0.35 * accepted)
+                .min(30.0 * accepted)) as u32;
+            assert_eq!(
+                limiter.get_tail_samples(),
+                expected,
+                "{accepted} must be used as-is"
+            );
+        }
+
+        let mut limiter = TruePeakLimiterEngine::new(48_000.0);
+        let fallback_tail = ((limiter.delay_samples as f64 + 0.35 * 44_100.0)
+            .min(30.0 * 44_100.0)) as u32;
+        for rejected in [100.0, 7_999.9, 384_000.1, 1.0e9, f64::NAN, f64::INFINITY] {
+            limiter.sample_rate = rejected;
+            assert_eq!(
+                limiter.get_tail_samples(),
+                fallback_tail,
+                "{rejected} must fall back to the module default"
+            );
+            assert!(
+                !limiter.audit_true_peak_limiter(),
+                "{rejected} must be refused by audit"
+            );
+        }
     }
 
     #[test]
