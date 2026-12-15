@@ -273,7 +273,11 @@ impl HirariAmeApp {
                 });
             // Hitpoints: detect transients in this clip's source, slice
             // at them, or clear the stored set. Slice is one engine undo
-            // transaction in Core; detect/clear update the mirror only.
+            // transaction in Core; detect/clear are non-undo core-mirror
+            // writes, so on success they republish the UI tracks mirror
+            // like the warp hitpoint drag does — hitpoint writes ride no
+            // revision token the poll gate watches, so the arrange
+            // mirror would otherwise keep the pre-edit set.
             let hitpoint_count = if clip_id > 0 {
                 self.core
                     .as_ref()
@@ -289,6 +293,7 @@ impl HirariAmeApp {
                 || self.arrange_locked.get()
                 || self.core.is_none();
             let hp_detect_core = self.core.clone();
+            let hp_detect_refresh = self.tracks.clone();
             let hp_feedback = self.transport_feedback.clone();
             let hp_rate = self.sample_rate.clone();
             let detect_hitpoints_button = ButtonView::new("DETECT HITPOINTS")
@@ -301,6 +306,7 @@ impl HirariAmeApp {
                     let min_distance = ((hp_rate.get().round() as usize) / 50).max(1);
                     match core.detect_region_hitpoints(track_id, clip_id as u32, 0.5, min_distance) {
                         Some(count) => {
+                            hp_detect_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
                             hp_feedback.set(Some(format!("Hitpoints detected: {count}")));
                         }
                         None => {
@@ -329,6 +335,7 @@ impl HirariAmeApp {
                     }
                 });
             let hp_clear_core = self.core.clone();
+            let hp_clear_refresh = self.tracks.clone();
             let hp_clear_feedback = self.transport_feedback.clone();
             let clear_hitpoints_button = ButtonView::new("CLEAR HITPOINTS")
                 .action_id("audioedit.hitpoints_clear")
@@ -343,6 +350,7 @@ impl HirariAmeApp {
                         "Clear hitpoints",
                         move |msg| report.set(Some(msg)),
                     ) {
+                        hp_clear_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
                         hp_clear_feedback.set(Some("Hitpoints cleared".to_owned()));
                     }
                 });
@@ -2443,6 +2451,146 @@ mod tests {
             harness.app().transport_feedback.get().as_deref(),
             Some("Normalize peak FAILED"),
             "locked-clip refusal must surface in transport feedback"
+        );
+
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    #[test]
+    fn hitpoint_detect_and_clear_republish_the_tracks_mirror() {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        // 0.2 s of mono audio at 48 kHz: silence with short loud bursts,
+        // so detection has real transients to find.
+        let wav = std::env::temp_dir().join(format!(
+            "hirari-hitpoint-mirror-test-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let frames: u32 = 9_600;
+        let mut bytes = Vec::new();
+        bytes.extend(b"RIFF");
+        bytes.extend((36 + frames * 2).to_le_bytes());
+        bytes.extend(b"WAVEfmt ");
+        bytes.extend(16u32.to_le_bytes());
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(48_000u32.to_le_bytes());
+        bytes.extend(96_000u32.to_le_bytes());
+        bytes.extend(2u16.to_le_bytes());
+        bytes.extend(16u16.to_le_bytes());
+        bytes.extend(b"data");
+        bytes.extend((frames * 2).to_le_bytes());
+        for i in 0..frames {
+            let sample = if i % 2_400 < 24 { 16_000i16 } else { 0 };
+            bytes.extend(sample.to_le_bytes());
+        }
+        std::fs::write(&wav, &bytes).unwrap();
+        assert!(core.add_region(track, &wav.to_string_lossy(), 0.0));
+        app.show_genesis.set(false);
+        app.workspace_screen.set("AUDIO".to_owned());
+        for _ in 0..12 {
+            app.poll_engine();
+        }
+        let clip_id = {
+            let tracks = app.tracks.get();
+            tracks
+                .iter()
+                .find(|item| item.id == track)
+                .and_then(|item| item.clips.first())
+                .map(|clip| clip.id)
+                .expect("audio clip must exist")
+        };
+        assert!(clip_id > 0);
+        app.selected_clip.set(Some((track, clip_id)));
+
+        let seed_hitpoints = |core: &HirariCore| {
+            let contract =
+                |source_sample: u64| hirari_core_bridge::project_contracts::HitpointContract {
+                    region_id: clip_id as u32,
+                    source_sample,
+                    strength: 2.0,
+                    manual: true,
+                };
+            assert!(core.set_region_hitpoints(
+                track,
+                clip_id as u32,
+                vec![contract(1_200), contract(4_800)],
+            ));
+        };
+        let mirrored_hitpoints = |app: &HirariAmeApp| -> Vec<u64> {
+            app.tracks
+                .get()
+                .iter()
+                .find(|item| item.id == track)
+                .and_then(|item| item.clips.iter().find(|clip| clip.id == clip_id))
+                .map(|clip| clip.hitpoints.clone())
+                .unwrap_or_default()
+        };
+        let core_hitpoints = |core: &HirariCore| -> Vec<u64> {
+            core.region_hitpoints(track, clip_id as u32)
+                .iter()
+                .map(|hitpoint| hitpoint.source_sample)
+                .collect()
+        };
+
+        // Baseline: the seeded set reaches the UI mirror through a
+        // forced refresh (the poll gate does not watch hitpoints).
+        seed_hitpoints(&core);
+        app.refresh_arrange_state(&core);
+        assert_eq!(
+            mirrored_hitpoints(&app),
+            vec![1_200, 4_800],
+            "seeded hitpoints must reach the tracks mirror"
+        );
+
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1240,
+                height: 1400,
+            },
+        )
+        .unwrap();
+
+        // CLEAR empties the core set; the press itself must republish
+        // the mirror (no later poll/revision bump would).
+        let clear = harness
+            .find_button("CLEAR HITPOINTS")
+            .expect("clear hitpoints button must paint");
+        assert!(harness.click_button(clear).unwrap());
+        assert!(
+            core.region_hitpoints(track, clip_id as u32).is_empty(),
+            "clear must empty the core set"
+        );
+        assert_eq!(
+            mirrored_hitpoints(harness.app()),
+            Vec::<u64>::new(),
+            "clear must republish the tracks mirror in the same press"
+        );
+        harness.refresh().unwrap();
+
+        // DETECT replaces the core set with the detected transients;
+        // the mirror must end up equal to the core set, not the
+        // pre-press manual set.
+        seed_hitpoints(&core);
+        harness.app().refresh_arrange_state(&core);
+        assert_eq!(mirrored_hitpoints(harness.app()), vec![1_200, 4_800]);
+        harness.refresh().unwrap();
+        let detect = harness
+            .find_button("DETECT HITPOINTS")
+            .expect("detect hitpoints button must paint");
+        assert!(harness.click_button(detect).unwrap());
+        assert_eq!(
+            mirrored_hitpoints(harness.app()),
+            core_hitpoints(&core),
+            "detect must republish the tracks mirror to the detected set"
         );
 
         let _ = std::fs::remove_file(&wav);
