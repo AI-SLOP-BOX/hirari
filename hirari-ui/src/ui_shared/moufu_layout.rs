@@ -22,6 +22,15 @@ fn parse_snapshot_array(label: &str, json: &str) -> Option<Value> {
     }
 }
 
+/// Whether the engine rate/tempo readback is inside the ranges every
+/// other admission path accepts: the shared sample-rate range and the
+/// same 20..=300 BPM range the tempo-event gate below applies, instead
+/// of any positive value.
+fn snapshot_rate_and_tempo_supported(sample_rate: f64, tempo_bpm: f32) -> bool {
+    hirari_core_bridge::dsp_limits::is_supported_sample_rate(sample_rate)
+        && (20.0..=300.0).contains(&f64::from(tempo_bpm))
+}
+
 /// Publish the project snapshot carried by `core` to `publisher`.
 /// `recording_input_channels` is the (track_id, input channels) list to
 /// embed into the snapshot, already translated to Moufu numbering.
@@ -46,8 +55,7 @@ pub(crate) fn publish_project_snapshot(
     };
     let sample_rate = core.get_sample_rate();
     let tempo_bpm = core.get_tempo();
-    if !sample_rate.is_finite() || sample_rate <= 0.0 || !tempo_bpm.is_finite() || tempo_bpm <= 0.0
-    {
+    if !snapshot_rate_and_tempo_supported(sample_rate, tempo_bpm) {
         log::warn!("Hirari skipped Moufu publication: invalid sample rate or tempo");
         publisher.discard_latest_layout();
         return;
@@ -124,4 +132,41 @@ pub(crate) fn publish_project_snapshot(
         recording_input_channels,
         is_transient,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::snapshot_rate_and_tempo_supported;
+    use hirari_core_bridge::dsp_limits::{MAX_SAMPLE_RATE, MIN_SAMPLE_RATE};
+
+    #[test]
+    fn snapshot_gate_matches_the_shared_rate_and_tempo_ranges() {
+        // In range: the shared rate bounds and the tempo bounds are
+        // inclusive, matching the tempo-event gate in the publisher.
+        assert!(snapshot_rate_and_tempo_supported(44_100.0, 120.0));
+        assert!(snapshot_rate_and_tempo_supported(MIN_SAMPLE_RATE, 20.0));
+        assert!(snapshot_rate_and_tempo_supported(MAX_SAMPLE_RATE, 300.0));
+        // Rates the old positive-only gate admitted now refuse, as do
+        // non-finite values on either side.
+        for rate in [
+            0.0,
+            -1.0,
+            100.0,
+            MIN_SAMPLE_RATE - 1.0,
+            MAX_SAMPLE_RATE + 1.0,
+            f64::NAN,
+            f64::INFINITY,
+        ] {
+            assert!(
+                !snapshot_rate_and_tempo_supported(rate, 120.0),
+                "rate {rate} must refuse"
+            );
+        }
+        for bpm in [0.0, 19.9, 300.1, 1000.0, f32::NAN, f32::INFINITY] {
+            assert!(
+                !snapshot_rate_and_tempo_supported(48_000.0, bpm),
+                "tempo {bpm} must refuse"
+            );
+        }
+    }
 }
