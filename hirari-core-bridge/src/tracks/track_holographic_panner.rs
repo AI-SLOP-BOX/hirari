@@ -83,7 +83,11 @@ impl NativePanner {
     }
 
     fn set_sample_rate(&self, sample_rate: f64) {
-        if !sample_rate.is_finite() || sample_rate <= 0.0 {
+        // Shared supported-rate range, like the region-store, channel-strip
+        // and effect-chain prepares this same rate is forwarded to in
+        // TrackRuntime::prepare: a merely positive rate would run the
+        // panner at a rate those leaves keep refusing.
+        if !crate::dsp_limits::is_supported_sample_rate(sample_rate) {
             return;
         }
         self.update_config(|config| {
@@ -151,7 +155,7 @@ impl NativePanner {
         } else {
             0.0
         };
-        let sample_rate = if config.sample_rate.is_finite() && config.sample_rate > 0.0 {
+        let sample_rate = if crate::dsp_limits::is_supported_sample_rate(config.sample_rate) {
             config.sample_rate
         } else {
             48_000.0
@@ -455,5 +459,63 @@ mod differential_tests {
         let input_l = [1.0; 33];
         let input_r = [-0.5; 33];
         process_pair(&rust, &mut cpp, &input_l, &input_r, [0.4, 0.1, 0.3]);
+    }
+}
+
+#[cfg(test)]
+mod sample_rate_gate_tests {
+    use super::*;
+
+    fn configured_rate(panner: &NativePanner) -> (f64, u64) {
+        let config = panner.config.load_full();
+        (config.sample_rate, config.reset_generation)
+    }
+
+    #[test]
+    fn out_of_range_rates_keep_the_previous_rate() {
+        let panner = NativePanner::new();
+        assert_eq!(configured_rate(&panner), (48_000.0, 0));
+        for rejected in [
+            0.0,
+            -1.0,
+            100.0,
+            7_999.9,
+            384_000.1,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            panner.set_sample_rate(rejected);
+            assert_eq!(
+                configured_rate(&panner),
+                (48_000.0, 0),
+                "{rejected} must keep the previous rate"
+            );
+        }
+    }
+
+    #[test]
+    fn supported_rates_are_adopted_at_both_bounds() {
+        let panner = NativePanner::new();
+        for accepted in [
+            crate::dsp_limits::MIN_SAMPLE_RATE,
+            44_100.0,
+            96_000.0,
+            crate::dsp_limits::MAX_SAMPLE_RATE,
+        ] {
+            let generation = configured_rate(&panner).1;
+            panner.set_sample_rate(accepted);
+            assert_eq!(
+                configured_rate(&panner),
+                (accepted, generation.wrapping_add(1)),
+                "{accepted} must be adopted"
+            );
+        }
+        panner.set_sample_rate(100.0);
+        assert_eq!(
+            configured_rate(&panner).0,
+            crate::dsp_limits::MAX_SAMPLE_RATE,
+            "a refusal after adoption keeps the last accepted rate"
+        );
     }
 }
