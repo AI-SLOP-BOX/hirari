@@ -215,6 +215,13 @@ impl HirariAmeApp {
 
     pub(in crate::ameui) fn on_tempo_graph_pointer(&mut self, event: CanvasPointerEvent) -> bool {
         let Some(core) = self.core.clone() else {
+            // Missing engine (init-failed run): a press is an edit
+            // gesture, so report like a core refusal instead of
+            // dead-clicking silently. Hover/move/up phases are not
+            // gestures and stay quiet so they cannot spam the status.
+            if event.phase == CanvasPointerPhase::Down {
+                self.status.set("Tempo event edit FAILED".to_owned());
+            }
             return false;
         };
         let Some((_, _, width, height)) = self.tempo_graph_bounds else {
@@ -486,5 +493,44 @@ mod tests {
             geometry.y_at_bpm(90.0)
         )));
         assert_eq!(app.status.get(), "TEMPO 90.0 BPM @ 6.00 BEATS");
+    }
+
+    #[test]
+    fn tempo_graph_press_without_core_reports_instead_of_dead_clicking() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        // Engine-init-failed run mode: the graph canvas still
+        // receives presses, so a missing core must report like a
+        // core refusal instead of dead-clicking silently.
+        app.core = None;
+        app.tempo_graph_bounds = Some((0.0, 0.0, 416.0, 128.0));
+        app.status.set("KEEP".to_owned());
+
+        // Non-gesture phases are not edits: they stay quiet and do
+        // not overwrite the status line.
+        for phase in [
+            CanvasPointerPhase::Enter,
+            CanvasPointerPhase::Leave,
+            CanvasPointerPhase::Moved,
+            CanvasPointerPhase::Up,
+            CanvasPointerPhase::Cancelled,
+        ] {
+            assert!(
+                !app.on_tempo_graph_pointer(pointer(phase, 10.0, 10.0)),
+                "a non-gesture phase without a core must not be handled"
+            );
+            assert_eq!(app.status.get(), "KEEP", "a non-gesture phase must stay quiet");
+        }
+
+        assert!(!app.on_tempo_graph_pointer(pointer(
+            CanvasPointerPhase::Down,
+            10.0,
+            10.0
+        )));
+        assert_eq!(app.status.get(), "Tempo event edit FAILED");
+        assert!(
+            app.tempo_drag.is_none(),
+            "a press without a core must not start a drag"
+        );
     }
 }
