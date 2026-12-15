@@ -96,8 +96,10 @@ pub fn notes_as_midi(
     ticks_per_beat: u32,
 ) -> Result<Vec<crate::project_contracts::MidiNoteContract>, String> {
     validate_source_file(path)?;
-    if sample_rate == 0 || ticks_per_beat == 0 {
-        return Err("OpenUtau MIDI conversion requires positive sample rate and PPQ".into());
+    if !crate::dsp_limits::is_supported_sample_rate(f64::from(sample_rate))
+        || ticks_per_beat == 0
+    {
+        return Err("OpenUtau MIDI conversion requires a supported sample rate and PPQ".into());
     }
     let notes = parse_notes(path);
     let mut result = Vec::with_capacity(notes.len());
@@ -663,3 +665,43 @@ fn wav_metadata_prefix(bytes: &[u8]) -> (Option<u32>, Option<u16>, Option<u64>, 
 #[cfg(test)]
 #[path = "openutau_tests.rs"]
 mod openutau_tests;
+
+#[cfg(test)]
+mod notes_as_midi_rate_tests {
+    use super::*;
+
+    #[test]
+    fn midi_conversion_uses_the_shared_sample_rate_range() {
+        // Converted note positions land on the project timeline at this
+        // rate, so the conversion entrance admits only the shared
+        // 8_000..=384_000 Hz range like the command validation in front
+        // of it, instead of every positive rate.
+        let path = std::env::temp_dir().join(format!(
+            "hirari-openutau-rate-gate-{}.ustx",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            "- position: 0\n  duration: 480\n  tone: 60\n  lyric: a\n",
+        )
+        .unwrap();
+        let source = path.to_str().unwrap();
+
+        for rejected in [0, 1, 100, 7_999, 384_001, u32::MAX] {
+            let error = notes_as_midi(source, 1, rejected, 480).unwrap_err();
+            assert!(
+                error.contains("supported sample rate"),
+                "rate {rejected} must be refused as unsupported: {error}"
+            );
+        }
+        for accepted in [8_000, 44_100, 384_000] {
+            let notes = notes_as_midi(source, 1, accepted, 480).unwrap();
+            assert_eq!(notes.len(), 1, "rate {accepted}");
+            assert_eq!(notes[0].start_sample, 0);
+            assert_eq!(notes[0].length_samples, u64::from(accepted));
+            assert_eq!(notes[0].pitch, 60);
+        }
+
+        let _ = std::fs::remove_file(&path);
+    }
+}
