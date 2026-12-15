@@ -1,8 +1,8 @@
-//! Backend-neutral plot frames for the future wgpu canvas.
+//! Backend-neutral plot frames for the wgpu canvas.
 //!
 //! The UI shell owns controls and layout. This module owns the bounded, finite data
-//! contract consumed by a high-rate waveform/spectrum renderer, so moving the
-//! draw step to wgpu does not change the audio or UI state APIs.
+//! contract consumed by the high-rate waveform/spectrum renderer, so the wgpu
+//! draw step does not change the audio or UI state APIs.
 
 use std::sync::{Arc, RwLock};
 
