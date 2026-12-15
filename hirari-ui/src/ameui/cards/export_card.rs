@@ -118,6 +118,7 @@ impl HirariAmeApp {
         let musicxml_pending = self.pending_musicxml.clone();
         let musicxml_busy = dialog_slot_pending(&musicxml_pending);
         let musicxml_save_dialog_open = self.save_dialog_open.clone();
+        let musicxml_status = self.status.clone();
         let musicxml_button = ButtonView::new("MUSICXML")
             .content(export_action("MusicXML", "note"))
             .action_id("export.musicxml")
@@ -125,6 +126,7 @@ impl HirariAmeApp {
             .disabled(musicxml_busy)
             .on_press(move |_| {
                 if musicxml_save_dialog_open.get() || dialog_slot_pending(&musicxml_pending) {
+                    musicxml_status.set("MUSICXML EXPORT: ANOTHER FILE DIALOG IS OPEN".to_owned());
                     return;
                 }
                 let dialog = ame_ui::platform::NativeFileDialog::new()
@@ -135,6 +137,7 @@ impl HirariAmeApp {
         let midi_pending = self.pending_midi.clone();
         let midi_busy = dialog_slot_pending(&midi_pending);
         let midi_save_dialog_open = self.save_dialog_open.clone();
+        let midi_status = self.status.clone();
         let midi_button = ButtonView::new("MIDI")
             .content(export_action("MIDI", "midi"))
             .action_id("export.midi")
@@ -142,6 +145,7 @@ impl HirariAmeApp {
             .disabled(midi_busy)
             .on_press(move |_| {
                 if midi_save_dialog_open.get() || dialog_slot_pending(&midi_pending) {
+                    midi_status.set("MIDI EXPORT: ANOTHER FILE DIALOG IS OPEN".to_owned());
                     return;
                 }
                 let dialog = ame_ui::platform::NativeFileDialog::new()
@@ -239,6 +243,7 @@ impl HirariAmeApp {
         let queue_pending = self.pending_export_queue.clone();
         let queue_busy = dialog_slot_pending(&queue_pending);
         let queue_save_dialog_open = self.save_dialog_open.clone();
+        let queue_run_status = self.status.clone();
         let queue_run_button = ButtonView::new("Run export queue")
             .content(export_action("Run queue…", "play"))
             .action_id("export.queue_run")
@@ -246,6 +251,8 @@ impl HirariAmeApp {
             .disabled(busy || self.export_queue_count.get() == 0 || queue_busy)
             .on_press(move |_| {
                 if queue_save_dialog_open.get() || dialog_slot_pending(&queue_pending) {
+                    queue_run_status
+                        .set("RUN EXPORT QUEUE: ANOTHER FILE DIALOG IS OPEN".to_owned());
                     return;
                 }
                 let dialog = ame_ui::platform::NativeFileDialog::new();
@@ -750,6 +757,63 @@ mod tests {
                 jobs[0]["bitrate_kbps"], expected_bitrate,
                 "job: {}",
                 jobs[0]
+            );
+        }
+    }
+
+    #[test]
+    fn export_dialog_buttons_report_while_another_file_dialog_is_open() {
+        // The Separate stems button already refuses a second dialog
+        // with a status line; the MusicXML, MIDI and Run queue
+        // buttons in this card must do the same instead of returning
+        // silently, and none of them may launch a dialog behind the
+        // already-open one. One fresh harness per button: a click
+        // rebuilds the retained layout.
+        for (action_id, expected_status) in [
+            (
+                "export.musicxml",
+                "MUSICXML EXPORT: ANOTHER FILE DIALOG IS OPEN",
+            ),
+            ("export.midi", "MIDI EXPORT: ANOTHER FILE DIALOG IS OPEN"),
+            (
+                "export.queue_run",
+                "RUN EXPORT QUEUE: ANOTHER FILE DIALOG IS OPEN",
+            ),
+        ] {
+            let context = ame_ui::app::StateContext::default();
+            let mut app = crate::ameui::create_app(&context, None, None);
+            app.show_genesis.set(false);
+            app.workspace_screen.set("PROJECT".to_owned());
+            // Run queue is disabled while the queue is empty.
+            app.export_queue_count.set(1);
+            app.status.set(String::new());
+            let mut harness = ame_ui::testing::UiTestHarness::new(
+                app,
+                ame_ui::app::Viewport {
+                    width: 1240,
+                    height: 1400,
+                },
+            )
+            .unwrap();
+            harness.app().save_dialog_open.set(true);
+            let _ = harness.refresh();
+            let button = harness
+                .find_button_by_action(action_id)
+                .expect("export dialog button must paint");
+            let _ = harness.click_button(button);
+            assert_eq!(
+                harness.app().status.get(),
+                expected_status,
+                "{action_id} must report the dialog conflict"
+            );
+            let slot_empty = match action_id {
+                "export.musicxml" => harness.app().pending_musicxml.borrow().is_empty(),
+                "export.midi" => harness.app().pending_midi.borrow().is_empty(),
+                _ => harness.app().pending_export_queue.borrow().is_empty(),
+            };
+            assert!(
+                slot_empty,
+                "{action_id} must not launch a dialog behind the open one"
             );
         }
     }
