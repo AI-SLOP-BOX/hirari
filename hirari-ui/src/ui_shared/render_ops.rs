@@ -49,15 +49,25 @@ pub(crate) fn stem_step(document: &str) -> StemStep {
             .unwrap_or_default() as u32
     };
     match value.get("state").and_then(serde_json::Value::as_str) {
-        Some("ready") => StemStep::Ready {
-            output: value
+        Some("ready") => {
+            // Core matches the exact armed path when kicking, so a
+            // ready step without a usable output can never queue.
+            // Report it unreadable instead of arming an empty path.
+            let output = value
                 .get("output")
                 .and_then(serde_json::Value::as_str)
-                .map(PathBuf::from)
-                .unwrap_or_default(),
-            total: number("total"),
-            format: number("format"),
-        },
+                .filter(|output| !output.trim().is_empty());
+            match output {
+                Some(output) => StemStep::Ready {
+                    output: PathBuf::from(output),
+                    total: number("total"),
+                    format: number("format"),
+                },
+                None => {
+                    StemStep::Failed("engine returned an unreadable stem export status".to_owned())
+                }
+            }
+        }
         Some("stem_done") => StemStep::StemDone {
             rendered: number("index"),
             total: number("total"),
@@ -267,5 +277,42 @@ mod tests {
         assert_eq!(render_format_for_extension("FLAC"), Some(4));
         assert_eq!(render_format_for_extension("aac"), Some(7));
         assert_eq!(render_format_for_extension("wav"), None);
+    }
+
+    #[test]
+    fn stem_step_ready_requires_a_usable_output_path() {
+        match stem_step(
+            r#"{"ok":true,"state":"ready","output":"/tmp/stem.wav","total":2,"format":3}"#,
+        ) {
+            StemStep::Ready {
+                output,
+                total,
+                format,
+            } => {
+                assert_eq!(output, std::path::PathBuf::from("/tmp/stem.wav"));
+                assert_eq!(total, 2);
+                assert_eq!(format, 3);
+            }
+            step => panic!("expected Ready, got {step:?}"),
+        }
+        // A ready step whose output is missing, empty, blank, or not
+        // a string can never be kicked (core matches the exact armed
+        // path), so it must fail unreadable rather than arm Ready
+        // with a defaulted empty path.
+        for document in [
+            r#"{"ok":true,"state":"ready","total":2,"format":3}"#,
+            r#"{"ok":true,"state":"ready","output":"","total":2,"format":3}"#,
+            r#"{"ok":true,"state":"ready","output":"  ","total":2,"format":3}"#,
+            r#"{"ok":true,"state":"ready","output":42,"total":2,"format":3}"#,
+        ] {
+            assert!(
+                matches!(
+                    stem_step(document),
+                    StemStep::Failed(ref reason)
+                        if reason == "engine returned an unreadable stem export status"
+                ),
+                "malformed ready document must fail unreadable: {document}"
+            );
+        }
     }
 }
