@@ -170,7 +170,13 @@ impl TrackRuntime {
         sample_rate: f64,
         block_frames: u32,
     ) -> u8 {
-        if !sample_rate.is_finite() || sample_rate <= 0.0 || block_frames == 0 {
+        // Admission uses the shared rate range, like every leaf this rate
+        // is forwarded to below (region store, channel strip, panner and
+        // effect chain all gate on `dsp_limits`): a merely positive rate
+        // would still resize the blocks and snap the strip state here
+        // while every leaf kept the previous rate, running one track at
+        // two rates. Refusal is the same no-op ready return as before.
+        if !crate::dsp_limits::is_supported_sample_rate(sample_rate) || block_frames == 0 {
             return TrackPrepare::Ready.status();
         }
         unsafe {
