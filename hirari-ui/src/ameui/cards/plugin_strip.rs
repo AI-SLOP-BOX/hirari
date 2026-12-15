@@ -501,6 +501,9 @@ impl HirariAmeApp {
                     };
                     let bypass_core = self.core.clone();
                     let bypass_tracks = self.tracks.clone();
+                    let bypass_status = self.status.clone();
+                    // Lock and core refusals report in the status line,
+                    // like the move buttons below, never a silent click.
                     let bypass_locked = self.arrange_locked.get();
                     let bypass_button = ButtonView::new(if bypassed { "Enable" } else { "Bypass" })
                         .content(icon(if bypassed { "play" } else { "pause" }))
@@ -509,16 +512,22 @@ impl HirariAmeApp {
                         .secondary()
                         .on_press(move |_| {
                             if bypass_locked {
+                                bypass_status.set("PLUGIN BYPASS REJECTED".to_owned());
                                 return;
                             }
-                            if let Some(core) = &bypass_core {
-                                if core.set_plugin_bypass(track_id, index as u32, !bypassed) {
-                                    bypass_tracks.set(HirariAmeApp::read_arrange_tracks(&core));
-                                }
+                            let Some(core) = &bypass_core else {
+                                bypass_status.set("PLUGIN BYPASS REJECTED".to_owned());
+                                return;
+                            };
+                            if core.set_plugin_bypass(track_id, index as u32, !bypassed) {
+                                bypass_tracks.set(HirariAmeApp::read_arrange_tracks(&core));
+                            } else {
+                                bypass_status.set("PLUGIN BYPASS REJECTED".to_owned());
                             }
                         });
                     let remove_core = self.core.clone();
                     let remove_tracks = self.tracks.clone();
+                    let remove_status = self.status.clone();
                     let remove_button = ButtonView::new("Remove")
                         .content(icon("delete"))
                         .tooltip("Remove effect")
@@ -526,12 +535,17 @@ impl HirariAmeApp {
                         .secondary()
                         .on_press(move |_| {
                             if bypass_locked {
+                                remove_status.set("PLUGIN REMOVE REJECTED".to_owned());
                                 return;
                             }
-                            if let Some(core) = &remove_core {
-                                if core.remove_plugin(track_id, index as u32) {
-                                    remove_tracks.set(HirariAmeApp::read_arrange_tracks(&core));
-                                }
+                            let Some(core) = &remove_core else {
+                                remove_status.set("PLUGIN REMOVE REJECTED".to_owned());
+                                return;
+                            };
+                            if core.remove_plugin(track_id, index as u32) {
+                                remove_tracks.set(HirariAmeApp::read_arrange_tracks(&core));
+                            } else {
+                                remove_status.set("PLUGIN REMOVE REJECTED".to_owned());
                             }
                         });
                     // Reorder buttons use text glyphs: the icon set has
@@ -689,16 +703,22 @@ impl HirariAmeApp {
                         .on_press({
                             let add_core = self.core.clone();
                             let add_tracks = self.tracks.clone();
+                            let add_status = self.status.clone();
                             let add_locked = self.arrange_locked.get();
                             let add_type = add_type_state.get();
                             move |_| {
                                 if add_locked {
+                                    add_status.set("PLUGIN ADD REJECTED".to_owned());
                                     return;
                                 }
-                                if let Some(core) = &add_core {
-                                    if core.add_plugin(track_id, add_type) {
-                                        add_tracks.set(HirariAmeApp::read_arrange_tracks(&core));
-                                    }
+                                let Some(core) = &add_core else {
+                                    add_status.set("PLUGIN ADD REJECTED".to_owned());
+                                    return;
+                                };
+                                if core.add_plugin(track_id, add_type) {
+                                    add_tracks.set(HirariAmeApp::read_arrange_tracks(&core));
+                                } else {
+                                    add_status.set("PLUGIN ADD REJECTED".to_owned());
                                 }
                             }
                         });
@@ -1114,6 +1134,99 @@ mod tests {
                     0,
                     "selection must follow the plugin back up"
                 );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn bypass_remove_and_add_report_lock_and_core_refusals() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let track = core.add_audio_track();
+                assert_ne!(track, 0);
+                assert!(core.add_plugin(track, 2), "first plugin slot");
+                assert!(core.add_plugin(track, 3), "second plugin slot");
+                app.workspace_screen.set("PLUGINS".to_owned());
+                app.show_genesis.set(false);
+                app.piano_track.set(track);
+                app.selected_plugin.set(0);
+                app.arrange_locked.set(true);
+                app.tracks.set(HirariAmeApp::read_arrange_tracks(&core));
+                assert_eq!(plugin_types(&app.tracks.get(), track), vec![2, 3]);
+                let bypass_flags = |core: &HirariCore| {
+                    HirariAmeApp::read_arrange_tracks(core)
+                        .iter()
+                        .find(|item| item.id == track)
+                        .map(|item| item.plugin_bypass.clone())
+                        .unwrap_or_default()
+                };
+                let bypass_before = bypass_flags(&core);
+
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1000,
+                    },
+                )
+                .unwrap();
+
+                // While locked, each chain button is refused in the
+                // status line (the move buttons' idiom) and the chain
+                // is untouched — never a silent dead click.
+                for (action, expected) in [
+                    ("plugin.bypass.0", "PLUGIN BYPASS REJECTED"),
+                    ("plugin.remove.0", "PLUGIN REMOVE REJECTED"),
+                    ("plugin.add", "PLUGIN ADD REJECTED"),
+                ] {
+                    harness.app().status.set("IDLE".to_owned());
+                    let button = harness
+                        .find_button_by_action(action)
+                        .expect("chain button must paint on the plugin row");
+                    assert!(harness.click_button(button).unwrap());
+                    assert_eq!(harness.app().status.get(), expected);
+                    assert_eq!(
+                        plugin_types(&HirariAmeApp::read_arrange_tracks(&core), track),
+                        vec![2, 3],
+                        "a locked {action} click must not touch the chain"
+                    );
+                }
+                assert_eq!(
+                    bypass_flags(&core),
+                    bypass_before,
+                    "a locked bypass click must not touch the bypass flags"
+                );
+
+                // Unlocked, the bypass still applies and reports nothing.
+                harness.app().arrange_locked.set(false);
+                let _ = harness.refresh();
+                harness.app().status.set("IDLE".to_owned());
+                let bypass = harness
+                    .find_button_by_action("plugin.bypass.0")
+                    .expect("bypass button must paint on the plugin row");
+                assert!(harness.click_button(bypass).unwrap());
+                assert_eq!(harness.app().status.get(), "IDLE");
+                assert_eq!(
+                    bypass_flags(&core).first().copied().unwrap_or(false),
+                    true,
+                    "an unlocked bypass click must flip the flag in the core"
+                );
+
+                // Core refusal: drop the track under the painted row;
+                // the same click must now report instead of vanishing.
+                assert!(core.remove_track(track));
+                harness.app().status.set("IDLE".to_owned());
+                let bypass = harness
+                    .find_button_by_action("plugin.bypass.0")
+                    .expect("painted row must still resolve before any refresh");
+                let _ = harness.click_button(bypass);
+                assert_eq!(harness.app().status.get(), "PLUGIN BYPASS REJECTED");
             })
             .unwrap()
             .join()
