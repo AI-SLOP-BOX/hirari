@@ -100,7 +100,10 @@ impl HirariAmeApp {
         // activation, which requires a button with no action id and no
         // `on_press`). The table itself is built once in view.rs and
         // shared with the overflow menu and the native menu bar. No
-        // "Modulate" entry: no modulation actions exist to put in it.
+        // "Modulate" entry: no modulation-matrix action exists in the
+        // UI to hang it on (the piano roll's CC1 lane selector is an
+        // editor-local toggle, not a menu action), and a dead label
+        // was the bug being fixed.
         let menu_widths: [(&str, u32); 7] = [
             ("File", 44),
             ("Edit", 44),
