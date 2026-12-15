@@ -1,9 +1,6 @@
 //! View cards for the AmeUI shell.
 use crate::ameui::*;
 
-/// Parses the `ok` field of a Core JSON result. Substring checks on
-/// serialized JSON (`contains("\"ok\":true")`) are brittle against
-/// key ordering/spacing, so every success decision goes through here.
 /// DSP load as a CPU percentage. Core semantics (see
 /// `RuntimeHealthSnapshot::state`): `dsp_load` is a fraction of the
 /// audio budget — 1.0 is a full budget and already a Fault, >0.8 is
@@ -18,6 +15,9 @@ fn dsp_cpu_percent(dsp_load: f32) -> f32 {
     }
 }
 
+/// Parses the `ok` field of a Core JSON result. Substring checks on
+/// serialized JSON (`contains("\"ok\":true")`) are brittle against
+/// key ordering/spacing, so every success decision goes through here.
 fn json_result_ok(result: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(result)
         .ok()
