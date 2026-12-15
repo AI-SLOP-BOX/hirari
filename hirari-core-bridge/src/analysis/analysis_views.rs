@@ -25,11 +25,15 @@ pub fn analysis_structure_sections(
     tension: f32,
     valence: f32,
 ) -> Vec<ArrangementSection> {
+    // Tempo and rate admit the shared project ranges (BPM 20..=300, the
+    // dsp_limits sample-rate range applied by analysis_spectral_display
+    // below) rather than any positive value, so an out-of-range caller
+    // yields no sections instead of sections sized by a tempo or rate no
+    // other path accepts.
     if total_length == 0
         || !bpm.is_finite()
-        || bpm <= 0.0
-        || !sample_rate.is_finite()
-        || sample_rate <= 0.0
+        || !(20.0..=300.0).contains(&bpm)
+        || !crate::dsp_limits::is_supported_sample_rate(sample_rate)
         || !tension.is_finite()
         || !valence.is_finite()
     {
@@ -357,6 +361,27 @@ mod arrangement_tests {
         assert!(analysis_structure_sections(&[], 1000, 0.0, 48_000.0, 0.5, 0.5).is_empty());
         assert!(analysis_structure_sections(&[], 1000, 120.0, f64::NAN, 0.5, 0.5).is_empty());
         assert!(analysis_structure_sections(&[], 0, 120.0, 48_000.0, 0.5, 0.5).is_empty());
+    }
+
+    #[test]
+    fn arrangement_sections_reject_out_of_shared_tempo_and_rate_ranges() {
+        // Outside the shared BPM 20..=300 and sample-rate 8_000..=384_000
+        // ranges no sections are produced, however positive the values are.
+        for rejected_bpm in [19.9, 300.1, 1_000.0, f64::INFINITY] {
+            assert!(
+                analysis_structure_sections(&[], 1000, rejected_bpm, 48_000.0, 0.5, 0.5).is_empty(),
+                "bpm {rejected_bpm} must be refused"
+            );
+        }
+        for rejected_rate in [100.0, 7_999.9, 384_000.1, 1.0e9, f64::INFINITY] {
+            assert!(
+                analysis_structure_sections(&[], 1000, 120.0, rejected_rate, 0.5, 0.5).is_empty(),
+                "sample_rate {rejected_rate} must be refused"
+            );
+        }
+        // The shared-range bounds themselves still produce sections.
+        assert!(!analysis_structure_sections(&[], 1000, 20.0, 8_000.0, 0.5, 0.5).is_empty());
+        assert!(!analysis_structure_sections(&[], 1000, 300.0, 384_000.0, 0.5, 0.5).is_empty());
     }
 
     #[cfg(feature = "dsp-differential-reference")]
