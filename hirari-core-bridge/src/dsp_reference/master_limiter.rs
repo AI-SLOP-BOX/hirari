@@ -51,7 +51,9 @@ pub unsafe extern "C" fn hirari_master_limiter_reference_process(
         return;
     }
     let state = &mut *(opaque as *mut MasterLimiter);
-    let sample_rate = if state.sample_rate > 0.0 {
+    // Same shared range `create` admits the stored rate through: a rate
+    // outside it must not shape the release/lookahead math.
+    let sample_rate = if crate::dsp_limits::is_supported_sample_rate(state.sample_rate) {
         state.sample_rate
     } else {
         44_100.0
@@ -154,6 +156,97 @@ pub unsafe extern "C" fn hirari_master_limiter_reference_process(
             } else {
                 0.0
             };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::c_void;
+
+    fn input() -> Vec<f32> {
+        (0..512)
+            .map(|frame| {
+                if frame % 97 == 0 {
+                    1.4
+                } else {
+                    (frame as f32 * 0.037).sin() * 0.73
+                }
+            })
+            .collect()
+    }
+
+    fn run(state: *mut c_void, samples: &mut [f32]) {
+        unsafe {
+            hirari_master_limiter_reference_process(
+                state,
+                samples.as_mut_ptr(),
+                std::ptr::null_mut(),
+                samples.len(),
+                false,
+                1.0,
+                0.99,
+                50.0,
+                2.0,
+            );
+        }
+    }
+
+    fn run_created(rate: f64) -> Vec<f32> {
+        let state = hirari_master_limiter_reference_create(rate);
+        assert!(!state.is_null());
+        let mut samples = input();
+        run(state, &mut samples);
+        unsafe {
+            hirari_master_limiter_reference_destroy(state);
+        }
+        samples
+    }
+
+    fn run_stored(rate: f64) -> Vec<f32> {
+        let state = hirari_master_limiter_reference_create(48_000.0);
+        assert!(!state.is_null());
+        unsafe {
+            (*(state as *mut MasterLimiter)).sample_rate = rate;
+        }
+        let mut samples = input();
+        run(state, &mut samples);
+        unsafe {
+            hirari_master_limiter_reference_destroy(state);
+        }
+        samples
+    }
+
+    #[test]
+    fn process_uses_the_shared_rate_range_like_create() {
+        // `create` admits only the shared 8000..=384_000 range (44_100
+        // fallback); the stored rate `process` reads must be held to the
+        // same range instead of any positive value.
+        let fallback = run_created(44_100.0);
+        for rejected in [0.0, -1.0, 100.0, 7_999.9, 384_000.1, 1.0e9, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                run_stored(rejected),
+                fallback,
+                "rate {rejected} must fall back to 44100 in process"
+            );
+            assert_eq!(
+                run_created(rejected),
+                fallback,
+                "rate {rejected} must fall back to 44100 in create"
+            );
+        }
+        for accepted in [8_000.0, 384_000.0] {
+            assert_eq!(
+                run_stored(accepted),
+                run_created(accepted),
+                "rate {accepted} must process at its own rate"
+            );
+            assert_ne!(
+                run_stored(accepted),
+                fallback,
+                "rate {accepted} must not collapse onto the 44100 fallback"
+            );
         }
     }
 }
