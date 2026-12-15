@@ -26,7 +26,12 @@ const MAX_ANALYSIS_SECONDS: f64 = 120.0;
 /// silence, steady tones without onsets, too-short input, or when no
 /// lag reaches the confidence floor.
 pub fn detect_tempo(mono: &[f32], sample_rate: f64) -> Option<TempoDetection> {
-    if !sample_rate.is_finite() || sample_rate <= 0.0 || mono.len() < 2 {
+    // Admission uses the shared `dsp_limits` range like the caller's
+    // channel gate (1..=32) and the stored source-rate admission
+    // (8_000..=384_000 Hz): a merely positive rate would estimate a
+    // tempo from audio at a rate no stored region can carry. Refusal
+    // stays the existing `None`.
+    if !crate::dsp_limits::is_supported_sample_rate(sample_rate) || mono.len() < 2 {
         return None;
     }
     let max_samples = (MAX_ANALYSIS_SECONDS * sample_rate) as usize;
@@ -227,6 +232,33 @@ mod tests {
                 "confidence too low: {detected:?}"
             );
         }
+    }
+
+    #[test]
+    fn rates_outside_the_shared_range_are_refused_before_detection() {
+        // Out-of-range rates are refused up front (the existing `None`)
+        // instead of estimating a tempo at a rate the shared admission
+        // range excludes; in-range detection is pinned by
+        // `detects_steady_click_tempos`.
+        let track = click_track(48_000.0, 120.0, 8.0);
+        for rejected in [
+            0.0, -1.0, 100.0, 4_000.0, 7_999.9, 384_000.1, 1.0e9, f64::NAN, f64::INFINITY,
+        ] {
+            assert_eq!(
+                detect_tempo(&track, rejected),
+                None,
+                "rate {rejected} must be refused"
+            );
+        }
+        // The shared floor itself still detects.
+        let floor_track = click_track(8_000.0, 120.0, 8.0);
+        let detected =
+            detect_tempo(&floor_track, 8_000.0).expect("the 8 kHz floor must still detect");
+        assert!(
+            (detected.bpm - 120.0).abs() <= 2.0,
+            "bpm {}",
+            detected.bpm
+        );
     }
 
     #[test]
