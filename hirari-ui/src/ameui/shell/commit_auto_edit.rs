@@ -36,6 +36,16 @@ impl HirariAmeApp {
         let Some(edit) = self.auto_edit.take() else {
             return;
         };
+        // Locked arrange refuses, like the fades/gain/move/trim/slip
+        // committers: the commit is the authority even if a drag armed
+        // earlier (the press guard in canvas_impl is silent, so this
+        // refusal is silent too). The gesture is still consumed and the
+        // point selection cleared, like a completed commit.
+        if self.arrange_locked.get() {
+            self.auto_point.set(None);
+            self.auto_points.set(Vec::new());
+            return;
+        }
         let Some(core) = self.core.clone() else {
             return;
         };
@@ -141,5 +151,92 @@ impl HirariAmeApp {
         }
         self.auto_point.set(None);
         self.auto_points.set(Vec::new());
+    }
+}
+
+#[cfg(test)]
+mod locked_commit_tests {
+    use super::*;
+
+    fn fixture() -> (HirariAmeApp, std::rc::Rc<HirariCore>, u32) {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("offline engine");
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        let mut native = Vec::new();
+        for (beat, value) in [(0.0, 0.75), (2.0, 1.0), (4.0, 1.25)] {
+            native.extend_from_slice(&[core.beats_to_samples(beat) as f64, value, 0.0]);
+        }
+        assert!(core.set_automation_data(track, 0, native));
+        app.refresh_arrange_state(&core);
+        (app, core, track)
+    }
+
+    fn volume_points(
+        core: &std::rc::Rc<HirariCore>,
+        track: u32,
+    ) -> Vec<crate::ui_shared::arrange_model::AutomationPoint> {
+        HirariAmeApp::read_arrange_tracks(core)
+            .iter()
+            .find(|item| item.id == track)
+            .expect("seeded track must mirror")
+            .volume_automation
+            .clone()
+    }
+
+    fn arm_drag(app: &mut HirariAmeApp, track: u32) {
+        app.auto_edit = Some(AutoEdit {
+            track_id: track,
+            lane: 0,
+            point_index: Some(1),
+            down_x: 0.0,
+            down_y: 0.0,
+            orig_beat: 2.0,
+            orig_value: 1.0,
+            delta_beats: 1.0,
+            delta_value: 0.25,
+            others: Vec::new(),
+        });
+        app.auto_point.set(Some(1));
+        app.auto_points.set(vec![2]);
+    }
+
+    #[test]
+    fn locked_auto_commit_refuses_then_unlocked_applies() {
+        let (mut app, core, track) = fixture();
+        let before = volume_points(&core, track);
+        assert_eq!(before.len(), 3);
+
+        app.arrange_locked.set(true);
+        arm_drag(&mut app, track);
+        app.commit_auto_edit();
+        assert!(
+            app.auto_edit.is_none(),
+            "a refused commit must still consume the gesture"
+        );
+        assert_eq!(app.auto_point.get(), None);
+        assert!(app.auto_points.get().is_empty());
+        assert_eq!(
+            volume_points(&core, track),
+            before,
+            "a locked auto commit must not touch the lane"
+        );
+
+        app.arrange_locked.set(false);
+        arm_drag(&mut app, track);
+        app.commit_auto_edit();
+        let after = volume_points(&core, track);
+        assert_eq!(after.len(), 3);
+        let moved = after
+            .iter()
+            .find(|point| (point.beat - 3.0).abs() < 0.01)
+            .expect("the grabbed point must land at beat 3");
+        assert!(
+            (moved.value - 1.25).abs() < 0.001,
+            "unlocked commit must apply the drag: {moved:?}"
+        );
+        assert_eq!(app.auto_point.get(), None);
+        assert!(app.auto_points.get().is_empty());
     }
 }
