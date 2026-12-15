@@ -2,9 +2,9 @@
 use crate::ameui::*;
 use crate::ui_shared::arrange_model::{
     attach_comp_takes, attach_region_hitpoints, attach_track_visuals, group_midi_spans,
-    parse_comping_takes, parse_track_visuals, try_parse_arrange_tracks,
-    try_parse_arranger_sections, try_parse_drum_lane_names, try_parse_grooves,
-    try_parse_markers, try_parse_repeat_sections,
+    parse_comping_takes, try_parse_arrange_tracks, try_parse_arranger_sections,
+    try_parse_drum_lane_names, try_parse_grooves, try_parse_markers,
+    try_parse_repeat_sections, try_parse_track_visuals,
     try_parse_midi_notes_with_onsets, ArrangeClip,
 };
 
@@ -148,13 +148,20 @@ impl HirariAmeApp {
     }
 
     fn read_arrangement(core: &HirariCore) -> (Vec<ArrangeTrack>, Vec<PianoNote>) {
-        Self::try_read_arrangement(core).unwrap_or_default()
+        Self::try_read_arrangement(core)
+            .map(|(tracks, notes, _visuals_failed)| (tracks, notes))
+            .unwrap_or_default()
     }
 
     /// Like `read_arrangement`, but `None` when either the layout or
     /// the MIDI notes fail to parse, so the refresh gate can keep the
-    /// last good arrange state instead of blanking it.
-    fn try_read_arrangement(core: &HirariCore) -> Option<(Vec<ArrangeTrack>, Vec<PianoNote>)> {
+    /// last good arrange state instead of blanking it. A malformed
+    /// track-visuals snapshot does not fail the read; it rides along
+    /// as the third return value so the poll mirror can report it
+    /// (forced readers ignore it, as before).
+    fn try_read_arrangement(
+        core: &HirariCore,
+    ) -> Option<(Vec<ArrangeTrack>, Vec<PianoNote>, bool)> {
         let mut tracks = try_parse_arrange_tracks(&core.get_project_layout_json(), |samples| {
             core.samples_to_beats(samples)
         })?;
@@ -184,10 +191,9 @@ impl HirariAmeApp {
         // This read feeds both the poll mirror and every
         // `read_arrange_tracks` caller, so lane filtering and lane
         // colors agree everywhere.
-        attach_track_visuals(
-            &mut tracks,
-            &parse_track_visuals(&core.track_visuals_json()),
-        );
+        let visuals = try_parse_track_visuals(&core.track_visuals_json());
+        let visuals_failed = visuals.is_none();
+        attach_track_visuals(&mut tracks, &visuals.unwrap_or_default());
         let notes = try_parse_midi_notes_with_onsets(&core.midi_notes_json(), |samples| {
             core.samples_to_beats(samples)
         })?;
@@ -275,7 +281,11 @@ impl HirariAmeApp {
             take.end_beat = core.samples_to_beats(take.end_sample) as f32;
         }
         attach_comp_takes(&mut tracks, &comp_takes);
-        Some((tracks, notes.into_iter().map(|(note, _)| note).collect()))
+        Some((
+            tracks,
+            notes.into_iter().map(|(note, _)| note).collect(),
+            visuals_failed,
+        ))
     }
 
     /// Republishes lanes, markers, ruler and timeline end from the engine.
@@ -301,7 +311,7 @@ impl HirariAmeApp {
         let rev_changed_mid_read = rev_after != rev_before;
         let parsed_empty = parsed
             .as_ref()
-            .is_some_and(|(tracks, _notes)| tracks.is_empty());
+            .is_some_and(|(tracks, _notes, _visuals_failed)| tracks.is_empty());
         let current_nonempty = !self.tracks.get().is_empty();
         let decision = arrange_publish_decision(
             parse_failed,
@@ -324,7 +334,20 @@ impl HirariAmeApp {
         }
         self.clear_poll_mirror_error("arrange layout");
         self.arrange_layout_revision.set(rev_after);
-        let (tracks, notes) = parsed.expect("publish decision implies a parsed arrangement");
+        let (tracks, notes, visuals_failed) =
+            parsed.expect("publish decision implies a parsed arrangement");
+        // Track visuals ride inside the arrangement read above; a
+        // malformed snapshot publishes palette/visible defaults (as
+        // before) but is reported here, gated like the markers and
+        // groove mirrors below instead of dropping silently.
+        if visuals_failed {
+            self.note_poll_mirror_error(
+                "track visuals",
+                "track visuals parse failed".to_owned(),
+            );
+        } else {
+            self.clear_poll_mirror_error("track visuals");
+        }
         // The negative IDs are list indices and can change when another
         // group is inserted or removed. Keep the exact selected note range.
         if let Some((track_id, id)) = self.selected_clip.get().filter(|(_, id)| *id < 0) {

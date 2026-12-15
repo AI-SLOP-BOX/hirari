@@ -540,13 +540,24 @@ pub const TRACK_COLOR_PALETTE: [(&str, u32); 8] = [
     ("Pink", 0xE93D82),
 ];
 
+/// Parses `track_visuals_json()` into mirror rows. Returns `None`
+/// only on a malformed snapshot, like [`try_parse_markers`], so a
+/// poll mirror can tell a bad payload apart from an empty snapshot
+/// and report it instead of silently dropping every track to its
+/// palette/visible defaults.
+pub fn try_parse_track_visuals(
+    json: &str,
+) -> Option<Vec<hirari_core_bridge::project_contracts::TrackVisualContract>> {
+    serde_json::from_str(json).ok()
+}
+
 /// Parses `track_visuals_json()` into mirror rows. Malformed input
 /// yields no rows (the parser's `unwrap_or_default` convention), so a
 /// bad payload simply leaves every track at its defaults.
 pub fn parse_track_visuals(
     json: &str,
 ) -> Vec<hirari_core_bridge::project_contracts::TrackVisualContract> {
-    serde_json::from_str(json).unwrap_or_default()
+    try_parse_track_visuals(json).unwrap_or_default()
 }
 
 /// Attaches Core-mirror track visuals (custom color + hidden) onto
@@ -1934,5 +1945,23 @@ mod comp_lane_tests {
             None
         );
         assert_eq!(geometry.comp_take_at(lane_top, lane_height, 0, y0), None);
+    }
+}
+
+#[cfg(test)]
+mod track_visuals_parse_tests {
+    use super::*;
+
+    #[test]
+    fn try_parse_track_visuals_distinguishes_failure_from_empty() {
+        assert!(try_parse_track_visuals("not json").is_none());
+        assert!(try_parse_track_visuals("[]").is_some_and(|rows| rows.is_empty()));
+        let rows = try_parse_track_visuals(r#"[{"track_id":2,"hidden":true}]"#)
+            .expect("fixture must parse");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].track_id, 2);
+        assert!(rows[0].hidden);
+        // The legacy wrapper keeps its unwrap-to-empty contract.
+        assert!(parse_track_visuals("not json").is_empty());
     }
 }
