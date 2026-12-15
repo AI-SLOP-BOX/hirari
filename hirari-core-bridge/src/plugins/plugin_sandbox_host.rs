@@ -298,6 +298,20 @@ fn sequence_reached(completed: u64, requested: u64) -> bool {
     (completed.wrapping_sub(requested) as i64) >= 0
 }
 
+/// Initial rate for a freshly constructed host, before any gated
+/// prepare/reconfigure can run (the worker takes it as-is at spawn):
+/// supported rates pass through, everything else falls back to
+/// 44.1 kHz, the previous normalization for non-finite/non-positive
+/// input. Admission matches the shared rate range used by
+/// prepare/reconfigure.
+fn normalized_initial_sample_rate(sample_rate: f64) -> f64 {
+    if crate::dsp_limits::is_supported_sample_rate(sample_rate) {
+        sample_rate
+    } else {
+        44_100.0
+    }
+}
+
 impl SandboxHost {
     fn new(
         plugin_path: String,
@@ -307,11 +321,7 @@ impl SandboxHost {
         requested_format: String,
     ) -> Box<Self> {
         let now = Instant::now();
-        let normalized_rate = if sample_rate.is_finite() && sample_rate > 0.0 {
-            sample_rate
-        } else {
-            44100.0
-        };
+        let normalized_rate = normalized_initial_sample_rate(sample_rate);
         Box::new(Self {
             control: Mutex::new(Control {
                 plugin_path,
@@ -872,3 +882,43 @@ fn new_sandbox_host(
 /// in a `DSP::IProcessor` subclass; the marshalling below is that wrapper.
 #[path = "plugin_sandbox_chain.rs"]
 pub mod chain;
+
+#[cfg(test)]
+mod sandbox_host_initial_rate_tests {
+    use super::*;
+
+    #[test]
+    fn initial_rate_passes_supported_rates_through_and_falls_back_otherwise() {
+        for rate in [8_000.0, 44_100.0, 48_000.0, 192_000.0, 384_000.0] {
+            assert_eq!(normalized_initial_sample_rate(rate), rate, "{rate}");
+        }
+        for rate in [
+            0.0,
+            -1.0,
+            1.0,
+            7_999.9,
+            384_000.1,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            assert_eq!(normalized_initial_sample_rate(rate), 44_100.0, "{rate}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_host_uses_normalized_initial_rate_everywhere() {
+        for (given, expected) in [(48_000.0, 48_000.0), (100.0, 44_100.0), (f64::NAN, 44_100.0)] {
+            let host =
+                SandboxHost::new("unused.clap".to_owned(), given, 64, 2, "CLAP".to_owned());
+            assert_eq!(host.sample_rate(), expected, "{given}");
+            assert_eq!(
+                f64::from_bits(host.prepared_rate_bits.load(Ordering::Acquire)),
+                expected,
+                "{given}"
+            );
+            assert_eq!(lock_control(&host.control).sample_rate, expected, "{given}");
+        }
+    }
+}
