@@ -205,7 +205,15 @@ pub(in crate::ameui) fn reverse_step_pattern_notes(
         let Some(lane) = lane_pitches.iter().position(|pitch| *pitch == note.pitch) else {
             continue;
         };
-        let window = usize::from(lane_steps[lane].clamp(1, 128));
+        // An unset entry (0) mirrors across the full window, like
+        // the absent field's serde default; valid stored entries
+        // are already 1..=128, so the clamp only guards mirrors
+        // built outside the engine's validation.
+        let window = if lane_steps[lane] == 0 {
+            128
+        } else {
+            usize::from(lane_steps[lane].clamp(1, 128))
+        };
         let Ok(step) = usize::try_from(((note.start_beat / step_beats as f32).round()) as i64)
         else {
             continue;
@@ -977,6 +985,15 @@ mod tests {
         assert_eq!(reversed[0].start_beat, 15.0 * 0.25);
         assert_eq!(reversed[1].start_beat, 122.0 * 0.25);
         assert_eq!(reversed[2], notes[2], "beyond lane window untouched");
+        // Unset lane entries (0) mirror across the full 128-step
+        // window, exactly like an explicit full entry.
+        let unset = [0u8; 6];
+        let (reversed, count) =
+            reverse_step_pattern_notes(&notes, 1, &lanes, &unset, 0.25).expect("unset lanes reverse");
+        assert_eq!(count, 3);
+        assert_eq!(reversed[0].start_beat, 127.0 * 0.25);
+        assert_eq!(reversed[1].start_beat, 122.0 * 0.25);
+        assert_eq!(reversed[2].start_beat, 0.0);
         // Nothing to reverse refuses: empty list, track 0, bad grid.
         assert_eq!(reverse_step_pattern_notes(&[], 1, &lanes, &full, 0.25), None);
         assert_eq!(reverse_step_pattern_notes(&notes, 0, &lanes, &full, 0.25), None);
