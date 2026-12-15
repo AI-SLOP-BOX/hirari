@@ -10,10 +10,15 @@ impl HirariAmeApp {
         let chord_lane_card = {
             let clear_core = self.core.clone();
             let clear_feedback = self.transport_feedback.clone();
+            let clear_locked = self.arrange_locked.clone();
             let clear_button = ButtonView::new("CLEAR ALL")
                 .action_id("chords.clear_all")
                 .secondary()
                 .on_press(move |_| {
+                    if clear_locked.get() {
+                        clear_feedback.set(Some("Arrange is locked".to_owned()));
+                        return;
+                    }
                     if let Some(core) = &clear_core {
                         let report = clear_feedback.clone();
                         // `clear_chord_track` returns the removed count:
@@ -84,6 +89,7 @@ impl HirariAmeApp {
                 });
             let add_core = self.core.clone();
             let add_feedback = self.transport_feedback.clone();
+            let add_locked = self.arrange_locked.clone();
             let add_root = self.chord_root.clone();
             let add_quality = self.chord_quality.clone();
             let add_playhead = self.playhead_beats.clone();
@@ -94,6 +100,11 @@ impl HirariAmeApp {
                 .tooltip("Add (or replace) a chord symbol at the snapped playhead — notes are not inserted")
                 .disabled(self.core.is_none())
                 .on_press(move |_| {
+                    // Locked arrange refuses, like the piano-roll CHORD insert.
+                    if add_locked.get() {
+                        add_feedback.set(Some("Arrange is locked".to_owned()));
+                        return;
+                    }
                     let Some(core) = &add_core else { return };
                     let root = add_root.get().min(127);
                     let quality = add_quality.get();
@@ -252,11 +263,16 @@ impl HirariAmeApp {
                             .unwrap_or_default();
                         let del_core = self.core.clone();
                         let del_feedback = self.transport_feedback.clone();
+                        let del_locked = self.arrange_locked.clone();
                         let del_tick = tick;
                         let delete_button = ButtonView::new("DEL")
                             .action_id(format!("chords.del.{tick}"))
                             .secondary()
                             .on_press(move |_| {
+                                if del_locked.get() {
+                                    del_feedback.set(Some("Arrange is locked".to_owned()));
+                                    return;
+                                }
                                 if let Some(core) = &del_core {
                                     let report = del_feedback.clone();
                                     // The row exists, so removing its tick
@@ -625,6 +641,74 @@ mod tests {
                     original,
                     "one undo must restore both events after a collision replace"
                 );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn locked_arrange_refuses_chord_add_delete_and_clear() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                assert!(core.upsert_chord_event(0, 60, vec![0, 4, 7], "C"));
+                assert!(core.upsert_chord_event(3840, 67, vec![0, 4, 7], "G"));
+                let before = core.chord_track_json();
+
+                app.workspace_screen.set("MIDI".to_owned());
+                app.show_genesis.set(false);
+                app.show_chords.set(true);
+                // A valid add target (empty tick 1920, root/quality in
+                // range), so only the lock can refuse the buttons below.
+                app.playhead_beats.set(2.0);
+                app.chord_root.set(62);
+                app.chord_quality.set(1);
+                app.arrange_locked.set(true);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1800,
+                    },
+                )
+                .unwrap();
+
+                harness.app().transport_feedback.set(None);
+                let add = harness
+                    .find_button_by_action("chords.add_at_playhead")
+                    .expect("ADD CHORD button must paint in the chord lane card");
+                assert!(harness.click_button(add).unwrap());
+                assert_eq!(
+                    harness.app().transport_feedback.get().as_deref(),
+                    Some("Arrange is locked")
+                );
+                assert_eq!(core.chord_track_json(), before);
+
+                harness.app().transport_feedback.set(None);
+                let delete = harness
+                    .find_button_by_action("chords.del.0")
+                    .expect("DEL button must paint on the seeded C row");
+                assert!(harness.click_button(delete).unwrap());
+                assert_eq!(
+                    harness.app().transport_feedback.get().as_deref(),
+                    Some("Arrange is locked")
+                );
+                assert_eq!(core.chord_track_json(), before);
+
+                harness.app().transport_feedback.set(None);
+                let clear = harness
+                    .find_button_by_action("chords.clear_all")
+                    .expect("CLEAR ALL button must paint in the chord lane card");
+                assert!(harness.click_button(clear).unwrap());
+                assert_eq!(
+                    harness.app().transport_feedback.get().as_deref(),
+                    Some("Arrange is locked")
+                );
+                assert_eq!(core.chord_track_json(), before);
             })
             .unwrap()
             .join()
