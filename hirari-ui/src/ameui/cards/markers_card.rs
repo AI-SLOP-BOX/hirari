@@ -41,7 +41,8 @@ fn clear_marker_label_field_text(marker_id: u32, committed_label: &str) {
 
 /// Commits a marker rename from the row label field (the inspector
 /// track-name pattern: Enter submits, the SET button applies the same
-/// buffer). The label is trimmed; empty, overlong (>128 bytes) or
+/// buffer). A locked arrange refuses first, like the canvas marker
+/// drag. The label is trimmed; empty, overlong (>128 bytes) or
 /// NUL-bearing labels are refused with feedback mirroring
 /// `MarkerContract::validate`, and the mirror is left untouched. A
 /// valid label goes through the core `rename_marker`, which applies
@@ -55,7 +56,12 @@ fn commit_marker_rename(
     feedback: &State<Option<String>>,
     marker_id: u32,
     raw_label: &str,
+    arrange_locked: bool,
 ) -> bool {
+    if arrange_locked {
+        feedback.set(Some("Arrange is locked".to_owned()));
+        return false;
+    }
     let label = raw_label.trim();
     if label.is_empty() {
         feedback.set(Some("Marker label rejected: label is empty".to_owned()));
@@ -109,6 +115,7 @@ impl HirariAmeApp {
         let add_marker_playhead = self.playhead_beats.clone();
         let add_marker_refresh = self.markers.clone();
         let add_marker_feedback = self.transport_feedback.clone();
+        let add_marker_locked = self.arrange_locked.clone();
         let add_marker_button = ButtonView::new("ADD MARKER")
             // The ButtonView wrapper swaps conventional labels for icon-only
             // content ("marker" matched the ADD MARKER label), which is why
@@ -118,6 +125,11 @@ impl HirariAmeApp {
             .action_id("markers.add")
             .secondary()
             .on_press(move |_| {
+                // Locked arrange refuses, like the canvas marker drag.
+                if add_marker_locked.get() {
+                    add_marker_feedback.set(Some("Arrange is locked".to_owned()));
+                    return;
+                }
                 let Some(core) = &add_marker_core else { return };
                 let markers = add_marker_refresh.get();
                 let next_id = markers.iter().map(|marker| marker.id).max().unwrap_or(0) + 1;
@@ -136,11 +148,16 @@ impl HirariAmeApp {
         let add_range_feedback = self.transport_feedback.clone();
         let add_range_start = self.cycle_start_beats.clone();
         let add_range_end = self.cycle_end_beats.clone();
+        let add_range_locked = self.arrange_locked.clone();
         let add_range_button = ButtonView::new("ADD RANGE")
             .content(ame_kit::button_glyph(View::Text("ADD RANGE".to_owned())))
             .action_id("markers.add_range")
             .secondary()
             .on_press(move |_| {
+                if add_range_locked.get() {
+                    add_range_feedback.set(Some("Arrange is locked".to_owned()));
+                    return;
+                }
                 let Some(core) = &add_range_core else { return };
                 let start = f64::from(add_range_start.get());
                 let end = f64::from(add_range_end.get());
@@ -194,10 +211,15 @@ impl HirariAmeApp {
             let delete_core = self.core.clone();
             let delete_refresh = self.markers.clone();
             let delete_feedback = self.transport_feedback.clone();
+            let delete_locked = self.arrange_locked.clone();
             let delete_button = ButtonView::new("DEL")
                 .action_id(format!("markers.delete.{id}"))
                 .secondary()
                 .on_press(move |_| {
+                    if delete_locked.get() {
+                        delete_feedback.set(Some("Arrange is locked".to_owned()));
+                        return;
+                    }
                     let Some(core) = &delete_core else { return };
                     let report = delete_feedback.clone();
                     if engine_checked(core.delete_marker(id), "Delete marker", move |msg| {
@@ -226,6 +248,7 @@ impl HirariAmeApp {
             let change_committed = rename_committed.clone();
             let submit_id = id;
             let submit_committed = rename_committed.clone();
+            let submit_locked = self.arrange_locked.clone();
             let label_field = TextFieldView::new(
                 rename_initial,
                 format!("marker {id} label (Enter to apply)"),
@@ -244,6 +267,7 @@ impl HirariAmeApp {
                     &rename_feedback,
                     submit_id,
                     &text,
+                    submit_locked.get(),
                 ) {
                     clear_marker_label_field_text(submit_id, &submit_committed);
                 }
@@ -253,6 +277,7 @@ impl HirariAmeApp {
             let apply_feedback = self.transport_feedback.clone();
             let apply_id = id;
             let apply_committed = rename_committed;
+            let apply_locked = self.arrange_locked.clone();
             let rename_button = ButtonView::new("SET")
                 .action_id(format!("markers.rename.{id}"))
                 .tooltip("Apply this marker label (Enter in the label field applies too)")
@@ -265,6 +290,7 @@ impl HirariAmeApp {
                         &apply_feedback,
                         apply_id,
                         &text,
+                        apply_locked.get(),
                     ) {
                         clear_marker_label_field_text(apply_id, &apply_committed);
                     }
@@ -548,6 +574,90 @@ mod tests {
     }
 
     #[test]
+    fn locked_arrange_refuses_marker_add_range_and_delete() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                app.workspace_screen.set("PROJECT".to_owned());
+                app.show_genesis.set(false);
+                assert!(core.upsert_marker(777, "Seed", 8.0, "#646496"));
+                for _ in 0..12 {
+                    app.poll_engine();
+                }
+                // A valid cycle range and playhead, so only the lock
+                // can refuse the adds below.
+                let start_sample = core.beats_to_samples(4.0);
+                let end_sample = core.beats_to_samples(12.0);
+                assert!(core.set_cycle_range(start_sample, end_sample, true));
+                app.cycle_start_beats.set(4.0);
+                app.cycle_end_beats.set(12.0);
+                app.playhead_beats.set(2.0);
+                app.arrange_locked.set(true);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1240,
+                        height: 1400,
+                    },
+                )
+                .unwrap();
+                let before = core.markers_json();
+                let mirror_before = harness.app().markers.get().len();
+                assert!(
+                    harness
+                        .app()
+                        .markers
+                        .get()
+                        .iter()
+                        .any(|marker| marker.id == 777),
+                    "poll must mirror the seeded marker"
+                );
+
+                harness.app().transport_feedback.set(None);
+                let add_point = harness
+                    .find_button("ADD MARKER")
+                    .expect("ADD MARKER button must paint");
+                assert!(harness.click_button(add_point).unwrap());
+                assert_eq!(
+                    harness.app().transport_feedback.get().as_deref(),
+                    Some("Arrange is locked")
+                );
+                assert_eq!(core.markers_json(), before);
+                assert_eq!(harness.app().markers.get().len(), mirror_before);
+
+                harness.app().transport_feedback.set(None);
+                let add_range = harness
+                    .find_button("ADD RANGE")
+                    .expect("ADD RANGE button must paint beside ADD MARKER");
+                assert!(harness.click_button(add_range).unwrap());
+                assert_eq!(
+                    harness.app().transport_feedback.get().as_deref(),
+                    Some("Arrange is locked")
+                );
+                assert_eq!(core.markers_json(), before);
+                assert_eq!(harness.app().markers.get().len(), mirror_before);
+
+                harness.app().transport_feedback.set(None);
+                let delete = harness
+                    .find_button_by_action("markers.delete.777")
+                    .expect("delete button must paint on the seeded row");
+                assert!(harness.click_button(delete).unwrap());
+                assert_eq!(
+                    harness.app().transport_feedback.get().as_deref(),
+                    Some("Arrange is locked")
+                );
+                assert_eq!(core.markers_json(), before);
+                assert_eq!(harness.app().markers.get().len(), mirror_before);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
     fn rename_helper_refuses_invalid_and_commits_valid_labels() {
         let context = ame_ui::app::StateContext::default();
         let app = create_app(&context, None, None);
@@ -573,6 +683,7 @@ mod tests {
             &app.transport_feedback,
             777,
             "   ",
+            false,
         ));
         assert_eq!(
             app.transport_feedback.get().as_deref(),
@@ -589,6 +700,7 @@ mod tests {
             &app.transport_feedback,
             777,
             &"x".repeat(129),
+            false,
         ));
         assert_eq!(
             app.transport_feedback.get().as_deref(),
@@ -600,6 +712,7 @@ mod tests {
             &app.transport_feedback,
             777,
             "Bad\0Name",
+            false,
         ));
         assert_eq!(
             app.transport_feedback.get().as_deref(),
@@ -614,6 +727,7 @@ mod tests {
             &app.transport_feedback,
             999,
             "Valid",
+            false,
         ));
         assert_eq!(
             app.transport_feedback.get().as_deref(),
@@ -626,12 +740,30 @@ mod tests {
             &app.transport_feedback,
             777,
             "Valid",
+            false,
         ));
         assert_eq!(
             app.transport_feedback.get().as_deref(),
             Some("Rename marker FAILED")
         );
         assert_eq!(core.markers_json(), before);
+
+        // Locked arrange refuses a valid label the same way, before
+        // any validation or core call.
+        assert!(!commit_marker_rename(
+            &app.core,
+            &app.markers,
+            &app.transport_feedback,
+            777,
+            "LockedOut",
+            true,
+        ));
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Arrange is locked")
+        );
+        assert_eq!(core.markers_json(), before);
+        assert_eq!(mirror_label(777), "Original");
 
         // Valid label: trimmed, committed to the stored row with
         // beat/end/color preserved, and mirrored.
@@ -641,6 +773,7 @@ mod tests {
             &app.transport_feedback,
             777,
             "  Chorus  ",
+            false,
         ));
         assert_eq!(
             app.transport_feedback.get().as_deref(),
@@ -669,6 +802,7 @@ mod tests {
             &app.transport_feedback,
             778,
             "Chorus",
+            false,
         ));
         assert_eq!(mirror_label(777), "Chorus");
         assert_eq!(mirror_label(778), "Chorus");
