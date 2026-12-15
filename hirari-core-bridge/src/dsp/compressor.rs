@@ -254,9 +254,20 @@ impl DynamicCompressorEngine {
     }
 
     pub fn get_tail_samples(&self) -> u32 {
-        let release = self.release_ms().clamp(0.1, 2000.0) as f64;
-        (self.lookahead_samples as f64 + release * 0.001 * self.sample_rate * 7.0)
-            .min(30.0 * self.sample_rate) as u32
+        // prepare_to_play/audit_compressor gate on the shared dsp_limits
+        // range with the 44_100 default, so a stored rate outside it must
+        // size the tail (release derivation included) from that default
+        // instead of the unsupported stored rate.
+        let rate = if crate::dsp_limits::is_supported_sample_rate(self.sample_rate) {
+            self.sample_rate
+        } else {
+            44_100.0
+        };
+        let release_ms = (-1.0
+            / (rate * self.release_alpha.max(1.0e-6).ln() as f64)
+            * 1000.0) as f32;
+        let release = release_ms.clamp(0.1, 2000.0) as f64;
+        (self.lookahead_samples as f64 + release * 0.001 * rate * 7.0).min(30.0 * rate) as u32
     }
 
     pub fn audit_compressor(&self) -> bool {
@@ -467,6 +478,50 @@ mod tests {
         let mut compressor = DynamicCompressorEngine::new(48_000.0);
         compressor.current_gr = f32::NAN;
         assert!(!compressor.audit_compressor());
+    }
+
+    #[test]
+    fn tail_samples_fall_back_to_the_module_default_for_an_unsupported_stored_rate() {
+        // prepare_to_play/audit_compressor gate on the shared dsp_limits
+        // range, so a stored rate outside it must use the same 44_100
+        // fallback here instead of sizing the tail from it.
+        fn expected_tail(rate: f64, compressor: &DynamicCompressorEngine) -> u32 {
+            let release_ms = (-1.0
+                / (rate * compressor.release_alpha.max(1.0e-6).ln() as f64)
+                * 1000.0) as f32;
+            let release = release_ms.clamp(0.1, 2000.0) as f64;
+            (compressor.lookahead_samples as f64 + release * 0.001 * rate * 7.0).min(30.0 * rate)
+                as u32
+        }
+
+        for accepted in [8_000.0, 48_000.0, 384_000.0] {
+            let mut compressor = DynamicCompressorEngine::new(accepted);
+            compressor.set_release(120.0);
+            compressor.lookahead_samples = 100;
+            assert_eq!(
+                compressor.get_tail_samples(),
+                expected_tail(accepted, &compressor),
+                "{accepted} must be used as-is"
+            );
+            assert!(compressor.audit_compressor(), "{accepted} must pass audit");
+        }
+
+        let mut compressor = DynamicCompressorEngine::new(48_000.0);
+        compressor.set_release(120.0);
+        compressor.lookahead_samples = 100;
+        let fallback_tail = expected_tail(44_100.0, &compressor);
+        for rejected in [0.0, -1.0, 100.0, 7_999.9, 384_000.1, 1.0e9, f64::NAN, f64::INFINITY] {
+            compressor.sample_rate = rejected;
+            assert_eq!(
+                compressor.get_tail_samples(),
+                fallback_tail,
+                "{rejected} must fall back to the module default"
+            );
+            assert!(
+                !compressor.audit_compressor(),
+                "{rejected} must be refused by audit"
+            );
+        }
     }
 }
 
