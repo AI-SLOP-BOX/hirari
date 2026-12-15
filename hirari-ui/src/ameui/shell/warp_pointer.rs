@@ -164,13 +164,17 @@ impl HirariAmeApp {
         // clip WITHOUT any warp markers edits transient hitpoints
         // instead — hitpoints are the transient markers, so the
         // warp tool is their natural home when no manual warps
-        // exist to disambiguate. Locked clips refuse in
-        // `hitpoint_down` with feedback.
+        // exist to disambiguate. Locked clips refuse with feedback
+        // in both modes (`hitpoint_down`, and the warp branch below).
         if !clip.midi && clip.warp_markers.is_empty() {
             return self.hitpoint_down(&clip, track_id, clip_id, x);
         }
-        if clip.midi || clip.locked || (f64::from(clip.warp_ratio) - 1.0).abs() > 1.0e-9 {
+        if clip.midi || (f64::from(clip.warp_ratio) - 1.0).abs() > 1.0e-9 {
             return false;
+        }
+        if clip.locked || self.arrange_locked.get() {
+            self.set_transport_feedback("WARP MARKERS: CLIP LOCKED".to_owned());
+            return true;
         }
         let span = self.warp_span_samples(&clip);
         if span == 0 {
@@ -879,6 +883,31 @@ mod warp_up_tests {
         (app, core, track, clip_id, x_quarter, y, x_half)
     }
 
+    /// `hitpoint_app` plus one warp marker at sample 100, so presses
+    /// take the warp-marker branch of `warp_down` instead of the
+    /// hitpoint fallback.
+    fn warp_marker_app() -> (
+        HirariAmeApp,
+        std::rc::Rc<HirariCore>,
+        u32,
+        i32,
+        f64,
+        f64,
+        f64,
+    ) {
+        let (mut app, core, track, clip_id, x_quarter, y, x_half) = hitpoint_app();
+        assert!(core.set_region_warp_markers(track, clip_id as u32, &[100], &[100], &[0]));
+        app.refresh_arrange_state(&core);
+        let tracks = visible_arrange_tracks(app.tracks.get());
+        let clip = tracks
+            .iter()
+            .flat_map(|track| track.clips.iter())
+            .find(|clip| clip.id == clip_id)
+            .expect("clip survives refresh");
+        assert_eq!(clip.warp_markers, vec![(100, 100)]);
+        (app, core, track, clip_id, x_quarter, y, x_half)
+    }
+
     #[test]
     fn warp_tool_hitpoint_gesture_commits_once_on_release() {
         let (mut app, core, track, clip_id, x1, y, x2) = hitpoint_app();
@@ -938,6 +967,55 @@ mod warp_up_tests {
             Some("HITPOINTS: CLIP LOCKED")
         );
         assert!(core.region_hitpoints(track, clip_id as u32).is_empty());
+    }
+
+    #[test]
+    fn warp_tool_warp_marker_press_when_arrange_locked_refuses_with_feedback() {
+        let (mut app, core, _track, clip_id, x1, y, _) = warp_marker_app();
+        app.arrange_locked.set(true);
+        assert!(app.on_canvas_pointer_event("arrange", pointer(CanvasPointerPhase::Down, x1, y)));
+        assert!(app.warp_working.is_none());
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("WARP MARKERS: CLIP LOCKED")
+        );
+        app.refresh_arrange_state(&core);
+        let tracks = visible_arrange_tracks(app.tracks.get());
+        let clip = tracks
+            .iter()
+            .flat_map(|track| track.clips.iter())
+            .find(|clip| clip.id == clip_id)
+            .expect("clip survives refresh");
+        assert_eq!(
+            clip.warp_markers,
+            vec![(100, 100)],
+            "a locked press must not rewrite warp markers"
+        );
+    }
+
+    #[test]
+    fn warp_tool_warp_marker_press_on_locked_clip_refuses_with_feedback() {
+        let (mut app, core, track, clip_id, x1, y, _) = warp_marker_app();
+        assert!(core.set_region_locked(track, clip_id as u32, true));
+        app.refresh_arrange_state(&core);
+        assert!(app.on_canvas_pointer_event("arrange", pointer(CanvasPointerPhase::Down, x1, y)));
+        assert!(app.warp_working.is_none());
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("WARP MARKERS: CLIP LOCKED")
+        );
+        app.refresh_arrange_state(&core);
+        let tracks = visible_arrange_tracks(app.tracks.get());
+        let clip = tracks
+            .iter()
+            .flat_map(|track| track.clips.iter())
+            .find(|clip| clip.id == clip_id)
+            .expect("clip survives refresh");
+        assert_eq!(
+            clip.warp_markers,
+            vec![(100, 100)],
+            "a locked press must not rewrite warp markers"
+        );
     }
 
     #[test]
