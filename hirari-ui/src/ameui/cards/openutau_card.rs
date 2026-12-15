@@ -7,6 +7,7 @@ impl HirariAmeApp {
         let open_score_source = self.openutau_source.clone();
         let score_busy = dialog_slot_pending(&open_score_source);
         let score_save_dialog_open = self.save_dialog_open.clone();
+        let score_caption = self.openutau_caption.clone();
         let open_score_button = ButtonView::new("OPEN USTX")
             .content(icons::centered_button_icon("open", 40, 36))
             .tooltip("Open vocal score")
@@ -15,6 +16,7 @@ impl HirariAmeApp {
             .disabled(score_busy)
             .on_press(move |_| {
                 if score_save_dialog_open.get() || dialog_slot_pending(&open_score_source) {
+                    score_caption.set("OPEN USTX: ANOTHER FILE DIALOG IS OPEN".to_owned());
                     return;
                 }
                 let dialog = ame_ui::platform::NativeFileDialog::new()
@@ -75,6 +77,7 @@ impl HirariAmeApp {
         let open_render_source = self.openutau_render.clone();
         let render_busy = dialog_slot_pending(&open_render_source);
         let render_save_dialog_open = self.save_dialog_open.clone();
+        let render_caption = self.openutau_caption.clone();
         let pick_render_button = ButtonView::new("PICK RENDER")
             .content(icons::centered_button_icon("folder", 40, 36))
             .tooltip("Choose vocal render")
@@ -83,6 +86,7 @@ impl HirariAmeApp {
             .disabled(render_busy)
             .on_press(move |_| {
                 if render_save_dialog_open.get() || dialog_slot_pending(&open_render_source) {
+                    render_caption.set("PICK RENDER: ANOTHER FILE DIALOG IS OPEN".to_owned());
                     return;
                 }
                 let dialog = ame_ui::platform::NativeFileDialog::new()
@@ -187,5 +191,76 @@ impl HirariAmeApp {
         ])]);
 
         openutau_card
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn openutau_dialog_buttons_report_while_another_file_dialog_is_open() {
+        // Both picker buttons in this card must refuse a second
+        // dialog with a caption line instead of returning silently,
+        // and neither may launch a dialog behind the already-open
+        // one. One fresh harness per button: a click rebuilds the
+        // retained layout.
+        for (action_id, expected_caption) in [
+            (
+                "openutau.open",
+                "OPEN USTX: ANOTHER FILE DIALOG IS OPEN",
+            ),
+            (
+                "openutau.pick_render",
+                "PICK RENDER: ANOTHER FILE DIALOG IS OPEN",
+            ),
+        ] {
+            std::thread::Builder::new()
+                .stack_size(8 * 1024 * 1024)
+                .spawn(move || {
+                    let context = ame_ui::app::StateContext::default();
+                    let mut app = create_app(&context, None, None);
+                    app.show_genesis.set(false);
+                    app.workspace_screen.set("AUDIO".to_owned());
+                    app.openutau_caption.set(String::new());
+                    // The page scroll view sizes its clip from this
+                    // state, which the harness viewport alone does
+                    // not update (the flex-card test precedent);
+                    // match the harness. The AUDIO page stacks
+                    // several cards above this one, so the clip
+                    // must be tall enough for its buttons to paint.
+                    app.viewport_height.set(12000);
+                    let mut harness = ame_ui::testing::UiTestHarness::new(
+                        app,
+                        ame_ui::app::Viewport {
+                            width: 1600,
+                            height: 12000,
+                        },
+                    )
+                    .unwrap();
+                    harness.app().save_dialog_open.set(true);
+                    let _ = harness.refresh();
+                    let button = harness
+                        .find_button_by_action(action_id)
+                        .expect("openutau dialog button must paint");
+                    let _ = harness.click_button(button);
+                    assert_eq!(
+                        harness.app().openutau_caption.get(),
+                        expected_caption,
+                        "{action_id} must report the dialog conflict"
+                    );
+                    let slot_empty = match action_id {
+                        "openutau.open" => harness.app().openutau_source.borrow().is_empty(),
+                        _ => harness.app().openutau_render.borrow().is_empty(),
+                    };
+                    assert!(
+                        slot_empty,
+                        "{action_id} must not launch a dialog behind the open one"
+                    );
+                })
+                .unwrap()
+                .join()
+                .unwrap();
+        }
     }
 }
