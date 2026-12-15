@@ -413,7 +413,11 @@ impl AutomationOrchestrator {
 
     /// INDUSTRIAL: Smooths the parameter values with exponential smoothing and absolute precision.
     pub fn process_smoothing(&self, num_samples: u32) -> f32 {
-        if num_samples == 0 || !self.sample_rate.is_finite() || self.sample_rate <= 0.0 {
+        // Same shared range as the constructor and `audit_automation`:
+        // a rate outside it (e.g. deserialized in) must not smooth.
+        if num_samples == 0
+            || !crate::dsp_limits::is_supported_sample_rate(f64::from(self.sample_rate))
+        {
             return 0.0;
         }
         let exponent = -(num_samples as f32) / (self.sample_rate * 0.005);
@@ -518,5 +522,41 @@ mod tests {
         );
         assert!((automation.resolve_value_at(1, 25) - 0.25).abs() < 1e-6);
         assert!((automation.resolve_value_at(1, 75) - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn smoothing_refuses_rates_outside_the_supported_range() {
+        let mut automation = AutomationOrchestrator::new(48_000.0);
+        for accepted in [8_000.0f32, 48_000.0, 384_000.0] {
+            automation.sample_rate = accepted;
+            assert!(
+                automation.process_smoothing(512) > 0.0,
+                "rate {accepted} must still smooth"
+            );
+            assert!(automation.audit_automation(), "rate {accepted} must audit");
+        }
+        for rejected in [
+            0.0f32,
+            -1.0,
+            100.0,
+            7_999.0,
+            384_001.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ] {
+            automation.sample_rate = rejected;
+            assert_eq!(
+                automation.process_smoothing(512),
+                0.0,
+                "rate {rejected} must not smooth"
+            );
+            assert!(!automation.audit_automation(), "rate {rejected} must not audit");
+        }
+        // A refused rate leaves the smoothed value where it was.
+        automation.sample_rate = 100.0;
+        let mut current = 0.25_f32;
+        assert!(automation.smooth_parameter(&mut current, 1.0, 512));
+        assert_eq!(current, 0.25);
     }
 }
