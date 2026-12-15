@@ -125,7 +125,11 @@ impl HirariCore {
         let Some(h) = self.tempo_edit() else {
             return false;
         };
-        if !h.sample_rate.is_finite() || h.sample_rate <= 0.0 {
+        // Writing a signature anchors the map at the authoring rate (see
+        // `hirari_tempo_map_clear`), so only the shared supported range
+        // may commit; a merely positive rate would be refused by the
+        // save/load gates after the edit already reported success.
+        if !crate::dsp_limits::is_supported_sample_rate(h.sample_rate) {
             return false;
         }
         let before = signature_at(h.tempo, beat);
@@ -157,7 +161,9 @@ impl HirariCore {
         let Some(h) = self.tempo_edit() else {
             return false;
         };
-        if !h.sample_rate.is_finite() || h.sample_rate <= 0.0 {
+        // Erasing replays through the same anchor, so it holds the same
+        // shared supported range as the write above.
+        if !crate::dsp_limits::is_supported_sample_rate(h.sample_rate) {
             return false;
         }
         let Some(before) = signature_at(h.tempo, beat) else {
@@ -380,4 +386,54 @@ pub unsafe extern "C" fn hirari_tempo_edit_set_tempo(
         playhead,
         bpm,
     )
+}
+
+#[cfg(test)]
+mod signature_rate_gate_tests {
+    use crate::HirariCore;
+
+    fn set_device_rate(core: &HirariCore, rate: f64) {
+        let engine = core.engine_opt().expect("offline core engine");
+        let block = engine.get_core().block();
+        unsafe {
+            crate::engine_block_host::hirari_engine_block_set_device_format(block, rate, 512);
+        }
+    }
+
+    #[test]
+    fn time_signature_edits_refuse_rates_outside_the_shared_range() {
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        assert!(core.set_time_signature_event(2.0, 4, 4));
+        let seeded = core.get_time_signature_events();
+        for rejected in [100.0, 7_999.9, 384_000.1, 1.0e9, f64::NAN, f64::INFINITY] {
+            set_device_rate(&core, rejected);
+            assert!(
+                !core.set_time_signature_event(4.0, 3, 4),
+                "rate {rejected} must refuse signature writes"
+            );
+            assert!(
+                !core.remove_time_signature_event(2.0),
+                "rate {rejected} must refuse signature erases"
+            );
+            set_device_rate(&core, 44_100.0);
+            assert_eq!(
+                core.get_time_signature_events(),
+                seeded,
+                "a refused edit at rate {rejected} must leave signatures untouched"
+            );
+        }
+        for accepted_rate in [
+            crate::dsp_limits::MIN_SAMPLE_RATE,
+            crate::dsp_limits::MAX_SAMPLE_RATE,
+        ] {
+            set_device_rate(&core, accepted_rate);
+            assert!(
+                core.set_time_signature_event(4.0, 3, 4),
+                "rate {accepted_rate} must stay admitted"
+            );
+            assert!(core.remove_time_signature_event(4.0));
+        }
+        set_device_rate(&core, 44_100.0);
+        assert_eq!(core.get_time_signature_events(), seeded);
+    }
 }
