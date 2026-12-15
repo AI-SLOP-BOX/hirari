@@ -20,8 +20,9 @@ pub unsafe extern "C" fn hirari_stem_split_reference(
         || channels == 0
         || channels as usize > MAX_CHANNELS
         || samples == 0
-        || !sample_rate.is_finite()
-        || sample_rate <= 0.0
+        // Mirrors the production kernel entrance: only the shared
+        // supported-rate range is admitted.
+        || !crate::dsp_limits::is_supported_sample_rate(sample_rate)
     {
         return false;
     }
@@ -62,4 +63,70 @@ pub unsafe extern "C" fn hirari_stem_split_reference(
         }
     }
     true
+}
+
+#[cfg(test)]
+mod sample_rate_gate_tests {
+    use super::hirari_stem_split_reference;
+
+    fn run(rate: f64, drums: &mut [f32]) -> bool {
+        let input = [0.5_f32; 4];
+        let mut bass = [9.0_f32; 4];
+        let mut vocals = [9.0_f32; 4];
+        let mut other = [9.0_f32; 4];
+        let input_ptrs = [input.as_ptr()];
+        let mut drum_ptrs = [drums.as_mut_ptr()];
+        let mut bass_ptrs = [bass.as_mut_ptr()];
+        let mut vocal_ptrs = [vocals.as_mut_ptr()];
+        let mut other_ptrs = [other.as_mut_ptr()];
+        unsafe {
+            hirari_stem_split_reference(
+                input_ptrs.as_ptr(),
+                drum_ptrs.as_mut_ptr(),
+                bass_ptrs.as_mut_ptr(),
+                vocal_ptrs.as_mut_ptr(),
+                other_ptrs.as_mut_ptr(),
+                1,
+                4,
+                rate,
+            )
+        }
+    }
+
+    #[test]
+    fn out_of_range_rates_are_refused_without_writing() {
+        for rejected in [
+            0.0,
+            -1.0,
+            1.0,
+            100.0,
+            7_999.9,
+            384_000.1,
+            1.0e9,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let mut drums = [9.0_f32; 4];
+            assert!(!run(rejected, &mut drums), "{rejected} must be refused");
+            assert!(
+                drums.iter().all(|value| *value == 9.0),
+                "{rejected} must not write outputs"
+            );
+        }
+    }
+
+    #[test]
+    fn supported_rates_are_admitted_at_both_bounds() {
+        for accepted in [
+            crate::dsp_limits::MIN_SAMPLE_RATE,
+            44_100.0,
+            48_000.0,
+            crate::dsp_limits::MAX_SAMPLE_RATE,
+        ] {
+            let mut drums = [9.0_f32; 4];
+            assert!(run(accepted, &mut drums), "{accepted} must be admitted");
+            assert_eq!(drums[0], 0.5, "{accepted}");
+        }
+    }
 }
