@@ -777,7 +777,11 @@ pub unsafe extern "C" fn hirari_effect_chain_set_sample_rate(
     let Some(host) = (unsafe { host(state) }) else {
         return false;
     };
-    if !sample_rate.is_finite() || sample_rate <= 0.0 || block_size == 0 {
+    // Admission uses the shared rate range: the stored rate is forwarded to
+    // every entry's prepare, where the internal nodes already gate on it
+    // (falling back to 44.1 kHz) while a sandbox worker would take the rate
+    // as-is, so an out-of-range rate would run one chain at two rates.
+    if !crate::dsp_limits::is_supported_sample_rate(sample_rate) || block_size == 0 {
         return false;
     }
     let mut guard = inner_ref(host);

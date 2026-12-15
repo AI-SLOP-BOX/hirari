@@ -161,6 +161,53 @@ fn traversal_runs_the_published_nodes() {
 }
 
 #[test]
+fn set_sample_rate_refuses_rates_outside_the_shared_range() {
+    // The stored rate is forwarded to every entry's prepare: internal nodes
+    // gate on the shared dsp_limits range (44.1 kHz fallback), while a
+    // sandbox worker accepts any positive rate as its device rate. Admission
+    // must refuse out-of-range rates and keep the previously stored rate.
+    let state = chain();
+    assert!(unsafe { hirari_effect_chain_add_builtin(state, 1, false, false) });
+    assert!(unsafe { hirari_effect_chain_set_sample_rate(state, 48_000.0, 256) });
+    for rejected in [
+        0.0,
+        -1.0,
+        100.0,
+        1_000.0,
+        7_999.9,
+        384_000.1,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ] {
+        assert!(
+            !unsafe { hirari_effect_chain_set_sample_rate(state, rejected, 256) },
+            "{rejected} must be refused"
+        );
+        let host_ref = unsafe { host(state) }.expect("live chain");
+        assert_eq!(
+            inner_ref(host_ref).sample_rate,
+            48_000.0,
+            "{rejected} must leave the stored rate untouched"
+        );
+    }
+    for accepted in [
+        crate::dsp_limits::MIN_SAMPLE_RATE,
+        44_100.0,
+        48_000.0,
+        crate::dsp_limits::MAX_SAMPLE_RATE,
+    ] {
+        assert!(
+            unsafe { hirari_effect_chain_set_sample_rate(state, accepted, 256) },
+            "{accepted} must be accepted"
+        );
+        let host_ref = unsafe { host(state) }.expect("live chain");
+        assert_eq!(inner_ref(host_ref).sample_rate, accepted);
+    }
+    unsafe { hirari_effect_chain_destroy(state) };
+}
+
+#[test]
 fn clear_retires_nodes_and_metrics_stay_readable() {
     let state = chain();
     assert!(unsafe { hirari_effect_chain_add_builtin(state, 0, false, false) });
