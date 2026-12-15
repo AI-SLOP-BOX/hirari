@@ -18,7 +18,11 @@ impl ExternalSyncRuntime {
     }
 
     fn set_rate(&mut self, bpm: f64) {
-        if bpm.is_finite() && bpm > 1.0 && bpm < 1000.0 {
+        // The shared project tempo range: the tick dispatcher already
+        // filters to 20..=300 BPM before calling in, so the direct
+        // setter must refuse the same out-of-range rates instead of
+        // admitting clocks the transport would never accept.
+        if bpm.is_finite() && (20.0..=300.0).contains(&bpm) {
             self.bpm = bpm;
         }
     }
@@ -89,12 +93,27 @@ mod tests {
     #[test]
     fn rejects_out_of_range_clock_rates() {
         let mut runtime = ExternalSyncRuntime::new();
-        for rejected in [f64::NAN, f64::INFINITY, 1.0, 0.5, 1000.0, -120.0] {
+        for rejected in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -120.0,
+            0.0,
+            0.5,
+            1.0,
+            19.9,
+            300.1,
+            500.0,
+            999.9,
+            1000.0,
+        ] {
             runtime.set_rate(rejected);
             assert_eq!(runtime.bpm, 120.0, "{rejected} must be rejected");
         }
-        runtime.set_rate(140.5);
-        assert_eq!(runtime.bpm, 140.5);
+        for accepted in [20.0, 140.5, 300.0] {
+            runtime.set_rate(accepted);
+            assert_eq!(runtime.bpm, accepted, "{accepted} must be kept");
+        }
     }
 
     #[test]
