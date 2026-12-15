@@ -59,7 +59,9 @@ impl MasterLimiter {
             .map_or(left.len(), |right| left.len().min(right.len()));
         let mut right = right.map(|right| &mut right[..frames]);
         let left = &mut left[..frames];
-        let sample_rate = if self.sample_rate.is_finite() && self.sample_rate > 0.0 {
+        // Same shared range `prepare` admits the stored rate through: a
+        // rate outside it must not shape the release/lookahead math.
+        let sample_rate = if crate::dsp_limits::is_supported_sample_rate(self.sample_rate) {
             self.sample_rate
         } else {
             44_100.0
@@ -253,10 +255,56 @@ pub unsafe extern "C" fn hirari_master_limiter_tail(state: *const c_void) -> u32
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "dsp-differential-reference")]
     use super::MasterLimiter;
     #[cfg(feature = "dsp-differential-reference")]
     use std::sync::atomic::Ordering;
+
+    fn run(limiter: &mut MasterLimiter) -> Vec<f32> {
+        let mut samples: Vec<f32> = (0..512)
+            .map(|frame| {
+                if frame % 97 == 0 {
+                    1.4
+                } else {
+                    (frame as f32 * 0.037).sin() * 0.73
+                }
+            })
+            .collect();
+        limiter.process(&mut samples, None);
+        samples
+    }
+
+    #[test]
+    fn process_uses_the_shared_rate_range_like_prepare() {
+        // `prepare` admits only the shared 8000..=384000 range (44_100
+        // fallback); the stored rate `process` reads must be held to the
+        // same range instead of any positive value.
+        let fallback = run(&mut MasterLimiter::new(44_100.0));
+        for rejected in [0.0, -1.0, 100.0, 7_999.0, 384_001.0, 1.0e9, f64::NAN, f64::INFINITY] {
+            let mut limiter = MasterLimiter::new(48_000.0);
+            limiter.sample_rate = rejected;
+            assert_eq!(
+                run(&mut limiter),
+                fallback,
+                "rate {rejected} must fall back to 44100 in process"
+            );
+        }
+        for accepted in [8_000.0, 384_000.0] {
+            let mut stored = MasterLimiter::new(48_000.0);
+            stored.sample_rate = accepted;
+            assert_eq!(
+                run(&mut stored),
+                run(&mut MasterLimiter::new(accepted)),
+                "rate {accepted} must process at its own rate"
+            );
+            let mut stored = MasterLimiter::new(48_000.0);
+            stored.sample_rate = accepted;
+            assert_ne!(
+                run(&mut stored),
+                fallback,
+                "rate {accepted} must not collapse onto the 44100 fallback"
+            );
+        }
+    }
 
     #[cfg(feature = "dsp-differential-reference")]
     unsafe extern "C" {
