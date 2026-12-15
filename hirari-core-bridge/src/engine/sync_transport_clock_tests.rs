@@ -114,6 +114,54 @@ mod system_link_tests {
         assert!(!runtime.self_test());
         assert!(!runtime.set_online(true));
     }
+
+    #[test]
+    fn system_link_tempos_stay_in_the_project_bpm_range() {
+        // Peer admission: tempo_micros_bpm is bpm * 1e6, so the shared
+        // project range 20..=300 BPM is 20_000_000..=300_000_000 here.
+        let mut runtime = online_runtime(1, "Studio A", 0);
+        assert!(runtime.upsert_peer(peer(2, "Studio B")));
+        for rejected in [0, 999_999, 1_000_000, 19_999_999, 300_000_001, 999_000_000] {
+            let mut candidate = peer(2, "Studio B");
+            candidate.tempo_micros_bpm = rejected;
+            assert!(!runtime.upsert_peer(candidate), "peer tempo {rejected} must be refused");
+            assert_eq!(
+                runtime.peers[&2].tempo_micros_bpm, 120_000_000,
+                "a refused peer update leaves the stored peer untouched"
+            );
+        }
+        for accepted in [20_000_000, 120_000_000, 300_000_000] {
+            let mut candidate = peer(2, "Studio B");
+            candidate.tempo_micros_bpm = accepted;
+            assert!(runtime.upsert_peer(candidate), "peer tempo {accepted} must stay admitted");
+            assert_eq!(runtime.peers[&2].tempo_micros_bpm, accepted);
+        }
+
+        // Packet admission uses the same range in BPM, and a refusal
+        // consumes no sequence number.
+        let mut sender = online_runtime(1, "Studio A", 0);
+        assert!(sender.upsert_peer(peer(2, "Studio B")));
+        for rejected in [0.0, 1.0, 19.9, 300.1, 999.0, f64::NAN, f64::INFINITY] {
+            let sequence = sender.next_sequence;
+            assert!(
+                sender
+                    .send_transport(SystemLinkTransport::Play, 48_000, 48_000, rejected)
+                    .is_err(),
+                "packet tempo {rejected} must be refused"
+            );
+            assert_eq!(sender.next_sequence, sequence, "a refused send consumes no sequence");
+        }
+        for accepted in [20.0, 120.0, 300.0] {
+            let packet = sender
+                .send_transport(SystemLinkTransport::Play, 48_000, 48_000, accepted)
+                .unwrap();
+            assert_eq!(
+                packet.tempo_micros_bpm,
+                (accepted * 1_000_000.0).round() as u64,
+                "accepted tempo {accepted} broadcasts peer-admissible micros"
+            );
+        }
+    }
 }
 
 

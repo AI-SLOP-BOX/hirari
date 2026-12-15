@@ -231,7 +231,10 @@ impl VstSystemLinkRuntime {
             || peer.name.len() > 256
             || peer.name.contains('\0')
             || !(8_000..=384_000).contains(&peer.sample_rate)
-            || !(1_000_000..=999_000_000).contains(&peer.tempo_micros_bpm)
+            // Peer tempo is the linked machines' project tempo: the
+            // shared 20..=300 BPM range, scaled by the field's 1e6
+            // factor so it admits exactly what `send_transport` admits.
+            || !(20_000_000..=300_000_000).contains(&peer.tempo_micros_bpm)
         {
             return false;
         }
@@ -258,7 +261,9 @@ impl VstSystemLinkRuntime {
         if !self.ready()
             || !(8_000..=384_000).contains(&sample_rate)
             || !tempo_bpm.is_finite()
-            || !(1.0..=999.0).contains(&tempo_bpm)
+            // The shared project BPM range, like the peer entrance in
+            // `upsert_peer`; packet micros must stay peer-admissible.
+            || !(20.0..=300.0).contains(&tempo_bpm)
         {
             return Err("VST System Link is not ready".into());
         }
