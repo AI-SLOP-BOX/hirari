@@ -1,5 +1,43 @@
 //! View cards for the AmeUI shell.
 use crate::ameui::*;
+
+/// Commits a loop-brace drag the way the marker callbacks report: a
+/// missing engine or a refused range lands in the transport feedback
+/// instead of swallowing the drag silently, and the local cycle
+/// mirror only moves when the engine accepted the range.
+fn commit_loop_region_change(
+    core: &Option<std::rc::Rc<HirariCore>>,
+    feedback: &State<Option<String>>,
+    loop_enabled: &State<bool>,
+    cycle_start_beats: &State<f32>,
+    cycle_end_beats: &State<f32>,
+    start: f32,
+    end: f32,
+) -> bool {
+    let Some(core) = core else {
+        feedback.set(Some("Set loop range FAILED".to_owned()));
+        return false;
+    };
+    let start_sample = core.beats_to_samples(f64::from(start));
+    let end_sample = core.beats_to_samples(f64::from(end));
+    if end_sample <= start_sample {
+        feedback.set(Some("Set loop range FAILED".to_owned()));
+        return false;
+    }
+    let report = feedback.clone();
+    if !engine_checked(
+        core.set_cycle_range(start_sample, end_sample, true),
+        "Set loop range",
+        move |msg| report.set(Some(msg)),
+    ) {
+        return false;
+    }
+    loop_enabled.set(true);
+    cycle_start_beats.set(start);
+    cycle_end_beats.set(end);
+    true
+}
+
 impl HirariAmeApp {
     pub(crate) fn timeline_view(&self) -> View {
         // Timeline ruler above the arrange canvas: same zoom/scroll as the
@@ -83,6 +121,7 @@ impl HirariAmeApp {
         let marker_delete_feedback = self.transport_feedback.clone();
         let marker_move_feedback = self.transport_feedback.clone();
         let marker_range_feedback = self.transport_feedback.clone();
+        let loop_region_feedback = self.transport_feedback.clone();
         let marker_refresh = self.markers.clone();
         let marker_range_refresh = self.markers.clone();
         // 26px ruler numbers + a 10px band under them: the loop brace lives
@@ -168,16 +207,15 @@ impl HirariAmeApp {
             let (start, end) =
                 cycle_range_from_drag(snap_beats(start as f32, step), snap_beats(end as f32, step))
                     .unwrap_or((start as f32, end as f32));
-            let Some(core) = &cycle_core else {
-                return;
-            };
-            let start_sample = core.beats_to_samples(f64::from(start));
-            let end_sample = core.beats_to_samples(f64::from(end));
-            if end_sample > start_sample && core.set_cycle_range(start_sample, end_sample, true) {
-                loop_enabled.set(true);
-                cycle_start_beats.set(start);
-                cycle_end_beats.set(end);
-            }
+            commit_loop_region_change(
+                &cycle_core,
+                &loop_region_feedback,
+                &loop_enabled,
+                &cycle_start_beats,
+                &cycle_end_beats,
+                start,
+                end,
+            );
         })
         .on_marker_move(move |index, beat| {
             let Some(core) = &timeline_move_core else {
@@ -238,5 +276,92 @@ impl HirariAmeApp {
         });
         let arrange_timeline: View = arrange_timeline.into();
         arrange_timeline
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loop_region_commit_reports_missing_engine_and_refusals() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(check_loop_region_commit)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn check_loop_region_commit() {
+        let context = ame_ui::app::StateContext::default();
+        let app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        let feedback = app.transport_feedback.clone();
+        let loop_enabled = app.loop_enabled.clone();
+        let cycle_start_beats = app.cycle_start_beats.clone();
+        let cycle_end_beats = app.cycle_end_beats.clone();
+
+        // Missing engine: report like a core refusal and leave the
+        // local cycle mirror untouched.
+        loop_enabled.set(false);
+        cycle_start_beats.set(1.0);
+        cycle_end_beats.set(2.0);
+        feedback.set(None);
+        let no_core: Option<std::rc::Rc<HirariCore>> = None;
+        assert!(!commit_loop_region_change(
+            &no_core,
+            &feedback,
+            &loop_enabled,
+            &cycle_start_beats,
+            &cycle_end_beats,
+            4.0,
+            8.0,
+        ));
+        assert_eq!(
+            feedback.get().as_deref(),
+            Some("Set loop range FAILED")
+        );
+        assert!(!loop_enabled.get());
+        assert_eq!(cycle_start_beats.get(), 1.0);
+        assert_eq!(cycle_end_beats.get(), 2.0);
+
+        // Accepted range: engages the loop and mirrors into the engine.
+        feedback.set(None);
+        assert!(commit_loop_region_change(
+            &app.core,
+            &feedback,
+            &loop_enabled,
+            &cycle_start_beats,
+            &cycle_end_beats,
+            4.0,
+            8.0,
+        ));
+        assert!(loop_enabled.get());
+        assert_eq!(cycle_start_beats.get(), 4.0);
+        assert_eq!(cycle_end_beats.get(), 8.0);
+        assert_eq!(core.cycle_start_sample(), core.beats_to_samples(4.0));
+        assert_eq!(core.cycle_end_sample(), core.beats_to_samples(8.0));
+
+        // Inverted range: refused with feedback, mirror and engine kept.
+        feedback.set(None);
+        assert!(!commit_loop_region_change(
+            &app.core,
+            &feedback,
+            &loop_enabled,
+            &cycle_start_beats,
+            &cycle_end_beats,
+            8.0,
+            4.0,
+        ));
+        assert_eq!(
+            feedback.get().as_deref(),
+            Some("Set loop range FAILED")
+        );
+        assert!(loop_enabled.get());
+        assert_eq!(cycle_start_beats.get(), 4.0);
+        assert_eq!(cycle_end_beats.get(), 8.0);
+        assert_eq!(core.cycle_start_sample(), core.beats_to_samples(4.0));
+        assert_eq!(core.cycle_end_sample(), core.beats_to_samples(8.0));
     }
 }
