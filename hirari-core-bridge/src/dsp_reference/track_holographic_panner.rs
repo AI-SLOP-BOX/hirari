@@ -30,7 +30,9 @@ impl HolographicPannerReference {
     }
 
     fn set_sample_rate(&mut self, rate: f64) {
-        if !rate.is_finite() || rate <= 0.0 {
+        // Mirrors the production panner: only the shared supported-rate
+        // range is adopted, a refusal keeps the previous rate and state.
+        if !crate::dsp_limits::is_supported_sample_rate(rate) {
             return;
         }
         self.sample_rate = rate;
@@ -70,7 +72,7 @@ impl HolographicPannerReference {
         x = if x.is_finite() { x.clamp(-1.0, 1.0) } else { 0.0 };
         y = if y.is_finite() { y.clamp(-1.0, 1.0) } else { 0.0 };
         z = if z.is_finite() { z.clamp(-1.0, 1.0) } else { 0.0 };
-        let rate = if self.sample_rate.is_finite() && self.sample_rate > 0.0 {
+        let rate = if crate::dsp_limits::is_supported_sample_rate(self.sample_rate) {
             self.sample_rate
         } else {
             48000.0
@@ -185,4 +187,77 @@ pub unsafe extern "C" fn hirari_track_holographic_panner_process_reference(
     let left = std::slice::from_raw_parts_mut(left, frames);
     let right = std::slice::from_raw_parts_mut(right, frames);
     (*(state as *mut HolographicPannerReference)).process(left, right, x, y, z);
+}
+
+#[cfg(test)]
+mod sample_rate_gate_tests {
+    use super::*;
+
+    #[test]
+    fn out_of_range_rates_keep_the_previous_rate_and_state() {
+        let mut panner = HolographicPannerReference::new();
+        assert_eq!(panner.sample_rate, 48000.0);
+        panner.ptr = 7;
+        panner.history_ptr = 3;
+        panner.history[0] = 1.5;
+        panner.delay_l[0] = -0.25;
+        for rejected in [
+            0.0,
+            -1.0,
+            100.0,
+            7_999.9,
+            384_000.1,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            panner.set_sample_rate(rejected);
+            assert_eq!(
+                panner.sample_rate, 48000.0,
+                "{rejected} must keep the previous rate"
+            );
+            assert_eq!(panner.ptr, 7, "{rejected} must not reset the delay line");
+            assert_eq!(panner.history_ptr, 3);
+            assert_eq!(panner.history[0], 1.5);
+            assert_eq!(panner.delay_l[0], -0.25);
+        }
+        panner.set_sample_rate(96_000.0);
+        assert_eq!(panner.sample_rate, 96_000.0);
+        panner.set_sample_rate(100.0);
+        assert_eq!(
+            panner.sample_rate, 96_000.0,
+            "a refusal after adoption keeps the last accepted rate"
+        );
+    }
+
+    #[test]
+    fn supported_rates_are_adopted_at_both_bounds() {
+        let mut panner = HolographicPannerReference::new();
+        for accepted in [
+            crate::dsp_limits::MIN_SAMPLE_RATE,
+            44_100.0,
+            96_000.0,
+            crate::dsp_limits::MAX_SAMPLE_RATE,
+        ] {
+            panner.ptr = 11;
+            panner.set_sample_rate(accepted);
+            assert_eq!(panner.sample_rate, accepted, "{accepted} must be adopted");
+            assert_eq!(panner.ptr, 0, "adoption resets the delay history");
+        }
+    }
+
+    #[test]
+    fn process_falls_back_to_the_default_for_an_unsupported_stored_rate() {
+        let mut corrupted = HolographicPannerReference::new();
+        corrupted.sample_rate = 100.0;
+        let mut clean = HolographicPannerReference::new();
+        let mut corrupted_left = [1.0_f32; 64];
+        let mut corrupted_right = [1.0_f32; 64];
+        let mut clean_left = corrupted_left;
+        let mut clean_right = corrupted_right;
+        corrupted.process(&mut corrupted_left, &mut corrupted_right, 1.0, 0.0, 0.0);
+        clean.process(&mut clean_left, &mut clean_right, 1.0, 0.0, 0.0);
+        assert_eq!(corrupted_left, clean_left);
+        assert_eq!(corrupted_right, clean_right);
+    }
 }
