@@ -17,7 +17,11 @@ pub struct PianoVisualizer;
 impl PianoVisualizer {
     pub fn render_to_mp4(notes: &[PianoNote], audio: &[f32], sample_rate: u32, channels: u16, config: &PianoVisualizerConfig, output: &Path) -> Result<(), PianoVisualizerError> {
         validate_notes_and_config(notes, config, output)?;
-        if sample_rate == 0 || channels == 0 || channels > 32 || audio.is_empty()
+        // The temp WAV below is a project-format file: admit the same shared
+        // channels (1..=32) and sample-rate (8_000..=384_000 Hz) range every
+        // other WAV writer here accepts, instead of any nonzero rate.
+        if !crate::dsp_limits::is_supported_sample_rate(f64::from(sample_rate))
+            || channels == 0 || channels > 32 || audio.is_empty()
             || audio.len() % usize::from(channels) != 0
             || audio.iter().any(|sample| !sample.is_finite())
         {
@@ -127,6 +131,57 @@ mod tests {
         );
         assert!(matches!(result, Err(PianoVisualizerError::InvalidInput(_))));
     }
+
+    #[test]
+    fn rejects_sample_rates_outside_the_shared_range_before_writing_a_wav() {
+        for rejected in [0, 1, 7_999, 384_001, u32::MAX] {
+            let result = PianoVisualizer::render_to_mp4(
+                &[],
+                &[0.0, 0.25],
+                rejected,
+                2,
+                &PianoVisualizerConfig::default(),
+                Path::new("unused.mp4"),
+            );
+            assert!(
+                matches!(result, Err(PianoVisualizerError::InvalidInput(_))),
+                "sample rate {rejected} must be refused before encoding"
+            );
+        }
+    }
+
+    #[test]
+    fn wav_writer_admits_only_the_shared_rate_and_channel_bounds() {
+        for rejected in [0, 7_999, 384_001] {
+            let path = std::env::temp_dir()
+                .join(format!("hirari-piano-rate-{rejected}-{}.wav", temp_nonce()));
+            let result = write_wav(&path, &[0.0, 0.25], rejected, 2);
+            assert!(
+                matches!(result, Err(PianoVisualizerError::InvalidInput(_))),
+                "sample rate {rejected} must be refused"
+            );
+            assert!(!path.exists(), "a refused rate must not create a WAV");
+        }
+        let path = std::env::temp_dir()
+            .join(format!("hirari-piano-channels-{}.wav", temp_nonce()));
+        let result = write_wav(&path, &[0.0; 33], 48_000, 33);
+        assert!(matches!(result, Err(PianoVisualizerError::InvalidInput(_))));
+        assert!(!path.exists(), "33 channels must not create a WAV");
+
+        for (rate, channels, frames) in [(8_000u32, 1u16, 2usize), (48_000, 2, 2), (384_000, 32, 32)] {
+            let path = std::env::temp_dir()
+                .join(format!("hirari-piano-ok-{rate}-{channels}-{}.wav", temp_nonce()));
+            let samples = vec![0.0_f32; frames * usize::from(channels)];
+            write_wav(&path, &samples, rate, channels).expect("supported bounds are written");
+            let bytes = std::fs::read(&path).expect("written WAV is readable");
+            assert_eq!(u32::from_le_bytes(bytes[24..28].try_into().unwrap()), rate);
+            assert_eq!(
+                u32::from_le_bytes(bytes[28..32].try_into().unwrap()),
+                rate * u32::from(channels) * 2
+            );
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }
 fn render_with_script(notes: &Path, wav: &Path, config: &PianoVisualizerConfig, output: &Path) -> Result<(), PianoVisualizerError> {
     let script = std::env::var_os("HIRARI_PIANO_VISUALIZER_SCRIPT").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("scripts/render_piano_visualizer.py"));
@@ -134,7 +189,7 @@ fn render_with_script(notes: &Path, wav: &Path, config: &PianoVisualizerConfig, 
     if status.success() { Ok(()) } else { Err(PianoVisualizerError::Encoder("piano visualizer renderer failed".into())) }
 }
 fn write_wav(path: &Path, samples: &[f32], sample_rate: u32, channels: u16) -> Result<(), PianoVisualizerError> {
-    if channels == 0 || samples.len() % usize::from(channels) != 0 || samples.iter().any(|sample| !sample.is_finite()) {
+    if !crate::dsp_limits::is_supported_sample_rate(f64::from(sample_rate)) || channels == 0 || channels > 32 || samples.len() % usize::from(channels) != 0 || samples.iter().any(|sample| !sample.is_finite()) {
         return Err(PianoVisualizerError::InvalidInput("audio buffer does not match channel layout".into()));
     }
     let mut data = Vec::with_capacity(samples.len() * 2);
