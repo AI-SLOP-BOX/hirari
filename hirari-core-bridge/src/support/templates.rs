@@ -405,8 +405,19 @@ impl TrackPresetFile {
         {
             return Err("track preset kind is invalid".to_owned());
         }
-        if !self.volume.is_finite() || !self.pan.is_finite() {
-            return Err("track preset strip settings are not finite".to_owned());
+        // The capture writer copies a validated track's strip settings
+        // verbatim (volume 0..=2, pan -1..=1), and the fader/pan setters
+        // refuse anything outside those ranges, so a preset carrying
+        // wider values would apply as a silent no-op for its strip
+        // settings. Refuse it here, where every apply path parses first.
+        if !self.volume.is_finite()
+            || !(0.0..=2.0).contains(&self.volume)
+            || !self.pan.is_finite()
+            || !(-1.0..=1.0).contains(&self.pan)
+        {
+            return Err(
+                "track preset strip settings are outside the track volume/pan range".to_owned(),
+            );
         }
         if self.plugins.len() > MAX_TRACK_PRESET_PLUGINS {
             return Err("track preset chain exceeds the plugin bound".to_owned());
@@ -653,6 +664,30 @@ mod track_preset_file_tests {
         let mut non_finite = sample_preset();
         non_finite.plugins[0].parameters.push(f32::NAN);
         assert!(non_finite.validate().is_err());
+
+        // Strip settings mirror the validated track range the capture
+        // writer copies and the fader/pan setters admit.
+        for (volume, pan) in [(0.0, -1.0), (2.0, 1.0)] {
+            let mut edge = sample_preset();
+            edge.volume = volume;
+            edge.pan = pan;
+            assert!(
+                edge.validate().is_ok(),
+                "volume {volume}, pan {pan} must validate"
+            );
+        }
+        for (volume, pan) in [(2.0001, 0.0), (-0.1, 0.0), (1.0, 1.0001), (1.0, -1.5)] {
+            let mut out_of_range = sample_preset();
+            out_of_range.volume = volume;
+            out_of_range.pan = pan;
+            assert!(
+                out_of_range.validate().is_err(),
+                "volume {volume}, pan {pan} must be refused"
+            );
+        }
+        let mut non_finite_strip = sample_preset();
+        non_finite_strip.volume = f32::NAN;
+        assert!(non_finite_strip.validate().is_err());
     }
 
     #[test]
