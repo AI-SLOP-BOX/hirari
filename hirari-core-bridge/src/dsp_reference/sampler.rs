@@ -132,10 +132,8 @@ fn start_voice(
     voice.velocity = velocity as f32 / 127.0;
     voice.pitch = 2.0f64.powf((note as f64 - zone.root as f64) / 12.0);
     voice.base_pitch = voice.pitch;
-    voice.sample_rate_ratio = if zone.sample_rate.is_finite()
-        && zone.sample_rate >= 8000.0
-        && zone.sample_rate <= 384000.0
-        && sampler.sample_rate > 0.0
+    voice.sample_rate_ratio = if crate::dsp_limits::is_supported_sample_rate(zone.sample_rate)
+        && crate::dsp_limits::is_supported_sample_rate(sampler.sample_rate)
     {
         zone.sample_rate / sampler.sample_rate
     } else {
@@ -376,4 +374,72 @@ struct MidiEventReference {
 }
 
 const _: () = assert!(std::mem::size_of::<MidiEventReference>() == 272);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static ZONE_DATA: [f32; 4] = [0.25, -0.5, 0.75, -1.0];
+
+    fn started_ratio(sampler_rate: f64, zone_rate: f64) -> f64 {
+        let mut sampler = SamplerReference::new(sampler_rate);
+        let zone = Zone {
+            data: ZONE_DATA.as_ptr(),
+            length: ZONE_DATA.len() as u32,
+            sample_rate: zone_rate,
+            root: 60,
+            low_key: 0,
+            high_key: 127,
+            low_velocity: 1,
+            high_velocity: 127,
+        };
+        start_voice(&mut sampler, 60, 100, 0, &zone);
+        sampler
+            .voices
+            .iter()
+            .find(|voice| voice.active)
+            .expect("start_voice activates a voice")
+            .sample_rate_ratio
+    }
+
+    #[test]
+    fn supported_rates_keep_the_zone_to_sampler_ratio() {
+        assert_eq!(started_ratio(48_000.0, 44_100.0), 44_100.0 / 48_000.0);
+        assert_eq!(started_ratio(8_000.0, 384_000.0), 48.0);
+        assert_eq!(started_ratio(384_000.0, 8_000.0), 8_000.0 / 384_000.0);
+        assert_eq!(started_ratio(48_000.0, 48_000.0), 1.0);
+    }
+
+    #[test]
+    fn unsupported_sampler_rates_fall_back_to_unity_ratio() {
+        for rejected in [
+            0.0,
+            -48_000.0,
+            100.0,
+            7_999.9,
+            384_000.1,
+            1_000_000.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ] {
+            assert_eq!(
+                started_ratio(rejected, 48_000.0),
+                1.0,
+                "sampler rate {rejected} must fall back to a unity ratio"
+            );
+        }
+    }
+
+    #[test]
+    fn unsupported_zone_rates_still_fall_back_to_unity_ratio() {
+        for rejected in [100.0, 7_999.9, 384_000.1, f64::INFINITY, f64::NAN] {
+            assert_eq!(
+                started_ratio(48_000.0, rejected),
+                1.0,
+                "zone rate {rejected} must fall back to a unity ratio"
+            );
+        }
+    }
+}
 
