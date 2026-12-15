@@ -1745,10 +1745,18 @@ impl ProjectDocument {
                 bail!("project contains too many mixer snapshot parameters");
             }
             for (parameter_id, value) in &snapshot.parameter_states {
-                if parameter_id / 4 == 0
-                    || !value.is_finite()
-                    || !(-1.0..=2.0).contains(value)
-                {
+                // Slots are `track_id * 4 + {0:volume, 1:pan, 2:mute, 3:solo}`:
+                // capture writes volume/pan from the layout and mute/solo as
+                // 0.0/1.0, and recall applies each slot through its own setter
+                // gate. The save gate must match per slot, or a value such as
+                // a negative volume or a fractional mute saves cleanly and is
+                // then silently dropped on recall.
+                let slot_valid = match parameter_id % 4 {
+                    0 => (0.0..=2.0).contains(value),
+                    1 => (-1.0..=1.0).contains(value),
+                    _ => *value == 0.0 || *value == 1.0,
+                };
+                if parameter_id / 4 == 0 || !value.is_finite() || !slot_valid {
                     bail!("project contains an invalid mixer snapshot parameter");
                 }
             }
@@ -1901,4 +1909,64 @@ impl ProjectDocument {
 #[cfg(test)]
 #[path = "project_validation_decoder_contract_replacements.rs"]
 mod decoder_contract_replacements;
+
+#[cfg(test)]
+mod mixer_snapshot_parameter_range_tests {
+    use super::ProjectDocument;
+    use std::collections::BTreeMap;
+
+    fn snapshot_document(parameter_states: BTreeMap<u32, f32>) -> ProjectDocument {
+        let mut document = ProjectDocument::from_layout_json(
+            "Demo",
+            128.0,
+            48_000.0,
+            r#"[{"id": 12, "name": "Lead", "type": "Midi"}]"#,
+        )
+        .expect("well-formed layout should hydrate");
+        assert!(document.validate().is_ok());
+        document.mix_snapshots = vec![crate::snapshots::MixSnapshot {
+            name: "Scene".to_string(),
+            parameter_states,
+            plugin_states: Vec::new(),
+            routing_state: "[]".to_string(),
+        }];
+        document
+    }
+
+    #[test]
+    fn snapshot_slot_bounds_accept_what_capture_writes() {
+        // Track 12: slots are volume, pan, mute, solo at their extremes.
+        for states in [
+            BTreeMap::from([(48, 2.0), (49, -1.0), (50, 1.0), (51, 0.0)]),
+            BTreeMap::from([(48, 0.0), (49, 1.0), (50, 0.0), (51, 1.0)]),
+        ] {
+            assert!(
+                snapshot_document(states).validate().is_ok(),
+                "in-range slot values must validate"
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_slot_values_outside_their_range_are_refused() {
+        for (parameter_id, value, label) in [
+            (48, -0.5, "negative volume"),
+            (48, 2.5, "volume above 2"),
+            (49, 1.5, "pan above 1"),
+            (49, -1.5, "pan below -1"),
+            (50, 0.5, "fractional mute"),
+            (50, 2.0, "mute above 1"),
+            (51, -1.0, "negative solo"),
+            (48, f32::NAN, "non-finite volume"),
+        ] {
+            let err = snapshot_document(BTreeMap::from([(parameter_id, value)]))
+                .validate()
+                .expect_err("an out-of-range slot value must not validate");
+            assert!(
+                err.to_string().contains("invalid mixer snapshot parameter"),
+                "{label}: unexpected rejection: {err}"
+            );
+        }
+    }
+}
 
