@@ -693,9 +693,18 @@ impl HirariAmeApp {
     }
 
     pub(in crate::ameui) fn choose_audio_export(&self, kind: AudioExportKind) {
+        // The Mix/Cycle/Stems buttons stay enabled while the save
+        // dialog is open (they disable only on `audio_export_busy`,
+        // which excludes it), so this refusal must be reported like
+        // the recording and cycle-range refusals below instead of
+        // returning silently behind the open dialog.
+        if self.save_dialog_open.get() {
+            self.render_caption
+                .set("Another file dialog is open".to_owned());
+            return;
+        }
         if self.project_load_request.get().is_some()
             || self.audio_export_busy()
-            || self.save_dialog_open.get()
             || self.close_confirm.get()
         {
             return;
@@ -3651,5 +3660,39 @@ mod tests {
             "no queue scratch may remain beside the encoded job"
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn choose_audio_export_reports_while_another_file_dialog_is_open() {
+        // The Mix/Cycle/Stems buttons dispatch here from view.rs and
+        // stay enabled while the save dialog is open (they disable
+        // only on `audio_export_busy`, which excludes it): the
+        // refusal must land on the render caption like the recording
+        // and cycle-range refusals in the same function, and no
+        // export dialog may launch behind the open one.
+        for (kind, label) in [
+            (AudioExportKind::Mix, "mix"),
+            (AudioExportKind::Cycle, "cycle"),
+            (AudioExportKind::Stems, "stems"),
+        ] {
+            let context = ame_ui::app::StateContext::default();
+            let app = create_app(&context, None, None);
+            app.save_dialog_open.set(true);
+            app.render_caption.set(String::new());
+            app.choose_audio_export(kind);
+            assert_eq!(
+                app.render_caption.get(),
+                "Another file dialog is open",
+                "{label} must report the dialog conflict"
+            );
+            assert!(
+                app.audio_export_request.borrow().is_none(),
+                "{label} must not arm an export behind the open dialog"
+            );
+            assert!(
+                app.audio_export_dialog_result.borrow().is_empty(),
+                "{label} must not launch a dialog behind the open one"
+            );
+        }
     }
 }
