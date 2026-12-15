@@ -155,13 +155,19 @@ fn create_builtin_template(core: &HirariCore, template: &str) -> Result<(), Stri
             ("Master", 3),
         ],
         "VOICE-OVER PRO" => &[("Voice", 4), ("Music Bed", 0), ("Print Master", 3)],
-        _ => &[
+        // BLANK is the start page's empty-session choice (the transition
+        // layer handles it itself); this arm serves direct callers such
+        // as the preview env var.
+        "BLANK" => &[
             ("Drums", 2),
             ("Bass", 2),
             ("Synth Lead", 2),
             ("Pads", 2),
             ("Main Out", 3),
         ],
+        // Unknown built-in names fail like corrupt template files do,
+        // instead of silently seeding the BLANK track set.
+        other => return Err(format!("unknown template {other}")),
     };
     create_native_template(core, template_tracks)
 }
@@ -685,7 +691,7 @@ mod tests {
         );
 
         // Corrupt and missing template files are load failures, never
-        // the silent default track set the unknown-name arm creates.
+        // the BLANK track set.
         let corrupt = dir.join("Broken.hirari");
         std::fs::write(&corrupt, b"not a project").unwrap();
         let error = create_template_project(&core, corrupt.to_str().unwrap())
@@ -696,6 +702,37 @@ mod tests {
             .expect_err("missing template must fail");
         assert!(error.contains("could not load template"), "{error}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unknown_template_name_fails_and_blank_still_seeds() {
+        let core = HirariCore::new().expect("engine");
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        assert!(core.set_track_name(track, "Keep Me"));
+
+        // An unknown built-in name is a failure (surfaced as TEMPLATE
+        // FAILED at the dispatch sites), not a silent BLANK session,
+        // and it leaves the current project untouched.
+        let error = create_template_project(&core, "NO SUCH TEMPLATE")
+            .expect_err("unknown template name must fail");
+        assert!(error.contains("unknown template"), "{error}");
+        let tracks = parse_arrange_tracks(&core.get_project_layout_json(), |samples| {
+            core.samples_to_beats(samples)
+        });
+        assert!(
+            tracks.iter().any(|track| track.name == "Keep Me"),
+            "refused template must leave the project intact: {tracks:?}"
+        );
+
+        // BLANK still seeds its default track set for direct callers.
+        create_template_project(&core, "BLANK").expect("BLANK template");
+        let tracks = parse_arrange_tracks(&core.get_project_layout_json(), |samples| {
+            core.samples_to_beats(samples)
+        });
+        let names: Vec<&str> = tracks.iter().map(|track| track.name.as_str()).collect();
+        assert!(names.contains(&"Drums"), "{names:?}");
+        assert!(names.contains(&"Main Out"), "{names:?}");
     }
 
     #[test]
