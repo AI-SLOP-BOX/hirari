@@ -19,6 +19,53 @@ const SPOTLIGHT_COMMANDS: [(&str, SpotlightCommand); 13] = [
     ("UNDO", SpotlightCommand::Undo),
 ];
 
+/// Menu action ids the palette specials already cover (directly or via
+/// their `spotlight.*` aliases), so the palette paints and enters each
+/// of them once, as its special. Shared by the button builder and
+/// palette Enter below.
+const SPOTLIGHT_COVERED_MENU_IDS: [&str; 5] = [
+    "project.save",
+    "project.new",
+    "export.render",
+    "transport.loop_toggle",
+    "project.undo",
+];
+
+/// What palette Enter runs for a query: a palette special, or a menu
+/// action painted below the specials.
+enum SpotlightEnterMatch {
+    Special(SpotlightCommand),
+    MenuAction(String),
+}
+
+/// First palette entry Enter runs for `query`, in paint order: the
+/// specials first (an empty query matches the first special, as
+/// before), then the menu entries in table order, skipping covered
+/// ids (entered as their special) and disabled entries (their buttons
+/// paint but cannot be clicked). `None` means no painted entry
+/// matches. Pure so Enter's first-match order can be pinned without a
+/// harness.
+fn spotlight_enter_match(
+    query: &str,
+    menu_entries: &[(String, String, bool, bool)],
+) -> Option<SpotlightEnterMatch> {
+    let filter = query.to_lowercase();
+    for (label, command) in SPOTLIGHT_COMMANDS {
+        if filter.is_empty() || label.to_lowercase().contains(&filter) {
+            return Some(SpotlightEnterMatch::Special(command));
+        }
+    }
+    for (label, action_id, disabled, _checked) in menu_entries {
+        if *disabled || SPOTLIGHT_COVERED_MENU_IDS.contains(&action_id.as_str()) {
+            continue;
+        }
+        if filter.is_empty() || label.to_lowercase().contains(&filter) {
+            return Some(SpotlightEnterMatch::MenuAction(action_id.clone()));
+        }
+    }
+    None
+}
+
 /// Owned handles spotlight command execution needs. Button
 /// closures and the palette-Enter dispatch share
 /// `run_local_spotlight_command` (batch 435) instead of each
@@ -157,30 +204,53 @@ impl HirariAmeApp {
         }
     }
 
-    /// Palette Enter (batch 435): runs the first command matching
-    /// the submitted query and closes the palette. Save/New/
+    /// Palette Enter: runs the first painted entry matching the
+    /// submitted query and closes the palette, in the same order the
+    /// buttons paint (specials, then menu entries). Save/New/
     /// RenderMaster take the same central dispatch their buttons
-    /// use; everything else runs locally. No match keeps the
-    /// palette open and reports through the transport feedback.
+    /// use; other specials run locally; a menu entry forwards its
+    /// action id into the central dispatch its button relies on. No
+    /// match keeps the palette open and reports through the transport
+    /// feedback.
     pub(in crate::ameui) fn run_first_spotlight_match(&mut self, query: &str) {
-        let filter = query.to_lowercase();
-        let command = SPOTLIGHT_COMMANDS
-            .into_iter()
-            .find(|(label, _)| filter.is_empty() || label.to_lowercase().contains(&filter))
-            .map(|(_, command)| command);
-        let Some(command) = command else {
+        // Menu entries in the same collection order the palette
+        // paints them below the specials, so Enter's first match is
+        // the first matching painted button.
+        let snapshot = self.menu_snapshot();
+        let mut menu_entries: Vec<(String, String, bool, bool)> = Vec::new();
+        for (_section, items) in Self::build_menu_table(&snapshot) {
+            collect_menu_action_items(&items, &mut menu_entries);
+        }
+        let Some(command) = spotlight_enter_match(query, &menu_entries) else {
             self.transport_feedback
                 .set(Some("SPOTLIGHT: NO MATCHING COMMAND".to_owned()));
             return;
         };
         self.show_spotlight.set(false);
         match command {
-            SpotlightCommand::Save => self.request_project_save(),
-            SpotlightCommand::New => self.request_project_transition(ProjectTransition::New),
-            SpotlightCommand::RenderMaster => self.choose_audio_export(AudioExportKind::Mix),
-            other => {
+            SpotlightEnterMatch::Special(SpotlightCommand::Save) => self.request_project_save(),
+            SpotlightEnterMatch::Special(SpotlightCommand::New) => {
+                self.request_project_transition(ProjectTransition::New)
+            }
+            SpotlightEnterMatch::Special(SpotlightCommand::RenderMaster) => {
+                self.choose_audio_export(AudioExportKind::Mix)
+            }
+            SpotlightEnterMatch::Special(other) => {
                 let deps = self.spotlight_deps();
                 run_local_spotlight_command(&deps, other);
+            }
+            SpotlightEnterMatch::MenuAction(action_id) => {
+                // Menu buttons carry no on_press, so central dispatch
+                // is their only path; forward exactly once, the same
+                // synthetic ActionInvoked the native-menu path uses.
+                <HirariAmeApp as ame_ui::app::App>::on_event(
+                    self,
+                    &ame_ui::event::AmeEvent::ActionInvoked {
+                        target: ame_ui::view::ViewId(0),
+                        action_id,
+                        value: None,
+                    },
+                );
             }
         }
     }
@@ -250,20 +320,13 @@ impl HirariAmeApp {
             // bar uses (nothing local to double-run). Ids already covered
             // by the specials above (direct handlers or the spotlight.*
             // aliases) are skipped to avoid duplicate entries.
-            const COVERED_MENU_IDS: [&str; 5] = [
-                "project.save",
-                "project.new",
-                "export.render",
-                "transport.loop_toggle",
-                "project.undo",
-            ];
             let snapshot = self.menu_snapshot();
             let mut menu_entries: Vec<(String, String, bool, bool)> = Vec::new();
             for (_section, items) in Self::build_menu_table(&snapshot) {
                 collect_menu_action_items(&items, &mut menu_entries);
             }
             for (label, action_id, disabled, checked) in menu_entries {
-                if COVERED_MENU_IDS.contains(&action_id.as_str()) {
+                if SPOTLIGHT_COVERED_MENU_IDS.contains(&action_id.as_str()) {
                     continue;
                 }
                 if !filter.is_empty() && !label.to_lowercase().contains(&filter) {
@@ -589,5 +652,87 @@ mod tests {
             harness.app().transport_feedback.get().as_deref(),
             Some("SPOTLIGHT: NO MATCHING COMMAND")
         );
+    }
+
+    #[test]
+    fn spotlight_enter_match_prefers_specials_then_enabled_menu_entries() {
+        let menu_entries: Vec<(String, String, bool, bool)> = vec![
+            (
+                "About Hirari".to_owned(),
+                "help.about".to_owned(),
+                false,
+                false,
+            ),
+            (
+                "Open Project".to_owned(),
+                "project.open".to_owned(),
+                true,
+                false,
+            ),
+            (
+                "Save Everything".to_owned(),
+                "project.save".to_owned(),
+                false,
+                false,
+            ),
+        ];
+        // Specials win in paint order, and an empty query still
+        // enters the first special (the pre-existing Enter behavior).
+        assert!(matches!(
+            spotlight_enter_match("toggle loop", &menu_entries),
+            Some(SpotlightEnterMatch::Special(SpotlightCommand::ToggleLoop))
+        ));
+        assert!(matches!(
+            spotlight_enter_match("", &menu_entries),
+            Some(SpotlightEnterMatch::Special(SpotlightCommand::TogglePlay))
+        ));
+        // A menu-only query reaches the first enabled, uncovered menu
+        // entry in table order.
+        assert!(matches!(
+            spotlight_enter_match("about hirari", &menu_entries),
+            Some(SpotlightEnterMatch::MenuAction(action_id)) if action_id == "help.about"
+        ));
+        // A disabled entry paints but cannot be clicked, so Enter
+        // skips it; a query matching only it has no match.
+        assert!(spotlight_enter_match("open project", &menu_entries).is_none());
+        // A covered id is entered as its special, never as the menu
+        // entry, so a query matching only its menu label has no match.
+        assert!(spotlight_enter_match("save everything", &menu_entries).is_none());
+        assert!(spotlight_enter_match("zzz-no-such-command", &menu_entries).is_none());
+    }
+
+    #[test]
+    fn spotlight_enter_runs_menu_only_match_and_closes() {
+        let context = ame_ui::app::StateContext::default();
+        let app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("MASTER".to_owned());
+        app.show_spotlight.set(true);
+        app.show_spectrum.set(false);
+        app.about_open.set(false);
+        app.transport_feedback.set(None);
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 2200,
+                height: 1400,
+            },
+        )
+        .unwrap();
+        // "About Hirari" exists only as a menu-table entry (Help),
+        // painted below the specials: Enter must forward it through
+        // the same central dispatch its button uses, not report no
+        // match.
+        harness.type_text("about hirari").unwrap();
+        harness.press_enter().unwrap();
+        assert!(
+            harness.app().about_open.get(),
+            "Enter must run the menu-only About match"
+        );
+        assert!(
+            !harness.app().show_spotlight.get(),
+            "a matched Enter closes the palette"
+        );
+        assert_eq!(harness.app().transport_feedback.get(), None);
     }
 }
