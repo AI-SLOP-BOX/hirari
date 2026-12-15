@@ -102,8 +102,20 @@ fn validate_render_wave_file(path: &std::path::Path, require_audio: bool) -> std
             if riff_size != file_size || format_chunk_size < 40 || data_chunk_size < 24 {
                 return Ok(false);
             }
+            // The WAVE64 writers declare the data chunk size without its
+            // 8-byte alignment padding, but write that padding and count
+            // it in the RIFF/file size, and `read_wave64_float32` takes
+            // the payload from the declared size. The payload therefore
+            // need not be a multiple of 8 (one mono frame is 4 bytes):
+            // require the file to end at the declared chunk size aligned
+            // up to 8, and let the `block_align` check below enforce
+            // complete frames.
             let payload = data_chunk_size - 24;
-            if 80u64.checked_add(data_chunk_size) != Some(file_size) || payload % 8 != 0 {
+            let padding = (8 - (data_chunk_size % 8)) % 8;
+            let expected_file_size = data_chunk_size
+                .checked_add(padding)
+                .and_then(|chunk| 80u64.checked_add(chunk));
+            if expected_file_size != Some(file_size) {
                 return Ok(false);
             }
             (
@@ -330,7 +342,11 @@ mod lib_runtime_audio_io_validator_tests {
         // the data chunk size at 96, with the payload starting at 104.
         let payload = frames as usize * channels as usize * 4;
         let data_chunk_size = 24 + payload as u64;
-        let file_size = 80 + data_chunk_size as usize;
+        // Match the writers: the declared size excludes the alignment
+        // padding, but the padding bytes (zero here) are present on disk
+        // and counted in the file/RIFF size.
+        let padding = ((8 - (data_chunk_size % 8)) % 8) as usize;
+        let file_size = 80 + data_chunk_size as usize + padding;
         let mut bytes = vec![0u8; file_size];
         bytes[0..4].copy_from_slice(b"RIFF");
         bytes[16..24].copy_from_slice(&(file_size as u64).to_le_bytes());
@@ -377,7 +393,14 @@ mod lib_runtime_audio_io_validator_tests {
                 "{channels}ch/{rate}Hz RIFF must validate from disk"
             );
         }
-        for (channels, rate, frames) in [(1u16, 8_000u32, 2u32), (3, 48_000, 2), (32, 384_000, 1)] {
+        for (channels, rate, frames) in [
+            (1u16, 8_000u32, 2u32),
+            (1, 48_000, 1),
+            (1, 48_000, 3),
+            (3, 48_000, 1),
+            (3, 48_000, 2),
+            (32, 384_000, 1),
+        ] {
             let bytes = wave64_float32(channels, rate, frames);
             assert!(
                 validate_bytes(&bytes, &format!("wave64-{channels}-{rate}")),
@@ -406,5 +429,77 @@ mod lib_runtime_audio_io_validator_tests {
                 "{channels}ch/{rate}Hz WAVE64 must be refused from disk"
             );
         }
+    }
+
+    #[test]
+    fn wave64_current_writer_round_trips_through_validator_for_odd_payloads() {
+        // Payloads that are not 8-byte multiples (mono 1/3 frames and a
+        // 3-channel frame carry 4 alignment-padding bytes on disk) must
+        // validate exactly as written and read back sample-for-sample:
+        // the declared chunk size excludes the padding, so no phantom
+        // sample or partial frame appears.
+        for (name, channels, samples) in [
+            ("mono1", 1u16, vec![0.5f32]),
+            ("mono3", 1u16, vec![0.5, -0.25, 0.75]),
+            ("tri1", 3u16, vec![0.5, -0.25, 0.75]),
+            ("five1", 5u16, vec![0.0, 0.25, -0.25, 0.5, -0.5]),
+        ] {
+            let path = std::env::temp_dir().join(format!(
+                "hirari-wave64-validator-rt-{name}-{}-{}.wav",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|duration| duration.as_nanos())
+                    .unwrap_or_default()
+            ));
+            crate::export::write_wave64_float32(&path, &samples, 48_000, channels)
+                .expect("write WAVE64");
+            assert!(
+                validate_render_wave_file(&path, false).expect("validate WAVE64"),
+                "{name} WAVE64 written by the current writer must validate"
+            );
+            let (rate, restored_channels, restored) =
+                crate::export::read_wave64_float32(&path).expect("read WAVE64");
+            assert_eq!((rate, restored_channels), (48_000, channels), "{name}");
+            assert_eq!(restored, samples, "{name}");
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn wave64_validator_refuses_missing_padding_and_partial_frames() {
+        // Dropping the alignment padding (and fixing the RIFF size to
+        // match) is not a layout either writer publishes.
+        let mut missing_padding = wave64_float32(1, 48_000, 1);
+        missing_padding.truncate(missing_padding.len() - 4);
+        let missing_len = missing_padding.len() as u64;
+        missing_padding[16..24].copy_from_slice(&missing_len.to_le_bytes());
+        assert!(
+            !validate_bytes(&missing_padding, "wave64-missing-padding"),
+            "WAVE64 without its alignment padding must be refused"
+        );
+
+        // A trailing byte past the aligned end is likewise refused.
+        let mut extra_tail = wave64_float32(1, 48_000, 1);
+        extra_tail.push(0);
+        let extra_len = extra_tail.len() as u64;
+        extra_tail[16..24].copy_from_slice(&extra_len.to_le_bytes());
+        assert!(
+            !validate_bytes(&extra_tail, "wave64-extra-tail"),
+            "WAVE64 with a trailing byte past the aligned chunk must be refused"
+        );
+
+        // An 8-byte payload in a 3-channel file is now rejected by the
+        // complete-frame (`block_align`) check rather than by any
+        // payload-alignment requirement.
+        let mut partial_frame = wave64_float32(3, 48_000, 1);
+        partial_frame[96..104].copy_from_slice(&32u64.to_le_bytes());
+        partial_frame.truncate(80 + 32);
+        let partial_len = partial_frame.len() as u64;
+        partial_frame[16..24].copy_from_slice(&partial_len.to_le_bytes());
+        assert!(
+            !validate_bytes(&partial_frame, "wave64-partial-frame"),
+            "WAVE64 with a partial frame must be refused"
+        );
     }
 }
