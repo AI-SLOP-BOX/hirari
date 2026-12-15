@@ -666,48 +666,65 @@ impl HirariAmeApp {
         }
         // OpenUtau import: source is the UST/USTX path, render is the
         // rendered stem; both are required by the engine's import path.
+        // Like the MIDI/MusicXML import drains in `poll_project_dialogs`,
+        // a locked arrange refuses the queued import at drain time and
+        // consumes it: the import would add a vocal track + region, so
+        // letting it through would bypass the lock the other imports
+        // honour. The card caption the queue set ("VOCAL IMPORT QUEUED")
+        // is corrected alongside the shared transport feedback.
         if let Some((source, render)) = self.pending_openutau.borrow_mut().take() {
-            let diagnostic = core.openutau_import_diagnostic_json(
-                &source.to_string_lossy(),
-                &render.to_string_lossy(),
-            );
-            let ok = serde_json::from_str::<serde_json::Value>(&diagnostic)
-                .ok()
-                .and_then(|value| value.get("ok").and_then(serde_json::Value::as_bool))
-                == Some(true);
-            if !ok {
-                self.openutau_caption
-                    .set(format!("IMPORT REJECTED: {diagnostic}"));
+            if self.arrange_locked.get() {
+                self.openutau_caption.set("Arrange is locked".to_owned());
+                self.set_transport_feedback("Arrange is locked".to_owned());
             } else {
-                let track_id = core.add_track(4);
-                if track_id == 0 || !core.add_region(track_id, &render.to_string_lossy(), 0.0) {
+                let diagnostic = core.openutau_import_diagnostic_json(
+                    &source.to_string_lossy(),
+                    &render.to_string_lossy(),
+                );
+                let ok = serde_json::from_str::<serde_json::Value>(&diagnostic)
+                    .ok()
+                    .and_then(|value| value.get("ok").and_then(serde_json::Value::as_bool))
+                    == Some(true);
+                if !ok {
                     self.openutau_caption
-                        .set("OPENUTAU IMPORT FAILED: COULD NOT CREATE VOCAL REGION".to_owned());
+                        .set(format!("IMPORT REJECTED: {diagnostic}"));
                 } else {
-                    self.openutau_caption.set(format!(
-                        "VOCAL IMPORTED: {} · SOURCE KEPT: {}",
-                        render
-                            .file_name()
-                            .and_then(|name| name.to_str())
-                            .unwrap_or("render"),
-                        source
-                            .file_name()
-                            .and_then(|name| name.to_str())
-                            .unwrap_or("score"),
-                    ));
-                    let report = self.openutau_caption.clone();
-                    engine_checked(
-                        core.register_openutau_vocal(
-                            &source.to_string_lossy(),
-                            &render.to_string_lossy(),
-                        )
-                        .is_ok(),
-                        "Preview registration",
-                        move |_| {
-                            report.set(format!("{} · PREVIEW REGISTRATION FAILED", report.get()));
-                        },
-                    );
-                    self.tracks.set(HirariAmeApp::read_arrange_tracks(&core));
+                    let track_id = core.add_track(4);
+                    if track_id == 0
+                        || !core.add_region(track_id, &render.to_string_lossy(), 0.0)
+                    {
+                        self.openutau_caption.set(
+                            "OPENUTAU IMPORT FAILED: COULD NOT CREATE VOCAL REGION".to_owned(),
+                        );
+                    } else {
+                        self.openutau_caption.set(format!(
+                            "VOCAL IMPORTED: {} · SOURCE KEPT: {}",
+                            render
+                                .file_name()
+                                .and_then(|name| name.to_str())
+                                .unwrap_or("render"),
+                            source
+                                .file_name()
+                                .and_then(|name| name.to_str())
+                                .unwrap_or("score"),
+                        ));
+                        let report = self.openutau_caption.clone();
+                        engine_checked(
+                            core.register_openutau_vocal(
+                                &source.to_string_lossy(),
+                                &render.to_string_lossy(),
+                            )
+                            .is_ok(),
+                            "Preview registration",
+                            move |_| {
+                                report.set(format!(
+                                    "{} · PREVIEW REGISTRATION FAILED",
+                                    report.get()
+                                ));
+                            },
+                        );
+                        self.tracks.set(HirariAmeApp::read_arrange_tracks(&core));
+                    }
                 }
             }
         }
@@ -2451,6 +2468,60 @@ mod peak_hold_tests {
 
         let _ = std::fs::remove_file(&mid_path);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn openutau_import_refuses_while_arrange_locked_and_reports() {
+        use crate::ameui::HirariAmeApp;
+        let context = ame_ui::app::StateContext::default();
+        let mut app = crate::ameui::create_app(&context, None, None);
+        let core = app.core.clone().expect("test app must have a core");
+        let tracks_before = HirariAmeApp::read_arrange_tracks(&core).len();
+        let queue = |app: &HirariAmeApp| {
+            *app.pending_openutau.borrow_mut() = Some((
+                std::path::PathBuf::from("missing-score.ustx"),
+                std::path::PathBuf::from("missing-render.wav"),
+            ));
+            app.openutau_caption.set("VOCAL IMPORT QUEUED".to_owned());
+        };
+
+        // Locked arrange: the queued import is consumed and refused
+        // with feedback — like the MIDI/MusicXML import drains — and
+        // the diagnostic (hence any track/region creation) never runs.
+        app.arrange_locked.set(true);
+        queue(&app);
+        app.poll_engine();
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Arrange is locked")
+        );
+        assert_eq!(app.openutau_caption.get(), "Arrange is locked");
+        assert!(
+            app.pending_openutau.borrow().is_none(),
+            "the queued import is consumed on the refused drain"
+        );
+        assert_eq!(
+            HirariAmeApp::read_arrange_tracks(&core).len(),
+            tracks_before,
+            "a locked import must not add a vocal track"
+        );
+
+        // Unlocked: the same queued pair reaches the diagnostic, which
+        // rejects the missing files — proving the lock branch above is
+        // the only difference in this test (no fixture files needed).
+        app.arrange_locked.set(false);
+        queue(&app);
+        app.poll_engine();
+        assert!(
+            app.openutau_caption.get().starts_with("IMPORT REJECTED:"),
+            "unlocked import must reach the diagnostic: {}",
+            app.openutau_caption.get()
+        );
+        assert_eq!(
+            HirariAmeApp::read_arrange_tracks(&core).len(),
+            tracks_before,
+            "a diagnostic-rejected import must not add a vocal track"
+        );
     }
 
     #[test]
