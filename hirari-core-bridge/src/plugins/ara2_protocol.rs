@@ -65,8 +65,8 @@ impl Ara2DocumentSnapshot {
         if self.plugin_id.trim().is_empty() || self.region_id.trim().is_empty() {
             return Err("plugin_id and region_id are required".into());
         }
-        if !self.sample_rate.is_finite() || self.sample_rate <= 0.0 {
-            return Err("sample_rate must be positive".into());
+        if !crate::dsp_limits::is_supported_sample_rate(self.sample_rate) {
+            return Err("sample_rate must be within the supported range".into());
         }
         if self.channels == 0 || self.channels > 32 {
             return Err("channels must be between 1 and 32".into());
@@ -116,8 +116,8 @@ impl Ara2ProtocolEndpoint {
         if plugin_id.trim().is_empty() || region_id.trim().is_empty() {
             return Err("plugin_id and region_id are required".into());
         }
-        if !sample_rate.is_finite() || sample_rate <= 0.0 {
-            return Err("sample_rate must be positive".into());
+        if !crate::dsp_limits::is_supported_sample_rate(sample_rate) {
+            return Err("sample_rate must be within the supported range".into());
         }
         if channels == 0 || channels > 32 {
             return Err("channels must be between 1 and 32".into());
@@ -349,5 +349,54 @@ mod tests {
         assert!(endpoint
             .set_archive("x".into(), oversized.archive_bytes.clone())
             .is_err());
+    }
+
+    #[test]
+    fn document_rates_use_the_shared_range_like_channels() {
+        let mut endpoint = Ara2ProtocolEndpoint::default();
+        endpoint
+            .bind_document("melodyne", "vox-1", 48_000.0, 2, 48_000)
+            .unwrap();
+        let bound = endpoint.snapshot().unwrap();
+        for rejected in [
+            0.0,
+            -1.0,
+            100.0,
+            7_999.9,
+            384_000.1,
+            f64::NAN,
+            f64::INFINITY,
+        ] {
+            assert!(
+                endpoint
+                    .bind_document("melodyne", "vox-1", rejected, 2, 48_000)
+                    .is_err(),
+                "{rejected} must be refused at bind"
+            );
+            let mut document = bound.clone();
+            document.sample_rate = rejected;
+            assert!(
+                document.validate().is_err(),
+                "{rejected} must be refused at validate"
+            );
+            assert!(
+                endpoint.restore_document(document).is_err(),
+                "{rejected} must be refused at restore"
+            );
+        }
+        // A refused bind or restore leaves the bound document untouched.
+        assert_eq!(endpoint.snapshot().unwrap(), bound);
+        for accepted in [8_000.0, 48_000.0, 384_000.0] {
+            let mut document = bound.clone();
+            document.sample_rate = accepted;
+            assert!(
+                document.validate().is_ok(),
+                "{accepted} must stay admitted"
+            );
+            endpoint
+                .bind_document("melodyne", "vox-1", accepted, 2, 48_000)
+                .unwrap();
+            assert_eq!(endpoint.snapshot().unwrap().sample_rate, accepted);
+        }
     }
 }
