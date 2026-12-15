@@ -316,6 +316,11 @@ unsafe fn hirari_audio_quantizer_build_group_warp_maps_inner(
     groove: Option<(&[HirariAudioQuantizerGroovePoint], f64)>,
     hitpoints: Option<&[u64]>,
 ) -> *mut c_void {
+    // The pair must admit exactly what the tempo-map commit below
+    // (`hirari_tempo_map_clear`) commits: the shared rate range and the
+    // project tempo range. A merely positive pair would be refused by
+    // that commit, fall through to the empty map's conversion defaults,
+    // and build a warp map at a tempo nobody asked for.
     if channels.is_null()
         || targets.is_null()
         || channel_count == 0
@@ -325,10 +330,9 @@ unsafe fn hirari_audio_quantizer_build_group_warp_maps_inner(
         || timeline_length < 2
         || timeline_length > MAX_WARP_SAMPLES
         || timeline_start.checked_add(timeline_length).is_none()
-        || !sample_rate.is_finite()
-        || sample_rate <= 0.0
+        || !crate::dsp_limits::is_supported_sample_rate(sample_rate)
         || !base_tempo.is_finite()
-        || base_tempo <= 0.0
+        || !(20.0..=300.0).contains(&base_tempo)
         || (tempo_event_count != 0 && tempo_events.is_null())
         || tempo_event_count > 100_000
     {
@@ -797,8 +801,7 @@ unsafe fn hirari_audio_quantizer_build_group_map_inner(
         || grid_beats <= 0.0
         || !strength.is_finite()
         || !swing.is_finite()
-        || !sample_rate.is_finite()
-        || sample_rate <= 0.0
+        || !crate::dsp_limits::is_supported_sample_rate(sample_rate)
         || tempo_map.is_null()
     {
         return std::ptr::null_mut();
@@ -1039,8 +1042,10 @@ pub unsafe extern "C" fn hirari_audio_quantizer_map_get(
 #[cfg(test)]
 mod group_envelope_tests {
     use super::{
-        hirari_audio_quantizer_build_group_envelope, hirari_audio_quantizer_project_group_map,
-        HirariAudioQuantizeChannelView, HirariAudioQuantizerMapPoint,
+        hirari_audio_quantizer_build_group_envelope, hirari_audio_quantizer_build_group_warp_maps,
+        hirari_audio_quantizer_group_warp_map_count, hirari_audio_quantizer_group_warp_maps_destroy,
+        hirari_audio_quantizer_project_group_map, HirariAudioQuantizeChannelView,
+        HirariAudioQuantizerMapPoint, HirariAudioQuantizerTargetView,
     };
     use crate::region_warp::HirariWarpMarker;
 
@@ -1134,5 +1139,64 @@ mod group_envelope_tests {
         assert_eq!(output[1].transient, 1);
         assert_eq!((output[2].source_sample, output[2].timeline_sample), (8, 4));
         assert_eq!(output[2].transient, 0);
+    }
+
+    #[test]
+    fn warp_map_builder_refuses_rates_and_tempos_outside_the_shared_ranges() {
+        // Constant (non-silent) signal: the envelope is flat, so the shared
+        // map is just the identity endpoints and projection succeeds
+        // whenever the entrance admits the pair.
+        let samples = [0.5_f32; 8192];
+        let channels = [HirariAudioQuantizeChannelView {
+            samples: samples.as_ptr(),
+            span: samples.len() as u64,
+            source_frames_per_timeline_frame: 1.0,
+        }];
+        let targets = [HirariAudioQuantizerTargetView {
+            source_span: samples.len() as u64,
+            source_frames_per_timeline_frame: 1.0,
+        }];
+        let build = |sample_rate: f64, base_tempo: f64| unsafe {
+            hirari_audio_quantizer_build_group_warp_maps(
+                channels.as_ptr(),
+                channels.len(),
+                targets.as_ptr(),
+                targets.len(),
+                samples.len() as u64,
+                0,
+                1.0,
+                1.0,
+                0.0,
+                sample_rate,
+                base_tempo,
+                std::ptr::null(),
+                0,
+            )
+        };
+        for rejected_rate in
+            [0.0, -1.0, 100.0, 7_999.9, 384_000.1, 1.0e9, f64::NAN, f64::INFINITY]
+        {
+            assert!(
+                build(rejected_rate, 120.0).is_null(),
+                "rate {rejected_rate} must be refused"
+            );
+        }
+        for rejected_tempo in [0.0, -1.0, 19.9, 300.1, 1_000.0, f64::NAN, f64::INFINITY] {
+            assert!(
+                build(48_000.0, rejected_tempo).is_null(),
+                "tempo {rejected_tempo} must be refused"
+            );
+        }
+        for (accepted_rate, accepted_tempo) in
+            [(8_000.0, 20.0), (48_000.0, 120.0), (384_000.0, 300.0)]
+        {
+            let maps = build(accepted_rate, accepted_tempo);
+            assert!(
+                !maps.is_null(),
+                "rate {accepted_rate} / tempo {accepted_tempo} must stay admitted"
+            );
+            assert_eq!(unsafe { hirari_audio_quantizer_group_warp_map_count(maps, 0) }, 2);
+            unsafe { hirari_audio_quantizer_group_warp_maps_destroy(maps) };
+        }
     }
 }
