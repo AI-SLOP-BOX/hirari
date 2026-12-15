@@ -114,13 +114,14 @@ fn stored_external_sync_settings() -> SyncSettings {
         .unwrap_or_else(crate::settings::default_external_sync_settings)
 }
 
-/// Builds the candidate settings for one cycler action: the stored
 /// The next sync source for a source-cycler press over the dynamic
-/// entry list (batch 423: Internal, enumerated MIDI endpoints, then
-/// the legacy Audio/Network slots), plus the off-entry source it
-/// entered from when there is one: listed sources advance one entry
-/// (wrapping); an unlisted source (no entry — e.g. a stored
-/// hand-edited `MidiPort(99)` with no matching enumerated endpoint)
+/// entry list (Internal, then enumerated MIDI endpoints — the
+/// legacy Audio/Network slots were removed from the cycler, so a
+/// stored AudioDevice/Network value is off-entry here, never
+/// selectable), plus the off-entry source it entered from when
+/// there is one: listed sources advance one entry (wrapping); an
+/// unlisted source (no entry — e.g. a stored hand-edited
+/// `MidiPort(99)` with no matching enumerated endpoint)
 /// deliberately enters at the first entry (INTERNAL), returned as
 /// `Some(previous)` so the handler can log the jump (round-35 P3).
 fn sync_source_cycler_next(
@@ -1534,8 +1535,9 @@ mod tests {
     #[test]
     fn sync_source_entries_place_enumerated_endpoints_after_internal() {
         use hirari_core_bridge::sync_transport::SyncSource;
-        // Batch 423: entries are Internal, enumerated MIDI endpoints
-        // (host unique ids), then the legacy Audio/Network tail.
+        // Entries are Internal, then enumerated MIDI endpoints
+        // (host unique ids) — no Audio/Network tail (removed from
+        // the cycler; stored values are off-entry, see below).
         let endpoints = vec![(777u32, "LaunchKey 49".to_owned()), (258, "MPK mini".to_owned())];
         let entries = crate::ameui::shell::polling_engine::sync_source_entries(&endpoints);
         assert_eq!(
