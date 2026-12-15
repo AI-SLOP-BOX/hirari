@@ -2567,9 +2567,7 @@ impl HirariAmeApp {
             }
         }
         let scale_x = f64::from(self.mixer_canvas_scale_x).clamp(0.001, 2.2);
-        let Some(core) = self.core.clone() else {
-            return false;
-        };
+        let core = self.core.clone();
         let tracks = self.tracks.get();
         let columns = mixer_columns(&tracks);
         // Channel assignment shares the fader math: strips advance 63
@@ -2618,6 +2616,28 @@ impl HirariAmeApp {
             {
                 self.strip_eq_drag = None;
                 return true;
+            }
+            return active_track.is_some();
+        };
+        // Missing engine (init-failed run): a press inside this
+        // strip's EQ thumbnail is an edit gesture, so report on the
+        // same feedback line a core refusal uses instead of
+        // dead-clicking silently. Non-press phases, presses outside
+        // the thumbnail, and bypassed strips are not edits here and
+        // stay quiet; the press still falls through.
+        let Some(core) = core else {
+            if active_track.is_some()
+                && matches!(
+                    event.phase,
+                    CanvasPointerPhase::Up | CanvasPointerPhase::Cancelled
+                )
+            {
+                self.strip_eq_drag = None;
+                return true;
+            }
+            let bypassed = track.plugin_bypass.get(eq_slot).copied().unwrap_or(false);
+            if event.phase == CanvasPointerPhase::Down && inside && !bypassed {
+                self.note_eq_parameter_result(false);
             }
             return active_track.is_some();
         };
@@ -3782,6 +3802,122 @@ mod mixer_visibility_scroll_tests {
                 Default::default(),
             )
             .unwrap());
+    }
+
+    fn strip_eq_pointer(phase: CanvasPointerPhase, x: f64, y: f64) -> CanvasPointerEvent {
+        CanvasPointerEvent {
+            phase,
+            kind: ame_ui::app::CanvasPointerKind::Mouse,
+            pointer_id: None,
+            x,
+            y,
+            button: Some(ame_ui::event::PointerButton::Primary),
+            pressure: None,
+            tilt: None,
+            coalesced_samples: Vec::new(),
+            modifiers: Default::default(),
+            click_count: 1,
+            space_pressed: false,
+            delta_x: 0.0,
+            delta_y: 0.0,
+            locked: false,
+        }
+    }
+
+    #[test]
+    fn strip_eq_press_without_core_reports_instead_of_dead_clicking() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = StateContext::default();
+                let mut app = create_app(&context, None, None);
+                // Engine-init-failed run mode: the mixer surface still
+                // receives presses, so a missing core must report on
+                // the same feedback line a core refusal uses instead
+                // of dead-clicking silently. The mirrored strip below
+                // carries the parametric EQ slot, unbypassed.
+                app.core = None;
+                app.mixer_canvas_height = 400.0;
+                app.mixer_canvas_scale_x = 1.0;
+                let mut strip = track(1, "One", "Audio", false);
+                strip.plugin_types = vec![
+                    hirari_core_bridge::internal_plugin_catalog::PARAMETRIC_EQ_PLUGIN_TYPE,
+                ];
+                strip.plugin_bypass = vec![false];
+                app.tracks.set(vec![strip]);
+                // Thumbnail for channel 0 at scale 1 (see
+                // on_strip_eq_pointer): x 4..=58, y 302..=324.
+                let (inside_x, inside_y) = (20.0, 310.0);
+
+                // Non-press phases are not edits: they stay quiet.
+                for (phase, label) in [
+                    (CanvasPointerPhase::Enter, "enter"),
+                    (CanvasPointerPhase::Leave, "leave"),
+                    (CanvasPointerPhase::Moved, "moved"),
+                    (CanvasPointerPhase::Up, "up"),
+                    (CanvasPointerPhase::Cancelled, "cancelled"),
+                ] {
+                    app.transport_feedback.set(None);
+                    assert!(
+                        !app.on_strip_eq_pointer(strip_eq_pointer(phase, inside_x, inside_y)),
+                        "a {label} phase without a core must not be handled"
+                    );
+                    assert_eq!(
+                        app.transport_feedback.get(),
+                        None,
+                        "a {label} phase must stay quiet"
+                    );
+                    assert!(app.strip_eq_drag.is_none());
+                }
+
+                // A press outside the thumbnail is not an EQ edit.
+                app.transport_feedback.set(None);
+                assert!(
+                    !app.on_strip_eq_pointer(strip_eq_pointer(
+                        CanvasPointerPhase::Down,
+                        inside_x,
+                        100.0
+                    ))
+                );
+                assert_eq!(app.transport_feedback.get(), None);
+
+                // A press on the thumbnail reports like a refusal and
+                // starts no drag.
+                assert!(
+                    !app.on_strip_eq_pointer(strip_eq_pointer(
+                        CanvasPointerPhase::Down,
+                        inside_x,
+                        inside_y
+                    ))
+                );
+                assert_eq!(
+                    app.transport_feedback.get().as_deref(),
+                    Some("Plugin parameter FAILED")
+                );
+                assert!(
+                    app.strip_eq_drag.is_none(),
+                    "a press without a core must not start a drag"
+                );
+
+                // A bypassed EQ strip is not an edit target either:
+                // the press stays quiet, matching the core-present
+                // bypassed return.
+                let mut bypassed = app.tracks.get();
+                bypassed[0].plugin_bypass[0] = true;
+                app.tracks.set(bypassed);
+                app.transport_feedback.set(None);
+                assert!(
+                    !app.on_strip_eq_pointer(strip_eq_pointer(
+                        CanvasPointerPhase::Down,
+                        inside_x,
+                        inside_y
+                    ))
+                );
+                assert_eq!(app.transport_feedback.get(), None);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }
 
