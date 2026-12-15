@@ -378,7 +378,8 @@ fn parse_tempo_detection(response: &str) -> Result<(f64, f64), String> {
 impl HirariAmeApp {
     pub(crate) fn tempo_card_view(&self) -> View {
         // TEMPO card (global tempo editor parity): base tempo ±,
-        // tap tempo, time-signature cycle (4/4 3/4 6/8 7/8), tempo-map
+        // tap tempo, NUM±/DEN signature steppers (DEN cycles
+        // 1/2/4/8/16/32) at the bar-snapped playhead, tempo-map
         // event cycler with add/remove and ramp/step mode.
         // BPM±: with a selected tempo event, nudge THAT event (ramp
         // preserved, base tempo untouched); with no selection, keep the
