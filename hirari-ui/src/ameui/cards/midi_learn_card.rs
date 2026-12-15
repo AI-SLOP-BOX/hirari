@@ -36,10 +36,20 @@ impl HirariAmeApp {
             } else {
                 format!("MACRO {macro_index}")
             };
+            let arm_core = self.core.clone();
+            let arm_status = self.midi_status.clone();
             let arm_button = ButtonView::new(label)
                 .action_id(format!("midi.arm.{macro_index}"))
                 .secondary()
                 .on_press(move |_| {
+                    // Missing engine (init-failed run): the poll that
+                    // learns the binding never runs without a core, so
+                    // report like a refusal instead of painting ARMED
+                    // over a dead path; the local arm does not move.
+                    if arm_core.is_none() {
+                        arm_status.set("MIDI LEARN ARM FAILED".to_owned());
+                        return;
+                    }
                     let next = if armed_state.get() == macro_index {
                         0
                     } else {
@@ -60,10 +70,18 @@ impl HirariAmeApp {
         let is_midi_target = matches!(piano_track_kind.as_str(), "Midi" | "MIDI" | "Instrument");
         let insert_pending = self.midi_insert_pending.clone();
         let insert_status = self.midi_status.clone();
+        let insert_core = self.core.clone();
         let insert_button = ButtonView::new("INSERT RECENT MIDI")
             .action_id("midi.insert_recent")
             .secondary()
             .on_press(move |_| {
+                // Missing engine: the poll that drains the insert
+                // never runs without a core, so report instead of
+                // queueing a request nobody will ever consume.
+                if insert_core.is_none() {
+                    insert_status.set("INSERT RECENT MIDI FAILED".to_owned());
+                    return;
+                }
                 if is_midi_target {
                     *insert_pending.borrow_mut() = Some(piano_track_id);
                 } else {
@@ -253,6 +271,66 @@ mod tests {
                     Some("Unbind MIDI mapping FAILED")
                 );
                 assert!(midi_learn_bindings(&core.midi_learn_mappings_json()).is_empty());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn midi_learn_controls_report_missing_engine_and_hold_local_state() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                // Engine-init-failed run mode: the MIDI LEARN card
+                // still paints (ARM and INSERT included), so a
+                // missing core must report on the card status like a
+                // refusal instead of arming a macro that can never
+                // learn or queueing an insert no poll will drain.
+                app.core = None;
+                app.workspace_screen.set("MIDI".to_owned());
+                app.show_genesis.set(false);
+                app.show_midi.set(true);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1600,
+                    },
+                )
+                .unwrap();
+                harness.app().midi_status.set(String::new());
+
+                let arm = harness
+                    .find_button_by_action("midi.arm.1")
+                    .expect("ARM button must paint without a core");
+                let _ = harness.click_button(arm);
+                assert_eq!(
+                    harness.app().midi_status.get(),
+                    "MIDI LEARN ARM FAILED",
+                    "arming without a core must report on the card status"
+                );
+                assert_eq!(
+                    harness.app().midi_armed_macro.get(),
+                    0,
+                    "arming without a core must not arm the macro"
+                );
+
+                let insert = harness
+                    .find_button_by_action("midi.insert_recent")
+                    .expect("INSERT RECENT MIDI button must paint without a core");
+                let _ = harness.click_button(insert);
+                assert_eq!(
+                    harness.app().midi_status.get(),
+                    "INSERT RECENT MIDI FAILED",
+                    "inserting without a core must report on the card status"
+                );
+                assert!(
+                    harness.app().midi_insert_pending.borrow().is_none(),
+                    "inserting without a core must not queue a request"
+                );
             })
             .unwrap()
             .join()
