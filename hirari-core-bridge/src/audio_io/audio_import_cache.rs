@@ -254,7 +254,7 @@ pub unsafe extern "C" fn hirari_audio_import_cache_store(
         release();
         return false;
     };
-    if !sample_rate.is_finite() || sample_rate <= 0.0 {
+    if !crate::dsp_limits::is_supported_sample_rate(sample_rate) {
         release();
         return false;
     }
@@ -362,8 +362,12 @@ impl Drop for DecodedGuard {
     }
 }
 
+/// The decoded rate the import hands downstream. Rates outside the shared
+/// supported range (8_000..=384_000 Hz) map to the same `0.0` unusable marker
+/// non-finite rates already produced, instead of reaching region admission
+/// as a usable rate.
 fn usable_rate(rate: f64) -> f64 {
-    if rate.is_finite() && rate > 0.0 {
+    if crate::dsp_limits::is_supported_sample_rate(rate) {
         rate
     } else {
         0.0
@@ -696,6 +700,20 @@ mod tests {
     }
 
     #[test]
+    fn usable_rate_keeps_only_the_supported_range() {
+        for accepted in [
+            crate::dsp_limits::MIN_SAMPLE_RATE,
+            44_100.0,
+            crate::dsp_limits::MAX_SAMPLE_RATE,
+        ] {
+            assert_eq!(usable_rate(accepted), accepted, "{accepted} must stay usable");
+        }
+        for rejected in [0.0, -1.0, 7_999.9, 384_000.1, f64::NAN, f64::INFINITY] {
+            assert_eq!(usable_rate(rejected), 0.0, "{rejected} must map to the unusable marker");
+        }
+    }
+
+    #[test]
     fn import_hands_over_a_hit_and_refuses_an_unusable_one() {
         let _guard = IMPORT_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let ops = test_import_ops();
@@ -717,6 +735,13 @@ mod tests {
         // An empty rate is not usable, but the buffer still is.
         reset_import(0, 4);
         HIT_RATE_BITS.store(f64::NAN.to_bits(), SEQ);
+        let (handle, rate, _, _) = import_with(&ops, b"cached.wav").unwrap();
+        assert_eq!(rate, 0.0);
+        unsafe { hirari_audio_buffer_storage_destroy(handle) };
+
+        // Below the supported range is likewise unusable, not a real rate.
+        reset_import(0, 4);
+        HIT_RATE_BITS.store(4_000.0f64.to_bits(), SEQ);
         let (handle, rate, _, _) = import_with(&ops, b"cached.wav").unwrap();
         assert_eq!(rate, 0.0);
         unsafe { hirari_audio_buffer_storage_destroy(handle) };
