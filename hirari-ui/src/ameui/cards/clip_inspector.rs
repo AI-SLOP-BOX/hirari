@@ -1266,12 +1266,19 @@ impl HirariAmeApp {
                 let clip_fade_out = clip.fade_out;
                 let fade_core = self.core.clone();
                 let fade_tracks = self.tracks.clone();
-                let fade_locked = self.arrange_locked.get();
+                // Arrange lock or a locked clip disables the clip's
+                // scalar editors (fade durations, fade shapes, gain):
+                // the core scalar policy refuses ClipGain/Fades/
+                // FadeShapes on a locked region, and the fade-shape
+                // buttons below already gated on `clip.locked` — the
+                // duration/gain sliders now share that gate instead of
+                // engaging a drag the core silently refuses.
+                let scalar_edit_locked = self.arrange_locked.get() || clip.locked;
                 let fade_in = SliderView::new(clip.fade_in, 0.0, 1.0)
                     .action_id(format!("clip.fade_in.{}", clip.id))
-                    .disabled(fade_locked)
+                    .disabled(scalar_edit_locked)
                     .on_release(move |value| {
-                        if fade_locked {
+                        if scalar_edit_locked {
                             return;
                         }
                         let Some(core) = &fade_core else { return };
@@ -1293,9 +1300,9 @@ impl HirariAmeApp {
                 let fade_out_tracks = self.tracks.clone();
                 let fade_out = SliderView::new(clip.fade_out, 0.0, 1.0)
                     .action_id(format!("clip.fade_out.{}", clip.id))
-                    .disabled(fade_locked)
+                    .disabled(scalar_edit_locked)
                     .on_release(move |value| {
-                        if fade_locked {
+                        if scalar_edit_locked {
                             return;
                         }
                         let Some(core) = &fade_out_core else { return };
@@ -1319,7 +1326,7 @@ impl HirariAmeApp {
                 // transaction and reports through transport feedback — never
                 // silently. Locked arrange/clip or a missing engine disables.
                 let clip_id = clip.id as u32;
-                let fade_shape_disabled = fade_locked || clip.locked || self.core.is_none();
+                let fade_shape_disabled = scalar_edit_locked || self.core.is_none();
                 let fade_shape_button = |is_in: bool| {
                     let core = self.core.clone();
                     let tracks = self.tracks.clone();
@@ -1388,9 +1395,9 @@ impl HirariAmeApp {
                 let gain_tracks = self.tracks.clone();
                 let gain = SliderView::new(clip.gain, 0.0, 2.0)
                     .action_id(format!("clip.gain.{}", clip.id))
-                    .disabled(fade_locked)
+                    .disabled(scalar_edit_locked)
                     .on_release(move |value| {
-                        if fade_locked {
+                        if scalar_edit_locked {
                             return;
                         }
                         let Some(core) = &gain_core else { return };
@@ -2132,6 +2139,128 @@ mod tests {
             texts.iter().any(|text| text == "Fade In"),
             "clip body must show clip fields for a selected audio clip: {texts:?}"
         );
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    #[test]
+    fn clip_scalar_sliders_disable_on_a_locked_clip() {
+        fn slider_disabled(tree: &ame_ui::view::ViewTree, action: &str) -> Option<bool> {
+            let mut nodes = vec![&tree.root];
+            while let Some(node) = nodes.pop() {
+                if let ame_ui::view::ViewKind::Slider {
+                    action_id,
+                    disabled,
+                    ..
+                } = &node.kind
+                {
+                    if action_id.as_deref() == Some(action) {
+                        return Some(*disabled);
+                    }
+                }
+                nodes.extend(&node.children);
+            }
+            None
+        }
+
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        let wav = std::env::temp_dir().join(format!(
+            "hirari-clip-inspector-locked-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let frames: u32 = 48_000;
+        let mut bytes = Vec::new();
+        bytes.extend(b"RIFF");
+        bytes.extend((36 + frames * 2).to_le_bytes());
+        bytes.extend(b"WAVEfmt ");
+        bytes.extend(16u32.to_le_bytes());
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(48_000u32.to_le_bytes());
+        bytes.extend(96_000u32.to_le_bytes());
+        bytes.extend(2u16.to_le_bytes());
+        bytes.extend(16u16.to_le_bytes());
+        bytes.extend(b"data");
+        bytes.extend((frames * 2).to_le_bytes());
+        for frame in 0..frames {
+            bytes.extend(((frame % 64) as i16 * 256).to_le_bytes());
+        }
+        std::fs::write(&wav, &bytes).unwrap();
+        assert!(core.add_region(track, &wav.to_string_lossy(), 0.0));
+        app.piano_track.set(track);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        for _ in 0..12 {
+            app.poll_engine();
+        }
+        let clip_id = {
+            let tracks = app.tracks.get();
+            tracks
+                .iter()
+                .find(|item| item.id == track)
+                .and_then(|item| item.clips.first())
+                .map(|clip| clip.id)
+                .expect("audio clip must exist")
+        };
+        assert!(clip_id > 0);
+        app.selected_clip.set(Some((track, clip_id)));
+        let actions = [
+            format!("clip.fade_in.{clip_id}"),
+            format!("clip.fade_out.{clip_id}"),
+            format!("clip.gain.{clip_id}"),
+        ];
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1586,
+                height: 1400,
+            },
+        )
+        .unwrap();
+        for action in &actions {
+            assert_eq!(
+                slider_disabled(harness.tree(), action),
+                Some(false),
+                "unlocked clip's {action} slider must paint enabled"
+            );
+        }
+
+        // Lock the clip: the core scalar policy refuses every scalar
+        // edit, and the inspector's fade/gain sliders must disable on
+        // the same gate the fade-shape buttons already used instead of
+        // engaging a drag that silently aborts.
+        assert!(core.set_region_locked(track, clip_id as u32, true));
+        assert!(!core.set_region_fades(track, clip_id as u32, 0.5, 0.0));
+        assert!(!core.set_region_gain(track, clip_id as u32, 1.5));
+        assert!(!core.set_region_fade_shapes(track, clip_id as u32, 1, 0));
+        harness.app_mut().refresh_arrange_state(&core);
+        harness.refresh().unwrap();
+        for action in &actions {
+            assert_eq!(
+                slider_disabled(harness.tree(), action),
+                Some(true),
+                "locked clip's {action} slider must paint disabled"
+            );
+        }
+
+        // Unlocking re-enables the same sliders.
+        assert!(core.set_region_locked(track, clip_id as u32, false));
+        harness.app_mut().refresh_arrange_state(&core);
+        harness.refresh().unwrap();
+        for action in &actions {
+            assert_eq!(
+                slider_disabled(harness.tree(), action),
+                Some(false),
+                "unlocked clip's {action} slider must paint enabled again"
+            );
+        }
         let _ = std::fs::remove_file(&wav);
     }
 
