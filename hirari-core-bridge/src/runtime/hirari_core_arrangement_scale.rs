@@ -1,6 +1,15 @@
 impl HirariCore {
     pub fn set_project_scale_diagnostic_json(&self, root: i32, scale_type: i32) -> String {
-        if !(0..=11).contains(&root) || !(0..=32).contains(&scale_type) {
+        // The engine copy must admit exactly what `set_tonal_scale` admits
+        // (`ScaleTypeRust::from_index`, 0..=10): a wider gate here would
+        // report success for scales the Core copy, project validation, and
+        // project loading all refuse.
+        if !(0..=11).contains(&root)
+            || u32::try_from(scale_type)
+                .ok()
+                .and_then(|index| crate::tonal_sync::ScaleTypeRust::from_index(index))
+                .is_none()
+        {
             return serde_json::to_string(
                 &crate::bridge_error::BridgeError::new(
                     "invalid_project_scale",
@@ -659,5 +668,38 @@ impl HirariCore {
             }
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod project_scale_diagnostic_tests {
+    /// The diagnostic engine mirror must refuse the same scale indices
+    /// `set_tonal_scale` refuses (11 and above, plus negatives), instead of
+    /// reporting success and storing a scale no other admission path takes.
+    /// The accepted boundaries (root 0..=11, scale 0..=10) stay admitted.
+    #[test]
+    fn diagnostic_scale_gate_matches_the_shared_scale_range() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = crate::HirariCore::new_offline().expect("offline core must initialize");
+        for rejected in [11, 32, -1] {
+            let diagnostic: serde_json::Value = serde_json::from_str(
+                &core.set_project_scale_diagnostic_json(0, rejected),
+            )
+            .expect("project scale diagnostic must be JSON");
+            assert_eq!(
+                diagnostic["code"], "invalid_project_scale",
+                "scale_type {rejected} must be refused"
+            );
+        }
+        for (root, accepted) in [(0, 0), (11, 10)] {
+            let diagnostic: serde_json::Value = serde_json::from_str(
+                &core.set_project_scale_diagnostic_json(root, accepted),
+            )
+            .expect("project scale diagnostic must be JSON");
+            assert_eq!(
+                diagnostic["ok"], true,
+                "root {root} scale_type {accepted} must stay admitted: {diagnostic}"
+            );
+        }
     }
 }
