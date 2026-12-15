@@ -348,9 +348,15 @@ impl HirariAmeApp {
     }
 
     pub(in crate::ameui) fn request_project_save_as(&self) {
+        // A second Save As while the save dialog is already up
+        // reports the conflict instead of dead-clicking quietly
+        // (the export-card dialog-busy reports' style).
+        if self.save_dialog_open.get() {
+            self.set_transport_feedback("SAVE AS: ANOTHER FILE DIALOG IS OPEN".to_owned());
+            return;
+        }
         if self.project_transition_active()
             || self.core.is_none()
-            || self.save_dialog_open.get()
             || self.audio_export_busy()
         {
             return;
@@ -1455,6 +1461,26 @@ mod tests {
         app.refresh_arrange_state(&core);
         assert_eq!(app.tracks.get().len(), 1);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn save_as_reports_while_another_file_dialog_is_open() {
+        let app = test_app();
+        app.save_dialog_open.set(true);
+        app.request_project_save_as();
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("SAVE AS: ANOTHER FILE DIALOG IS OPEN"),
+            "a Save As behind the open save dialog must report the conflict"
+        );
+        assert!(
+            !dialog_slot_pending(&app.pending_save),
+            "no second save dialog may launch behind the open one"
+        );
+        assert!(
+            app.save_dialog_open.get(),
+            "the open dialog session stays owned by the first launch"
+        );
     }
 
     #[test]
