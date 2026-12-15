@@ -98,7 +98,14 @@ pub unsafe extern "C" fn hirari_tempo_replace_events_at_beats(
     event_count: usize,
     sample_rate: f64,
 ) -> bool {
-    if events.is_null() || event_count == 0 || !sample_rate.is_finite() || sample_rate <= 0.0 {
+    // The rate shares the bpm gate below: this commit writes sample
+    // positions scaled by the rate, and the map wrapper then records
+    // the rate as the anchor for later rescales, so only the shared
+    // supported range may commit.
+    if events.is_null()
+        || event_count == 0
+        || !crate::dsp_limits::is_supported_sample_rate(sample_rate)
+    {
         return false;
     }
     let output = std::slice::from_raw_parts_mut(events.cast::<NativeTempoMapEvent>(), event_count);
@@ -269,4 +276,91 @@ pub unsafe extern "C" fn hirari_tempo_beats_to_samples(
         event.sample_pos,
         delta_beats / (event.bpm / 60.0) * sample_rate,
     )
+}
+
+#[cfg(test)]
+mod replace_events_at_beats_tests {
+    use crate::tempo::NativeTempoMapEvent;
+
+    fn events() -> [NativeTempoMapEvent; 2] {
+        [
+            NativeTempoMapEvent {
+                sample_pos: 999,
+                bpm: 120.0,
+                ramp: false,
+                world_beats: 0.0,
+            },
+            NativeTempoMapEvent {
+                sample_pos: 999,
+                bpm: 60.0,
+                ramp: false,
+                world_beats: 4.0,
+            },
+        ]
+    }
+
+    #[test]
+    fn out_of_shared_rate_range_is_refused_without_touching_events() {
+        // The bpm gate below already used the project range; the rate
+        // must refuse the same way instead of committing positions
+        // scaled by a rate no other path admits.
+        for rejected in [
+            0.0,
+            -1.0,
+            1.0,
+            100.0,
+            7_999.9,
+            384_000.1,
+            1.0e9,
+            f64::NAN,
+            f64::INFINITY,
+        ] {
+            let mut events = events();
+            let accepted = unsafe {
+                super::hirari_tempo_replace_events_at_beats(
+                    events.as_mut_ptr().cast(),
+                    events.len(),
+                    rejected,
+                )
+            };
+            assert!(!accepted, "sample_rate {rejected} must be refused");
+            assert_eq!(
+                (events[0].sample_pos, events[1].sample_pos, events[1].world_beats),
+                (999, 999, 4.0),
+                "sample_rate {rejected} must leave the events untouched"
+            );
+        }
+        // The shared bpm gate is unchanged: an out-of-range bpm still
+        // refuses at a supported rate.
+        let mut events = events();
+        events[1].bpm = 1_000.0;
+        assert!(!unsafe {
+            super::hirari_tempo_replace_events_at_beats(
+                events.as_mut_ptr().cast(),
+                events.len(),
+                48_000.0,
+            )
+        });
+        assert_eq!(events[1].sample_pos, 999);
+    }
+
+    #[test]
+    fn shared_rate_bounds_commit_scaled_positions() {
+        for accepted in [8_000.0, 48_000.0, 384_000.0] {
+            let mut events = events();
+            assert!(
+                unsafe {
+                    super::hirari_tempo_replace_events_at_beats(
+                        events.as_mut_ptr().cast(),
+                        events.len(),
+                        accepted,
+                    )
+                },
+                "sample_rate {accepted} must commit"
+            );
+            assert_eq!(events[0].sample_pos, 0);
+            // Four beats at the previous event's 120 BPM is two seconds.
+            assert_eq!(events[1].sample_pos, (2.0 * accepted) as u64);
+        }
+    }
 }
