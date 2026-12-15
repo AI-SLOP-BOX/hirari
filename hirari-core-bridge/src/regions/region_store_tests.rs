@@ -441,8 +441,18 @@ fn unknown_ids_and_ragged_blobs_are_refused() {
         ..Default::default()
     };
     assert!(!unsafe { hirari_region_store_apply_edit(host(), key, &missing) });
-    assert!(!{ hirari_region_store_prepare(key, 0.0, 512) });
-    assert!({ hirari_region_store_prepare(key, 44_100.0, 512) });
+    for rejected in [0.0, -1.0, 100.0, 7_999.9, 384_000.1, f64::NAN, f64::INFINITY] {
+        assert!(
+            !hirari_region_store_prepare(key, rejected, 512),
+            "rate {rejected} must be refused"
+        );
+    }
+    for accepted in [8_000.0, 44_100.0, 384_000.0] {
+        assert!(
+            hirari_region_store_prepare(key, accepted, 512),
+            "rate {accepted} must be accepted"
+        );
+    }
     {
         hirari_region_store_trim_retired(key)
     };

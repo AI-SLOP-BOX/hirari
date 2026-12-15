@@ -280,7 +280,12 @@ pub extern "C" fn hirari_region_store_prepare(
     sample_rate: f64,
     block_size: u32,
 ) -> bool {
-    if !sample_rate.is_finite() || sample_rate <= 0.0 || block_size == 0 {
+    // Admission uses the shared rate range, like the stretcher prepare
+    // publish() forwards to and the channel-strip / effect-chain setters
+    // in the same track prepare dispatcher: a merely positive rate would
+    // store here and republish render inputs at a rate the stretcher
+    // refuses, running one track at two rates.
+    if !crate::dsp_limits::is_supported_sample_rate(sample_rate) || block_size == 0 {
         return false;
     }
     let Ok(mut tracks) = store().lock() else {
