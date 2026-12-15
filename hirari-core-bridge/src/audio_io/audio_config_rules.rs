@@ -9,7 +9,11 @@
 const MIN_SAMPLE_RATE: f64 = 8_000.0;
 const MAX_SAMPLE_RATE: f64 = 384_000.0;
 const MAX_BLOCK_SIZE: u32 = 16_384;
-const MAX_TEMPO: f32 = 999.0;
+// The tempo shares the project range (20..=300 BPM) every other admission
+// path uses, so a config transaction cannot install a tempo that project
+// save/load validation would later refuse.
+const MIN_TEMPO: f32 = 20.0;
+const MAX_TEMPO: f32 = 300.0;
 
 pub(crate) fn sample_format_valid(sample_rate: f64, block_size: u32) -> bool {
     sample_rate.is_finite()
@@ -19,8 +23,7 @@ pub(crate) fn sample_format_valid(sample_rate: f64, block_size: u32) -> bool {
 
 pub(crate) fn apply_config_valid(tempo: f32, sample_rate: f64, block_size: u32) -> bool {
     tempo.is_finite()
-        && tempo > 0.0
-        && tempo <= MAX_TEMPO
+        && (MIN_TEMPO..=MAX_TEMPO).contains(&tempo)
         && sample_format_valid(sample_rate, block_size)
 }
 
@@ -36,8 +39,8 @@ mod tests {
 
     #[test]
     fn accepts_every_edge_of_the_documented_range() {
-        assert!(apply_config_valid(0.001, 8_000.0, 1));
-        assert!(apply_config_valid(999.0, 384_000.0, 16_384));
+        assert!(apply_config_valid(20.0, 8_000.0, 1));
+        assert!(apply_config_valid(300.0, 384_000.0, 16_384));
         assert!(sample_format_valid(44_100.0, 512));
     }
 
@@ -54,11 +57,12 @@ mod tests {
 
     #[test]
     fn rejects_out_of_range_tempos() {
-        assert!(!apply_config_valid(0.0, 44_100.0, 256));
-        assert!(!apply_config_valid(-1.0, 44_100.0, 256));
-        assert!(!apply_config_valid(999.001, 44_100.0, 256));
-        assert!(!apply_config_valid(f32::NAN, 44_100.0, 256));
-        assert!(!apply_config_valid(f32::INFINITY, 44_100.0, 256));
+        for rejected in [0.0, -1.0, 19.999, 300.001, 999.0, f32::NAN, f32::INFINITY] {
+            assert!(
+                !apply_config_valid(rejected, 44_100.0, 256),
+                "{rejected} must be rejected"
+            );
+        }
     }
 
     #[test]
