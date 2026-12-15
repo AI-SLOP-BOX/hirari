@@ -97,10 +97,22 @@ impl HirariAmeApp {
             let pre_gain = self.send_gain.clone();
             let pre_enabled = self.send_enabled.clone();
             let pre_feedback = self.transport_feedback.clone();
+            let pre_locked = self.arrange_locked.clone();
             let send_pre_button = ButtonView::new(if self.send_pre.get() { "PRE" } else { "POST" })
                 .action_id("sends.pre_toggle")
                 .secondary()
                 .on_press(move |_| {
+                    // The mixer PRE/POST chip refuses this same tap-point
+                    // toggle while the arrangement is locked, reported
+                    // through engine_checked like an engine refusal; this
+                    // card route mirrors it instead of silently applying.
+                    if pre_locked.get() {
+                        let report = pre_feedback.clone();
+                        engine_checked(false, "Toggle send pre-fader", move |msg| {
+                            report.set(Some(msg))
+                        });
+                        return;
+                    }
                     let next = !pre_state.get();
                     if let Some(core) = &pre_apply_core {
                         let report = pre_feedback.clone();
@@ -491,6 +503,107 @@ mod tests {
                     harness.app().transport_feedback.get().as_deref(),
                     Some("Set send gain FAILED")
                 );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn locked_pre_toggle_refuses_like_the_mixer_chip() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let source = core.add_audio_track();
+                let bus_id = core.add_aux_track();
+                assert_ne!(source, 0);
+                assert_ne!(bus_id, 0);
+                assert_ne!(source, bus_id);
+                app.workspace_screen.set("MIXER".to_owned());
+                app.show_sends.set(true);
+                app.show_genesis.set(false);
+                for _ in 0..12 {
+                    app.poll_engine();
+                }
+                let tracks = app.tracks.get();
+                let bus = tracks
+                    .iter()
+                    .find(|track| track.id == bus_id)
+                    .expect("aux return must be mirrored into the track list")
+                    .clone();
+                assert!(
+                    bus.kind == "Bus" || bus.kind == "Aux",
+                    "aux track must parse as a bus return, got {}",
+                    bus.kind
+                );
+                let source_index = tracks
+                    .iter()
+                    .position(|track| track.id == source)
+                    .expect("source track must be listed")
+                    as u32;
+                let bus_ordinal = tracks
+                    .iter()
+                    .filter(|track| track.kind == "Bus" || track.kind == "Aux")
+                    .position(|track| track.id == bus_id)
+                    .expect("bus must be among returns") as u32;
+
+                // The exact route the unlocked toggle below commits must
+                // be accepted, so any refusal is the lock's doing.
+                assert!(
+                    core.set_send_route(source, bus_id, 0.5, true, true),
+                    "probe: distinct source/bus pre route must be accepted"
+                );
+                let depth = core.undo_depth();
+                app.send_source.set(source_index);
+                app.send_dest.set(bus_ordinal);
+                app.send_gain.set(0.5);
+                app.send_pre.set(true);
+                app.send_enabled.set(true);
+                app.arrange_locked.set(true);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1240,
+                        height: 1400,
+                    },
+                )
+                .unwrap();
+                harness.app().transport_feedback.set(None);
+                let pre = harness
+                    .find_button_by_action("sends.pre_toggle")
+                    .expect("pre/post toggle must paint");
+                assert!(harness.click_button(pre).unwrap());
+                assert!(
+                    harness.app().send_pre.get(),
+                    "locked pre-toggle must not move the local tap point"
+                );
+                assert_eq!(
+                    harness.app().transport_feedback.get().as_deref(),
+                    Some("Toggle send pre-fader FAILED"),
+                    "locked pre-toggle must report like the mixer chip refusal"
+                );
+                assert_eq!(
+                    core.undo_depth(),
+                    depth,
+                    "locked pre-toggle must not touch the engine route"
+                );
+
+                // Unlocked, the same button flips the tap point.
+                harness.app().arrange_locked.set(false);
+                harness.refresh().unwrap();
+                harness.app().transport_feedback.set(None);
+                let pre = harness
+                    .find_button_by_action("sends.pre_toggle")
+                    .expect("pre/post toggle must repaint after unlock");
+                assert!(harness.click_button(pre).unwrap());
+                assert!(
+                    !harness.app().send_pre.get(),
+                    "unlocked pre-toggle must flip the local tap point"
+                );
+                assert_eq!(harness.app().transport_feedback.get(), None);
             })
             .unwrap()
             .join()
