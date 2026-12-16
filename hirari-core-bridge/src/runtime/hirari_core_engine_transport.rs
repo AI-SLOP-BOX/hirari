@@ -1,3 +1,12 @@
+/// Source admission for region tempo detection: the shared channel
+/// range (`1..=32`) and the `dsp_limits` sample-rate range the tempo
+/// estimator itself refuses outside of, plus a non-empty source.
+fn tempo_detection_source_valid(channels: u32, sample_rate: f64, sample_count: u64) -> bool {
+    (1..=32).contains(&channels)
+        && crate::dsp_limits::is_supported_sample_rate(sample_rate)
+        && sample_count > 0
+}
+
 impl HirariCore {
     pub fn set_playing(&self, p: bool) {
         if let Some(e) = self.engine_opt() {
@@ -564,12 +573,7 @@ impl HirariCore {
         let channels = engine.get_region_channel_count(tid, rid);
         let sample_rate = engine.get_region_sample_rate(tid, rid);
         let sample_count = engine.get_region_source_frame_count(tid, rid);
-        if channels == 0
-            || channels > 32
-            || !sample_rate.is_finite()
-            || sample_rate <= 0.0
-            || sample_count == 0
-        {
+        if !tempo_detection_source_valid(channels, sample_rate, sample_count) {
             return serde_json::json!({"ok": false, "code": "tempo_source_unavailable"}).to_string();
         }
         let frames = sample_count.min((120.0 * sample_rate) as u64);
@@ -732,5 +736,51 @@ mod key_signature_accessor_tests {
         .unwrap();
         assert_eq!(restored.fifths, -4);
         assert_eq!(restored.mode, KeySignatureMode::Major);
+    }
+}
+
+#[cfg(test)]
+mod tempo_detection_source_tests {
+    use super::tempo_detection_source_valid;
+
+    #[test]
+    fn source_gate_admits_the_shared_channel_and_rate_bounds() {
+        for (channels, rate) in [(1, 8_000.0), (2, 48_000.0), (32, 384_000.0)] {
+            assert!(
+                tempo_detection_source_valid(channels, rate, 1),
+                "{channels}ch @{rate} must be admitted"
+            );
+        }
+    }
+
+    #[test]
+    fn source_gate_refuses_out_of_shared_range_sources() {
+        // Rates the estimator refuses (outside `dsp_limits`) must be
+        // refused at this entrance too, instead of after the audio read.
+        for rejected_rate in [
+            0.0,
+            -1.0,
+            100.0,
+            7_999.9,
+            384_000.1,
+            1.0e9,
+            f64::NAN,
+            f64::INFINITY,
+        ] {
+            assert!(
+                !tempo_detection_source_valid(2, rejected_rate, 48_000),
+                "rate {rejected_rate} must be refused"
+            );
+        }
+        for rejected_channels in [0, 33] {
+            assert!(
+                !tempo_detection_source_valid(rejected_channels, 48_000.0, 48_000),
+                "channels {rejected_channels} must be refused"
+            );
+        }
+        assert!(
+            !tempo_detection_source_valid(2, 48_000.0, 0),
+            "an empty source must be refused"
+        );
     }
 }
