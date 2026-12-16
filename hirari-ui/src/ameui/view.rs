@@ -755,6 +755,7 @@ impl HirariAmeApp {
             "VIDEO TRACK ADDED",
         ];
         if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
             return;
         }
         let Some(core) = &self.core else { return };
@@ -8122,6 +8123,38 @@ mod menu_table_tests {
             .find(|item| item.id == track)
             .map(|item| item.muted);
         assert_eq!(muted, Some(true));
+    }
+
+    #[test]
+    fn add_track_action_reports_while_arrange_is_locked() {
+        // delete_track_by_id and the import/arrange actions report
+        // "Arrange is locked" on the feedback line; the Track-menu
+        // track.add.* arm returned silently while locked (the menu
+        // items paint disabled, but the arm re-checks for direct
+        // action dispatch). The refusal must report and leave the
+        // track list untouched, and unlocking restores the add.
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        let before = app.tracks.get().len();
+        app.arrange_locked.set(true);
+        invoke(&mut app, "track.add.midi");
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Arrange is locked"),
+            "a locked track add must report the refusal"
+        );
+        assert_eq!(
+            app.tracks.get().len(),
+            before,
+            "no track may be added while the arrange is locked"
+        );
+        app.arrange_locked.set(false);
+        app.transport_feedback.set(None);
+        invoke(&mut app, "track.add.midi");
+        assert_ne!(app.piano_track.get(), 0);
+        assert_eq!(app.tracks.get().len(), before + 1);
+        assert!(app.transport_feedback.get().is_none());
     }
 
     #[test]
