@@ -19,7 +19,7 @@ impl PitchDetectorEngine {
     /// INDUSTRIAL: Estimates the fundamental frequency (Hz) of an audio block.
     pub fn estimate_frequency(&self, buffer: &[f32]) -> f32 {
         let size = buffer.len();
-        if size < 512 || !self.sample_rate.is_finite() || self.sample_rate <= 0.0 {
+        if size < 512 || !crate::dsp_limits::is_supported_sample_rate(self.sample_rate) {
             return 0.0;
         }
 
@@ -200,7 +200,10 @@ impl PitchDetectorEngine {
     /// INDUSTRIAL: Performs a forensic audit of the project-wide Pitch Detector state.
     pub fn audit_pitch_detector(&self) -> bool {
         // INDUSTRIAL: Implementation of forensic Pitch Detector auditing logic.
-        self.sample_rate.is_finite() && self.sample_rate > 0.0
+        // The same shared supported-rate range (dsp_limits, 8_000..=384_000 Hz)
+        // that the sibling analysis engines gate on; a merely positive rate
+        // passed an audit the project validators refuse.
+        crate::dsp_limits::is_supported_sample_rate(self.sample_rate)
     }
 }
 
@@ -209,7 +212,7 @@ impl PitchDetectorEngine {
 /// sample loop out of C++.
 pub fn estimate_frequency_native(buffer: &[f32], sample_rate: f64) -> f32 {
     let size = buffer.len();
-    if size < 3 || !sample_rate.is_finite() || sample_rate <= 0.0 {
+    if size < 3 || !crate::dsp_limits::is_supported_sample_rate(sample_rate) {
         return 0.0;
     }
     let mean = buffer
@@ -259,7 +262,7 @@ pub fn estimate_frequency_native(buffer: &[f32], sample_rate: f64) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::PitchDetectorEngine;
+    use super::{estimate_frequency_native, PitchDetectorEngine};
 
     #[test]
     fn detects_sustained_pitch_segments() {
@@ -285,5 +288,38 @@ mod tests {
             .collect();
         let detected = engine.estimate_frequency(&buffer);
         assert!((detected - 110.0).abs() < 1.0, "detected {detected}");
+    }
+
+    #[test]
+    fn pitch_detector_gates_follow_the_shared_sample_rate_range() {
+        // Every sibling analysis engine gates on dsp_limits'
+        // 8_000..=384_000 Hz range; the pitch detector used to accept any
+        // positive rate in its audit and in both estimates, so a state the
+        // project validators refuse still passed `audit_pitch_detector` and
+        // ran autocorrelation lag math for an unsupported rate.
+        for accepted in [8_000.0, 44_100.0, 48_000.0, 384_000.0] {
+            let engine = PitchDetectorEngine::new(accepted);
+            assert!(engine.audit_pitch_detector(), "rate {accepted}");
+        }
+        let buffer: Vec<f32> = (0..4096)
+            .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 8_000.0).sin())
+            .collect();
+        let in_range = PitchDetectorEngine::new(8_000.0);
+        assert!(in_range.estimate_frequency(&buffer) > 400.0);
+        assert!(estimate_frequency_native(&buffer, 8_000.0) > 400.0);
+        for rejected in [0.0, -1.0, 1.0, 7_999.0, 384_001.0, f64::NAN, f64::INFINITY] {
+            let engine = PitchDetectorEngine::new(rejected);
+            assert!(!engine.audit_pitch_detector(), "rate {rejected:?}");
+            assert_eq!(
+                engine.estimate_frequency(&buffer),
+                0.0,
+                "engine estimate must refuse rate {rejected:?}"
+            );
+            assert_eq!(
+                estimate_frequency_native(&buffer, rejected),
+                0.0,
+                "native estimate must refuse rate {rejected:?}"
+            );
+        }
     }
 }
