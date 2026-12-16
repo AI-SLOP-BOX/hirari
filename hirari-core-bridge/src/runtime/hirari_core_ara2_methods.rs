@@ -252,6 +252,16 @@ fn ara2_plugin_path_is_ara_capable(path: &str) -> bool {
         .is_some_and(|json| ara2_probe_json_reports_ara_factory(&json))
 }
 
+/// Whether a region source rate may enter the ARA bridge. The protocol
+/// endpoint admits only the shared supported range
+/// (`ara2_protocol::bind_document`/`validate` gate on
+/// `dsp_limits::is_supported_sample_rate`), so the region readers
+/// refuse out-of-range rates up front as an unavailable source instead
+/// of publishing a rate the bind would refuse.
+fn ara2_source_rate_supported(sample_rate: f64) -> bool {
+    crate::dsp_limits::is_supported_sample_rate(sample_rate)
+}
+
 #[cfg(hirari_ara_sdk)]
 fn ara_host_layout_ok() -> bool {
     use std::mem::offset_of;
@@ -395,7 +405,7 @@ impl HirariCore {
         let source_channels = engine.get_region_channel_count(track_id, region_id);
         let sample_rate = engine.get_region_sample_rate(track_id, region_id);
         let sample_count = engine.get_region_source_frame_count(track_id, region_id);
-        if source_channels == 0 || channels > source_channels || !sample_rate.is_finite() || sample_rate <= 0.0 {
+        if source_channels == 0 || channels > source_channels || !ara2_source_rate_supported(sample_rate) {
             return serde_json::json!({"ok": false, "code": "ara2_source_unavailable"}).to_string();
         }
         let Some(end_frame) = start_frame.checked_add(u64::from(frames)) else {
@@ -449,7 +459,7 @@ impl HirariCore {
         let channels = engine.get_region_channel_count(track_id, region_id);
         let sample_rate = engine.get_region_sample_rate(track_id, region_id);
         let sample_count = engine.get_region_source_frame_count(track_id, region_id);
-        if channels == 0 || channels > 2 || !sample_rate.is_finite() || sample_rate <= 0.0 {
+        if channels == 0 || channels > 2 || !ara2_source_rate_supported(sample_rate) {
             return serde_json::json!({"ok": false, "code": "ara2_source_unavailable"}).to_string();
         }
         let Some(end_frame) = start_frame.checked_add(u64::from(frames)) else {
@@ -540,7 +550,7 @@ impl HirariCore {
         let channels = engine.get_region_channel_count(track_id, region_id);
         let sample_rate = engine.get_region_sample_rate(track_id, region_id);
         let sample_count = engine.get_region_source_frame_count(track_id, region_id);
-        if channels == 0 || channels > 2 || !sample_rate.is_finite() || sample_rate <= 0.0 || sample_count == 0 {
+        if channels == 0 || channels > 2 || !ara2_source_rate_supported(sample_rate) || sample_count == 0 {
             return serde_json::json!({"ok": false, "code": "ara2_source_unavailable"}).to_string();
         }
         let Some(session) = crate::track_session::TrackSession::open(
@@ -1940,7 +1950,7 @@ impl HirariCore {
         let channels = engine.get_region_channel_count(track_id, region_id);
         let sample_rate = engine.get_region_sample_rate(track_id, region_id);
         let sample_count = engine.get_region_source_frame_count(track_id, region_id);
-        if channels == 0 || channels > 32 || !sample_rate.is_finite() || sample_rate <= 0.0 || sample_count == 0 {
+        if channels == 0 || channels > 32 || !ara2_source_rate_supported(sample_rate) || sample_count == 0 {
             return serde_json::json!({"ok": false, "code": "ara2_source_unavailable"}).to_string();
         }
         let region_key = format!("track:{track_id}:region:{region_id}");
@@ -2050,9 +2060,9 @@ impl HirariCore {
         let source_rate = region
             .get("source_sample_rate")
             .and_then(serde_json::Value::as_f64)
-            .filter(|rate| rate.is_finite() && *rate > 0.0)
+            .filter(|rate| ara2_source_rate_supported(*rate))
             .unwrap_or_else(|| engine.get_region_sample_rate(track_id, region_id));
-        if !source_rate.is_finite() || source_rate <= 0.0 {
+        if !ara2_source_rate_supported(source_rate) {
             return None;
         }
         let mut segments: Vec<crate::ara2_protocol::Ara2NoteSegment> = Vec::new();
@@ -2209,7 +2219,7 @@ impl HirariCore {
             return serde_json::json!({"ok": false, "code": "ara2_document_mismatch"}).to_string();
         }
         let source_rate = engine.get_region_sample_rate(track_id, region_id);
-        if !source_rate.is_finite() || source_rate <= 0.0 {
+        if !ara2_source_rate_supported(source_rate) {
             return serde_json::json!({"ok": false, "code": "ara2_source_unavailable"}).to_string();
         }
         let mut segments: Vec<crate::ffi::NativeNoteSegment> = Vec::new();
@@ -2471,6 +2481,29 @@ mod ara_editor_close_tests {
             stash.get(&slot),
             Some(&identity("FooSynth", "aa")),
             "the stamp must keep the restored identity"
+        );
+    }
+
+    // The region readers must refuse the same rates the protocol bind
+    // refuses: only the shared supported range reaches the bridge, so an
+    // out-of-range source rate is `ara2_source_unavailable` up front
+    // instead of a rate the bind later rejects.
+    #[test]
+    fn ara2_source_rate_gate_matches_the_protocol_bind() {
+        for accepted in [8_000.0, 44_100.0, 48_000.0, 384_000.0] {
+            assert!(ara2_source_rate_supported(accepted), "{accepted} must be admitted");
+        }
+        for rejected in [7_999.9, 384_000.1, 100.0, 0.0, -48_000.0, f64::NAN, f64::INFINITY] {
+            assert!(!ara2_source_rate_supported(rejected), "{rejected} must be refused");
+        }
+        let mut endpoint = crate::ara2_protocol::Ara2ProtocolEndpoint::default();
+        assert!(
+            endpoint.bind_document("p", "track:1:region:1", 48_000.0, 1, 1).is_ok(),
+            "the protocol admits the in-range rate"
+        );
+        assert!(
+            endpoint.bind_document("p", "track:1:region:1", 100.0, 1, 1).is_err(),
+            "the protocol refuses the out-of-range rate the readers now refuse up front"
         );
     }
 }
