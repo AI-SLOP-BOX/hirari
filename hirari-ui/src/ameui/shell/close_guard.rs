@@ -1689,6 +1689,43 @@ mod tests {
     }
 
     #[test]
+    fn open_button_reports_while_another_file_dialog_is_open() {
+        // The project-bar Open button already refuses a launch behind
+        // the open save dialog; it must report that refusal on the
+        // transport feedback line (the Save As / export / video cards'
+        // dialog-busy reports' style) instead of dead-clicking quietly,
+        // and it must still launch no second dialog behind the open one.
+        let mut app = test_app();
+        app.show_genesis.set(false);
+        app.save_dialog_open.set(true);
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1240,
+                height: 806,
+            },
+        )
+        .unwrap();
+        let button = harness
+            .find_button_by_action("project.open")
+            .expect("open button must paint");
+        assert!(harness.click_button(button).unwrap());
+        assert_eq!(
+            harness.app().transport_feedback.get().as_deref(),
+            Some("OPEN PROJECT: ANOTHER FILE DIALOG IS OPEN"),
+            "a busy Open click must report the dialog conflict"
+        );
+        assert!(
+            harness.app().pending_open.borrow().is_empty(),
+            "the open launch must not stack a dialog behind the save dialog"
+        );
+        assert!(
+            harness.app().save_dialog_open.get(),
+            "the open dialog session stays owned by the save dialog"
+        );
+    }
+
+    #[test]
     fn video_load_launch_defers_to_a_pending_video_load() {
         let mut app = test_app();
         app.show_genesis.set(false);

@@ -533,9 +533,13 @@ impl HirariAmeApp {
     /// `project.open` action id so the button, the File menu, and the
     /// native menu all funnel through the one `on_event` arm (the
     /// framework fires both paths for a button carrying both, which
-    /// would double-launch the dialog).
+    /// would double-launch the dialog). A launch behind the open save
+    /// dialog reports the conflict on the transport feedback line (the
+    /// Save As / export / video cards' dialog-busy reports' style)
+    /// instead of dead-clicking quietly.
     pub(in crate::ameui) fn open_project_dialog(&self) {
         if self.save_dialog_open.get() {
+            self.set_transport_feedback("OPEN PROJECT: ANOTHER FILE DIALOG IS OPEN".to_owned());
             return;
         }
         let dialog =
