@@ -66,10 +66,8 @@ pub unsafe extern "C" fn hirari_audio_pitch_map_segment_to_timeline(
         || anchor_count.is_null()
         || (*anchor_count > 0 && anchors.is_null())
         || (warp_marker_count > 0 && warp_markers.is_null())
-        || !source_sample_rate.is_finite()
-        || source_sample_rate <= 0.0
-        || !timeline_sample_rate.is_finite()
-        || timeline_sample_rate <= 0.0
+        || !crate::dsp_limits::is_supported_sample_rate(source_sample_rate)
+        || !crate::dsp_limits::is_supported_sample_rate(timeline_sample_rate)
         || !source_frames_per_timeline_frame.is_finite()
     {
         return false;
@@ -221,8 +219,7 @@ fn clamp_like_cpp(value: f64, lower: f64, upper: f64) -> f64 {
 fn analyze(samples: &[f32], sample_rate: f64, mut config: Config) -> Vec<NoteSegment> {
     if samples.is_empty()
         || samples.len() > MAX_SAMPLES
-        || !sample_rate.is_finite()
-        || sample_rate <= 0.0
+        || !crate::dsp_limits::is_supported_sample_rate(sample_rate)
     {
         return Vec::new();
     }
@@ -505,10 +502,8 @@ pub unsafe extern "C" fn hirari_audio_pitch_analyze_region(
         || source_offset
             .checked_add(source_span)
             .is_none_or(|end| end > MAX_SAMPLES)
-        || !source_sample_rate.is_finite()
-        || source_sample_rate <= 0.0
-        || !timeline_sample_rate.is_finite()
-        || timeline_sample_rate <= 0.0
+        || !crate::dsp_limits::is_supported_sample_rate(source_sample_rate)
+        || !crate::dsp_limits::is_supported_sample_rate(timeline_sample_rate)
         || (warp_marker_count > 0 && warp_markers.is_null())
     {
         return std::ptr::null_mut();
@@ -652,6 +647,33 @@ mod tests {
     use crate::{audio_note_curve::HirariAudioNoteAnchor, region_warp::HirariWarpMarker};
 
     #[test]
+    fn pitch_analysis_rates_follow_the_shared_sample_rate_range() {
+        // dsp_limits' 8_000..=384_000 Hz range, like the sibling analysis
+        // modules: any positive rate used to run the detector.
+        let tone: Vec<f32> = (0..4096)
+            .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 44_100.0).sin())
+            .collect();
+        let cfg = super::Config {
+            min_hz: 80.0,
+            max_hz: 1000.0,
+            window: 1024,
+            hop: 512,
+            threshold: 0.3,
+            note_change_threshold_cents: 90.0,
+            note_change_confirmation_frames: 2,
+        };
+        let detected = super::analyze(&tone, 44_100.0, cfg);
+        assert!(!detected.is_empty(), "in-range tone must still analyze");
+        for rejected in [0.0, -1.0, 1.0, 7_999.0, 384_001.0, f64::NAN, f64::INFINITY] {
+            assert!(
+                super::analyze(&tone, rejected, cfg).is_empty(),
+                "rate {rejected:?} must be refused"
+            );
+        }
+        assert!(super::analyze(&[], 44_100.0, cfg).is_empty());
+    }
+
+    #[test]
     fn channel_selection_reverse_and_decimation_match_control_path() {
         let quiet = [0.1_f32; 7];
         let loud = [0.0_f32, 2.0, f32::NAN, 6.0, 8.0, 10.0];
@@ -719,13 +741,13 @@ mod tests {
                 transient: 0,
             },
             HirariWarpMarker {
-                source_sample: 100,
-                timeline_sample: 200,
+                source_sample: 8_000,
+                timeline_sample: 16_000,
                 transient: 0,
             },
             HirariWarpMarker {
-                source_sample: 200,
-                timeline_sample: 300,
+                source_sample: 16_000,
+                timeline_sample: 24_000,
                 transient: 0,
             },
         ];
@@ -760,10 +782,10 @@ mod tests {
                 &mut end,
                 anchors.as_mut_ptr(),
                 &mut anchor_count,
-                100.0,
-                100.0,
-                200,
-                300,
+                8_000.0,
+                8_000.0,
+                16_000,
+                24_000,
                 2.0,
                 markers.as_ptr(),
                 markers.len(),
