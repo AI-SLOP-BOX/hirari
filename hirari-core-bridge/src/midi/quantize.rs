@@ -22,7 +22,14 @@ impl QuantizationOrchestrator {
         sample_rate: f64,
         opt: &QuantizationOptions,
     ) -> Vec<u64> {
-        if !bpm.is_finite() || bpm <= 0.0 || !sample_rate.is_finite() || sample_rate <= 0.0 {
+        // Entrance mirrors the shared quantizer ranges: project tempo
+        // 20..=300 BPM (as in `audio_quantizer`) and the `dsp_limits`
+        // sample-rate range, instead of admitting any merely positive
+        // pair whose grid the rest of the tempo surface would refuse.
+        if !bpm.is_finite()
+            || !(20.0..=300.0).contains(&bpm)
+            || !crate::dsp_limits::is_supported_sample_rate(sample_rate)
+        {
             return vec![0; markers.len()];
         }
         let strength = if opt.strength.is_finite() {
@@ -74,5 +81,61 @@ impl QuantizationOrchestrator {
         };
         let targets = self.resolve_targets(&[0, 12_000, 24_000], 120.0, 48_000.0, &options);
         options.validate() && targets.len() == 3 && targets.iter().all(|&sample| sample < u64::MAX)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{QuantizationOptions, QuantizationOrchestrator};
+
+    fn full_strength() -> QuantizationOptions {
+        QuantizationOptions {
+            strength: 1.0,
+            swing: 0.0,
+        }
+    }
+
+    #[test]
+    fn tempo_and_rate_bounds_are_admitted() {
+        let orchestrator = QuantizationOrchestrator;
+        // On-grid markers stay put at each admitted corner (grid is a
+        // 16th note: samples_per_beat / 4).
+        let cases = [
+            // (bpm, sample_rate, marker on the 16th grid)
+            (20.0, crate::dsp_limits::MIN_SAMPLE_RATE, 6_000),
+            (120.0, 48_000.0, 12_000),
+            (300.0, crate::dsp_limits::MAX_SAMPLE_RATE, 19_200),
+        ];
+        for (bpm, sample_rate, marker) in cases {
+            let targets =
+                orchestrator.resolve_targets(&[marker], bpm, sample_rate, &full_strength());
+            assert_eq!(targets, vec![marker], "bpm {bpm} / rate {sample_rate}");
+        }
+        assert!(orchestrator.audit_quantization());
+    }
+
+    #[test]
+    fn out_of_shared_tempo_and_rate_ranges_resolve_to_zero_targets() {
+        let orchestrator = QuantizationOrchestrator;
+        let markers = [12_000, 24_000];
+        for rejected_bpm in [0.0, -120.0, 19.9, 300.1, 1_000.0, f64::NAN, f64::INFINITY] {
+            let targets =
+                orchestrator.resolve_targets(&markers, rejected_bpm, 48_000.0, &full_strength());
+            assert_eq!(targets, vec![0, 0], "bpm {rejected_bpm} must be refused");
+        }
+        for rejected_rate in [
+            0.0,
+            -48_000.0,
+            100.0,
+            7_999.9,
+            384_000.1,
+            1.0e9,
+            f64::NAN,
+            f64::INFINITY,
+        ] {
+            let targets =
+                orchestrator.resolve_targets(&markers, 120.0, rejected_rate, &full_strength());
+            assert_eq!(targets, vec![0, 0], "rate {rejected_rate} must be refused");
+        }
     }
 }
