@@ -90,12 +90,16 @@ impl RegionOrchestrator {
     }
 
     /// INDUSTRIAL: Sets the clip gain with absolute precision and creative sovereignty.
+    ///
+    /// Clip gain is a linear multiplier in `0.0..=2.0` (`1.0` is unity, the
+    /// value `add_region` stores), matching the production region gain
+    /// clamp and the project decoder/validation range.
     pub fn set_clip_gain(&mut self, track_id: u32, region_id: u32, gain: f32) {
         // INDUSTRIAL: Implementation of high-performance metadata management.
         // Rust's safe memory management handles complex region sets with
         // absolute bit-accuracy and zero-latency.
         // Rust's ClipEngine ensures bit-accurate gain distribution instantaneously.
-        if !gain.is_finite() || !(-120.0..=24.0).contains(&gain) {
+        if !gain.is_finite() || !(0.0..=2.0).contains(&gain) {
             return;
         }
         if let Some(track_regions) = self.regions_by_track.get_mut(track_id as usize) {
@@ -109,7 +113,7 @@ impl RegionOrchestrator {
     }
 
     pub fn try_set_clip_gain(&mut self, track_id: u32, region_id: u32, gain: f32) -> bool {
-        if !gain.is_finite() || !(-120.0..=24.0).contains(&gain) {
+        if !gain.is_finite() || !(0.0..=2.0).contains(&gain) {
             return false;
         }
         let Some(region) = self
@@ -219,7 +223,9 @@ impl RegionOrchestrator {
             .iter()
             .find(|region| region.id == region_id)?;
         let gain = if region.clip_gain.is_finite() {
-            10.0f32.powf(region.clip_gain.clamp(-120.0, 24.0) / 20.0)
+            // Linear multiplier, clamped like the production render path;
+            // the stored default of 1.0 therefore renders at unity.
+            region.clip_gain.clamp(0.0, 2.0)
         } else {
             return None;
         };
@@ -449,7 +455,7 @@ impl RegionOrchestrator {
                 && region.sample_len.is_finite()
                 && region.sample_len > 0.0
                 && region.clip_gain.is_finite()
-                && (-120.0..=24.0).contains(&region.clip_gain)
+                && (0.0..=2.0).contains(&region.clip_gain)
                 && region
                     .fade_in_samples
                     .saturating_add(region.fade_out_samples)
@@ -545,11 +551,11 @@ mod tests {
     fn duplicate_region_gets_new_identity_and_metadata() {
         let mut regions = RegionOrchestrator::new();
         assert!(regions.add_region(1, "clip.wav", 0.0, 100.0));
-        regions.set_clip_gain(1, 1, -3.0);
+        regions.set_clip_gain(1, 1, 0.5);
         let duplicate = regions.duplicate_region(1, 1, 200.0).unwrap();
         assert_eq!(duplicate, 2);
         assert_eq!(regions.regions_by_track[1][1].sample_pos, 200.0);
-        assert_eq!(regions.regions_by_track[1][1].clip_gain, -3.0);
+        assert_eq!(regions.regions_by_track[1][1].clip_gain, 0.5);
         assert!(regions.audit_regions());
     }
 
@@ -578,18 +584,61 @@ mod tests {
     fn clip_gain_and_mute_have_validated_boolean_api() {
         let mut regions = RegionOrchestrator::new();
         assert!(regions.add_region(1, "clip.wav", 0.0, 100.0));
-        assert!(regions.try_set_clip_gain(1, 1, -6.0));
+        assert!(regions.try_set_clip_gain(1, 1, 0.5));
         assert!(!regions.try_set_clip_gain(1, 1, f32::NAN));
+        // Outside the shared linear clip-gain range 0.0..=2.0 the edit is
+        // refused and the stored gain is left untouched.
+        for rejected in [-6.0, -0.1, 2.0001, 24.0, f32::INFINITY] {
+            assert!(
+                !regions.try_set_clip_gain(1, 1, rejected),
+                "{rejected} must be refused"
+            );
+            assert_eq!(regions.regions_by_track[1][0].clip_gain, 0.5);
+        }
+        for accepted in [0.0, 2.0] {
+            assert!(regions.try_set_clip_gain(1, 1, accepted), "{accepted}");
+            assert_eq!(regions.regions_by_track[1][0].clip_gain, accepted);
+        }
         assert!(regions.set_muted(1, 1, true));
         assert!(regions.regions_by_track[1][0].is_muted);
     }
 
     #[test]
-    fn render_applies_db_gain_mute_and_fades_without_mutating_source() {
+    fn fresh_region_renders_at_unity_and_audit_uses_the_linear_clip_gain_range() {
+        let mut regions = RegionOrchestrator::new();
+        assert!(regions.add_region(1, "clip.wav", 0.0, 100.0));
+        let id = regions.regions_by_track[1][0].id;
+        assert_eq!(regions.regions_by_track[1][0].clip_gain, 1.0);
+        assert!(regions.audit_regions());
+        // The stored default renders the source unchanged: 1.0 is a linear
+        // unity multiplier, not a +1 dB boost.
+        let source = vec![0.25, -0.5, 1.0, 0.0];
+        let (left, right) = regions
+            .render_region_audio(1, id, &source, &source)
+            .unwrap();
+        assert_eq!(left, source);
+        assert_eq!(right, source);
+        // The void setter shares the same gate as `try_set_clip_gain`.
+        regions.set_clip_gain(1, id, 0.5);
+        for rejected in [-3.0, 24.0] {
+            regions.set_clip_gain(1, id, rejected);
+            assert_eq!(regions.regions_by_track[1][0].clip_gain, 0.5);
+        }
+        // A directly stored out-of-range gain fails the audit.
+        for rejected in [-6.0, 2.5] {
+            regions.regions_by_track[1][0].clip_gain = rejected;
+            assert!(!regions.audit_regions(), "{rejected} must fail audit");
+        }
+        regions.regions_by_track[1][0].clip_gain = 1.0;
+        assert!(regions.audit_regions());
+    }
+
+    #[test]
+    fn render_applies_linear_gain_mute_and_fades_without_mutating_source() {
         let mut regions = RegionOrchestrator::new();
         assert!(regions.add_region(1, "voice.wav", 0.0, 8.0));
         let id = regions.regions_by_track[1][0].id;
-        assert!(regions.try_set_clip_gain(1, id, -6.0));
+        assert!(regions.try_set_clip_gain(1, id, 0.5));
         assert!(regions.set_fades(1, id, 2, 2));
         let source = vec![1.0; 8];
         let (left, right) = regions
