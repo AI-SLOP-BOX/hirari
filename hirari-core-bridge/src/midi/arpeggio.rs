@@ -50,9 +50,14 @@ impl ArpeggioOrchestrator {
         if self.held_notes.is_empty() {
             return Vec::new();
         }
-        let mut chord = Vec::with_capacity(self.held_notes.len() * self.octaves as usize);
+        // `audit_arpeggio` admits 1..=10 octaves; clamp a stored count
+        // to that range instead of sizing the chord by a raw count no
+        // audit would accept. A stored 0 keeps the single-octave
+        // fallback `get_next_note` already applied with `max(1)`.
+        let octaves = self.octaves.clamp(1, 10);
+        let mut chord = Vec::with_capacity(self.held_notes.len() * octaves as usize);
 
-        for oct in 0..self.octaves {
+        for oct in 0..octaves {
             for note in &self.held_notes {
                 let pitch = (note.pitch as i32 + (oct as i32 * 12)).clamp(0, 127) as u8;
                 chord.push((pitch, note.velocity));
@@ -100,7 +105,10 @@ impl ArpeggioOrchestrator {
         };
 
         let note = &self.held_notes[note_idx];
-        let octave = (self.current_step as usize / size) % self.octaves.max(1) as usize;
+        // Same audited 1..=10 bound as `get_chord_notes` (a stored 0
+        // already fell back to one octave via `max(1)`); an over-range
+        // stored count wraps by the audited maximum, not its raw value.
+        let octave = (self.current_step as usize / size) % self.octaves.clamp(1, 10) as usize;
         let final_pitch = (note.pitch as i32 + (octave as i32 * 12)).clamp(0, 127) as u8;
 
         self.current_step += 1;
@@ -113,5 +121,71 @@ impl ArpeggioOrchestrator {
             .windows(2)
             .all(|notes| notes[0].pitch < notes[1].pitch);
         self.octaves > 0 && self.octaves <= 10 && pitches_are_sorted_and_unique
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ArpPattern, ArpeggioOrchestrator, HeldNote};
+
+    fn orchestrator(pattern: ArpPattern, octaves: u32) -> ArpeggioOrchestrator {
+        let mut arp = ArpeggioOrchestrator::new();
+        arp.pattern = pattern;
+        arp.octaves = octaves;
+        arp.update_notes(vec![
+            HeldNote {
+                pitch: 60,
+                velocity: 100,
+            },
+            HeldNote {
+                pitch: 64,
+                velocity: 90,
+            },
+        ]);
+        arp
+    }
+
+    #[test]
+    fn chord_notes_use_the_audited_octave_range() {
+        // Bounds admitted by `audit_arpeggio` keep their exact pitches.
+        let mut single = orchestrator(ArpPattern::Chord, 1);
+        assert!(single.audit_arpeggio());
+        assert_eq!(single.get_chord_notes(), vec![(60, 100), (64, 90)]);
+
+        let mut ten = orchestrator(ArpPattern::Chord, 10);
+        assert!(ten.audit_arpeggio());
+        let ten_chord = ten.get_chord_notes();
+        assert_eq!(ten_chord.len(), 20);
+        assert_eq!(ten_chord[0], (60, 100));
+        assert_eq!(ten_chord[19], (127, 90));
+
+        // Stored counts the audit refuses clamp to the audited bounds
+        // instead of sizing the chord by the raw count; 0 keeps the
+        // one-octave fallback `get_next_note` already applied.
+        let mut zero = orchestrator(ArpPattern::Chord, 0);
+        assert!(!zero.audit_arpeggio());
+        assert_eq!(zero.get_chord_notes(), vec![(60, 100), (64, 90)]);
+
+        let mut over = orchestrator(ArpPattern::Chord, 1_000);
+        assert!(!over.audit_arpeggio());
+        assert_eq!(over.get_chord_notes(), ten_chord);
+    }
+
+    #[test]
+    fn stepped_notes_wrap_within_the_audited_octave_range() {
+        fn sequence(octaves: u32) -> Vec<u8> {
+            let mut arp = orchestrator(ArpPattern::Up, octaves);
+            (0..25)
+                .filter_map(|_| arp.get_next_note())
+                .map(|(pitch, _)| pitch)
+                .collect()
+        }
+
+        // Writer-produced counts (the runtime clamps to 1..=4) and the
+        // audited bounds are unchanged; a stored 0 keeps classifying
+        // as one octave, and an over-range count wraps by ten.
+        assert_eq!(sequence(0), sequence(1));
+        assert_eq!(sequence(1_000), sequence(10));
+        assert_ne!(sequence(10), sequence(1));
     }
 }
