@@ -169,12 +169,17 @@ unsafe fn publish_snapshot(
     let Some(store) = store(state) else {
         return false;
     };
+    // The stored rate is gathered verbatim into the layout's
+    // `frozen_sample_rate` and revalidated on save/load against the
+    // project rate, which itself sits in the shared 8_000..=384_000 Hz
+    // range; the freeze WAV writer refuses the same range. A merely
+    // nonzero rate would publish a snapshot no save can admit.
     if audio.is_null()
         || channels == 0
         || frames == 0
         || total_samples == 0
         || total_samples > frames
-        || sample_rate == 0
+        || !(8_000..=384_000).contains(&sample_rate)
     {
         return false;
     }
@@ -615,6 +620,85 @@ mod tests {
                 0,
             ));
             hirari_audio_buffer_storage_destroy(audio);
+            hirari_track_frozen_store_destroy(handle);
+        }
+    }
+
+    #[test]
+    fn publication_outside_the_shared_rate_range_is_refused_without_publishing() {
+        let handle = store();
+        let audio = storage(2, 8);
+        unsafe {
+            // Below 8_000 Hz (or above 384_000 Hz) the publication is
+            // refused up front: the rate would be gathered verbatim into
+            // the layout and revalidated against the project rate on
+            // save/load, and the freeze WAV writer refuses the same
+            // range. The wet variant shares the gate. A refused
+            // publication leaves the render with the caller, so the same
+            // storage drives every refused attempt.
+            for rejected in [1u32, 7_999, 384_001, u32::MAX] {
+                assert!(!hirari_track_frozen_store_publish(
+                    handle,
+                    audio,
+                    2,
+                    8,
+                    8,
+                    rejected,
+                    0,
+                    0,
+                    std::ptr::null(),
+                    0,
+                ));
+            }
+            assert!(!publish_frozen_wet_snapshot(
+                handle,
+                audio,
+                2,
+                8,
+                8,
+                100,
+                true,
+                std::ptr::null(),
+                0,
+            ));
+            assert_eq!(hirari_track_frozen_store_retained_count(handle), 0);
+            assert!(!hirari_track_frozen_store_is_frozen(handle));
+            assert_eq!(hirari_track_frozen_store_sample_rate(handle), 0);
+
+            for accepted in [8_000u32, 384_000] {
+                let render = if accepted == 8_000 { audio } else { storage(2, 8) };
+                assert!(hirari_track_frozen_store_publish(
+                    handle,
+                    render,
+                    2,
+                    8,
+                    8,
+                    accepted,
+                    0,
+                    0,
+                    std::ptr::null(),
+                    0,
+                ));
+                assert_eq!(hirari_track_frozen_store_sample_rate(handle), accepted);
+            }
+
+            // A refused publication must not disturb the stored snapshot.
+            let stray = storage(2, 8);
+            assert!(!hirari_track_frozen_store_publish(
+                handle,
+                stray,
+                2,
+                8,
+                8,
+                100,
+                0,
+                0,
+                std::ptr::null(),
+                0,
+            ));
+            assert!(hirari_track_frozen_store_is_frozen(handle));
+            assert_eq!(hirari_track_frozen_store_sample_rate(handle), 384_000);
+            hirari_audio_buffer_storage_destroy(stray);
             hirari_track_frozen_store_destroy(handle);
         }
     }
