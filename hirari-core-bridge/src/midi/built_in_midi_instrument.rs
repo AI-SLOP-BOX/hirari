@@ -52,7 +52,9 @@ impl Instrument {
         if left.is_null() || right.is_null() || frames == 0 {
             return;
         }
-        let sample_rate = if sample_rate.is_finite() && sample_rate > 1.0 {
+        // The shared supported-rate range (8_000..=384_000 Hz, finite) like
+        // every other DSP module; anything else falls back to 44_100 Hz.
+        let sample_rate = if crate::dsp_limits::is_supported_sample_rate(sample_rate) {
             sample_rate
         } else {
             44_100.0
@@ -228,6 +230,67 @@ mod tests {
         assert_eq!(std::mem::size_of::<MidiEventView>(), 272);
         assert_eq!(std::mem::offset_of!(MidiEventView, data), 12);
         assert_eq!(std::mem::offset_of!(MidiEventView, articulation_id), 268);
+    }
+
+    fn render_at(sample_rate: f64) -> Vec<f32> {
+        let events = [MidiEventView {
+            sample_offset: 0,
+            size: 3,
+            data: {
+                let mut d = [0; 256];
+                d[..3].copy_from_slice(&[0x90, 60, 96]);
+                d
+            },
+            articulation_id: 0,
+        }];
+        let mut instrument = Instrument::new();
+        let mut left = vec![0.0f32; 256];
+        let mut right = vec![0.0f32; 256];
+        unsafe {
+            instrument.process(
+                events.as_ptr(),
+                events.len(),
+                left.as_mut_ptr(),
+                right.as_mut_ptr(),
+                left.len(),
+                sample_rate,
+            );
+        }
+        left
+    }
+
+    #[test]
+    fn unsupported_sample_rates_fall_back_to_the_module_default() {
+        let fallback = render_at(44_100.0);
+        for rejected in [
+            0.0,
+            -1.0,
+            1.0,
+            100.0,
+            7_999.9,
+            384_000.1,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            assert_eq!(
+                render_at(rejected),
+                fallback,
+                "{rejected} must render at the 44_100 Hz fallback"
+            );
+        }
+    }
+
+    #[test]
+    fn supported_sample_rates_are_kept_exactly() {
+        let fallback = render_at(44_100.0);
+        for accepted in [8_000.0, 48_000.0, 384_000.0] {
+            assert_ne!(
+                render_at(accepted),
+                fallback,
+                "{accepted} is in range and must not fall back to 44_100 Hz"
+            );
+        }
     }
 
     #[cfg(feature = "dsp-differential-reference")]
