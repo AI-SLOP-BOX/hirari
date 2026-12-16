@@ -19,6 +19,24 @@ pub(in crate::plugin_sandbox_host) fn sanitize_ara_editor_content_scale(scale: f
     }
 }
 
+/// Whether ARA session source metadata may be cached and seeded into a
+/// worker mailbox: a non-empty source at a shared-range rate
+/// (`dsp_limits`, the range the ARA protocol bind admits) with the
+/// mono/stereo channel count the L/R window publisher carries (the
+/// publish-window entrance and the session caller both refuse more
+/// than 2). The cache is re-seeded into every fresh mapping, so a
+/// request outside this range must be refused here rather than
+/// cached for every later worker start to bind against.
+pub(in crate::plugin_sandbox_host) fn ara_session_metadata_valid(
+    sample_count: u64,
+    sample_rate: f64,
+    channels: u32,
+) -> bool {
+    sample_count > 0
+        && (1..=2).contains(&channels)
+        && crate::dsp_limits::is_supported_sample_rate(sample_rate)
+}
+
 impl SandboxHost {
     pub(in crate::plugin_sandbox_host) fn remember_parameter(
         &self,
@@ -626,6 +644,8 @@ impl SandboxHost {
     /// metadata + enable). Cached host-side so every future worker
     /// start re-seeds its fresh mapping with the request; also
     /// written into a running worker's mailbox for its next restart.
+    /// Metadata outside `ara_session_metadata_valid` is refused and
+    /// the cached request is left untouched.
     pub(in crate::plugin_sandbox_host) fn set_ara_session(
         &self,
         enabled: bool,
@@ -633,6 +653,9 @@ impl SandboxHost {
         sample_rate: f64,
         channels: u32,
     ) -> bool {
+        if !ara_session_metadata_valid(sample_count, sample_rate, channels) {
+            return false;
+        }
         {
             let mut cache = lock_control(&self.ara_session);
             cache.enabled = enabled;
@@ -1227,6 +1250,74 @@ mod tests {
         assert_eq!(host.set_ara_editor_content_scale(16.0), None);
         let cache = lock_control(&host.ara_session);
         assert_eq!(cache.editor_content_scale_bits, 2.0f32.to_bits());
+    }
+
+    #[test]
+    fn ara_session_metadata_bounds_match_the_shared_ranges() {
+        for (count, rate, channels) in [
+            (1_u64, 8_000.0_f64, 1_u32),
+            (240_000, 48_000.0, 2),
+            (1, 384_000.0, 2),
+        ] {
+            assert!(
+                ara_session_metadata_valid(count, rate, channels),
+                "count {count} rate {rate} channels {channels} must be admitted"
+            );
+        }
+        for (count, rate, channels) in [
+            (0_u64, 48_000.0_f64, 2_u32),
+            (240_000, 0.0, 2),
+            (240_000, -1.0, 2),
+            (240_000, 100.0, 2),
+            (240_000, 7_999.9, 2),
+            (240_000, 384_000.1, 2),
+            (240_000, f64::NAN, 2),
+            (240_000, f64::INFINITY, 2),
+            (240_000, 48_000.0, 0),
+            (240_000, 48_000.0, 3),
+        ] {
+            assert!(
+                !ara_session_metadata_valid(count, rate, channels),
+                "count {count} rate {rate} channels {channels} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn ara_session_setter_refuses_invalid_metadata_without_displacing_the_cache() {
+        let host = new_sandbox_host("builtin://passthrough", 48_000.0, 512, 2, "auto");
+        assert!(host.set_ara_session(true, 240_000, 48_000.0, 2));
+        for (count, rate, channels) in [
+            (0_u64, 48_000.0_f64, 2_u32),
+            (240_000, 100.0, 2),
+            (240_000, 384_000.1, 2),
+            (240_000, f64::NAN, 2),
+            (240_000, 48_000.0, 0),
+            (240_000, 48_000.0, 3),
+        ] {
+            assert!(
+                !host.set_ara_session(true, count, rate, channels),
+                "count {count} rate {rate} channels {channels} must be refused"
+            );
+            assert!(
+                !host.set_ara_session(false, count, rate, channels),
+                "a disable carrying the same invalid metadata must be refused too"
+            );
+        }
+        {
+            let cache = lock_control(&host.ara_session);
+            assert!(cache.enabled, "a refused request must not displace the cached session");
+            assert_eq!(cache.sample_count, 240_000);
+            assert_eq!(cache.sample_rate, 48_000.0);
+            assert_eq!(cache.channels, 2);
+        }
+        // A valid request (including a disable) still records as before.
+        assert!(host.set_ara_session(false, 240_000, 48_000.0, 2));
+        let cache = lock_control(&host.ara_session);
+        assert!(!cache.enabled);
+        assert_eq!(cache.sample_count, 240_000);
+        assert_eq!(cache.sample_rate, 48_000.0);
+        assert_eq!(cache.channels, 2);
     }
 
     #[test]
