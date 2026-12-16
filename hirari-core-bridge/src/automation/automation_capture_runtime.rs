@@ -226,9 +226,10 @@ impl TrackCaptureInner {
             self.drops.fetch_add(1, Ordering::Relaxed);
             return false;
         }
+        // Capture into the published lane ranges: volume 0..=2, pan -1..=1.
         let point = TrackAutomationCapturePoint {
             time: sample_position as f64,
-            volume,
+            volume: volume.clamp(0.0, 2.0),
             pan: pan.clamp(-1.0, 1.0),
         };
         unsafe {
@@ -457,6 +458,26 @@ mod tests {
         assert_eq!(output[0].volume, 0.75);
         assert_eq!(output[0].pan, 1.0);
         assert_eq!(capture.read.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn track_capture_clamps_volume_into_the_published_lane_range() {
+        let capture = TrackCaptureInner::new();
+        let recorder = AutomationRecorderState::new();
+        recorder.mode.store(1, Ordering::Release);
+        assert!(capture.record(7, 100, 2.5, -1.5, &recorder));
+        assert!(capture.record(7, 200, -0.5, 0.5, &recorder));
+        // The recorder events carry the same captured point values.
+        assert_eq!(
+            recorder.snapshot().iter().map(|event| event.val).collect::<Vec<_>>(),
+            vec![2.0, -1.0, 0.0, 0.5]
+        );
+        let mut output = [TrackAutomationCapturePoint::default(); 2];
+        assert_eq!(capture.flush_into(&mut output), Some(2));
+        assert_eq!(output[0].volume, 2.0);
+        assert_eq!(output[0].pan, -1.0);
+        assert_eq!(output[1].volume, 0.0);
+        assert_eq!(output[1].pan, 0.5);
     }
 
     #[test]
