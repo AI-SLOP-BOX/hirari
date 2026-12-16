@@ -328,7 +328,7 @@ impl HarmonicOrchestrator {
     /// Validated chord-track insertion used by project/CLI commands. A tick
     /// already occupied by a chord is replaced atomically.
     pub fn try_add_chord(&mut self, tick: u64, root: u8, intervals: Vec<u8>, name: &str) -> bool {
-        if name.trim().is_empty() || name.len() > 128 || name.contains('\0') || intervals.is_empty() || intervals.len() > 32 || intervals.iter().any(|interval| *interval > 127) { return false; }
+        if name.trim().is_empty() || name.len() > 128 || name.contains('\0') || root > Self::MAX_MIDI_NOTE || intervals.is_empty() || intervals.len() > 32 || intervals.iter().any(|interval| *interval > 127) { return false; }
         let event = ChordEvent { tick, root, intervals, name: name.trim().to_owned() };
         if let Some(existing) = self.chord_progression.iter_mut().find(|existing| existing.tick == tick) { *existing = event; }
         else { self.chord_progression.push(event); self.chord_progression.sort_by_key(|event| event.tick); }
@@ -455,5 +455,40 @@ impl HarmonicOrchestrator {
                     && event.root <= Self::MAX_MIDI_NOTE
                     && event.intervals.iter().all(|interval| *interval <= 127)
             })
+    }
+}
+
+#[cfg(test)]
+mod harmonic_orchestrator_chord_tests {
+    use super::HarmonicOrchestrator;
+
+    #[test]
+    fn try_add_chord_rejects_a_root_above_the_midi_range_like_its_siblings() {
+        // `add_chord` clamps its root to MAX_MIDI_NOTE and `audit_harmonic`
+        // refuses any stored root above it, so the validated insertion must
+        // refuse such a root instead of storing it and poisoning the audit
+        // that `follow_chord_track`/`voice_chord_track` gate on.
+        let mut harmony = HarmonicOrchestrator::new();
+        assert!(harmony.try_add_chord(0, 60, vec![0, 4, 7], "C"));
+        for rejected in [128u8, 200, 255] {
+            assert!(
+                !harmony.try_add_chord(0, rejected, vec![0, 4, 7], "Bad"),
+                "root {rejected} must be refused"
+            );
+            assert!(
+                !harmony.try_add_chord(480, rejected, vec![0, 4, 7], "Bad"),
+                "root {rejected} at a new tick must be refused"
+            );
+        }
+        // A refused replace keeps the previous chord at that tick, and a
+        // refused insert adds nothing; the progression still audits.
+        assert_eq!(harmony.chord_progression.len(), 1);
+        assert_eq!(harmony.chord_progression[0].name, "C");
+        assert!(harmony.audit_harmonic());
+        // Both ends of the MIDI range stay admitted.
+        assert!(harmony.try_add_chord(480, 127, vec![0, 4, 7], "Top"));
+        assert!(harmony.try_add_chord(960, 0, vec![0, 4, 7], "Bottom"));
+        assert_eq!(harmony.chord_progression.len(), 3);
+        assert!(harmony.audit_harmonic());
     }
 }
