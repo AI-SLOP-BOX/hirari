@@ -562,9 +562,13 @@ impl HirariAmeApp {
     /// guarded `on_press` is the single click path and no longer
     /// also delivers this action. This handler remains for direct
     /// ActionInvoked dispatch (harness `invoke_action`, future menu
-    /// entries); the pending-slot guard still absorbs repeats.
+    /// entries); the pending-slot guard still absorbs repeats. Like the
+    /// other dialog launchers it never opens behind the save dialog
+    /// and reports the conflict on the status line.
     pub(in crate::ameui) fn open_library_scan_dialog(&self) {
-        if dialog_slot_pending(&self.pending_library) {
+        if self.save_dialog_open.get() || dialog_slot_pending(&self.pending_library) {
+            self.status
+                .set("LIBRARY SCAN: ANOTHER FILE DIALOG IS OPEN".to_owned());
             return;
         }
         let dialog = ame_ui::platform::NativeFileDialog::new();
@@ -578,6 +582,7 @@ impl HirariAmeApp {
     /// menu item is disabled in that state, but the arm re-checks).
     pub(in crate::ameui) fn open_archive_project_dialog(&self) {
         if self.save_dialog_open.get() || dialog_slot_pending(&self.pending_archive) {
+            self.set_transport_feedback("ARCHIVE PROJECT: ANOTHER FILE DIALOG IS OPEN".to_owned());
             return;
         }
         let dialog = ame_ui::platform::NativeFileDialog::new();
@@ -603,12 +608,11 @@ impl HirariAmeApp {
     /// templates directory is created on demand so the picker's
     /// seeded directory exists.
     pub(in crate::ameui) fn open_save_template_dialog(&self) {
-        if self.project_transition_active()
-            || self.core.is_none()
-            || self.save_dialog_open.get()
-            || dialog_slot_pending(&self.pending_template)
-            || self.audio_export_busy()
-        {
+        if self.save_dialog_open.get() || dialog_slot_pending(&self.pending_template) {
+            self.set_transport_feedback("SAVE AS TEMPLATE: ANOTHER FILE DIALOG IS OPEN".to_owned());
+            return;
+        }
+        if self.project_transition_active() || self.core.is_none() || self.audio_export_busy() {
             return;
         }
         let Some(dir) = crate::ui_shared::template_starter::ensure_user_templates_dir() else {
@@ -638,6 +642,7 @@ impl HirariAmeApp {
             return;
         }
         if self.save_dialog_open.get() || dialog_slot_pending(&self.pending_midi_import) {
+            self.set_transport_feedback("IMPORT MIDI: ANOTHER FILE DIALOG IS OPEN".to_owned());
             return;
         }
         let dialog =
@@ -653,6 +658,7 @@ impl HirariAmeApp {
             return;
         }
         if self.save_dialog_open.get() || dialog_slot_pending(&self.pending_musicxml_import) {
+            self.set_transport_feedback("IMPORT MUSICXML: ANOTHER FILE DIALOG IS OPEN".to_owned());
             return;
         }
         let dialog = ame_ui::platform::NativeFileDialog::new()
@@ -3339,6 +3345,8 @@ impl HirariAmeApp {
         let library_filter = self.library_query.get().to_lowercase();
         let scan_pending = self.pending_library.clone();
         let scan_busy = dialog_slot_pending(&scan_pending);
+        let scan_save_dialog_open = self.save_dialog_open.clone();
+        let scan_status = self.status.clone();
         // IMPORT queues the asset onto the piano track, so it is only
         // enabled while a track is selected — the same `piano_track`
         // state the import handler reads (its zero-track early return
@@ -3354,7 +3362,8 @@ impl HirariAmeApp {
             .press_handling(ame_ui::view::ButtonPressHandling::LocalOnly)
             .disabled(scan_busy)
             .on_press(move |_| {
-                if dialog_slot_pending(&scan_pending) {
+                if scan_save_dialog_open.get() || dialog_slot_pending(&scan_pending) {
+                    scan_status.set("LIBRARY SCAN: ANOTHER FILE DIALOG IS OPEN".to_owned());
                     return;
                 }
                 let dialog = ame_ui::platform::NativeFileDialog::new();
@@ -3692,6 +3701,8 @@ impl HirariAmeApp {
             // a Scan-only menu would merely duplicate `+` here.
             let footer_pending = self.pending_library.clone();
             let footer_busy = dialog_slot_pending(&footer_pending);
+            let footer_save_dialog_open = self.save_dialog_open.clone();
+            let footer_status = self.status.clone();
             let add_folder_button = ButtonView::new("+")
                 .action_id("library.scan")
                 .tooltip("Scan folder")
@@ -3702,7 +3713,8 @@ impl HirariAmeApp {
                 .press_handling(ame_ui::view::ButtonPressHandling::LocalOnly)
                 .disabled(footer_busy)
                 .on_press(move |_| {
-                    if dialog_slot_pending(&footer_pending) {
+                    if footer_save_dialog_open.get() || dialog_slot_pending(&footer_pending) {
+                        footer_status.set("LIBRARY SCAN: ANOTHER FILE DIALOG IS OPEN".to_owned());
                         return;
                     }
                     let dialog = ame_ui::platform::NativeFileDialog::new();
@@ -8473,6 +8485,116 @@ mod menu_table_tests {
         if let Err(panic) = handle.join() {
             std::panic::resume_unwind(panic);
         }
+    }
+
+    #[test]
+    fn dialog_launchers_report_while_another_file_dialog_is_open() {
+        // The remaining dialog launchers (AUDIO library SCAN button and
+        // browser footer `+`, plus the File-menu archive / save-template
+        // / MIDI import / MusicXML import arms) already refuse behind
+        // the open save dialog or their own pending slot; they must
+        // report that refusal like the Save As / project Open / export
+        // / video cards' dialog-busy reports instead of dead-clicking
+        // quietly (or stacking a picker behind the save dialog), and a
+        // launch with no dialog open must still be admitted.
+        let dir = std::env::temp_dir();
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        app.save_dialog_open.set(true);
+        app.workspace_screen.set("AUDIO".to_owned());
+        let viewport = ame_ui::app::Viewport {
+            width: 2200,
+            height: 1400,
+        };
+        let mut harness =
+            ame_ui::testing::UiTestHarness::new(app, viewport).expect("harness must build");
+        harness.set_full_bleed(true).unwrap();
+        harness.resize(viewport).unwrap();
+        ame_ui::platform::test_hooks::set_next_folder_dialog(&dir);
+        let scan = harness
+            .find_button_by_action("library.scan")
+            .expect("AUDIO library SCAN button must paint");
+        assert!(harness.click_button(scan).unwrap());
+        assert_eq!(
+            harness.app().status.get(),
+            "LIBRARY SCAN: ANOTHER FILE DIALOG IS OPEN",
+            "the SCAN button must report the dialog conflict"
+        );
+        assert!(
+            harness.app().pending_library.borrow().is_empty(),
+            "the SCAN button must not stack a folder picker behind the save dialog"
+        );
+
+        harness.app_mut().status.set(String::new());
+        invoke(harness.app_mut(), "library.scan");
+        assert_eq!(
+            harness.app().status.get(),
+            "LIBRARY SCAN: ANOTHER FILE DIALOG IS OPEN",
+            "the library.scan action must report the dialog conflict"
+        );
+        assert!(harness.app().pending_library.borrow().is_empty());
+
+        harness.app_mut().status.set(String::new());
+        harness.app_mut().workspace_screen.set("ARRANGE".to_owned());
+        let _ = harness.refresh();
+        let footer = harness
+            .find_button_by_action("library.scan")
+            .expect("browser footer + must paint on ARRANGE");
+        assert!(harness.click_button(footer).unwrap());
+        assert_eq!(
+            harness.app().status.get(),
+            "LIBRARY SCAN: ANOTHER FILE DIALOG IS OPEN",
+            "the browser footer + must report the dialog conflict"
+        );
+        assert!(
+            harness.app().pending_library.borrow().is_empty(),
+            "the browser footer + must not stack a folder picker"
+        );
+
+        let app = harness.app_mut();
+        app.transport_feedback.set(None);
+        app.open_archive_project_dialog();
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("ARCHIVE PROJECT: ANOTHER FILE DIALOG IS OPEN"),
+        );
+        assert!(app.pending_archive.borrow().is_empty());
+        app.transport_feedback.set(None);
+        app.open_save_template_dialog();
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("SAVE AS TEMPLATE: ANOTHER FILE DIALOG IS OPEN"),
+        );
+        assert!(app.pending_template.borrow().is_empty());
+        app.transport_feedback.set(None);
+        app.open_midi_import_dialog();
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("IMPORT MIDI: ANOTHER FILE DIALOG IS OPEN"),
+        );
+        assert!(app.pending_midi_import.borrow().is_empty());
+        app.transport_feedback.set(None);
+        app.open_musicxml_import_dialog();
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("IMPORT MUSICXML: ANOTHER FILE DIALOG IS OPEN"),
+        );
+        assert!(app.pending_musicxml_import.borrow().is_empty());
+        assert!(
+            app.save_dialog_open.get(),
+            "the open dialog session stays owned by the save dialog"
+        );
+
+        // With no dialog open the same launcher still admits a launch.
+        app.save_dialog_open.set(false);
+        ame_ui::platform::test_hooks::set_next_file_dialog(dir.join("hirari-import.mid"));
+        app.open_midi_import_dialog();
+        assert_eq!(
+            app.pending_midi_import.borrow().len(),
+            1,
+            "a MIDI import dialog must still launch while no other dialog is open"
+        );
     }
 
     fn browser_column_run() {
