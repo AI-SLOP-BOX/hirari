@@ -529,7 +529,11 @@ fn set_tempo_at(h: EditHandles, playhead: u64, bpm: f32) -> bool {
         return false;
     }
     let bounded = bpm.clamp(20.0, 300.0);
-    if !h.sample_rate.is_finite() || h.sample_rate <= 0.0 {
+    // Writing the event anchors the map at this rate, so only the shared
+    // supported range may commit, like the signature dispatcher: a merely
+    // positive rate is refused by the kernel below yet would still move
+    // the displayed BPM and record a history entry here.
+    if !crate::dsp_limits::is_supported_sample_rate(h.sample_rate) {
         return false;
     }
     let sample = playhead;
@@ -744,5 +748,38 @@ mod set_tempo_at_replay_tests {
         assert!(fx.apply(true), "redo must apply");
         assert_eq!(fx.summary(), vec![(0, 60.0, false), (BEAT4_44K, 123.0, false)]);
         assert_eq!(fx.recorded_rate(), Some(RATE_44K));
+    }
+
+    #[test]
+    fn set_tempo_at_refuses_rates_outside_the_shared_range() {
+        // The event write anchors the map at the handles' rate, so a merely
+        // positive device rate must refuse before the event, the displayed
+        // BPM, or the history entry moves.
+        let fx = Fixture::new();
+        fx.seed_default();
+        for rejected in [0.0, -1.0, 100.0, 7_999.9, 384_000.1, 1.0e9, f64::NAN, f64::INFINITY] {
+            assert!(
+                !set_tempo_at(fx.handles(rejected), BEAT4_44K, 123.0),
+                "rate {rejected} must refuse the tempo write"
+            );
+            assert_eq!(fx.summary(), vec![(0, 60.0, false)], "rate {rejected}");
+            assert_eq!(fx.current_bpm(), 60.0, "rate {rejected}");
+            assert_eq!(fx.recorded_rate(), Some(RATE_44K), "rate {rejected}");
+        }
+        assert!(!fx.apply(false), "a refused write records no history entry");
+        for accepted in [
+            crate::dsp_limits::MIN_SAMPLE_RATE,
+            crate::dsp_limits::MAX_SAMPLE_RATE,
+        ] {
+            let fx = Fixture::new();
+            fx.seed_default();
+            assert!(
+                set_tempo_at(fx.handles(accepted), BEAT4_44K, 123.0),
+                "rate {accepted} must stay admitted"
+            );
+            assert_eq!(fx.summary(), vec![(0, 60.0, false), (BEAT4_44K, 123.0, false)]);
+            assert_eq!(fx.current_bpm(), 123.0);
+            assert_eq!(fx.recorded_rate(), Some(accepted));
+        }
     }
 }
