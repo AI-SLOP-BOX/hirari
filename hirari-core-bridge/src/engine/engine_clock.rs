@@ -30,8 +30,7 @@ impl EngineClockOrchestrator {
 
     /// Advances the playhead by the effective-to-nominal hardware-rate ratio.
     pub fn advance(&mut self, samples: u64) {
-        if !self.nominal_rate.is_finite()
-            || self.nominal_rate <= 0.0
+        if !crate::dsp_limits::is_supported_sample_rate(self.nominal_rate)
             || !self.effective_rate.is_finite()
             || self.effective_rate < 0.0
         {
@@ -59,7 +58,10 @@ impl EngineClockOrchestrator {
     }
 
     pub fn set_hardware_rate(&mut self, sample_rate: f64) {
-        if !sample_rate.is_finite() || sample_rate <= 0.0 {
+        // The shared supported-rate range (dsp_limits, 8_000..=384_000 Hz),
+        // not merely any positive rate: the tempo map and the rest of the
+        // transport refuse rates outside it.
+        if !crate::dsp_limits::is_supported_sample_rate(sample_rate) {
             return;
         }
         self.nominal_rate = sample_rate;
@@ -107,8 +109,7 @@ impl EngineClockOrchestrator {
     pub fn audit_engine_clock(&self) -> bool {
         self.quantum_playhead.is_finite()
             && self.quantum_playhead >= 0.0
-            && self.nominal_rate.is_finite()
-            && self.nominal_rate > 0.0
+            && crate::dsp_limits::is_supported_sample_rate(self.nominal_rate)
             && self.effective_rate.is_finite()
             && self.effective_rate >= 0.0
     }
@@ -178,6 +179,33 @@ mod tests {
         assert_eq!(clock.get_sub_sample_offset(), 0.0);
         clock.set_playhead(12.75);
         assert_eq!(clock.get_sub_sample_offset(), 0.75);
+    }
+
+    #[test]
+    fn hardware_rate_gates_follow_the_shared_sample_rate_range() {
+        // dsp_limits' 8_000..=384_000 Hz range is what the other transport
+        // modules gate on; the engine clock used to accept any positive
+        // hardware rate, so a rate the tempo map refuses still became the
+        // nominal beat-conversion rate.
+        let mut clock = EngineClockOrchestrator::new();
+        for rejected in [0.0, -1.0, 1.0, 7_999.0, 384_001.0, f64::NAN, f64::INFINITY] {
+            clock.set_hardware_rate(rejected);
+            assert_eq!(
+                clock.samples_to_beats(48_000),
+                2.0,
+                "rate {rejected:?} must leave the 48 kHz nominal rate in place"
+            );
+            assert!(clock.audit_engine_clock(), "rate {rejected:?}");
+        }
+        for accepted in [8_000.0, 44_100.0, 384_000.0] {
+            clock.set_hardware_rate(accepted);
+            assert_eq!(
+                clock.samples_to_beats(accepted as u64),
+                2.0,
+                "rate {accepted} must be adopted and audit"
+            );
+            assert!(clock.audit_engine_clock(), "rate {accepted}");
+        }
     }
 
     #[test]
