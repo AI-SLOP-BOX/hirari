@@ -35,7 +35,7 @@ pub struct AudioDeviceClock {
 
 impl AudioDeviceClock {
     pub fn compatible(&self, other: &Self) -> bool {
-        self.sample_rate > 0
+        (8_000..=384_000).contains(&self.sample_rate)
             && self.sample_rate == other.sample_rate
             && (self.locked || other.locked || self.sync == DigitalSync::Internal)
     }
@@ -90,7 +90,7 @@ impl ClockDomain {
 impl ClockDomain {
     pub fn add(&mut self, clock: AudioDeviceClock) -> bool {
         if clock.device_id == 0
-            || clock.sample_rate == 0
+            || !(8_000..=384_000).contains(&clock.sample_rate)
             || self.devices.iter().any(|d| d.device_id == clock.device_id)
             || self.devices.iter().any(|d| !d.compatible(&clock))
         {
@@ -109,7 +109,7 @@ impl ClockDomain {
             && self
                 .devices
                 .iter()
-                .all(|d| d.device_id != 0 && d.sample_rate > 0)
+                .all(|d| d.device_id != 0 && (8_000..=384_000).contains(&d.sample_rate))
             && self
                 .devices
                 .iter()
@@ -501,3 +501,25 @@ mod remote;
 #[path = "hardware_tests.rs"]
 mod tests;
 pub use remote::*;
+
+#[cfg(test)]
+mod shared_rate_gate_tests {
+    use super::*;
+    #[test]
+    fn clock_domain_rates_follow_the_shared_range() {
+        let mut domain = ClockDomain::default();
+        for rejected in [0u32, 1, 7_999, 384_001] {
+            let clock = AudioDeviceClock { device_id: 1, sample_rate: rejected, sync: DigitalSync::Internal, locked: true };
+            assert!(!clock.compatible(&clock), "rate {rejected}");
+            assert!(!domain.add(clock));
+        }
+        for accepted in [8_000u32, 48_000, 384_000] {
+            let clock = AudioDeviceClock { device_id: 1, sample_rate: accepted, sync: DigitalSync::Internal, locked: true };
+            assert!(clock.compatible(&clock), "rate {accepted}");
+            assert!(domain.add(clock));
+            domain.devices.clear();
+        }
+        domain.devices.push(AudioDeviceClock { device_id: 1, sample_rate: 1, sync: DigitalSync::Internal, locked: true });
+        assert!(!domain.validate());
+    }
+}
