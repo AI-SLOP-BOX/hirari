@@ -191,8 +191,12 @@ impl PitchOrchestrator {
     }
 
     pub fn get_timing_ratio(&self, now: u64) -> f32 {
+        // Clamp to the range `validate` admits, like the sibling readers
+        // above clamp their stored fields to their validated bounds; a
+        // block written directly into `blocks` can otherwise hand back a
+        // timing ratio no validated block could carry.
         self.find_block(now)
-            .map(|block| block.timing_ratio)
+            .map(|block| block.timing_ratio.clamp(0.25, 4.0))
             .unwrap_or(1.0)
     }
 
@@ -366,6 +370,48 @@ mod tests {
         assert!((ratio - 2.0f32.powf(100.0 / 1200.0)).abs() < 1e-4);
         assert!((pitch.get_formant_ratio(10) - 2.0).abs() < 1e-5);
         assert_eq!(pitch.get_timing_ratio(10), 1.5);
+    }
+
+    #[test]
+    fn timing_ratio_reader_clamps_stored_values_to_the_validated_range() {
+        let block = |timing_ratio| PitchBlock {
+            start_sample: 0,
+            end_sample: 100,
+            target_note: 69.0,
+            vibrato_amount: 0.0,
+            vibrato_rate_millihz: 5_000,
+            drift_amount: 0.0,
+            micro_pitch_cents: 0.0,
+            pitch_curve_cents: Vec::new(),
+            formant_shift_semitones: 0.0,
+            timing_ratio,
+        };
+        // In-range values, including both validated bounds, read back exact.
+        for accepted in [0.25_f32, 1.0, 1.5, 4.0] {
+            let mut pitch = PitchOrchestrator::new();
+            assert!(pitch.upsert_block(block(accepted)));
+            assert_eq!(pitch.get_timing_ratio(10), accepted, "{accepted} must read back");
+        }
+        // Stored out-of-range values (written directly, bypassing the
+        // validating upsert) clamp to the same bounds the sibling readers
+        // clamp to, instead of leaking a ratio no validated block carries.
+        for (stored, expected) in [
+            (100.0_f32, 4.0_f32),
+            (f32::INFINITY, 4.0),
+            (0.1, 0.25),
+            (-5.0, 0.25),
+        ] {
+            let mut pitch = PitchOrchestrator::new();
+            pitch.blocks.push(block(stored));
+            assert_eq!(pitch.get_timing_ratio(10), expected, "{stored} must clamp");
+        }
+        // A non-finite stored value passes through the clamp, exactly as
+        // the sibling clamped readers pass it through.
+        let mut pitch = PitchOrchestrator::new();
+        pitch.blocks.push(block(f32::NAN));
+        assert!(pitch.get_timing_ratio(10).is_nan());
+        // No block at the position keeps the unity fallback.
+        assert_eq!(PitchOrchestrator::new().get_timing_ratio(10), 1.0);
     }
 
     #[test]
