@@ -581,12 +581,14 @@ impl HirariAmeApp {
         let video_pending = self.pending_video_load.clone();
         let video_busy = dialog_slot_pending(&video_pending);
         let video_save_dialog_open = self.save_dialog_open.clone();
+        let video_status = self.status.clone();
         let video_load = ButtonView::new("LOAD VIDEO")
             .action_id("video.load")
             .secondary()
             .disabled(video_busy)
             .on_press(move |_| {
                 if video_save_dialog_open.get() || dialog_slot_pending(&video_pending) {
+                    video_status.set("LOAD VIDEO: ANOTHER FILE DIALOG IS OPEN".to_owned());
                     return;
                 }
                 let dialog = ame_ui::platform::NativeFileDialog::new()
@@ -928,6 +930,41 @@ mod tests {
         assert!(
             !feedback.contains("placed"),
             "no placement feedback: {feedback}"
+        );
+    }
+
+    #[test]
+    fn load_video_button_reports_while_another_file_dialog_is_open() {
+        // The LOAD VIDEO button already refuses a second dialog
+        // behind an open save dialog or its own pending slot; it
+        // must report that refusal on the status line (the export
+        // and OpenUTAU dialog buttons' style) instead of returning
+        // silently, and none of its presses may launch a dialog
+        // behind the already-open one.
+        let (app, _core) = project_app();
+        app.status.set(String::new());
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1240,
+                height: 1400,
+            },
+        )
+        .unwrap();
+        harness.app().save_dialog_open.set(true);
+        let _ = harness.refresh();
+        let button = harness
+            .find_button_by_action("video.load")
+            .expect("load video button must paint");
+        let _ = harness.click_button(button);
+        assert_eq!(
+            harness.app().status.get(),
+            "LOAD VIDEO: ANOTHER FILE DIALOG IS OPEN",
+            "the load button must report the dialog conflict"
+        );
+        assert!(
+            harness.app().pending_video_load.borrow().is_empty(),
+            "the load button must not launch a dialog behind the open one"
         );
     }
 
