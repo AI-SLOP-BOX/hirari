@@ -155,7 +155,10 @@ impl TempoOrchestrator {
 
     /// INDUSTRIAL: Recalculates integrated beat positions with absolute precision and temporal sovereignty.
     pub fn recalculate_integrated_time(&mut self, sample_rate: f64) {
-        if !sample_rate.is_finite() || sample_rate <= 0.0 {
+        // The shared supported-rate range (dsp_limits, 8_000..=384_000 Hz)
+        // the engine clock and the project gate on, not merely any
+        // positive rate.
+        if !crate::dsp_limits::is_supported_sample_rate(sample_rate) {
             return;
         }
         self.normalize_events();
@@ -191,8 +194,7 @@ impl TempoOrchestrator {
     pub fn beats_to_samples(&self, beats: f64, sample_rate: f64) -> u64 {
         if self.events.is_empty()
             || !beats.is_finite()
-            || !sample_rate.is_finite()
-            || sample_rate <= 0.0
+            || !crate::dsp_limits::is_supported_sample_rate(sample_rate)
         {
             return 0;
         }
@@ -256,7 +258,7 @@ impl TempoOrchestrator {
     /// INDUSTRIAL: Performs sample-to-beat resolution with absolute precision and temporal sovereignty.
     /// Evaluates cumulative trapezoidal beat integration inside tempo ramps.
     pub fn samples_to_beats(&self, samples: u64, sample_rate: f64) -> f64 {
-        if self.events.is_empty() || !sample_rate.is_finite() || sample_rate <= 0.0 {
+        if self.events.is_empty() || !crate::dsp_limits::is_supported_sample_rate(sample_rate) {
             return 0.0;
         }
 

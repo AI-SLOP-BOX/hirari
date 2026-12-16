@@ -2,6 +2,44 @@
 use super::{TempoEvent, TempoOrchestrator};
 
 #[test]
+fn conversion_gates_follow_the_shared_sample_rate_range() {
+    // dsp_limits' 8_000..=384_000 Hz range is what the engine clock and the
+    // project gate on; the tempo conversions used to accept any positive
+    // rate, so a rate the engine clock now refuses still converted samples.
+    let mut tempo = TempoOrchestrator::new();
+    assert_eq!(tempo.samples_to_beats(48_000, 48_000.0), 2.0);
+    assert_eq!(tempo.beats_to_samples(2.0, 48_000.0), 48_000);
+    for rejected in [0.0, -1.0, 1.0, 7_999.0, 384_001.0, f64::NAN, f64::INFINITY] {
+        assert_eq!(
+            tempo.samples_to_beats(48_000, rejected),
+            0.0,
+            "rate {rejected:?}"
+        );
+        assert_eq!(
+            tempo.beats_to_samples(2.0, rejected),
+            0,
+            "rate {rejected:?}"
+        );
+    }
+    for accepted in [8_000.0, 44_100.0, 384_000.0] {
+        assert_eq!(
+            tempo.samples_to_beats(accepted as u64, accepted),
+            2.0,
+            "rate {accepted}"
+        );
+        assert_eq!(
+            tempo.beats_to_samples(2.0, accepted),
+            accepted as u64,
+            "rate {accepted}"
+        );
+    }
+    // Recalculation refuses an out-of-range rate: the existing beat
+    // integration stays intact.
+    tempo.recalculate_integrated_time(1.0);
+    assert_eq!(tempo.samples_to_beats(48_000, 48_000.0), 2.0);
+}
+
+#[test]
 fn normalizes_unsorted_duplicate_and_invalid_events() {
     let mut tempo = TempoOrchestrator {
         events: vec![
