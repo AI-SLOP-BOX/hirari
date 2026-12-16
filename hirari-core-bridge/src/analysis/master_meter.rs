@@ -257,7 +257,7 @@ impl MeterDspState {
 
     fn process(&mut self, left: &[f32], right: &[f32], old: [f32; 6]) -> [f32; 6] {
         let frames = left.len().min(right.len());
-        if frames == 0 || !self.sample_rate.is_finite() || self.sample_rate <= 0.0 {
+        if frames == 0 || !crate::dsp_limits::is_supported_sample_rate(self.sample_rate) {
             return old;
         }
         let [old_peak_l, old_peak_r, old_true_l, old_true_r, old_rms_l, old_rms_r] = old;
@@ -436,7 +436,7 @@ pub unsafe extern "C" fn hirari_master_meter_process(
     // inverting its `-0.691 + 10*log10(mean_energy)` — because that
     // stat is the only live read of the K-weighted energy; the
     // round-trip costs a f32 log/exp pair per block and no allocation.
-    if dsp.sample_rate.is_finite() && dsp.sample_rate > 0.0 && frames > 0 {
+    if crate::dsp_limits::is_supported_sample_rate(dsp.sample_rate) && frames > 0 {
         let mut stats = [0.0f32; 4];
         unsafe {
             crate::analysis_engine::hirari_analysis_engine_get_stats(
@@ -678,6 +678,31 @@ mod loudness_range_tests {
         assert_eq!(meter.generation(), Some(4));
         unsafe { hirari_master_meter_reset(std::ptr::null_mut()) };
         assert_eq!(meter.generation(), Some(4), "null reset is a no-op");
+    }
+
+    #[test]
+    fn process_refuses_rates_outside_the_shared_range() {
+        // create/prepare already hold stored rates inside the shared
+        // range, but a hand-built state must not let the process-side
+        // guards admit rates the entrances would refuse.
+        let old = [1.0, 2.0, 3.0, 4.0, 0.5, 0.25];
+        let loud = [0.5f32; 16];
+        for rejected in [0.0, -1.0, 100.0, 7_999.9, 384_000.1, f64::NAN, f64::INFINITY] {
+            let mut state = MeterDspState::new(rejected);
+            assert_eq!(
+                state.process(&loud, &loud, old),
+                old,
+                "rate {rejected} must be refused"
+            );
+        }
+        for accepted in [8_000.0, 48_000.0, 384_000.0] {
+            let mut state = MeterDspState::new(accepted);
+            assert_ne!(
+                state.process(&loud, &loud, [0.0; 6]),
+                [0.0; 6],
+                "rate {accepted} must process"
+            );
+        }
     }
 
     #[test]
