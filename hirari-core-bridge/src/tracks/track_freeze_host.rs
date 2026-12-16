@@ -91,6 +91,15 @@ use crate::wav_decoder_compat::hirari_track_freeze_read_float32;
 /// this limit are about 512 MiB.
 pub const MAX_FREEZE_SAMPLES: u64 = 64 * 1024 * 1024;
 
+/// Whether a freeze may run at `sample_rate`: exactly the shared supported
+/// range the freeze WAV writer and the frozen-store publication already
+/// refuse outside of. The entrances below gate on this before acquiring the
+/// track, so an out-of-range rate is refused up front instead of rendering
+/// the whole offline graph for a writer/publication that must refuse it.
+fn valid_freeze_sample_rate(sample_rate: u32) -> bool {
+    (8_000..=384_000).contains(&sample_rate)
+}
+
 /// Default processor tail captured beyond the last region when freezing
 /// to project end (the UI freeze-tail cycler's default), so reverb/delay
 /// releases are flushed into the snapshot instead of being cut at the
@@ -797,7 +806,10 @@ fn freeze_impl(
     sample_rate: u32,
     artifact: Option<&[u8]>,
 ) -> bool {
-    if total_samples == 0 || sample_rate == 0 || total_samples > MAX_FREEZE_SAMPLES {
+    if total_samples == 0
+        || !valid_freeze_sample_rate(sample_rate)
+        || total_samples > MAX_FREEZE_SAMPLES
+    {
         return false;
     }
     let artifact = match artifact {
@@ -1107,7 +1119,7 @@ fn freeze_to_project_end_impl(
     wet: bool,
     progress: Option<&FreezeProgress>,
 ) -> bool {
-    if sample_rate == 0 {
+    if !valid_freeze_sample_rate(sample_rate) {
         return false;
     }
     let Some(block_size) = ops.block_size else {
@@ -1170,7 +1182,7 @@ fn freeze_range_impl(
     wet: bool,
     progress: Option<&FreezeProgress>,
 ) -> bool {
-    if sample_rate == 0 || range_freeze_total(start, end, 0).is_none() {
+    if !valid_freeze_sample_rate(sample_rate) || range_freeze_total(start, end, 0).is_none() {
         return false;
     }
     let Some(_pin) = acquire(ops, host, track_id, true) else {
@@ -1249,7 +1261,7 @@ fn restore_from_file_impl(
 ) -> bool {
     if path.is_empty()
         || total_samples == 0
-        || sample_rate == 0
+        || !valid_freeze_sample_rate(sample_rate)
         || total_samples > MAX_FREEZE_SAMPLES
     {
         return false;
@@ -1274,7 +1286,7 @@ fn restore_from_file_impl(
 
 fn decode_freeze(path: &[u8], total_samples: u64, sample_rate: u32) -> Option<RenderStorage> {
     if path.is_empty()
-        || sample_rate == 0
+        || !valid_freeze_sample_rate(sample_rate)
         || total_samples == 0
         || total_samples > MAX_FREEZE_SAMPLES
     {
@@ -1998,5 +2010,112 @@ mod range_freeze_tests {
         assert_eq!(block, [1.0; 8]);
         apply_silent_before(&mut block, 0, 0);
         assert_eq!(block, [1.0; 8]);
+    }
+}
+
+#[cfg(test)]
+mod freeze_rate_gate_tests {
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::{
+        freeze_impl, freeze_range_impl, freeze_to_project_end_impl, restore_from_file_impl,
+        valid_freeze_sample_rate, HirariTrackFreezeHostOps,
+    };
+
+    static ACQUIRE_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn spy_acquire(
+        _host: *mut c_void,
+        _track_id: u32,
+        _wait: bool,
+    ) -> *mut c_void {
+        ACQUIRE_CALLS.fetch_add(1, Ordering::AcqRel);
+        std::ptr::null_mut()
+    }
+
+    unsafe extern "C" fn noop_release(_raw: *mut c_void) {}
+
+    unsafe extern "C" fn spy_block_size(_host: *mut c_void) -> u32 {
+        512
+    }
+
+    fn spy_ops() -> HirariTrackFreezeHostOps {
+        HirariTrackFreezeHostOps {
+            acquire: Some(spy_acquire),
+            release: Some(noop_release),
+            block_size: Some(spy_block_size),
+        }
+    }
+
+    #[test]
+    fn freeze_rates_follow_the_shared_supported_range() {
+        for accepted in [8_000u32, 44_100, 48_000, 384_000] {
+            assert!(valid_freeze_sample_rate(accepted), "rate {accepted}");
+        }
+        for rejected in [0u32, 1, 7_999, 384_001, u32::MAX] {
+            assert!(!valid_freeze_sample_rate(rejected), "rate {rejected}");
+        }
+    }
+
+    #[test]
+    fn out_of_range_rates_are_refused_before_the_track_is_acquired() {
+        // The acquire spy returns null, so every entrance that admits the
+        // rate stops at acquisition; the refusal this pins is observable
+        // purely as "acquire was (not) reached". Out-of-range rates must
+        // be refused before acquisition (no render is ever started for a
+        // rate the freeze writer and the frozen store both refuse), while
+        // an in-range rate still reaches acquisition exactly as before.
+        let ops = spy_ops();
+        let host = std::ptr::null_mut();
+        for rejected in [1u32, 7_999, 384_001] {
+            ACQUIRE_CALLS.store(0, Ordering::Release);
+            assert!(!freeze_impl(&ops, host, 1, 100, rejected, None));
+            assert_eq!(
+                ACQUIRE_CALLS.load(Ordering::Acquire),
+                0,
+                "freeze {rejected}"
+            );
+
+            ACQUIRE_CALLS.store(0, Ordering::Release);
+            assert!(!freeze_to_project_end_impl(
+                &ops, host, 1, rejected, 2, None, false, None,
+            ));
+            assert_eq!(
+                ACQUIRE_CALLS.load(Ordering::Acquire),
+                0,
+                "project-end {rejected}"
+            );
+
+            ACQUIRE_CALLS.store(0, Ordering::Release);
+            assert!(!freeze_range_impl(
+                &ops, host, 1, rejected, 0, 1_000, 0, None, false, None,
+            ));
+            assert_eq!(ACQUIRE_CALLS.load(Ordering::Acquire), 0, "range {rejected}");
+
+            ACQUIRE_CALLS.store(0, Ordering::Release);
+            assert!(!restore_from_file_impl(
+                &ops,
+                host,
+                1,
+                b"fake.wav",
+                100,
+                rejected
+            ));
+            assert_eq!(
+                ACQUIRE_CALLS.load(Ordering::Acquire),
+                0,
+                "restore {rejected}"
+            );
+        }
+        for accepted in [8_000u32, 48_000, 384_000] {
+            ACQUIRE_CALLS.store(0, Ordering::Release);
+            assert!(!freeze_impl(&ops, host, 1, 100, accepted, None));
+            assert_eq!(
+                ACQUIRE_CALLS.load(Ordering::Acquire),
+                1,
+                "freeze {accepted}"
+            );
+        }
     }
 }
