@@ -56,7 +56,9 @@ pub(crate) fn linked_project_preview(
     if let Some(object) = state.as_object() {
         let mut details = Vec::new();
         if let Some(bpm) = object.get("tempo_bpm").and_then(serde_json::Value::as_f64) {
-            if bpm.is_finite() {
+            // Mirror the publisher's shared 20..=300 BPM range: a remote
+            // value outside it (or non-finite) is omitted, not painted.
+            if (20.0..=300.0).contains(&bpm) {
                 details.push(format!("{bpm:.2} BPM"));
             }
         }
@@ -180,4 +182,44 @@ pub(crate) fn accept_moufu_version(
     }
     versions.insert(source.to_owned(), (version, transient));
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hirari_moufu_adapter::PayloadTransport;
+
+    fn preview_with_tempo(tempo_bpm: f64) -> String {
+        linked_project_preview(
+            "moufu://source/companion",
+            7,
+            true,
+            &PayloadTransport::Inline(serde_json::json!({
+                "tempo_bpm": tempo_bpm,
+                "tracks": [{"name": "TrackA", "regions": []}],
+            })),
+        )
+        .1
+    }
+
+    #[test]
+    fn preview_paints_tempo_only_inside_the_shared_range() {
+        // In range (bounds inclusive, like the publisher gate): painted.
+        assert_eq!(
+            preview_with_tempo(120.0),
+            "Live preview snapshot · v7 · 1 tracks · 120.00 BPM\nTrackA · 0 regions"
+        );
+        assert!(preview_with_tempo(20.0).contains("20.00 BPM"));
+        assert!(preview_with_tempo(300.0).contains("300.00 BPM"));
+        // Out of range: omitted like the non-finite values it replaces,
+        // while the track rows still render.
+        for bpm in [0.0, 19.99, -120.0, 300.01, 1000.0, 1e308] {
+            let preview = preview_with_tempo(bpm);
+            assert!(
+                !preview.contains("BPM"),
+                "tempo {bpm} must not paint: {preview}"
+            );
+            assert!(preview.ends_with("TrackA · 0 regions"), "{preview}");
+        }
+    }
 }
