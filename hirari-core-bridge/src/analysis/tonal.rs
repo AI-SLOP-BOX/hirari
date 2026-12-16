@@ -95,7 +95,7 @@ impl TonalOrchestrator {
             ScaleType::Lydian => &[0, 2, 4, 6, 7, 9, 11],
             ScaleType::Mixolydian => &[0, 2, 4, 5, 7, 9, 10],
             ScaleType::Aeolian => &[0, 2, 3, 5, 7, 8, 10],
-            ScaleType::Locrian => &[0, 1, 3, 5, 7, 8, 10],
+            ScaleType::Locrian => &[0, 1, 3, 5, 6, 8, 10],
             ScaleType::PentatonicMajor => &[0, 2, 4, 7, 9],
             ScaleType::PentatonicMinor => &[0, 3, 5, 7, 10],
         };
@@ -111,7 +111,7 @@ impl TonalOrchestrator {
 
 #[cfg(test)]
 mod tests {
-    use super::{chord_notes, ChordQuality};
+    use super::{chord_notes, ChordQuality, ScaleType, TonalOrchestrator};
 
     #[test]
     fn codepad_generates_stable_voicings() {
@@ -120,6 +120,21 @@ mod tests {
             chord_notes(7, 3, ChordQuality::Dominant7),
             vec![43, 47, 50, 53]
         );
+    }
+
+    #[test]
+    fn locrian_uses_the_flattened_fifth_unlike_phrygian() {
+        let mut tonal = TonalOrchestrator::new();
+        tonal.set_scale(0, ScaleType::Locrian);
+        for note in [60, 61, 63, 65, 66, 68, 70] {
+            assert!(tonal.is_note_in_scale(note), "{note} must be in C Locrian");
+        }
+        for note in [62, 64, 67, 69, 71] {
+            assert!(!tonal.is_note_in_scale(note), "{note} must be outside C Locrian");
+        }
+        tonal.set_scale(0, ScaleType::Phrygian);
+        assert!(tonal.is_note_in_scale(67), "G must stay in C Phrygian");
+        assert!(!tonal.is_note_in_scale(66), "F# must stay outside C Phrygian");
     }
 
     #[test]
