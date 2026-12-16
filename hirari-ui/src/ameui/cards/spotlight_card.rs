@@ -168,8 +168,13 @@ fn run_local_spotlight_command(deps: &SpotlightDeps, command: SpotlightCommand) 
             // is already open or a MIDI dialog is
             // pending, otherwise launch into the
             // shared pending slot the poll drains.
+            // A busy deferral reports on the feedback
+            // line (the loop/metronome failure channel
+            // above) instead of dead-clicking quietly.
             if deps.save_dialog_open.get() || dialog_slot_pending(&deps.pending_midi)
             {
+                deps.transport_feedback
+                    .set(Some("EXPORT MIDI: ANOTHER FILE DIALOG IS OPEN".to_owned()));
                 return;
             }
             let dialog = ame_ui::platform::NativeFileDialog::new()
@@ -425,8 +430,11 @@ mod tests {
         assert!(dialog_slot_pending(&harness.app().pending_midi));
 
         // A second activation while the save dialog is already open
-        // must not double-launch behind the pending one.
+        // must not double-launch behind the pending one, and the
+        // deferral reports on the feedback line instead of
+        // dead-clicking quietly.
         harness.app().save_dialog_open.set(true);
+        harness.app().transport_feedback.set(None);
         let _ = harness.refresh();
         let button = harness
             .find_button_by_action("spotlight.export midi")
@@ -436,6 +444,11 @@ mod tests {
             harness.app().pending_midi.borrow().len(),
             1,
             "a second launch must not stack behind the pending dialog"
+        );
+        assert_eq!(
+            harness.app().transport_feedback.get().as_deref(),
+            Some("EXPORT MIDI: ANOTHER FILE DIALOG IS OPEN"),
+            "a busy EXPORT MIDI activation must report instead of silently deferring"
         );
     }
 
