@@ -105,7 +105,10 @@ impl MetronomeAudioState {
         let sample_count = left.len().min(right.len());
         if sample_count == 0
             || !bpm.is_finite()
-            || bpm <= 0.0
+            // The tempo map feeding `bpm` admits only the shared project
+            // range (20..=300 BPM), so the render gate mirrors it instead
+            // of accepting any positive tempo.
+            || !(20.0..=300.0).contains(&bpm)
             || !sample_rate.is_finite()
             || !(MIN_METRONOME_SAMPLE_RATE..=MAX_METRONOME_SAMPLE_RATE).contains(&sample_rate)
         {
@@ -325,6 +328,25 @@ mod tests {
         metronome.process(&mut left, &mut right, 0, 48_000.0, f64::NAN, u64::MAX, 0);
         assert!(left.iter().all(|sample| sample.is_nan()));
         assert!(right.iter().all(|sample| sample.is_infinite()));
+    }
+
+    #[test]
+    fn bpm_outside_the_shared_project_range_leaves_buffers_untouched() {
+        let metronome = Metronome::new(48_000.0);
+        metronome.enabled.store(true, Ordering::Release);
+        for rejected in [0.0, 19.9, 300.1, 999.0, f64::INFINITY] {
+            let mut left = [0.1f32; 8];
+            let mut right = [0.1f32; 8];
+            metronome.process(&mut left, &mut right, 0, 48_000.0, rejected, u64::MAX, 0);
+            assert_eq!(left, [0.1; 8], "bpm {rejected} must not render a click");
+            assert_eq!(right, [0.1; 8], "bpm {rejected} must not render a click");
+        }
+        for accepted in [20.0, 300.0] {
+            let mut left = [0.1f32; 8];
+            let mut right = [0.1f32; 8];
+            metronome.process(&mut left, &mut right, 0, 48_000.0, accepted, u64::MAX, 0);
+            assert!(left[1] > 0.1, "bpm {accepted} must still render the click");
+        }
     }
 
     #[test]
