@@ -259,15 +259,17 @@ impl Timecode {
 
     /// Label-domain validation. The `fps` value itself is not restricted
     /// to the MTC wire domain: generic label rates are a supported
-    /// feature (`from_frame_index` accepts 1..=120 and the manual JSON
-    /// MTC boundary passes `fps` through), the sync lock restricts the
-    /// project rate separately (`valid_sync_fps`), and the MTC wire
-    /// encoders below refuse rates that have no wire code.
+    /// feature (`from_frame_index` and the manual JSON MTC boundary
+    /// share the frame-rate range the timeline contract admits,
+    /// 1..=240), the sync lock restricts the project rate separately
+    /// (`valid_sync_fps`), and the MTC wire encoders below refuse
+    /// rates that have no wire code.
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.hours > 23
             || self.minutes > 59
             || self.seconds > 59
             || self.fps == 0
+            || self.fps > 240
             || self.frames >= self.nominal_fps()
         {
             return Err("invalid timecode");
@@ -381,7 +383,7 @@ impl Timecode {
     }
 
     pub fn from_frame_index(mut index: u64, fps: u8) -> Result<Self, &'static str> {
-        if fps == 0 || fps > 120 {
+        if fps == 0 || fps > 240 {
             return Err("invalid timecode frame rate");
         }
         if fps == 29 {
@@ -893,6 +895,60 @@ mod tests {
         };
         assert!(good_df.mtc_quarter_frame(7).is_ok());
         assert_eq!(good_df.mtc_full_frame(0x7f).unwrap()[5] >> 5, 3);
+    }
+
+    #[test]
+    fn generic_frame_rates_follow_the_shared_timeline_range() {
+        // Generic label rates admit the same 1..=240 frame-rate range
+        // as the timeline contract, at both entry points: a rate the
+        // manual JSON boundary validates must also be reconstructible
+        // from its frame index (and vice versa), so the label domain
+        // round-trips instead of stopping at an arbitrary 120.
+        for fps in [48u8, 120, 121, 240] {
+            let tc = Timecode {
+                hours: 1,
+                minutes: 2,
+                seconds: 3,
+                frames: 12,
+                fps,
+            };
+            assert!(tc.validate().is_ok(), "fps {fps} must stay admitted");
+            let index = (((1u64 * 60 + 2) * 60 + 3) * u64::from(fps)) + 12;
+            assert_eq!(tc.frame_index(), index, "fps {fps}");
+            assert_eq!(
+                Timecode::from_frame_index(index, fps).unwrap(),
+                tc,
+                "fps {fps} must round-trip through its frame index"
+            );
+        }
+        // Outside the shared range both entry points refuse, leaving
+        // the previous in-range behaviour (including fps=120) intact.
+        for fps in [0u8, 241, 255] {
+            assert!(
+                Timecode::from_frame_index(0, fps).is_err(),
+                "fps {fps} must be refused by from_frame_index"
+            );
+            let tc = Timecode {
+                hours: 1,
+                minutes: 2,
+                seconds: 3,
+                frames: 12,
+                fps,
+            };
+            assert!(tc.validate().is_err(), "fps {fps} must be refused by validate");
+        }
+        // The generic range is still not the wire domain: a 240 fps
+        // label is valid timecode but has no MTC wire code to emit.
+        let tc240 = Timecode {
+            hours: 1,
+            minutes: 2,
+            seconds: 3,
+            frames: 12,
+            fps: 240,
+        };
+        assert_eq!(tc240.effective_frame_rate(), 240.0);
+        assert!(tc240.mtc_quarter_frame(0).is_err());
+        assert!(tc240.mtc_full_frame(0x7f).is_err());
     }
 
     #[test]
