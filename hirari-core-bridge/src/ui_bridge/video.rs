@@ -26,7 +26,11 @@ impl Default for VideoOrchestrator {
 
 impl VideoOrchestrator {
     fn is_valid_fps(fps: f64) -> bool {
-        fps.is_finite() && fps > 0.0
+        // Frame-rate admission mirrors the shared timeline contract
+        // (`production_timeline::TimelineRate::validate`, 1..=240 fps):
+        // a merely positive rate must not be held here when the timeline
+        // and the video-system setter/audit would refuse it.
+        fps.is_finite() && (1.0..=240.0).contains(&fps)
     }
 
     pub fn new() -> Self {
@@ -106,5 +110,70 @@ impl VideoOrchestrator {
             .is_some_and(|metadata| Self::is_valid_fps(metadata.fps) && !metadata.path.trim().is_empty() && metadata.width > 0 && metadata.height > 0)
             && self.frame_cache.len() <= self.max_cache_size
             && self.frame_cache.iter().all(|frame| frame.timestamp.is_finite() && frame.timestamp >= 0.0 && !frame.data.is_empty())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_rate_bounds_match_the_shared_timeline_range() {
+        let mut orchestrator = VideoOrchestrator::new();
+        for accepted in [1.0, 23.976, 24.0, 29.97, 59.94, 240.0] {
+            orchestrator.set_video_metadata("clip.mp4", accepted, 1920, 1080);
+            assert_eq!(
+                orchestrator.metadata.as_ref().map(|metadata| metadata.fps),
+                Some(accepted),
+                "fps {accepted} must stay admitted"
+            );
+        }
+        for rejected in [
+            0.0,
+            -24.0,
+            0.5,
+            0.999,
+            240.001,
+            241.0,
+            1000.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            orchestrator.set_video_metadata("clip.mp4", rejected, 1920, 1080);
+            assert_eq!(
+                orchestrator.metadata.as_ref().map(|metadata| metadata.fps),
+                Some(240.0),
+                "fps {rejected} must be refused and leave the stored metadata untouched"
+            );
+        }
+    }
+
+    #[test]
+    fn audit_and_frame_lookup_fail_closed_on_a_stored_out_of_range_rate() {
+        let mut orchestrator = VideoOrchestrator::new();
+        orchestrator.set_video_metadata("clip.mp4", 24.0, 1920, 1080);
+        orchestrator.push_frame(VideoFrame {
+            timestamp: 0.0,
+            data: vec![1],
+        });
+        assert!(orchestrator.audit_sync(0.0));
+        assert!(orchestrator.get_frame_at(0.0).is_some());
+
+        for rejected in [0.5, 300.0] {
+            orchestrator
+                .metadata
+                .as_mut()
+                .expect("fixture must hold metadata")
+                .fps = rejected;
+            assert!(
+                !orchestrator.audit_sync(0.0),
+                "fps {rejected} must fail the audit"
+            );
+            assert!(
+                orchestrator.get_frame_at(0.0).is_none(),
+                "fps {rejected} must fail closed in frame lookup"
+            );
+        }
     }
 }
