@@ -486,8 +486,23 @@ impl HirariUnifiedEngine {
         crate::bounce_driver::hirari_bounce_resume(self.handle(H_BOUNCE_SESSION))
     }
 
-    /// Sets the project tonality. The bridge validates the ranges.
+    /// Sets the project tonality.
+    ///
+    /// Admits exactly the shared project ranges: root pitch class
+    /// `0..=11` and a scale type `ScaleTypeRust::from_index` maps
+    /// (`0..=10`). Callers treat a `false` return as refusal — the load
+    /// path and the key-signature rollback both rely on it — so an
+    /// out-of-range pair leaves the stored pair untouched instead of
+    /// being written back into a saved document the loader refuses.
     pub fn set_project_scale(&self, root: i32, scale_type: i32) -> bool {
+        if !(0..=11).contains(&root)
+            || u32::try_from(scale_type)
+                .ok()
+                .and_then(|index| crate::tonal_sync::ScaleTypeRust::from_index(index))
+                .is_none()
+        {
+            return false;
+        }
         unsafe {
             crate::engine_block_host::hirari_engine_block_set_project_scale(
                 self.block(),
@@ -821,5 +836,55 @@ mod aux_binding_drop_tests {
             crate::project_contracts::aux_output_bindings_for_engine(recreated_key).is_empty(),
             "a recreated engine must not inherit bindings from a recycled address"
         );
+    }
+}
+
+#[cfg(test)]
+mod project_scale_gate_tests {
+    #[test]
+    fn set_project_scale_refuses_pairs_outside_the_shared_project_ranges() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = crate::HirariCore::new_offline().expect("offline core must initialize");
+        let engine = core.engine_opt().expect("engine must exist");
+        let block = engine.engine_block_state() as *mut std::ffi::c_void;
+        let stored = |block: *mut std::ffi::c_void| unsafe {
+            (
+                crate::engine_block_host::hirari_engine_block_root_note(block),
+                crate::engine_block_host::hirari_engine_block_scale_type(block),
+            )
+        };
+
+        assert!(engine.set_project_scale(7, 4), "the in-range pair must be admitted");
+        assert_eq!(stored(block), (7, 4));
+
+        // Root pitch classes are 0..=11 and the scale index is the
+        // `from_index` range 0..=10 (11 stays refused); a refused pair
+        // must not disturb the stored pair a save would write back.
+        for (root, scale_type) in [
+            (-1, 4),
+            (12, 4),
+            (i32::MIN, 0),
+            (7, -1),
+            (7, 11),
+            (7, i32::MAX),
+        ] {
+            assert!(
+                !engine.set_project_scale(root, scale_type),
+                "root {root} / scale {scale_type} must be refused"
+            );
+            assert_eq!(
+                stored(block),
+                (7, 4),
+                "a refused pair must leave the stored scale untouched"
+            );
+        }
+
+        for (root, scale_type) in [(0, 0), (11, 10), (11, 0), (0, 10)] {
+            assert!(
+                engine.set_project_scale(root, scale_type),
+                "root {root} / scale {scale_type} at the shared bounds must be admitted"
+            );
+            assert_eq!(stored(block), (root, scale_type));
+        }
     }
 }
