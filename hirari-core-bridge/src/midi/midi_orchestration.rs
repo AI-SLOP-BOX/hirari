@@ -10,16 +10,16 @@ use std::slice;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-const MAX_EVENTS_PER_BLOCK: usize = 1024;
+pub(crate) const MAX_EVENTS_PER_BLOCK: usize = 1024;
 const MAX_ARTICULATION_MAPS: usize = 64;
 const MAX_SYSEX_BYTES: usize = 4096;
 
 #[repr(C)]
-struct MidiEvent {
-    sample_offset: u64,
-    size: u32,
-    data: [u8; 256],
-    articulation_id: u8,
+pub(crate) struct MidiEvent {
+    pub(crate) sample_offset: u64,
+    pub(crate) size: u32,
+    pub(crate) data: [u8; 256],
+    pub(crate) articulation_id: u8,
 }
 
 #[repr(C)]

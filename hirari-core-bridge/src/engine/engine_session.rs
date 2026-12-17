@@ -317,6 +317,7 @@ impl EngineSession {
                 preview_synth: handles[H_PREVIEW_SYNTH as usize],
                 preview_sampler: handles[H_PREVIEW_SAMPLER as usize],
                 mpe: handles[H_MPE_STATE as usize],
+                mpe_manager: handles[H_MPE_MANAGER as usize],
                 macro_control: handles[H_MACRO_CONTROL as usize],
                 layout_revision: handles[H_LAYOUT_REVISION as usize],
             })

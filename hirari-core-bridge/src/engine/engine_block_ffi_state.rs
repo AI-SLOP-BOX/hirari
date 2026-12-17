@@ -108,6 +108,7 @@ pub unsafe extern "C" fn hirari_engine_block_create(
         preview_synth: handles.preview_synth,
         preview_sampler: handles.preview_sampler,
         mpe: handles.mpe,
+        mpe_manager: handles.mpe_manager,
         macro_control: handles.macro_control,
         layout_revision: handles.layout_revision,
         master_gain: AtomicU32::new(1.0f32.to_bits()),

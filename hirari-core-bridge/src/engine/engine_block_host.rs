@@ -79,6 +79,9 @@ use crate::midi_note_edit::ScheduledMidiNoteFfi;
 use crate::midi_orchestration::{
     hirari_midi_apply_articulations_from_state, hirari_midi_process_mpe, MpeState,
 };
+use crate::mpe_manager::{
+    hirari_mpe_manager_process_message, hirari_mpe_manager_process_midi,
+};
 use crate::midi_playback_clock::{
     hirari_midi_playback_panic_pending, hirari_midi_playback_request_panic,
     prepare_block_with_track_chase,
@@ -197,6 +200,9 @@ pub struct HirariEngineBlockHandles {
     pub preview_synth: *mut c_void,
     pub preview_sampler: *mut c_void,
     pub mpe: *mut c_void,
+    /// The project's MPE voice router: the block feeds it every live and
+    /// preview-staged channel message.
+    pub mpe_manager: *mut c_void,
     pub macro_control: *mut c_void,
     /// The layout revision the tracks mark and the control side polls, so a
     /// revision read needs no engine accessor.
@@ -328,6 +334,7 @@ pub struct EngineBlockState {
     preview_synth: *mut c_void,
     preview_sampler: *mut c_void,
     mpe: *mut c_void,
+    mpe_manager: *mut c_void,
     macro_control: *mut c_void,
     layout_revision: *mut c_void,
     /// The master fader the tail mixes with, the normalized record-arm wire mode,

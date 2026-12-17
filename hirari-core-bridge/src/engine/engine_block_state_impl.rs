@@ -413,6 +413,15 @@ impl EngineBlockState {
             if target.is_null() || !self.midi_input(target) {
                 continue;
             }
+            // A live channel message that reaches a MIDI track is MPE input
+            // too: the project voice router follows the same notes.
+            unsafe {
+                hirari_mpe_manager_process_message(
+                    self.mpe_manager,
+                    event.data.as_ptr(),
+                    event.len as usize,
+                );
+            }
             let status = event.data[0];
             let channel = (status & 0x0f) + 1;
             let data1 = event.data[1];
@@ -522,6 +531,11 @@ impl EngineBlockState {
         let mpe = self.mpe.cast::<MpeState>();
         unsafe {
             hirari_midi_process_mpe(mpe, events, count);
+            // The preview-staged events are live input for the project voice
+            // router; an offline stem render never mutates live MPE state.
+            if !offline {
+                hirari_mpe_manager_process_midi(self.mpe_manager, events, count);
+            }
             hirari_midi_apply_articulations_from_state(mpe.cast_const(), events, count);
         }
         let rate = sample_rate.max(1.0);

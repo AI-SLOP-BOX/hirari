@@ -36,6 +36,11 @@ use hirari_core_bridge::engine_track_table::{
 use hirari_core_bridge::midi_buffer_ops::{
     hirari_midi_buffer_add_note_on, hirari_midi_buffer_event_count, hirari_midi_buffer_event_data,
 };
+use hirari_core_bridge::mpe_manager::{
+    hirari_mpe_manager_create, hirari_mpe_manager_destroy, hirari_mpe_manager_frequency_multiplier,
+    hirari_mpe_manager_note_for_channel, hirari_mpe_manager_set_enabled,
+    hirari_mpe_manager_voice_count,
+};
 use std::ffi::c_void;
 use std::ptr;
 
@@ -97,6 +102,7 @@ struct Engine {
     table: *mut c_void,
     rings: *mut c_void,
     revision: *mut c_void,
+    mpe_manager: *mut c_void,
     tracks: Vec<*mut c_void>,
 }
 
@@ -105,9 +111,11 @@ impl Engine {
         let revision = hirari_layout_revision_create();
         let table = { hirari_engine_track_table_create() };
         let rings = hirari_engine_rings_create();
+        let mpe_manager = unsafe { hirari_mpe_manager_create() };
         let handles = HirariEngineBlockHandles {
             track_table: table,
             rings: rings.cast(),
+            mpe_manager,
             ..HirariEngineBlockHandles::default()
         };
         let state = unsafe { hirari_engine_block_create(handles) };
@@ -118,8 +126,25 @@ impl Engine {
             table,
             rings: rings.cast(),
             revision,
+            mpe_manager,
             tracks: Vec::new(),
         }
+    }
+
+    fn enable_mpe(&self) -> bool {
+        unsafe { hirari_mpe_manager_set_enabled(self.mpe_manager, true) }
+    }
+
+    fn mpe_voice_count(&self) -> u32 {
+        unsafe { hirari_mpe_manager_voice_count(self.mpe_manager) }
+    }
+
+    fn mpe_note_for_channel(&self, channel: u32) -> i32 {
+        unsafe { hirari_mpe_manager_note_for_channel(self.mpe_manager, channel) }
+    }
+
+    fn mpe_frequency_multiplier(&self, channel: u32) -> f64 {
+        unsafe { hirari_mpe_manager_frequency_multiplier(self.mpe_manager, channel) }
     }
 
     /// Adds a track and publishes the snapshot the block head reads.
@@ -258,6 +283,7 @@ impl Drop for Engine {
             hirari_engine_rings_destroy(self.rings.cast::<EngineRings>());
             hirari_layout_revision_release(self.revision);
             hirari_audio_buffer_storage_destroy(self.output);
+            hirari_mpe_manager_destroy(self.mpe_manager);
         }
     }
 }
@@ -585,4 +611,33 @@ fn a_live_all_notes_off_releases_through_the_articulation_buffer() {
         events.iter().any(|(_, data)| data == &[0x80, 60, 0]),
         "the held live note is released: {events:?}"
     );
+}
+
+#[test]
+fn live_mpe_member_messages_route_through_the_project_voice_manager() {
+    let mut engine = Engine::new();
+    engine.start_playback();
+    let _slot = engine.midi_track(7);
+    assert!(engine.enable_mpe());
+    assert_eq!(engine.enqueue_live(7, &[0x91, 60, 100]), 1);
+    assert_eq!(engine.enqueue_live(7, &[0xd1, 127]), 1);
+    assert_eq!(engine.enqueue_live(7, &[0xe1, 0x00, 0x60]), 1);
+
+    assert_eq!(engine.begin(FRAMES).0, 1);
+    assert_eq!(engine.mpe_voice_count(), 1);
+    assert_eq!(engine.mpe_note_for_channel(2), 60);
+    // +0.5 * 48 semitones: two octaves up.
+    let multiplier = engine.mpe_frequency_multiplier(2);
+    assert!(
+        (multiplier - 4.0).abs() < 1.0e-12,
+        "multiplier {multiplier}"
+    );
+
+    // A live message for a non-MIDI track never reaches the router, while the
+    // member-channel note-off for the MIDI track releases its voice.
+    engine.track(8);
+    assert_eq!(engine.enqueue_live(7, &[0x81, 60, 0]), 1);
+    assert_eq!(engine.begin(FRAMES).0, 1);
+    assert_eq!(engine.mpe_voice_count(), 0);
+    assert_eq!(engine.mpe_note_for_channel(2), -1);
 }
