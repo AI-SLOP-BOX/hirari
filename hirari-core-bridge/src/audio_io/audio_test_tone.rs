@@ -10,8 +10,7 @@ pub unsafe extern "C" fn hirari_audio_test_tone_render(
     if left.is_null()
         || right.is_null()
         || frames == 0
-        || !sample_rate.is_finite()
-        || sample_rate <= 0.0
+        || !crate::dsp_limits::is_supported_sample_rate(sample_rate)
         || playhead.checked_add(u64::from(frames)).is_none()
     {
         return false;
@@ -30,4 +29,50 @@ pub unsafe extern "C" fn hirari_audio_test_tone_render(
         *right = sample;
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hirari_audio_test_tone_render;
+
+    #[test]
+    fn test_tone_rates_follow_the_shared_sample_rate_range() {
+        let mut left = [9.0f32; 4];
+        let mut right = [9.0f32; 4];
+        for rejected in [
+            0.0f64,
+            -48_000.0,
+            1.0,
+            7_999.0,
+            384_001.0,
+            f64::NAN,
+            f64::INFINITY,
+        ] {
+            assert!(!unsafe {
+                hirari_audio_test_tone_render(
+                    left.as_mut_ptr(),
+                    right.as_mut_ptr(),
+                    4,
+                    0,
+                    rejected,
+                )
+            });
+            assert_eq!(left, [9.0; 4]);
+            assert_eq!(right, [9.0; 4]);
+        }
+        for accepted in [8_000.0f64, 48_000.0, 384_000.0] {
+            assert!(unsafe {
+                hirari_audio_test_tone_render(
+                    left.as_mut_ptr(),
+                    right.as_mut_ptr(),
+                    4,
+                    0,
+                    accepted,
+                )
+            });
+            assert!(left.iter().all(|sample| sample.is_finite()));
+            assert_eq!(left, right);
+            assert!(left.iter().any(|sample| *sample != 0.0));
+        }
+    }
 }
