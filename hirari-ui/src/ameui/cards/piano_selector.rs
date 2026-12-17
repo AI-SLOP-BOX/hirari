@@ -164,6 +164,53 @@ impl HirariAmeApp {
             };
             piano_tool_buttons.push(lane_button.into());
         }
+        // Convert the track's clip controller lanes (pitch bend / CC) into
+        // per-note expression curves following the Cubase-default Note
+        // Expression MIDI setup. The core conversion records one undo
+        // entry and keeps curves that are already there.
+        let convert_expr_core = self.core.clone();
+        let convert_expr_track = self.piano_track.clone();
+        let convert_expr_locked = self.arrange_locked.clone();
+        let convert_expr_status = self.status.clone();
+        let convert_expr_feedback = self.transport_feedback.clone();
+        let convert_expr_button = ButtonView::new("CC TO NOTE EXPR")
+            .action_id("piano.convert_note_expression")
+            .secondary()
+            .disabled(self.arrange_locked.get())
+            .tooltip(
+                "Convert this track's pitch-bend and CC controller lanes into per-note expression curves (one undo entry)",
+            )
+            .on_press(move |_| {
+                if convert_expr_locked.get() {
+                    return;
+                }
+                let Some(core) = &convert_expr_core else {
+                    convert_expr_status.set("NOTE EXPRESSION CONVERT FAILED".to_owned());
+                    return;
+                };
+                let summary: Option<serde_json::Value> = serde_json::from_str(
+                    &core.convert_midi_controllers_to_note_expression_json(
+                        convert_expr_track.get(),
+                        "",
+                    ),
+                )
+                .ok();
+                let Some(summary) = summary.filter(|summary| summary["ok"] == serde_json::json!(true))
+                else {
+                    convert_expr_status.set("NOTE EXPRESSION CONVERT FAILED".to_owned());
+                    return;
+                };
+                let converted = summary["converted_points"].as_u64().unwrap_or(0);
+                let remaining = summary["remaining_events"].as_u64().unwrap_or(0);
+                let updated = summary["updated_notes"].as_u64().unwrap_or(0);
+                convert_expr_status.set(format!(
+                    "NOTE EXPRESSION: {converted} POINTS ON {updated} NOTES ({remaining} LEFT)"
+                ));
+                convert_expr_feedback.set(Some(format!(
+                    "Note expression: {converted} points on {updated} notes"
+                )));
+            });
+        piano_tool_buttons.push(convert_expr_button.into());
         // CLEAR empties the selected controller lane through the core
         // whole-lane replace; on the VELOCITY lane it instead resets
         // every note on the track to the default velocity through
@@ -4940,6 +4987,75 @@ mod tests {
                 harness
                     .render_frame_png(std::path::Path::new(&output))
                     .unwrap();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn convert_note_expression_button_converts_controller_lanes_and_reports() {
+        use crate::ameui::shell::draw_piano::{set_piano_controller_lane, PianoControllerLane};
+        use hirari_core_bridge::project_contracts::{
+            ClipControllerEventContract, ClipControllerKind,
+        };
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let track = core.add_midi_track();
+                assert_ne!(track, 0);
+                let start = core.beats_to_samples(0.0);
+                let length = core.beats_to_samples(2.0) - start;
+                core.set_midi_note(track, 60, 100, start, length);
+                assert!(core.set_clip_controller_events(
+                    track,
+                    0,
+                    ClipControllerKind::Cc { number: 74 },
+                    vec![ClipControllerEventContract {
+                        track_id: track,
+                        region_id: 0,
+                        kind: ClipControllerKind::Cc { number: 74 },
+                        sample: start + length / 2,
+                        value: 127,
+                    }],
+                ));
+                app.show_genesis.set(false);
+                app.workspace_screen.set("MIDI".to_owned());
+                app.piano_track.set(track);
+                app.refresh_arrange_state(&core);
+                set_piano_controller_lane(PianoControllerLane::Velocity);
+
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1400,
+                    },
+                )
+                .unwrap();
+                let convert = harness
+                    .find_button_by_action("piano.convert_note_expression")
+                    .expect("convert button must paint");
+                assert!(harness.click_button(convert).unwrap());
+                assert_eq!(
+                    harness.app().status.get(),
+                    "NOTE EXPRESSION: 1 POINTS ON 1 NOTES (0 LEFT)"
+                );
+                let curves: serde_json::Value =
+                    serde_json::from_str(&core.midi_note_expression_json(track, start, 60))
+                        .expect("expression JSON must parse");
+                let curves = curves.as_array().expect("curves array");
+                assert_eq!(curves.len(), 1);
+                assert_eq!(curves[0]["parameter"], serde_json::json!("controller:74"));
+                assert_eq!(curves[0]["points"][0]["offset_samples"], length / 2);
+                assert_eq!(curves[0]["points"][0]["value"].as_f64(), Some(1.0));
+
+                // One undo step takes the conversion back.
+                core.undo();
+                assert_eq!(core.midi_note_expression_json(track, start, 60), "[]");
             })
             .unwrap()
             .join()
