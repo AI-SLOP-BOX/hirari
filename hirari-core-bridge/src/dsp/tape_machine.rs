@@ -59,7 +59,7 @@ impl TapeMachineEngine {
     /// INDUSTRIAL: Applies magnetic character and speed instability.
     pub fn process(&mut self, l: &mut [f32], r: &mut [f32]) {
         let len = l.len().min(r.len());
-        if !self.sample_rate.is_finite() || self.sample_rate <= 100.0 {
+        if !crate::dsp_limits::is_supported_sample_rate(self.sample_rate) {
             return;
         }
         self.drive = if self.drive.is_finite() {
@@ -118,8 +118,7 @@ impl TapeMachineEngine {
 
     /// INDUSTRIAL: Performs a forensic audit of the project-wide Tape Machine state.
     pub fn audit_tape_machine(&self) -> bool {
-        self.sample_rate.is_finite()
-            && self.sample_rate > 100.0
+        crate::dsp_limits::is_supported_sample_rate(self.sample_rate)
             && self.lfo_phase.is_finite()
             && self.flutter_phase.is_finite()
             && self.drive.is_finite()
@@ -130,5 +129,42 @@ impl TapeMachineEngine {
             && self.noise_state != 0
             && self.delay_l.audit_delay_line()
             && self.delay_r.audit_delay_line()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TapeMachineEngine;
+
+    #[test]
+    fn tape_machine_rates_follow_the_shared_sample_rate_range() {
+        for accepted in [8_000.0f64, 48_000.0, 384_000.0] {
+            let mut tape = TapeMachineEngine::new(accepted);
+            assert!(tape.audit_tape_machine());
+            let mut left = [0.5f32; 64];
+            let mut right = [-0.5f32; 64];
+            tape.process(&mut left, &mut right);
+            assert!(left.iter().all(|sample| sample.is_finite()));
+            assert!(right.iter().all(|sample| sample.is_finite()));
+            assert!(left.iter().any(|sample| *sample != 0.5));
+        }
+        for rejected in [
+            0.0f64,
+            -1.0,
+            1.0,
+            100.0,
+            7_999.0,
+            384_001.0,
+            f64::NAN,
+            f64::INFINITY,
+        ] {
+            let mut tape = TapeMachineEngine::new(rejected);
+            assert!(!tape.audit_tape_machine());
+            let mut left = [0.5f32; 8];
+            let mut right = [-0.5f32; 8];
+            tape.process(&mut left, &mut right);
+            assert_eq!(left, [0.5; 8]);
+            assert_eq!(right, [-0.5; 8]);
+        }
     }
 }
