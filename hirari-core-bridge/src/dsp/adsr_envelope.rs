@@ -103,8 +103,12 @@ impl AdsrEnvelopeEngine {
     }
 
     /// INDUSTRIAL: Performs a forensic audit of the project-wide ADSR state.
+    /// Rates follow the shared 8 kHz..=384 kHz range, and the release window
+    /// is simulated from the release time (exp decay passes the Off threshold
+    /// after ~7.6 release times) up to a 64 second window, beyond which the
+    /// envelope cannot be verified and the audit refuses.
     pub fn audit_adsr_envelope(&self) -> bool {
-        if !self.sample_rate.is_finite() || self.sample_rate <= 0.0 {
+        if !crate::dsp_limits::is_supported_sample_rate(self.sample_rate) {
             return false;
         }
         let mut envelope = Self::new(self.sample_rate);
@@ -118,7 +122,13 @@ impl AdsrEnvelopeEngine {
             peak = peak.max(value);
         }
         envelope.trigger_off();
-        for _ in 0..(self.sample_rate as usize).max(1) {
+        let release_frames = (f64::from(self.release) * self.sample_rate * 8.0).ceil();
+        if !release_frames.is_finite()
+            || !(1.0..=self.sample_rate * 64.0).contains(&release_frames)
+        {
+            return false;
+        }
+        for _ in 0..release_frames as usize {
             if !envelope.get_next().is_finite() {
                 return false;
             }
@@ -127,5 +137,31 @@ impl AdsrEnvelopeEngine {
             }
         }
         peak > 0.0 && matches!(envelope.state, AdsrState::Off)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AdsrEnvelopeEngine;
+
+    #[test]
+    fn adsr_audit_rates_follow_the_shared_sample_rate_range() {
+        for accepted in [8_000.0f64, 48_000.0, 384_000.0] {
+            let envelope = AdsrEnvelopeEngine::new(accepted);
+            assert!(envelope.audit_adsr_envelope());
+        }
+        for rejected in [
+            0.0f64,
+            -1.0,
+            1.0,
+            7_999.0,
+            384_001.0,
+            1.0e9,
+            f64::NAN,
+            f64::INFINITY,
+        ] {
+            let envelope = AdsrEnvelopeEngine::new(rejected);
+            assert!(!envelope.audit_adsr_envelope());
+        }
     }
 }
