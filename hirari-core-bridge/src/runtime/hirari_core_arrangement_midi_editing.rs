@@ -195,6 +195,7 @@ fn midi_contracts_from_packed(
             slash_head: false,
             string_number: 0,
             parenthesized: false,
+            note_expression: Vec::new(),
         };
         if note.validate().is_err() {
             return None;

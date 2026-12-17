@@ -4,6 +4,7 @@
 //! instantiate plugins or perform audio work, which keeps project hydration,
 //! undo, offline rendering, and real-time processing independently evolvable.
 
+use crate::mpe::{NoteExpressionParameter, NoteExpressionPoint};
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -800,7 +801,7 @@ pub struct MidiLearnMappingContract {
 /// A scheduled note is part of the project document, not transient engine
 /// state. Keeping the primitive representation here lets every host surface
 /// (GUI, CLI, history and reload) use the same validation rules.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MidiNoteContract {
     pub track_id: u32,
     /// Owning arrangement region. Zero keeps compatibility with legacy
@@ -988,6 +989,15 @@ pub struct MidiNoteContract {
     /// byte-identical.
     #[serde(default, skip_serializing_if = "is_false")]
     pub parenthesized: bool,
+    /// Per-note expression curves (Note Expression / MPE editing): each
+    /// entry pairs one parameter (Pitch, Pressure, Timbre or a MIDI
+    /// controller 0..=127) with its points, ordered by `offset_samples`
+    /// from the note start inside the note with normalized -1..=1 values.
+    /// Playback ignores them in v1 (declared): this is project authorship
+    /// that undo, save and reload preserve. Serialized only when set, so
+    /// legacy documents stay byte-identical.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub note_expression: Vec<(NoteExpressionParameter, Vec<NoteExpressionPoint>)>,
 }
 
 /// MIDI messages emitted for an articulation at note-on or note-off.
@@ -1074,6 +1084,15 @@ fn default_note_probability() -> u8 {
 fn default_note_repeat_count() -> u16 {
     1
 }
+fn note_expression_parameter_valid(parameter: NoteExpressionParameter) -> bool {
+    match parameter {
+        NoteExpressionParameter::Pitch
+        | NoteExpressionParameter::Pressure
+        | NoteExpressionParameter::Timbre => true,
+        NoteExpressionParameter::Controller(controller) => controller < 128,
+    }
+}
+
 fn default_midi_vibrato_rate_millihz() -> u16 {
     5_000
 }
@@ -1335,6 +1354,33 @@ impl MidiNoteContract {
         }
         if self.volta > 2 {
             bail!("MIDI note volta role is outside the supported range (0..=2)");
+        }
+        if self.note_expression.len() > 256 {
+            bail!("MIDI note expression carries too many curves");
+        }
+        for (index, (parameter, points)) in self.note_expression.iter().enumerate() {
+            if !note_expression_parameter_valid(*parameter) {
+                bail!("MIDI note expression parameter is invalid");
+            }
+            if self.note_expression[..index]
+                .iter()
+                .any(|(earlier, _)| earlier == parameter)
+            {
+                bail!("MIDI note expression repeats a parameter");
+            }
+            if points.is_empty()
+                || points.len() > 1_000_000
+                || points.iter().any(|point| {
+                    !point.value.is_finite()
+                        || !(-1.0..=1.0).contains(&point.value)
+                        || point.offset_samples > self.length_samples
+                })
+                || !points
+                    .windows(2)
+                    .all(|pair| pair[0].offset_samples < pair[1].offset_samples)
+            {
+                bail!("MIDI note expression points are invalid");
+            }
         }
         Ok(())
     }

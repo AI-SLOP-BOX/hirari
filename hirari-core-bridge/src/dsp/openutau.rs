@@ -158,6 +158,7 @@ pub fn notes_as_midi(
             slash_head: false,
             string_number: 0,
             parenthesized: false,
+            note_expression: Vec::new(),
         };
         contract.validate().map_err(|error| error.to_string())?;
         result.push(contract);

@@ -869,6 +869,7 @@ let mut media_path_by_source = HashMap::<String, String>::new();
                             slash_head,
                             string_number,
                             parenthesized,
+                            note_expression: Vec::new(),
                         });
                     }
                 }

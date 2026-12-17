@@ -819,6 +819,7 @@ impl HirariCore {
                     slash_head: note.slash_head,
                     string_number: note.string_number,
                     parenthesized: note.parenthesized,
+                    note_expression: Vec::new(),
                 };
                 if contract.validate().is_err() {
                     return Err(fail(NoteImportFailure::new(

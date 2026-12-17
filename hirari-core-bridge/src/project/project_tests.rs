@@ -1076,6 +1076,7 @@ mod tests {
             slash_head: false,
             string_number: 0,
             parenthesized: false,
+            note_expression: Vec::new(),
         });
         document.midi_events = vec![
             crate::midi::MIDIEvent {

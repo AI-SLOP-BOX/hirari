@@ -906,6 +906,7 @@ impl MidiRecordingSession {
                 slash_head: false,
                 string_number: 0,
                 parenthesized: false,
+                note_expression: Vec::new(),
             });
         }
     }

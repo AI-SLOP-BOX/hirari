@@ -39,6 +39,7 @@ fn authored_transform_note(start_sample: u64) -> crate::project_contracts::MidiN
         slash_head: false,
         string_number: 0,
         parenthesized: false,
+        note_expression: Vec::new(),
     }
 }
 

@@ -859,18 +859,48 @@ fn themed(color: vello::peniko::Color, alpha: u8) -> Color {
 /// Converts the parsed notes back to engine contracts for a full-list
 /// replace, with the same field clamping as the commit path.
 fn notes_to_contracts(core: &HirariCore, notes: &[PianoNote]) -> Vec<MidiNoteContract> {
+    let existing: Vec<MidiNoteContract> =
+        serde_json::from_str(&core.midi_notes_json()).unwrap_or_default();
     notes
         .iter()
         .map(|note| {
+            let pitch = note.pitch.clamp(0, 127);
             let start = core.beats_to_samples(f64::from(note.start_beat.max(0.0)));
             let end = core.beats_to_samples(f64::from(
                 note.start_beat.max(0.0) + note.length_beats.max(0.015625),
             ));
             let length = end.saturating_sub(start).max(1);
+            // UI notes carry no curve edits of their own yet: keep the
+            // engine's expression curves for the note this one came from
+            // (nearest onset within 64 samples), truncated to the new
+            // length so a shortened note never carries an out-of-range point.
+            let note_expression = existing
+                .iter()
+                .filter(|contract| {
+                    contract.track_id == note.track_id
+                        && contract.pitch == pitch
+                        && contract.start_sample.abs_diff(start) <= 64
+                })
+                .min_by_key(|contract| contract.start_sample.abs_diff(start))
+                .map(|contract| {
+                    contract
+                        .note_expression
+                        .iter()
+                        .filter_map(|(parameter, points)| {
+                            let kept: Vec<_> = points
+                                .iter()
+                                .copied()
+                                .take_while(|point| point.offset_samples <= length)
+                                .collect();
+                            (!kept.is_empty()).then_some((*parameter, kept))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             MidiNoteContract {
                 track_id: note.track_id,
                 region_id: note.region_id,
-                pitch: note.pitch.clamp(0, 127),
+                pitch,
                 midi_channel: note.midi_channel.clamp(0, 15),
                 articulation: note.articulation.clamp(0, 127),
                 velocity: note.velocity.clamp(1, 127),
@@ -909,6 +939,7 @@ fn notes_to_contracts(core: &HirariCore, notes: &[PianoNote]) -> Vec<MidiNoteCon
                 slash_head: note.slash_head,
                 string_number: note.string_number,
                 parenthesized: note.parenthesized,
+                note_expression,
             }
         })
         .collect()
