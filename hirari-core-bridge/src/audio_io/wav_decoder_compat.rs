@@ -120,7 +120,10 @@ pub unsafe extern "C" fn hirari_track_freeze_read_float32(
     left: *mut f32,
     right: *mut f32,
 ) -> bool {
-    if path.is_null() || path_size == 0 || path_size > 1024 * 1024 || sample_rate == 0
+    if path.is_null()
+        || path_size == 0
+        || path_size > 1024 * 1024
+        || !crate::dsp_limits::is_supported_sample_rate(f64::from(sample_rate))
         || total_samples == 0 || total_samples > 64 * 1024 * 1024 || left.is_null()
         || right.is_null()
     {
@@ -422,6 +425,32 @@ mod tests {
         assert_eq!(left, left_in);
         assert_eq!(right, right_in);
         let _ = std::fs::remove_file(&stereo_path);
+    }
+
+    #[test]
+    fn freeze_restore_rates_follow_the_shared_sample_rate_range() {
+        let path = temp_path("freeze-rate-range");
+        let mono = vec![0.5f32, -0.5, 0.25, -0.25];
+        assert_eq!(write_planes(&path, &[mono.clone()], 8_000, 0), 0);
+        let (left, right) = read_freeze(&path, 8_000, 4).expect("8 kHz freeze must restore");
+        assert_eq!(left, mono);
+        assert_eq!(right, mono);
+        for rejected in [0u32, 1, 7_999, 384_001] {
+            assert!(read_freeze(&path, rejected, 4).is_none());
+        }
+        let _ = std::fs::remove_file(&path);
+
+        let top = temp_path("freeze-rate-top");
+        let left_in = vec![0.25f32, -0.25];
+        let right_in = vec![-0.25f32, 0.25];
+        assert_eq!(
+            write_planes(&top, &[left_in.clone(), right_in.clone()], 384_000, 0),
+            0
+        );
+        let (left, right) = read_freeze(&top, 384_000, 2).expect("384 kHz freeze must restore");
+        assert_eq!(left, left_in);
+        assert_eq!(right, right_in);
+        let _ = std::fs::remove_file(&top);
     }
 
     #[test]

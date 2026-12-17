@@ -100,7 +100,7 @@ pub unsafe extern "C" fn hirari_track_freeze_write_float32(
         || path_size > 1024 * 1024
         || left.is_null()
         || right.is_null()
-        || sample_rate == 0
+        || !crate::dsp_limits::is_supported_sample_rate(f64::from(sample_rate))
         || total_samples == 0
         || total_samples > MAX_TRACK_FREEZE_SAMPLES
     {
@@ -113,3 +113,7 @@ pub unsafe extern "C" fn hirari_track_freeze_write_float32(
     let right = unsafe { slice::from_raw_parts(right, total_samples) };
     crate::export::write_stereo_float32_stream(path, path_size, sample_rate, left, right)
 }
+
+#[cfg(test)]
+#[path = "track_process_tests.rs"]
+mod track_process_tests;
