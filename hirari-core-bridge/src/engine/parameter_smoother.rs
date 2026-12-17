@@ -35,7 +35,7 @@ impl SmootherOrchestrator {
 
     /// INDUSTRIAL: Configures smoothing time with absolute non-linear curve precision and signal sovereignty.
     pub fn set_smoothing_time(&self, ms: f32, sr: f32) {
-        if !sr.is_finite() || sr <= 0.0 {
+        if !crate::dsp_limits::is_supported_sample_rate(f64::from(sr)) {
             self.base_coeff_bits
                 .store(1.0_f32.to_bits(), Ordering::Relaxed);
             return;
@@ -123,8 +123,7 @@ impl SmootherOrchestrator {
             && current.is_finite()
             && coefficient.is_finite()
             && (0.0..=1.0).contains(&coefficient)
-            && sample_rate.is_finite()
-            && sample_rate > 0.0
+            && crate::dsp_limits::is_supported_sample_rate(f64::from(sample_rate))
     }
 }
 
@@ -151,5 +150,36 @@ mod tests {
         let mut buffer = [0.0; 4];
         smoother.process(&mut buffer);
         assert!(buffer.iter().all(|value| value.is_finite()));
+    }
+}
+
+#[cfg(test)]
+mod rate_gate_tests {
+    use super::SmootherOrchestrator;
+
+    #[test]
+    fn smoother_rates_follow_the_shared_sample_rate_range() {
+        let smoother = SmootherOrchestrator::new(0.25);
+        for rejected in [0.0f32, -1.0, 1.0, 7_999.0, 384_001.0, f32::NAN, f32::INFINITY] {
+            smoother.set_smoothing_time(10.0, rejected);
+            assert_eq!(smoother.sample_rate(), 44_100.0);
+            assert_eq!(smoother.base_coeff(), 1.0);
+            assert!(smoother.audit_parameter_smoother());
+        }
+        for accepted in [8_000.0f32, 48_000.0, 384_000.0] {
+            smoother.set_smoothing_time(10.0, accepted);
+            assert_eq!(smoother.sample_rate(), accepted);
+            let coefficient = smoother.base_coeff();
+            assert!(coefficient > 0.0 && coefficient < 1.0);
+            assert!(smoother.audit_parameter_smoother());
+        }
+        smoother
+            .sample_rate_bits
+            .store(7_999.0f32.to_bits(), super::Ordering::Relaxed);
+        assert!(!smoother.audit_parameter_smoother());
+        smoother
+            .sample_rate_bits
+            .store(384_001.0f32.to_bits(), super::Ordering::Relaxed);
+        assert!(!smoother.audit_parameter_smoother());
     }
 }
