@@ -226,7 +226,7 @@ pub unsafe extern "C" fn hirari_sidechain_register_link(
         || source_right.is_null()
         || frames == 0
         || frames as usize > SIDECHAIN_BLOCK
-        || sample_rate == 0
+        || !crate::dsp_limits::is_supported_sample_rate(f64::from(sample_rate))
         || source_generation == 0
         || !level.is_finite()
         || tap_point > 2
@@ -307,7 +307,7 @@ pub unsafe extern "C" fn hirari_sidechain_register_silent_link(
     if plugin_index >= 65_535
         || frames == 0
         || frames as usize > SIDECHAIN_BLOCK
-        || sample_rate == 0
+        || !crate::dsp_limits::is_supported_sample_rate(f64::from(sample_rate))
         || source_generation == 0
         || !level.is_finite()
         || tap_point > 2
@@ -497,7 +497,7 @@ pub unsafe extern "C" fn hirari_sidechain_refresh_source(
         || right.is_null()
         || frames == 0
         || frames as usize > SIDECHAIN_BLOCK
-        || sample_rate == 0
+        || !crate::dsp_limits::is_supported_sample_rate(f64::from(sample_rate))
         || source_generation == 0
     {
         return false;
@@ -590,7 +590,7 @@ pub unsafe extern "C" fn hirari_sidechain_publish_source(
     .any(|pointer| pointer.is_null())
         || frames == 0
         || frames as usize > SIDECHAIN_BLOCK
-        || sample_rate == 0
+        || !crate::dsp_limits::is_supported_sample_rate(f64::from(sample_rate))
         || source_generation == 0
     {
         return;

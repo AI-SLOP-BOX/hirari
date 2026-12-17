@@ -135,6 +135,136 @@ fn copy_block(
 }
 
 #[test]
+fn sidechain_engine_rates_follow_the_shared_sample_rate_range() {
+    let engine = hirari_sidechain_engine_create();
+    assert!(!engine.is_null());
+    let left = [0.5f32; 4];
+    let right = [-0.5f32; 4];
+    let mut out_left = [0.0f32; 4];
+    let mut out_right = [0.0f32; 4];
+
+    for rejected in [0u32, 1, 7_999, 384_001] {
+        assert!(!register(
+            engine,
+            10,
+            0,
+            left.as_ptr(),
+            right.as_ptr(),
+            4,
+            rejected,
+            1,
+            1.0
+        ));
+    }
+    for accepted in [8_000u32, 44_100, 384_000] {
+        assert!(register(
+            engine,
+            10,
+            0,
+            left.as_ptr(),
+            right.as_ptr(),
+            4,
+            accepted,
+            1,
+            1.0
+        ));
+        let (frames, metadata) = copy_block(
+            engine,
+            10,
+            0,
+            out_left.as_mut_ptr(),
+            out_right.as_mut_ptr(),
+            4,
+        );
+        assert_eq!(frames, 4);
+        assert_eq!(metadata[3], u64::from(accepted));
+
+        // Refresh gates on the same range and keeps the accepted rate.
+        for rejected in [0u32, 1, 7_999, 384_001] {
+            assert!(!unsafe {
+                hirari_sidechain_engine_refresh_source(
+                    engine,
+                    3,
+                    left.as_ptr(),
+                    right.as_ptr(),
+                    4,
+                    rejected,
+                    1,
+                )
+            });
+        }
+        assert!(unsafe {
+            hirari_sidechain_engine_refresh_source(
+                engine,
+                3,
+                left.as_ptr(),
+                right.as_ptr(),
+                4,
+                accepted,
+                1,
+            )
+        });
+
+        // Audio publication refuses out-of-range rates without touching the slot.
+        for rejected in [0u32, 1, 7_999, 384_001] {
+            unsafe {
+                hirari_sidechain_engine_publish_source(
+                    engine,
+                    3,
+                    left.as_ptr(),
+                    right.as_ptr(),
+                    left.as_ptr(),
+                    right.as_ptr(),
+                    left.as_ptr(),
+                    right.as_ptr(),
+                    4,
+                    rejected,
+                    3,
+                )
+            };
+        }
+        let (_, metadata) = copy_block(
+            engine,
+            10,
+            0,
+            out_left.as_mut_ptr(),
+            out_right.as_mut_ptr(),
+            4,
+        );
+        assert_eq!(metadata[3], u64::from(accepted));
+        assert_eq!(metadata[4], 1);
+        unsafe {
+            hirari_sidechain_engine_publish_source(
+                engine,
+                3,
+                left.as_ptr(),
+                right.as_ptr(),
+                left.as_ptr(),
+                right.as_ptr(),
+                left.as_ptr(),
+                right.as_ptr(),
+                4,
+                accepted,
+                3,
+            )
+        };
+        let (_, metadata) = copy_block(
+            engine,
+            10,
+            0,
+            out_left.as_mut_ptr(),
+            out_right.as_mut_ptr(),
+            4,
+        );
+        assert_eq!(metadata[3], u64::from(accepted));
+        assert_eq!(metadata[4], 3);
+        assert!(unsafe { hirari_sidechain_engine_remove_link(engine, 10, 0) });
+    }
+
+    unsafe { hirari_sidechain_engine_destroy(engine) };
+}
+
+#[test]
 fn engine_handle_matches_the_native_snapshot_contract() {
     let engine = hirari_sidechain_engine_create();
     assert!(!false);

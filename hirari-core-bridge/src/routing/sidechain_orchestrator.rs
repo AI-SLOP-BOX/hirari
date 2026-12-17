@@ -742,7 +742,7 @@ pub unsafe extern "C" fn hirari_sidechain_engine_restore_links(
             || link.left.is_empty()
             || link.left.len() != link.right.len()
             || link.left.len() > SIDECHAIN_BLOCK
-            || link.sample_rate == 0
+            || !crate::dsp_limits::is_supported_sample_rate(f64::from(link.sample_rate))
             || link.generation == 0
         {
             continue;
