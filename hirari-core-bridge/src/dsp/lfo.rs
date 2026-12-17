@@ -27,7 +27,7 @@ impl LfoEngine {
         } else {
             0.0
         };
-        let safe_sr = if self.sample_rate.is_finite() && self.sample_rate > 0.0 {
+        let safe_sr = if crate::dsp_limits::is_supported_sample_rate(f64::from(self.sample_rate)) {
             self.sample_rate
         } else {
             44100.0
@@ -36,7 +36,7 @@ impl LfoEngine {
     }
 
     pub fn set_sample_rate(&mut self, sample_rate: f32) {
-        if !sample_rate.is_finite() || sample_rate <= 0.0 {
+        if !crate::dsp_limits::is_supported_sample_rate(f64::from(sample_rate)) {
             return;
         }
         let frequency = self.phase_inc * self.sample_rate as f64;
@@ -71,8 +71,7 @@ impl LfoEngine {
 
     /// INDUSTRIAL: Performs a forensic audit of the project-wide LFO state.
     pub fn audit_lfo(&self) -> bool {
-        self.sample_rate.is_finite()
-            && self.sample_rate > 0.0
+        crate::dsp_limits::is_supported_sample_rate(f64::from(self.sample_rate))
             && self.phase.is_finite()
             && (0.0..1.0).contains(&self.phase)
             && self.phase_inc.is_finite()
@@ -94,5 +93,47 @@ mod tests {
         lfo.phase = 0.0;
         lfo.phase_inc = f64::NAN;
         assert!(!lfo.audit_lfo());
+    }
+
+    #[test]
+    fn lfo_rates_follow_the_shared_sample_rate_range() {
+        let mut lfo = LfoEngine::new(48_000.0);
+        lfo.set_frequency(1_000.0);
+        assert!(lfo.audit_lfo());
+        for accepted in [8_000.0f32, 96_000.0, 384_000.0] {
+            lfo.set_sample_rate(accepted);
+            assert_eq!(lfo.sample_rate, accepted);
+            assert!(lfo.audit_lfo());
+        }
+        for rejected in [
+            0.0f32,
+            -1.0,
+            1.0,
+            7_999.0,
+            384_001.0,
+            f32::NAN,
+            f32::INFINITY,
+        ] {
+            let before = lfo.sample_rate;
+            let increment = lfo.phase_inc;
+            lfo.set_sample_rate(rejected);
+            assert_eq!(lfo.sample_rate, before);
+            assert_eq!(lfo.phase_inc, increment);
+        }
+        let mut bad = LfoEngine::new(7_999.0);
+        bad.set_frequency(100.0);
+        assert!(!bad.audit_lfo());
+        let mut high = LfoEngine::new(384_001.0);
+        high.set_frequency(100.0);
+        assert!(!high.audit_lfo());
+        let mut zero = LfoEngine::new(0.0);
+        zero.set_frequency(100.0);
+        assert_eq!(bad.phase_inc, zero.phase_inc);
+        assert_eq!(high.phase_inc, zero.phase_inc);
+        assert_eq!(zero.phase_inc, 100.0 / 44_100.0);
+        let mut bound = LfoEngine::new(384_000.0);
+        bound.set_frequency(100.0);
+        assert!(bound.audit_lfo());
+        assert_eq!(bound.phase_inc, 100.0 / 384_000.0);
     }
 }
