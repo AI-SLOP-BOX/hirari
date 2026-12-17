@@ -18,6 +18,7 @@ mod mixer_snapshots;
 pub(crate) mod mixer_strips;
 mod moufu_card;
 mod mpe_card;
+mod note_expression_card;
 mod openutau_card;
 mod piano_selector;
 mod plugin_manager_card;
