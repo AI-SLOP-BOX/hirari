@@ -385,3 +385,126 @@ fn controller_lanes_convert_to_note_expression_curves_and_keep_unmatched() {
     assert_eq!(invalid["ok"], serde_json::json!(false));
     assert_eq!(invalid["code"], serde_json::json!("invalid_setup"));
 }
+
+#[test]
+fn note_expression_curves_render_back_into_controller_lanes() {
+    use crate::mpe::{NoteExpressionParameter, NoteExpressionPoint};
+    use crate::project_contracts::{ClipControllerEventContract, ClipControllerKind};
+
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core");
+    assert!(core.apply_audio_config(48_000, 1_024));
+    let track = core.add_midi_track();
+    assert_ne!(track, 0);
+    let mut note = note_expression_test_note(track);
+    note.start_sample = 1_000;
+    note.length_samples = 1_000;
+    assert!(core.replace_midi_note_contracts(vec![note], true));
+    let points = |white: &[(u64, f32)]| -> Vec<NoteExpressionPoint> {
+        white
+            .iter()
+            .map(|(offset_samples, value)| NoteExpressionPoint {
+                offset_samples: *offset_samples,
+                value: *value,
+            })
+            .collect()
+    };
+    assert!(core.set_midi_note_expression(
+        track,
+        1_000,
+        60,
+        NoteExpressionParameter::Pitch,
+        points(&[(0, -1.0), (500, 0.5)]),
+    ));
+    assert!(core.set_midi_note_expression(
+        track,
+        1_000,
+        60,
+        NoteExpressionParameter::Controller(74),
+        points(&[(250, 1.0)]),
+    ));
+    assert!(core.set_midi_note_expression(
+        track,
+        1_000,
+        60,
+        NoteExpressionParameter::Timbre,
+        points(&[(500, 0.0)]),
+    ));
+    assert!(core.set_midi_note_expression(
+        track,
+        1_000,
+        60,
+        NoteExpressionParameter::Pressure,
+        points(&[(0, 0.5)]),
+    ));
+    // An existing lane point between the rendered samples stays.
+    assert!(core.set_clip_controller_events(
+        track,
+        0,
+        ClipControllerKind::PitchBend,
+        vec![ClipControllerEventContract {
+            track_id: track,
+            region_id: 0,
+            kind: ClipControllerKind::PitchBend,
+            sample: 1_200,
+            value: 55,
+        }],
+    ));
+
+    let summary: serde_json::Value = serde_json::from_str(
+        &core.render_midi_note_expression_to_controller_lanes_json(track),
+    )
+    .expect("summary JSON must parse");
+    assert_eq!(summary["ok"], serde_json::json!(true));
+    assert_eq!(summary["converted_points"], serde_json::json!(4));
+    assert_eq!(summary["lanes_written"], serde_json::json!(2));
+    assert_eq!(summary["unmapped_curves"], serde_json::json!(1));
+
+    let bend: Vec<(u64, i32)> = core
+        .clip_controller_events_lane(track, 0, ClipControllerKind::PitchBend)
+        .into_iter()
+        .map(|event| (event.sample, event.value))
+        .collect();
+    assert_eq!(bend, vec![(1_000, -8_192), (1_200, 55), (1_500, 4_096)]);
+    let cc74: Vec<(u64, i32)> = core
+        .clip_controller_events_lane(track, 0, ClipControllerKind::Cc { number: 74 })
+        .into_iter()
+        .map(|event| (event.sample, event.value))
+        .collect();
+    // Controller(74) at 1_250 and Timbre (also CC 74) at 1_500.
+    assert_eq!(cc74, vec![(1_250, 127), (1_500, 64)]);
+
+    // The note curves stay, so clearing them and rendering again writes no
+    // lane points and leaves the existing lanes alone.
+    assert_eq!(
+        note_expression_parameters(&core.midi_note_expression_json(track, 1_000, 60)),
+        vec!["pitch", "pressure", "timbre", "controller:74"]
+    );
+    assert!(core.clear_midi_note_expression(track, 1_000, 60));
+    let summary: serde_json::Value = serde_json::from_str(
+        &core.render_midi_note_expression_to_controller_lanes_json(track),
+    )
+    .expect("summary JSON must parse");
+    assert_eq!(summary["converted_points"], serde_json::json!(0));
+    assert_eq!(summary["lanes_written"], serde_json::json!(0));
+    assert_eq!(summary["unmapped_curves"], serde_json::json!(0));
+    assert_eq!(
+        core.clip_controller_events_lane(track, 0, ClipControllerKind::PitchBend).len(),
+        3
+    );
+
+    let empty = core.add_midi_track();
+    assert_ne!(empty, 0);
+    let summary: serde_json::Value = serde_json::from_str(
+        &core.render_midi_note_expression_to_controller_lanes_json(empty),
+    )
+    .expect("summary JSON must parse");
+    assert_eq!(summary["ok"], serde_json::json!(true));
+    assert_eq!(summary["converted_points"], serde_json::json!(0));
+    let invalid: serde_json::Value = serde_json::from_str(
+        &core.render_midi_note_expression_to_controller_lanes_json(0),
+    )
+    .expect("error JSON must parse");
+    assert_eq!(invalid["ok"], serde_json::json!(false));
+    assert_eq!(invalid["code"], serde_json::json!("invalid_track"));
+}

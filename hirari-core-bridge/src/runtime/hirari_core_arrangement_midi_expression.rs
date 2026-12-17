@@ -301,3 +301,103 @@ impl HirariCore {
         .to_string()
     }
 }
+
+impl HirariCore {
+    /// Renders the track's per-note expression curves back into clip
+    /// controller lanes (the reverse of the convert command): Pitch becomes
+    /// the pitch-bend lane, Controller(n) and Timbre (CC 74) become CC
+    /// lanes, and Pressure has no clip controller lane in this model, so
+    /// it is counted as unmapped. Points land at
+    /// `start_sample + offset_samples` (clamped to the note end), pitch
+    /// bend scaled to -8192..=8191 and CC values to 0..=127. Existing
+    /// lane points are kept and a rendered point at the same sample
+    /// wins. Lane replacement is not undo-recorded and the note curves
+    /// stay (declared).
+    pub fn render_midi_note_expression_to_controller_lanes_json(&self, track_id: u32) -> String {
+        if track_id == 0 {
+            return note_expression_conversion_error("invalid_track", track_id);
+        }
+        let notes: Vec<MidiNoteContract> = self
+            .scheduled_midi_notes
+            .lock()
+            .map(|notes| {
+                notes
+                    .iter()
+                    .filter(|note| note.track_id == track_id)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut generated: std::collections::BTreeMap<
+            (u32, ClipControllerKind),
+            std::collections::BTreeMap<u64, ClipControllerEventContract>,
+        > = std::collections::BTreeMap::new();
+        let mut unmapped_curves = 0usize;
+        for note in &notes {
+            for (parameter, points) in &note.note_expression {
+                let kind = match parameter {
+                    NoteExpressionParameter::Pitch => ClipControllerKind::PitchBend,
+                    NoteExpressionParameter::Timbre => ClipControllerKind::Cc { number: 74 },
+                    NoteExpressionParameter::Controller(controller) if *controller < 128 => {
+                        ClipControllerKind::Cc {
+                            number: *controller,
+                        }
+                    }
+                    NoteExpressionParameter::Pressure | NoteExpressionParameter::Controller(_) => {
+                        unmapped_curves += 1;
+                        continue;
+                    }
+                };
+                let lane = generated.entry((note.region_id, kind)).or_default();
+                for point in points {
+                    let sample = note
+                        .start_sample
+                        .saturating_add(point.offset_samples)
+                        .min(note.start_sample.saturating_add(note.length_samples));
+                    let value = match kind {
+                        ClipControllerKind::PitchBend => {
+                            (point.value * 8192.0).round().clamp(-8192.0, 8191.0) as i32
+                        }
+                        ClipControllerKind::Cc { .. } => {
+                            ((point.value + 1.0) * 63.5).round().clamp(0.0, 127.0) as i32
+                        }
+                    };
+                    lane.insert(
+                        sample,
+                        ClipControllerEventContract {
+                            track_id,
+                            region_id: note.region_id,
+                            kind,
+                            sample,
+                            value,
+                        },
+                    );
+                }
+            }
+        }
+        let mut converted_points = 0usize;
+        let mut lanes_written = 0usize;
+        for ((region_id, kind), points) in generated {
+            let point_count = points.len();
+            let mut merged: std::collections::BTreeMap<u64, ClipControllerEventContract> = self
+                .clip_controller_events_lane(track_id, region_id, kind)
+                .into_iter()
+                .map(|event| (event.sample, event))
+                .collect();
+            merged.extend(points);
+            let events: Vec<ClipControllerEventContract> = merged.into_values().collect();
+            if self.set_clip_controller_events(track_id, region_id, kind, events) {
+                lanes_written += 1;
+                converted_points += point_count;
+            }
+        }
+        serde_json::json!({
+            "ok": true,
+            "track_id": track_id,
+            "converted_points": converted_points,
+            "lanes_written": lanes_written,
+            "unmapped_curves": unmapped_curves,
+        })
+        .to_string()
+    }
+}
