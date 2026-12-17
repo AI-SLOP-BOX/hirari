@@ -425,7 +425,7 @@ pub unsafe extern "C" fn hirari_tempo_map_rescale_for_sample_rate(
     let Some(state) = (unsafe { state.cast::<NativeTempoMap>().as_ref() }) else {
         return false;
     };
-    if !new_rate.is_finite() || new_rate <= 0.0 {
+    if !crate::dsp_limits::is_supported_sample_rate(new_rate) {
         return false;
     }
     let _writer = state
@@ -437,7 +437,7 @@ pub unsafe extern "C" fn hirari_tempo_map_rescale_for_sample_rate(
             .sample_rate_bits
             .load(std::sync::atomic::Ordering::Relaxed),
     );
-    if !old_rate.is_finite() || old_rate <= 0.0 {
+    if !crate::dsp_limits::is_supported_sample_rate(old_rate) {
         return false;
     }
     if !state.rate_anchored.load(std::sync::atomic::Ordering::Relaxed) {
@@ -684,8 +684,7 @@ fn valid_time_signature(beat: f64, numerator: u8, denominator: u8, sample_rate: 
         && beat >= 0.0
         && (1..=32).contains(&numerator)
         && matches!(denominator, 1 | 2 | 4 | 8 | 16 | 32)
-        && sample_rate.is_finite()
-        && sample_rate > 0.0
+        && crate::dsp_limits::is_supported_sample_rate(sample_rate)
 }
 
 #[no_mangle]
@@ -752,8 +751,7 @@ pub unsafe extern "C" fn hirari_time_signature_remove(
         || output_capacity < signature_count
         || !beat.is_finite()
         || beat <= 0.0
-        || !sample_rate.is_finite()
-        || sample_rate <= 0.0
+        || !crate::dsp_limits::is_supported_sample_rate(sample_rate)
     {
         return 0;
     }
@@ -869,8 +867,7 @@ pub unsafe extern "C" fn hirari_tempo_remove_event_at_sample(
         || output_capacity < event_count
         || event_count <= 1
         || sample_pos == 0
-        || !sample_rate.is_finite()
-        || sample_rate <= 0.0
+        || !crate::dsp_limits::is_supported_sample_rate(sample_rate)
     {
         return 0;
     }
@@ -1034,6 +1031,184 @@ mod commit_gate_tests {
             };
             assert_eq!(count, 1, "rate {rate} / bpm {bpm} must commit");
             assert_eq!(output[0].bpm, bpm);
+        }
+    }
+
+    #[test]
+    fn rescale_and_edits_follow_the_shared_sample_rate_range() {
+        let map = hirari_tempo_map_create();
+        assert!(!map.is_null());
+        unsafe {
+            assert!(hirari_tempo_map_clear(map, 48_000.0, 120.0));
+            assert!(hirari_tempo_map_add_tempo(map, 48_000, 140.0, 48_000.0, false));
+            for rejected in [100.0, 7_999.9, 384_000.1, 1.0e9] {
+                assert!(!hirari_tempo_map_rescale_for_sample_rate(map, rejected));
+                assert_eq!(recorded_sample_rate(map), Some(48_000.0));
+                let mut event = sentinel_event();
+                assert!(hirari_tempo_map_get_event_at(
+                    map,
+                    48_000,
+                    (&mut event as *mut NativeTempoMapEvent).cast::<std::ffi::c_void>(),
+                ));
+                assert_eq!(event.sample_pos, 48_000);
+            }
+            assert!(hirari_tempo_map_rescale_for_sample_rate(
+                map,
+                crate::dsp_limits::MIN_SAMPLE_RATE
+            ));
+            assert_eq!(
+                recorded_sample_rate(map),
+                Some(crate::dsp_limits::MIN_SAMPLE_RATE)
+            );
+            assert!(hirari_tempo_map_rescale_for_sample_rate(
+                map,
+                crate::dsp_limits::MAX_SAMPLE_RATE
+            ));
+            assert_eq!(
+                recorded_sample_rate(map),
+                Some(crate::dsp_limits::MAX_SAMPLE_RATE)
+            );
+            hirari_tempo_map_destroy(map);
+        }
+    }
+
+    #[test]
+    fn signature_and_sample_removals_follow_the_shared_sample_rate_range() {
+        let mut signatures = [
+            NativeTimeSignatureEvent {
+                sample_pos: 0,
+                numerator: 4,
+                denominator: 4,
+                beat: 0.0,
+            },
+            NativeTimeSignatureEvent {
+                sample_pos: 0,
+                numerator: 4,
+                denominator: 4,
+                beat: 0.0,
+            },
+        ];
+        unsafe {
+            let count = hirari_time_signature_add(
+                std::ptr::null(),
+                0,
+                signatures.as_mut_ptr().cast(),
+                signatures.len(),
+                std::ptr::null(),
+                0,
+                1.0,
+                3,
+                4,
+                48_000.0,
+            );
+            assert_eq!(count, 1);
+            let added = hirari_time_signature_add(
+                signatures.as_ptr().cast(),
+                1,
+                signatures.as_mut_ptr().cast(),
+                signatures.len(),
+                std::ptr::null(),
+                0,
+                2.0,
+                6,
+                8,
+                48_000.0,
+            );
+            assert_eq!(added, 2);
+            for rejected in [100.0, 7_999.9, 384_000.1] {
+                let mut refused = [
+                    NativeTimeSignatureEvent {
+                        sample_pos: 999,
+                        numerator: 9,
+                        denominator: 9,
+                        beat: 9.0,
+                    },
+                    NativeTimeSignatureEvent {
+                        sample_pos: 999,
+                        numerator: 9,
+                        denominator: 9,
+                        beat: 9.0,
+                    },
+                ];
+                assert_eq!(
+                    hirari_time_signature_add(
+                        std::ptr::null(),
+                        0,
+                        refused.as_mut_ptr().cast(),
+                        refused.len(),
+                        std::ptr::null(),
+                        0,
+                        1.0,
+                        3,
+                        4,
+                        rejected,
+                    ),
+                    0
+                );
+                assert_eq!(refused[0].sample_pos, 999);
+                assert_eq!(
+                    hirari_time_signature_remove(
+                        signatures.as_ptr().cast(),
+                        2,
+                        refused.as_mut_ptr().cast(),
+                        refused.len(),
+                        2.0,
+                        rejected,
+                    ),
+                    0
+                );
+                assert_eq!(refused[0].sample_pos, 999);
+            }
+            let removed = hirari_time_signature_remove(
+                signatures.as_ptr().cast(),
+                2,
+                signatures.as_mut_ptr().cast(),
+                signatures.len(),
+                2.0,
+                48_000.0,
+            );
+            assert_eq!(removed, 1);
+        }
+        let mut events = [
+            NativeTempoMapEvent {
+                sample_pos: 0,
+                bpm: 120.0,
+                ramp: false,
+                world_beats: 0.0,
+            },
+            NativeTempoMapEvent {
+                sample_pos: 48_000,
+                bpm: 140.0,
+                ramp: false,
+                world_beats: 2.0,
+            },
+        ];
+        unsafe {
+            for rejected in [100.0, 7_999.9, 384_000.1] {
+                let mut refused = [sentinel_event(), sentinel_event()];
+                assert_eq!(
+                    hirari_tempo_remove_event_at_sample(
+                        events.as_ptr().cast(),
+                        2,
+                        refused.as_mut_ptr().cast(),
+                        refused.len(),
+                        48_000,
+                        rejected,
+                    ),
+                    0
+                );
+                assert_eq!(refused[0].sample_pos, 999);
+            }
+            let removed = hirari_tempo_remove_event_at_sample(
+                events.as_ptr().cast(),
+                2,
+                events.as_mut_ptr().cast(),
+                events.len(),
+                48_000,
+                48_000.0,
+            );
+            assert_eq!(removed, 1);
+            assert_eq!(events[0].sample_pos, 0);
         }
     }
 }
