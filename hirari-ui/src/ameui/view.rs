@@ -1100,6 +1100,7 @@ impl HirariAmeApp {
         let control_room_card = self.control_room_card_view();
         let chord_lane_card = self.chord_lane_card_view();
         let midi_learn_card = self.midi_learn_card_view();
+        let mpe_card = self.mpe_card_view();
         let audio_edit_card = self.audio_edit_card_view();
         let flex_card = self.flex_card_view();
         let stacks_card = self.stacks_card_view();
@@ -1724,6 +1725,13 @@ impl HirariAmeApp {
                         self.show_notation.get(),
                         self.show_notation.clone(),
                     ),
+                    panel_toggle(
+                        "MPE",
+                        "midi",
+                        "mpe.panel",
+                        self.show_mpe.get(),
+                        self.show_mpe.clone(),
+                    ),
                 ]));
                 page_views.push(piano_card);
                 if self.show_chords.get() {
@@ -1734,6 +1742,9 @@ impl HirariAmeApp {
                 }
                 if self.show_midi.get() {
                     page_views.push(midi_learn_card);
+                }
+                if self.show_mpe.get() {
+                    page_views.push(mpe_card);
                 }
                 if self.show_notation.get() {
                     // Notation window controls (round-16 P2-8): manual

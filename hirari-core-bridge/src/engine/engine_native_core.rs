@@ -647,6 +647,10 @@ impl HirariUnifiedEngine {
         self.handle(H_MIDI_LEARN) as usize
     }
 
+    pub fn mpe_manager_state(&self) -> usize {
+        self.handle(H_MPE_MANAGER) as usize
+    }
+
     pub fn macro_control_state(&self) -> usize {
         self.handle(H_MACRO_CONTROL) as usize
     }

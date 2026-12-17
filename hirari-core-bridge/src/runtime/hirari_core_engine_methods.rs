@@ -69,6 +69,7 @@ include!("hirari_core_engine_transport.rs");
 include!("hirari_core_engine_control_room.rs");
 include!("hirari_core_engine_plugins.rs");
 include!("hirari_core_engine_automation.rs");
+include!("hirari_core_engine_mpe.rs");
 include!("hirari_core_engine_preview.rs");
 include!("hirari_core_engine_position.rs");
 include!("hirari_core_engine_tracks.rs");

@@ -1144,6 +1144,10 @@ pub struct HirariAmeApp {
     midi_armed_macro: State<u32>,
     /// Status line for the MIDI LEARN card.
     midi_status: State<String>,
+    /// MPE voice router panel toggle on the MIDI page.
+    show_mpe: State<bool>,
+    /// Status line for the MPE card.
+    mpe_status: State<String>,
     /// OpenUtau tuning values mirrored from the engine's vocal contract; all normalized 0..=1.
     openutau_scoop: State<f32>,
     openutau_vibrato: State<f32>,
@@ -2029,6 +2033,8 @@ pub fn create_app(
         show_midi: context.state(false),
         midi_armed_macro: context.state(0u32),
         midi_status: context.state("MIDI INPUT OFF".to_owned()),
+        show_mpe: context.state(false),
+        mpe_status: context.state("MPE READY".to_owned()),
         show_spotlight: context.state(false),
         spotlight_query: context.state(String::new()),
         workspace_screen: context.state(preview_screen.clone()),
