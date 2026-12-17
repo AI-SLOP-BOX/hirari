@@ -171,6 +171,45 @@ fn rpn_zero_sets_per_note_and_master_sensitivities() {
         (multiplier - 2.0f64.powf(-7.0 / 12.0)).abs() < 1.0e-12,
         "multiplier {multiplier}"
     );
+    // RPN 0 fine sensitivity (CC 38, tenths of a semitone): the member
+    // channel keeps its bend (-0.5) on a 2.50 semitone range (-1.25), while
+    // the master bend (-0.5) reaches 6.25 semitones on a 12.50 range.
+    assert_eq!(
+        send(
+            manager,
+            &[
+                &[0xb1, 101, 0],
+                &[0xb1, 100, 0],
+                &[0xb1, 6, 2],
+                &[0xb1, 38, 50],
+                &[0xb0, 38, 50],
+            ]
+        ),
+        5
+    );
+    let voice = snapshot(manager, 2).expect("voice must still sound");
+    assert_eq!(voice.pitch_bend_range_semitones, 2.5);
+    let multiplier = unsafe { hirari_mpe_manager_frequency_multiplier(manager, 2) };
+    assert!(
+        (multiplier - 2.0f64.powf(-7.5 / 12.0)).abs() < 1.0e-12,
+        "multiplier {multiplier}"
+    );
+    // Data entry MSB clears the fine part: 96 semitones is the ceiling, and
+    // cents above it stay capped at 96.
+    assert_eq!(
+        send(
+            manager,
+            &[
+                &[0xb1, 6, 127],
+                &[0xb1, 38, 99],
+                &[0xb1, 38, 127],
+            ]
+        ),
+        3
+    );
+    let voice = snapshot(manager, 2).expect("voice must still sound");
+    assert_eq!(voice.pitch_bend_range_semitones, 96.0);
+
     // The sensitivity saturates at the MPE ceiling of 96 semitones.
     assert_eq!(
         send(

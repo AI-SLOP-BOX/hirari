@@ -4,8 +4,9 @@
 //! zone-wide pitch bend, and member channels 2..=16 each own at most one
 //! sounding note with its own pressure (channel or polyphonic aftertouch),
 //! timbre (CC 74) and per-note pitch bend. Pitch bend sensitivity follows
-//! RPN 0: 48 semitones per member note by default and 2 semitones for the
-//! master channel, as MPE specifies; CC 38 (cents) is ignored (declared).
+//! RPN 0: CC 6 sets the semitones (48 for a member note by default, 2 for
+//! the master channel, as MPE specifies) and CC 38 adds the fine cents
+//! (0.01 semitone steps, capped at the 96 semitone ceiling).
 //!
 //! The engine creates one manager per project. The audio block feeds every
 //! live channel message and every preview-staged event through the manager
@@ -27,6 +28,7 @@ pub const MPE_MAX_PITCH_BEND_RANGE: f32 = 96.0;
 const MPE_MAX_EVENTS: usize = 1024;
 const CC_TIMBRE: u8 = 74;
 const CC_DATA_ENTRY_MSB: u8 = 6;
+const CC_DATA_ENTRY_LSB: u8 = 38;
 const CC_RPN_LSB: u8 = 100;
 const CC_RPN_MSB: u8 = 101;
 const CC_ALL_SOUND_OFF: u8 = 120;
@@ -41,6 +43,7 @@ struct MemberVoice {
     timbre: f32,
     pitch_bend: f32,
     note_range: f32,
+    note_range_cents: u8,
 }
 
 impl Default for MemberVoice {
@@ -52,7 +55,17 @@ impl Default for MemberVoice {
             timbre: 0.0,
             pitch_bend: 0.0,
             note_range: MPE_DEFAULT_NOTE_PITCH_BEND_RANGE,
+            note_range_cents: 0,
         }
+    }
+}
+
+impl MemberVoice {
+    /// The channel's effective pitch bend sensitivity: RPN 0 semitones
+    /// plus its fine cents, capped at the MPE ceiling.
+    fn effective_range(&self) -> f32 {
+        (self.note_range + f32::from(self.note_range_cents) / 100.0)
+            .min(MPE_MAX_PITCH_BEND_RANGE)
     }
 }
 
@@ -81,6 +94,7 @@ pub struct MpeManager {
     enabled: bool,
     master_bend: f32,
     master_range: f32,
+    master_range_cents: u8,
     voices: [MemberVoice; MPE_MEMBER_VOICES],
     rpn: [RpnState; 16],
 }
@@ -97,6 +111,7 @@ impl MpeManager {
             enabled: false,
             master_bend: 0.0,
             master_range: MPE_DEFAULT_MASTER_PITCH_BEND_RANGE,
+            master_range_cents: 0,
             voices: [MemberVoice::default(); MPE_MEMBER_VOICES],
             rpn: [RpnState { msb: 127, lsb: 127 }; 16],
         }
@@ -115,8 +130,10 @@ impl MpeManager {
         if !enabled {
             for voice in &mut self.voices {
                 let note_range = voice.note_range;
+                let note_range_cents = voice.note_range_cents;
                 *voice = MemberVoice {
                     note_range,
+                    note_range_cents,
                     ..MemberVoice::default()
                 };
             }
@@ -174,10 +191,12 @@ impl MpeManager {
         // A member channel owns one note: a second note-on retriggers it
         // and starts from neutral expression.
         let note_range = self.voices[index].note_range;
+        let note_range_cents = self.voices[index].note_range_cents;
         self.voices[index] = MemberVoice {
             active: true,
             note,
             note_range,
+            note_range_cents,
             ..MemberVoice::default()
         };
         true
@@ -192,8 +211,10 @@ impl MpeManager {
             return false;
         }
         let note_range = voice.note_range;
+        let note_range_cents = voice.note_range_cents;
         *voice = MemberVoice {
             note_range,
+            note_range_cents,
             ..MemberVoice::default()
         };
         true
@@ -231,6 +252,7 @@ impl MpeManager {
         if controller == CC_RESET_ALL_CONTROLLERS {
             self.master_bend = 0.0;
             self.master_range = MPE_DEFAULT_MASTER_PITCH_BEND_RANGE;
+            self.master_range_cents = 0;
             self.rpn = [RpnState { msb: 127, lsb: 127 }; 16];
             for voice in &mut self.voices {
                 let active = voice.active;
@@ -257,8 +279,21 @@ impl MpeManager {
                     let range = f32::from(value).min(MPE_MAX_PITCH_BEND_RANGE);
                     if channel == 0 {
                         self.master_range = range;
+                        self.master_range_cents = 0;
                     } else if let Some(index) = Self::member_index(channel) {
                         self.voices[index].note_range = range;
+                        self.voices[index].note_range_cents = 0;
+                    }
+                    return true;
+                }
+                CC_DATA_ENTRY_LSB if rpn.msb == 0 && rpn.lsb == 0 => {
+                    // Data entry LSB is the fine tenths of a semitone. MIDI
+                    // allows 0..=127 here; the cents field holds 0..=99.
+                    let cents = value.min(99);
+                    if channel == 0 {
+                        self.master_range_cents = cents;
+                    } else if let Some(index) = Self::member_index(channel) {
+                        self.voices[index].note_range_cents = cents;
                     }
                     return true;
                 }
@@ -284,8 +319,10 @@ impl MpeManager {
         for voice in &mut self.voices {
             if voice.active {
                 let note_range = voice.note_range;
+                let note_range_cents = voice.note_range_cents;
                 *voice = MemberVoice {
                     note_range,
+                    note_range_cents,
                     ..MemberVoice::default()
                 };
                 released = true;
@@ -331,8 +368,10 @@ impl MpeManager {
         if !voice.active {
             return 1.0;
         }
-        let semitones = f64::from(voice.pitch_bend * voice.note_range)
-            + f64::from(self.master_bend * self.master_range);
+        let master_range = (self.master_range + f32::from(self.master_range_cents) / 100.0)
+            .min(MPE_MAX_PITCH_BEND_RANGE);
+        let semitones = f64::from(voice.pitch_bend * voice.effective_range())
+            + f64::from(self.master_bend * master_range);
         2.0f64.powf(semitones / 12.0)
     }
 
@@ -360,6 +399,7 @@ impl MpeManager {
             && (-1.0..=1.0).contains(&self.master_bend)
             && self.master_range.is_finite()
             && (0.0..=MPE_MAX_PITCH_BEND_RANGE).contains(&self.master_range)
+            && self.master_range_cents <= 99
             && self.voices.iter().all(|voice| {
                 voice.note <= 127
                     && voice.pressure.is_finite()
@@ -370,6 +410,7 @@ impl MpeManager {
                     && (-1.0..=1.0).contains(&voice.pitch_bend)
                     && voice.note_range.is_finite()
                     && (0.0..=MPE_MAX_PITCH_BEND_RANGE).contains(&voice.note_range)
+                    && voice.note_range_cents <= 99
             })
             && self.rpn.iter().all(|rpn| rpn.msb <= 127 && rpn.lsb <= 127)
     }
@@ -510,7 +551,7 @@ pub unsafe extern "C" fn hirari_mpe_manager_copy_voices(
             pressure: voice.pressure,
             timbre: voice.timbre,
             pitch_bend: voice.pitch_bend,
-            pitch_bend_range_semitones: voice.note_range,
+            pitch_bend_range_semitones: voice.effective_range(),
         };
         written += 1;
     }
