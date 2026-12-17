@@ -21,7 +21,7 @@ impl TemporalOrchestrator {
 
     /// INDUSTRIAL: Converts sample position to SMPTE timecode (HH:MM:SS:FF).
     pub fn to_smpte(&self, samples: u64) -> String {
-        if !self.state.sample_rate.is_finite() || self.state.sample_rate <= 0.0 || !self.state.fps.is_finite() || self.state.fps <= 0.0 { return "00:00:00:00".into(); }
+        if !crate::dsp_limits::is_supported_sample_rate(self.state.sample_rate) || !self.state.fps.is_finite() || self.state.fps <= 0.0 { return "00:00:00:00".into(); }
         let total_seconds = samples as f64 / self.state.sample_rate;
         let hh = (total_seconds / 3600.0) as u32;
         let mm = ((total_seconds % 3600.0) / 60.0) as u32;
@@ -34,7 +34,7 @@ impl TemporalOrchestrator {
     /// Parse HH:MM:SS:FF and convert it back to the nearest sample. This keeps
     /// frame/sample synchronization reversible for video and ADR workflows.
     pub fn from_smpte(&self, value: &str) -> Option<u64> {
-        if !self.state.sample_rate.is_finite() || self.state.sample_rate <= 0.0 || !self.state.fps.is_finite() || self.state.fps <= 0.0 { return None; }
+        if !crate::dsp_limits::is_supported_sample_rate(self.state.sample_rate) || !self.state.fps.is_finite() || self.state.fps <= 0.0 { return None; }
         let p: Vec<_> = value.split(':').collect();
         if p.len() != 4 { return None; }
         let h: u64 = p[0].parse().ok()?; let m: u64 = p[1].parse().ok()?; let s: u64 = p[2].parse().ok()?; let f: u64 = p[3].parse().ok()?;
@@ -54,4 +54,27 @@ impl TemporalOrchestrator {
 mod tests {
     use super::*;
     #[test] fn smpte_round_trip() { let t = TemporalOrchestrator::new(48_000.0, 24.0, 120.0); let sample = 48_000 * 63 + 2_000; let s = t.to_smpte(sample); assert_eq!(t.from_smpte(&s), Some(sample)); }
+
+    #[test]
+    fn timecode_rates_follow_the_shared_sample_rate_range() {
+        let low = TemporalOrchestrator::new(8_000.0, 24.0, 120.0);
+        let sample = 8_000 * 2;
+        assert_eq!(low.to_smpte(sample), "00:00:02:00");
+        assert_eq!(low.from_smpte("00:00:02:00"), Some(sample));
+        let high = TemporalOrchestrator::new(384_000.0, 24.0, 120.0);
+        assert_eq!(high.from_smpte("00:00:01:00"), Some(384_000));
+        for rejected in [
+            0.0f64,
+            -1.0,
+            1.0,
+            7_999.0,
+            384_001.0,
+            f64::NAN,
+            f64::INFINITY,
+        ] {
+            let bad = TemporalOrchestrator::new(rejected, 24.0, 120.0);
+            assert_eq!(bad.to_smpte(sample), "00:00:00:00");
+            assert_eq!(bad.from_smpte("00:00:01:00"), None);
+        }
+    }
 }
