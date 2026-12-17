@@ -226,3 +226,162 @@ fn note_expression_curves_edit_read_remove_and_round_trip() {
     core.undo();
     assert_eq!(expression(), "[]");
 }
+
+#[test]
+fn controller_lanes_convert_to_note_expression_curves_and_keep_unmatched() {
+    use crate::mpe::{NoteExpressionMidiSetup, NoteExpressionParameter, NoteExpressionPoint};
+    use crate::project_contracts::{ClipControllerEventContract, ClipControllerKind};
+
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core");
+    assert!(core.apply_audio_config(48_000, 1_024));
+    let track = core.add_midi_track();
+    assert_ne!(track, 0);
+    let mut first = note_expression_test_note(track);
+    first.start_sample = 1_000;
+    first.length_samples = 1_000;
+    let mut second = note_expression_test_note(track);
+    second.start_sample = 5_000;
+    second.length_samples = 1_000;
+    second.pitch = 67;
+    assert!(core.replace_midi_note_contracts(vec![first, second], true));
+    assert!(core.set_midi_note_expression(
+        track,
+        5_000,
+        67,
+        NoteExpressionParameter::Pressure,
+        vec![NoteExpressionPoint {
+            offset_samples: 0,
+            value: -0.25,
+        }],
+    ));
+
+    let pitch_bend = |sample: u64, value: i32| ClipControllerEventContract {
+        track_id: track,
+        region_id: 0,
+        kind: ClipControllerKind::PitchBend,
+        sample,
+        value,
+    };
+    let cc = |number: u8, sample: u64, value: i32| ClipControllerEventContract {
+        track_id: track,
+        region_id: 0,
+        kind: ClipControllerKind::Cc { number },
+        sample,
+        value,
+    };
+    assert!(core.set_clip_controller_events(
+        track,
+        0,
+        ClipControllerKind::PitchBend,
+        vec![
+            pitch_bend(1_500, 4_096),
+            pitch_bend(5_500, -4_096),
+            // After every note: stays in the ordinary lane.
+            pitch_bend(9_000, 8_191),
+        ],
+    ));
+    assert!(core.set_clip_controller_events(
+        track,
+        0,
+        ClipControllerKind::Cc { number: 74 },
+        vec![cc(74, 5_200, 127), cc(74, 6_000, 0)],
+    ));
+    assert!(core.set_clip_controller_events(
+        track,
+        0,
+        ClipControllerKind::Cc { number: 1 },
+        // Not enabled in the default setup: stays in the ordinary lane.
+        vec![cc(1, 1_200, 64)],
+    ));
+
+    let summary: serde_json::Value =
+        serde_json::from_str(&core.convert_midi_controllers_to_note_expression_json(track, ""))
+            .expect("summary JSON must parse");
+    assert_eq!(summary["ok"], serde_json::json!(true));
+    assert_eq!(summary["converted_points"], serde_json::json!(4));
+    assert_eq!(summary["remaining_events"], serde_json::json!(2));
+    assert_eq!(summary["updated_notes"], serde_json::json!(2));
+
+    assert_eq!(
+        note_expression_parameters(&core.midi_note_expression_json(track, 1_000, 60)),
+        vec!["pitch"]
+    );
+    let curves: serde_json::Value =
+        serde_json::from_str(&core.midi_note_expression_json(track, 1_000, 60))
+            .expect("curves JSON must parse");
+    assert_eq!(curves[0]["points"][0]["offset_samples"], 500);
+    assert!((curves[0]["points"][0]["value"].as_f64().expect("value") - 0.5).abs() < 1.0e-6);
+
+    // The second note keeps its Pressure curve and gains Pitch and CC 74.
+    assert_eq!(
+        note_expression_parameters(&core.midi_note_expression_json(track, 5_000, 67)),
+        vec!["pitch", "pressure", "controller:74"]
+    );
+    let curves: serde_json::Value =
+        serde_json::from_str(&core.midi_note_expression_json(track, 5_000, 67))
+            .expect("curves JSON must parse");
+    assert_eq!(curves[2]["points"][0]["offset_samples"], 200);
+    assert_eq!(curves[2]["points"][0]["value"].as_f64(), Some(1.0));
+    assert_eq!(curves[2]["points"][1]["offset_samples"], 1_000);
+    assert_eq!(curves[2]["points"][1]["value"].as_f64(), Some(-1.0));
+    assert_eq!(curves[1]["points"][0]["value"].as_f64(), Some(-0.25));
+
+    // One undo step reverts the whole conversion.
+    core.undo();
+    assert_eq!(
+        core.midi_note_expression_json(track, 1_000, 60),
+        "[]"
+    );
+    assert_eq!(
+        note_expression_parameters(&core.midi_note_expression_json(track, 5_000, 67)),
+        vec!["pressure"]
+    );
+
+    // A setup without enabled controllers leaves CC lanes alone.
+    let other = core.add_midi_track();
+    assert_ne!(other, 0);
+    let mut note = note_expression_test_note(other);
+    note.start_sample = 100;
+    note.length_samples = 400;
+    assert!(core.replace_midi_note_contracts(vec![note], true));
+    assert!(core.set_clip_controller_events(
+        other,
+        0,
+        ClipControllerKind::Cc { number: 74 },
+        vec![ClipControllerEventContract {
+            track_id: other,
+            region_id: 0,
+            kind: ClipControllerKind::Cc { number: 74 },
+            sample: 200,
+            value: 127,
+        }],
+    ));
+    let mut setup = NoteExpressionMidiSetup::cubase_default();
+    setup.enabled_controllers.clear();
+    let setup_json = serde_json::to_string(&setup).expect("setup JSON");
+    let summary: serde_json::Value =
+        serde_json::from_str(&core.convert_midi_controllers_to_note_expression_json(
+            other, &setup_json,
+        ))
+        .expect("summary JSON must parse");
+    assert_eq!(summary["ok"], serde_json::json!(true));
+    assert_eq!(summary["converted_points"], serde_json::json!(0));
+    assert_eq!(summary["remaining_events"], serde_json::json!(1));
+    assert_eq!(summary["updated_notes"], serde_json::json!(0));
+    assert_eq!(core.midi_note_expression_json(other, 100, 60), "[]");
+
+    // Invalid requests refuse without touching the notes.
+    let invalid: serde_json::Value = serde_json::from_str(
+        &core.convert_midi_controllers_to_note_expression_json(0, ""),
+    )
+    .expect("error JSON must parse");
+    assert_eq!(invalid["ok"], serde_json::json!(false));
+    assert_eq!(invalid["code"], serde_json::json!("invalid_track"));
+    let invalid: serde_json::Value = serde_json::from_str(
+        &core.convert_midi_controllers_to_note_expression_json(track, "{not json"),
+    )
+    .expect("error JSON must parse");
+    assert_eq!(invalid["ok"], serde_json::json!(false));
+    assert_eq!(invalid["code"], serde_json::json!("invalid_setup"));
+}
