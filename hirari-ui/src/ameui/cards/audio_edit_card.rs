@@ -2080,6 +2080,12 @@ impl HirariAmeApp {
             let dop_add_dc = add_dop_step("DOP +DC", "audioedit.dop.add_dc", "remove_dc", 0.0);
             let dop_add_reverse =
                 add_dop_step("DOP +REV", "audioedit.dop.add_reverse", "reverse", 0.0);
+            let dop_add_pitch = add_dop_step(
+                "DOP +PITCH +12",
+                "audioedit.dop.add_pitch",
+                "pitch_shift",
+                12.0,
+            );
             let dop_apply_core = self.core.clone();
             let dop_apply_feedback = self.transport_feedback.clone();
             let dop_apply_refresh = self.tracks.clone();
@@ -2124,6 +2130,7 @@ impl HirariAmeApp {
                 dop_add_normalize,
                 dop_add_dc,
                 dop_add_reverse,
+                dop_add_pitch,
                 dop_apply.into(),
                 dop_clear.into(),
             ])];
@@ -2205,11 +2212,18 @@ impl HirariAmeApp {
                             },
                         ));
                     });
+                let step_label = match operation.as_str() {
+                    "gain" => format!("GAIN {:+.2} dB", parameter),
+                    "normalize" => format!("NORMALIZE {:.2} dBFS", parameter),
+                    "remove_dc" => "REMOVE DC".to_owned(),
+                    "silence" => "SILENCE".to_owned(),
+                    "reverse" => "REVERSE".to_owned(),
+                    "pitch_shift" => format!("PITCH {:+.2} st", parameter),
+                    other => format!("{} {:.2}", other.to_uppercase(), parameter),
+                };
                 dop_rows.push(View::HStack(vec![
                     View::Caption(format!(
-                        "#{step_id} {} {:.2}{}",
-                        operation.to_uppercase(),
-                        parameter,
+                        "#{step_id} {step_label}{}",
                         if *enabled { "" } else { " (BYPASS)" }
                     )),
                     toggle.into(),
@@ -2965,6 +2979,25 @@ mod tests {
         );
         harness.refresh().unwrap();
         assert_eq!(history_step_count(&core), 0);
+
+        // A pitch step appends as pitch_shift with its semitone parameter.
+        let add_pitch = harness
+            .find_button_by_action("audioedit.dop.add_pitch")
+            .expect("DOP pitch button must paint");
+        assert!(harness.click_button(add_pitch).unwrap());
+        assert_eq!(
+            harness.app().transport_feedback.get().as_deref(),
+            Some("DOP PITCH_SHIFT ADDED")
+        );
+        harness.refresh().unwrap();
+        let history: serde_json::Value =
+            serde_json::from_str(&core.region_processing_history_json(track, clip_id as u32))
+                .expect("history JSON");
+        let steps = history["steps"].as_array().expect("steps");
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0]["operation"], "pitch_shift");
+        assert_eq!(steps[0]["parameter"], 12.0);
+        assert_eq!(steps[0]["enabled"], true);
 
         let _ = std::fs::remove_file(&wav);
     }

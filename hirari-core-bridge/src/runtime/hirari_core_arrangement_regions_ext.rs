@@ -4701,8 +4701,9 @@ impl HirariCore {
 
     /// Applies the region's enabled processing-history steps in order to
     /// its audio in one undo step, then removes the applied steps from the
-    /// chain (disabled/bypassed steps stay). The history edit itself is
-    /// not rolled back by undo; undo restores the audio only.
+    /// chain (disabled/bypassed steps stay). The history publication
+    /// happens inside the same undo transaction, so undo restores both
+    /// the original audio and the pre-apply enabled steps.
     pub fn apply_region_processing_chain(&self, tid: u32, rid: u32) -> bool {
         self.run_region_process(tid, rid, RegionProcessPlan::FromHistory)
             .is_ok()
@@ -5026,6 +5027,23 @@ impl HirariCore {
                     outcome.applied += 1;
                     outcome.changed = true;
                 }
+                RegionProcessOp::PitchShift { semitones } => {
+                    let peak = interleaved
+                        .iter()
+                        .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+                    if semitones.abs() < 1.0e-9 || peak == 0.0 {
+                        continue;
+                    }
+                    pitch_shift_interleaved(
+                        &mut interleaved,
+                        channels_usize,
+                        span_usize,
+                        source_rate,
+                        semitones as f32,
+                    )?;
+                    outcome.applied += 1;
+                    outcome.changed = true;
+                }
                 RegionProcessOp::Reverse => {
                     if span_usize <= 1 {
                         continue;
@@ -5338,6 +5356,7 @@ enum RegionProcessOp {
     Gain { db: f64 },
     Silence,
     Reverse,
+    PitchShift { semitones: f64 },
 }
 
 impl RegionProcessOp {
@@ -5355,6 +5374,9 @@ impl RegionProcessOp {
             "remove_dc" | "dc" | "dc_offset" => RegionProcessOp::RemoveDc,
             "silence" => RegionProcessOp::Silence,
             "reverse" => RegionProcessOp::Reverse,
+            "pitch_shift" | "pitchshift" | "pitch-shift" | "pitch" => RegionProcessOp::PitchShift {
+                semitones: f64::from(parameter),
+            },
             _ => return None,
         };
         Some(op)
@@ -5374,6 +5396,11 @@ impl RegionProcessOp {
             {
                 Err("invalid_target_dbfs")
             }
+            RegionProcessOp::PitchShift { semitones }
+                if !semitones.is_finite() || semitones.abs() > 24.0 =>
+            {
+                Err("invalid_pitch_semitones")
+            }
             _ => Ok(()),
         }
     }
@@ -5386,6 +5413,7 @@ impl RegionProcessOp {
             RegionProcessOp::Gain { .. } => "gain",
             RegionProcessOp::Silence => "silence",
             RegionProcessOp::Reverse => "reverse",
+            RegionProcessOp::PitchShift { .. } => "pitch-shift",
         }
     }
 
@@ -5399,6 +5427,7 @@ impl RegionProcessOp {
             RegionProcessOp::Gain { .. } => "Apply Region Gain",
             RegionProcessOp::Silence => "Silence Region",
             RegionProcessOp::Reverse => "Reverse Region",
+            RegionProcessOp::PitchShift { .. } => "Pitch Shift Region",
         }
     }
 }
@@ -5410,6 +5439,79 @@ struct RegionProcessOutcome {
     dc_removed: Vec<f64>,
     changed: bool,
     applied: usize,
+}
+
+/// Offline spectral pitch shift of interleaved audio through the
+/// Signalsmith stretch kernel (pitch-only transpose, formant compensation
+/// off, length preserved): the target receives the same timeline length,
+/// and the kernel's analysis/synthesis latency is primed with silence so
+/// output sample 0 lines up with input sample 0. Silent input is left
+/// untouched by the caller; a kernel setup failure refuses the op before
+/// anything is written.
+fn pitch_shift_interleaved(
+    interleaved: &mut [f32],
+    channels: usize,
+    span: usize,
+    sample_rate: f64,
+    semitones: f32,
+) -> Result<(), &'static str> {
+    if channels == 0 || span == 0 {
+        return Ok(());
+    }
+    if interleaved.len() != span * channels {
+        return Err("pitch_shift_failed");
+    }
+    let mut kernel = crate::signalsmith_stretch::SignalsmithStretch::new();
+    kernel.preset_default(channels, sample_rate as f32, true);
+    kernel.set_transpose_semitones(semitones, 0.0);
+    kernel.set_formant_semitones(0.0, false);
+    // The kernel delays its output by input_latency + output_latency
+    // samples: prepend that much silence, then write each output sample
+    // back latency_pad earlier so the result lines up with the input.
+    let latency_pad = (kernel.input_latency().max(0) + kernel.output_latency().max(0)) as usize;
+    let chunk = 64usize;
+    let total = latency_pad.checked_add(span).ok_or("pitch_shift_failed")?;
+    let mut inputs: Vec<Vec<f32>> = vec![vec![0.0f32; chunk]; channels];
+    let mut outputs: Vec<Vec<f32>> = vec![vec![0.0f32; chunk]; channels];
+    let mut offset = 0usize;
+    while offset < total {
+        let frames = (total - offset).min(chunk);
+        for (channel, buffer) in inputs.iter_mut().enumerate() {
+            for (index, sample) in buffer[..frames].iter_mut().enumerate() {
+                let global = offset + index;
+                *sample = if global < span {
+                    interleaved[global * channels + channel]
+                } else {
+                    0.0
+                };
+            }
+        }
+        for buffer in &mut outputs {
+            for sample in &mut buffer[..frames] {
+                *sample = 0.0;
+            }
+        }
+        {
+            let input_slices: Vec<&[f32]> = inputs.iter().map(|b| &b[..frames]).collect();
+            let mut output_slices: Vec<&mut [f32]> =
+                outputs.iter_mut().map(|b| &mut b[..frames]).collect();
+            kernel.process(&input_slices, frames, &mut output_slices, frames);
+        }
+        for (channel, buffer) in outputs.iter().enumerate() {
+            for (index, sample) in buffer[..frames].iter().enumerate() {
+                let global = offset + index;
+                if global >= latency_pad {
+                    let target = global - latency_pad;
+                    if target < span {
+                        interleaved[target * channels + channel] =
+                            if sample.is_finite() { *sample } else { 0.0 };
+                    }
+                }
+            }
+        }
+        offset += frames;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -6058,8 +6160,8 @@ mod region_process_tests {
         let after_refusal = read_region_samples(&core, track, region, 4_800);
         assert_eq!(after, after_refusal);
 
-        // Undo restores the original audio in place (the history edit
-        // itself is a direct publication and is not rolled back).
+        // Undo restores the original audio in place and brings the
+        // applied steps back into the history (same undo transaction).
         core.undo();
         let undone = read_region_samples(&core, track, region, 4_800);
         assert_eq!(undone, before, "undo must restore the original samples");
@@ -6163,6 +6265,74 @@ mod region_process_tests {
             serde_json::from_str(&core.region_processing_history_json(0, 0)).expect("history JSON");
         assert_eq!(missing["ok"], false);
         assert_eq!(missing["code"], "no_region");
+
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn processing_chain_pitch_shift_moves_a_sine_by_octaves() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let directory = fixture_directory("dop-pitch");
+        let frames: u32 = 24_000;
+        let (track, region) = seed_region(&core, &directory, frames, |frame| {
+            let sine = (frame as f32 / 48_000.0 * 440.0 * std::f32::consts::TAU).sin();
+            (sine * 0.5 * 32_767.0) as i16
+        });
+        let before = read_region_samples(&core, track, region, frames);
+        assert!(peak(&before) > 0.4, "seed sine must carry signal");
+        let frequency_of = |samples: &[f32]| -> f32 {
+            let mut previous = 0.0f32;
+            let mut crossings = 0u32;
+            for sample in samples {
+                if previous <= 0.0 && *sample > 0.0 {
+                    crossings += 1;
+                }
+                previous = *sample;
+            }
+            crossings as f32 * 48_000.0 / samples.len() as f32
+        };
+        let seed_hz = frequency_of(&before);
+        assert!((seed_hz - 440.0).abs() < 10.0, "seed {seed_hz} Hz");
+
+        // +12 semitones moves 440 Hz to ~880 Hz in place.
+        assert!(core.append_region_processing(track, region, 1, "pitch_shift", 12.0, true));
+        assert!(core.apply_region_processing_chain(track, region));
+        let octave_up = read_region_samples(&core, track, region, frames);
+        assert_eq!(octave_up.len(), frames as usize);
+        assert!(octave_up.iter().all(|sample| sample.is_finite()));
+        assert!(peak(&octave_up) > 0.2, "shifted sine must carry signal");
+        let up_hz = frequency_of(&octave_up);
+        assert!((up_hz - 880.0).abs() < 15.0, "octave up {up_hz} Hz");
+
+        // Undo restores the source and the applied step; clearing the
+        // restored history lets -12 semitones move it to ~220 Hz alone.
+        core.undo();
+        let restored = read_region_samples(&core, track, region, frames);
+        assert_eq!(restored, before);
+        let history: serde_json::Value =
+            serde_json::from_str(&core.region_processing_history_json(track, region))
+                .expect("history JSON after undo");
+        assert_eq!(history["steps"].as_array().expect("steps").len(), 1);
+        assert_eq!(history["steps"][0]["operation"], "pitch_shift");
+        assert!(core.clear_region_processing(track, region));
+        assert!(core.append_region_processing(track, region, 2, "pitch_shift", -12.0, true));
+        assert!(core.apply_region_processing_chain(track, region));
+        let octave_down = read_region_samples(&core, track, region, frames);
+        let down_hz = frequency_of(&octave_down);
+        assert!((down_hz - 220.0).abs() < 12.0, "octave down {down_hz} Hz");
+
+        // Out-of-range pitch is refused before the audio is touched.
+        let kept = read_region_samples(&core, track, region, frames);
+        assert!(core.append_region_processing(track, region, 3, "pitch_shift", 30.0, true));
+        assert!(!core.apply_region_processing_chain(track, region));
+        let diagnostic: serde_json::Value = serde_json::from_str(
+            &core.apply_region_processing_chain_diagnostic_json(track, region),
+        )
+        .expect("diagnostic JSON");
+        assert_eq!(diagnostic["code"], "invalid_pitch_semitones");
+        let after_refusal = read_region_samples(&core, track, region, frames);
+        assert_eq!(after_refusal, kept);
 
         let _ = std::fs::remove_dir_all(&directory);
     }
