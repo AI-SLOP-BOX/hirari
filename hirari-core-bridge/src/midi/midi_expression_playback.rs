@@ -22,6 +22,9 @@ pub(crate) struct PlaybackExpression {
     pub(crate) kind: u32,
     pub(crate) controller: u32,
     pub(crate) value: i32,
+    /// Absolute end of the note that owns this point: a playback jump
+    /// chases the point only while its note still sounds.
+    pub(crate) note_end: u64,
 }
 
 /// The contract -> playback mapping: Pitch becomes a pitch-bend point
@@ -69,6 +72,7 @@ pub(crate) fn playback_expressions_from_notes(
                     kind,
                     controller,
                     value,
+                    note_end: note.start_sample.saturating_add(note.length_samples),
                 });
             }
         }
@@ -110,6 +114,9 @@ pub(crate) struct MidiExpressionStore {
     readers: [AtomicUsize; 3],
     revision: AtomicU64,
     writer: Mutex<()>,
+    /// End of the last scheduled block (u64::MAX = none yet), so a jump,
+    /// stop/restart or the first block chases the current values.
+    last_block_end: AtomicU64,
 }
 
 unsafe impl Send for MidiExpressionStore {}
@@ -123,6 +130,7 @@ impl MidiExpressionStore {
             readers: std::array::from_fn(|_| AtomicUsize::new(0)),
             revision: AtomicU64::new(0),
             writer: Mutex::new(()),
+            last_block_end: AtomicU64::new(u64::MAX),
         }
     }
 
@@ -216,6 +224,29 @@ impl MidiExpressionStore {
             return;
         };
         let events = unsafe { &*self.slots[slot].get() };
+        // A jump, stop/restart or the first block chases: the latest
+        // sounding point before the playhead is re-asserted at the playhead
+        // (the instrument must not keep the value from before the jump).
+        let previous_end = self.last_block_end.swap(block.end, Ordering::AcqRel);
+        if previous_end != block.start {
+            let mut chased: std::collections::BTreeMap<(u32, u32, u32, u32), PlaybackExpression> =
+                std::collections::BTreeMap::new();
+            for event in &events[..events.partition_point(|event| event.sample <= block.start)] {
+                if event.note_end > block.start {
+                    chased.insert(
+                        (event.track_id, event.channel, event.kind, event.controller),
+                        *event,
+                    );
+                }
+            }
+            for event in chased.into_values() {
+                if event.sample < block.start {
+                    let mut at_playhead = event;
+                    at_playhead.sample = block.start;
+                    emit(at_playhead, 0);
+                }
+            }
+        }
         let first = events.partition_point(|event| event.sample < block.start);
         for event in &events[first..] {
             if event.sample >= block.end {
@@ -431,6 +462,7 @@ mod tests {
                 kind: 1,
                 controller: 1,
                 value: 0,
+                note_end: 1_000,
             })
             .collect();
         assert!(store.publish(events));
@@ -458,6 +490,7 @@ mod tests {
             kind,
             controller,
             value,
+            note_end: 1_000,
         };
         assert_eq!(
             expression_midi_bytes(event(1, 0, 0, -8_192)),
@@ -479,5 +512,56 @@ mod tests {
             expression_midi_bytes(event(1, 2, 0, 64)),
             ([0xd0, 64, 0], 2)
         );
+    }
+
+    #[test]
+    fn expression_store_chases_the_current_value_on_a_jump() {
+        let store = MidiExpressionStore::new();
+        let event = |sample, value, note_end| PlaybackExpression {
+            track_id: 1,
+            channel: 1,
+            sample,
+            kind: 1,
+            controller: 1,
+            value,
+            note_end,
+        };
+        assert!(store.publish(vec![
+            event(1_000, 10, 1_100),
+            event(1_020, 30, 1_040),
+            event(1_050, 20, 1_100),
+            event(1_060, 40, 1_080),
+        ]));
+
+        // Jumping to 1_070: the latest sounding point before the playhead
+        // (1_060, value 40) is re-asserted at the playhead.
+        let mut emitted = Vec::new();
+        store.schedule(1_070..1_080, |event, offset| {
+            emitted.push((event.sample, event.value, offset));
+        });
+        assert_eq!(emitted, vec![(1_070, 40, 0)]);
+
+        // A continuous block does not chase and has no points of its own.
+        emitted.clear();
+        store.schedule(1_080..1_090, |event, offset| {
+            emitted.push((event.sample, event.value, offset));
+        });
+        assert!(emitted.is_empty());
+
+        // Jumping back to 1_010 chases value 10 at the playhead and then
+        // delivers the point inside the block at its offset.
+        emitted.clear();
+        store.schedule(1_010..1_030, |event, offset| {
+            emitted.push((event.sample, event.value, offset));
+        });
+        assert_eq!(emitted, vec![(1_010, 10, 0), (1_020, 30, 10)]);
+
+        // Jumping to 1_055 skips the ended note's point (1_020, note end
+        // 1_040) and chases 20, then delivers 40 at its offset 5.
+        emitted.clear();
+        store.schedule(1_055..1_070, |event, offset| {
+            emitted.push((event.sample, event.value, offset));
+        });
+        assert_eq!(emitted, vec![(1_055, 20, 0), (1_060, 40, 5)]);
     }
 }
