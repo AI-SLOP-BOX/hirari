@@ -5027,7 +5027,10 @@ impl HirariCore {
                     outcome.applied += 1;
                     outcome.changed = true;
                 }
-                RegionProcessOp::PitchShift { semitones } => {
+                RegionProcessOp::PitchShift {
+                    semitones,
+                    preserve_formant,
+                } => {
                     let peak = interleaved
                         .iter()
                         .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
@@ -5040,6 +5043,7 @@ impl HirariCore {
                         span_usize,
                         source_rate,
                         semitones as f32,
+                        preserve_formant,
                     )?;
                     outcome.applied += 1;
                     outcome.changed = true;
@@ -5351,12 +5355,19 @@ enum RegionProcessPlan {
 /// (`target_dbfs: 0.0`) and normalize-to-target.
 #[derive(Clone, Copy)]
 enum RegionProcessOp {
-    Normalize { target_dbfs: f64 },
+    Normalize {
+        target_dbfs: f64,
+    },
     RemoveDc,
-    Gain { db: f64 },
+    Gain {
+        db: f64,
+    },
     Silence,
     Reverse,
-    PitchShift { semitones: f64 },
+    PitchShift {
+        semitones: f64,
+        preserve_formant: bool,
+    },
 }
 
 impl RegionProcessOp {
@@ -5376,6 +5387,14 @@ impl RegionProcessOp {
             "reverse" => RegionProcessOp::Reverse,
             "pitch_shift" | "pitchshift" | "pitch-shift" | "pitch" => RegionProcessOp::PitchShift {
                 semitones: f64::from(parameter),
+                preserve_formant: false,
+            },
+            "pitch_shift_formant"
+            | "pitch_shift_preserve_formant"
+            | "pitch_preserve_formant"
+            | "formant_pitch_shift" => RegionProcessOp::PitchShift {
+                semitones: f64::from(parameter),
+                preserve_formant: true,
             },
             _ => return None,
         };
@@ -5396,7 +5415,7 @@ impl RegionProcessOp {
             {
                 Err("invalid_target_dbfs")
             }
-            RegionProcessOp::PitchShift { semitones }
+            RegionProcessOp::PitchShift { semitones, .. }
                 if !semitones.is_finite() || semitones.abs() > 24.0 =>
             {
                 Err("invalid_pitch_semitones")
@@ -5413,6 +5432,10 @@ impl RegionProcessOp {
             RegionProcessOp::Gain { .. } => "gain",
             RegionProcessOp::Silence => "silence",
             RegionProcessOp::Reverse => "reverse",
+            RegionProcessOp::PitchShift {
+                preserve_formant: true,
+                ..
+            } => "pitch-shift-formant",
             RegionProcessOp::PitchShift { .. } => "pitch-shift",
         }
     }
@@ -5427,6 +5450,10 @@ impl RegionProcessOp {
             RegionProcessOp::Gain { .. } => "Apply Region Gain",
             RegionProcessOp::Silence => "Silence Region",
             RegionProcessOp::Reverse => "Reverse Region",
+            RegionProcessOp::PitchShift {
+                preserve_formant: true,
+                ..
+            } => "Formant-Preserving Pitch Shift Region",
             RegionProcessOp::PitchShift { .. } => "Pitch Shift Region",
         }
     }
@@ -5454,6 +5481,7 @@ fn pitch_shift_interleaved(
     span: usize,
     sample_rate: f64,
     semitones: f32,
+    preserve_formant: bool,
 ) -> Result<(), &'static str> {
     if channels == 0 || span == 0 {
         return Ok(());
@@ -5464,7 +5492,7 @@ fn pitch_shift_interleaved(
     let mut kernel = crate::signalsmith_stretch::SignalsmithStretch::new();
     kernel.preset_default(channels, sample_rate as f32, true);
     kernel.set_transpose_semitones(semitones, 0.0);
-    kernel.set_formant_semitones(0.0, false);
+    kernel.set_formant_semitones(0.0, preserve_formant);
     // The kernel delays its output by input_latency + output_latency
     // samples: prepend that much silence, then write each output sample
     // back latency_pad earlier so the result lines up with the input.
@@ -6333,6 +6361,68 @@ mod region_process_tests {
         assert_eq!(diagnostic["code"], "invalid_pitch_semitones");
         let after_refusal = read_region_samples(&core, track, region, frames);
         assert_eq!(after_refusal, kept);
+
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn processing_chain_formant_preserving_pitch_shift_keeps_octaves() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let directory = fixture_directory("dop-pitch-formant");
+        let frames: u32 = 24_000;
+        let (track, region) = seed_region(&core, &directory, frames, |frame| {
+            let sine = (frame as f32 / 48_000.0 * 440.0 * std::f32::consts::TAU).sin();
+            (sine * 0.5 * 32_767.0) as i16
+        });
+        let before = read_region_samples(&core, track, region, frames);
+        let frequency_of = |samples: &[f32]| -> f32 {
+            let mut previous = 0.0f32;
+            let mut crossings = 0u32;
+            for sample in samples {
+                if previous <= 0.0 && *sample > 0.0 {
+                    crossings += 1;
+                }
+                previous = *sample;
+            }
+            crossings as f32 * 48_000.0 / samples.len() as f32
+        };
+
+        assert!(core.append_region_processing(track, region, 1, "pitch_shift_formant", 12.0, true));
+        let diagnostic: serde_json::Value = serde_json::from_str(
+            &core.apply_region_processing_chain_diagnostic_json(track, region),
+        )
+        .expect("diagnostic JSON");
+        assert_eq!(diagnostic["ok"], true);
+        assert_eq!(diagnostic["applied"], 1);
+        let octave_up = read_region_samples(&core, track, region, frames);
+        assert!(octave_up.iter().all(|sample| sample.is_finite()));
+        assert!(peak(&octave_up) > 0.2, "formant shift must carry signal");
+        let up_hz = frequency_of(&octave_up);
+        assert!((up_hz - 880.0).abs() < 15.0, "formant octave up {up_hz} Hz");
+
+        // Undo brings back the source and the formant step; clear then
+        // shift an octave down with formants preserved.
+        core.undo();
+        assert_eq!(read_region_samples(&core, track, region, frames), before);
+        assert!(core.clear_region_processing(track, region));
+        assert!(core.append_region_processing(
+            track,
+            region,
+            2,
+            "pitch_shift_formant",
+            -12.0,
+            true
+        ));
+        assert!(core.apply_region_processing_chain(track, region));
+        let octave_down = read_region_samples(&core, track, region, frames);
+        assert!(octave_down.iter().all(|sample| sample.is_finite()));
+        assert!(peak(&octave_down) > 0.2, "formant shift must carry signal");
+        let down_hz = frequency_of(&octave_down);
+        assert!(
+            (down_hz - 220.0).abs() < 12.0,
+            "formant octave down {down_hz} Hz"
+        );
 
         let _ = std::fs::remove_dir_all(&directory);
     }
