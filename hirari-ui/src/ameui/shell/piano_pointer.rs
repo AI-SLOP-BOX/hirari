@@ -1,13 +1,13 @@
 //! Engine-bound shell methods for the AmeUI app, split out of ameui/mod.rs.
 use super::draw_piano::{
     apply_controller_stroke, begin_piano_controller_drag, begin_piano_note_expression_drag,
-    controller_stroke_events, controller_value_at_lane_y, lane_y_for_note_expression,
-    note_expression_at_lane_y, piano_controller_lane, piano_controller_lane_region,
-    piano_lane_rect, piano_note_expression_parameter, set_piano_controller_lane,
-    take_piano_controller_drag, take_piano_note_expression_drag, velocity_at_lane_y,
-    velocity_bar_x, velocity_note_at, with_piano_controller_drag, with_piano_note_expression_drag,
-    PianoControllerDrag, PianoControllerLane, PianoControllerStrokePoint, PianoNoteExpressionDrag,
-    PianoNoteExpressionStrokePoint,
+    controller_lane_y, controller_stroke_events, controller_value_at_lane_y,
+    lane_y_for_note_expression, note_expression_at_lane_y, piano_controller_lane,
+    piano_controller_lane_region, piano_lane_rect, piano_note_expression_parameter,
+    set_piano_controller_lane, take_piano_controller_drag, take_piano_note_expression_drag,
+    velocity_at_lane_y, velocity_bar_x, velocity_note_at, with_piano_controller_drag,
+    with_piano_note_expression_drag, PianoControllerDrag, PianoControllerLane,
+    PianoControllerStrokePoint, PianoNoteExpressionDrag, PianoNoteExpressionStrokePoint,
 };
 use crate::ameui::*;
 
@@ -301,6 +301,51 @@ impl HirariAmeApp {
                         }
                         let notes = self.piano_notes.get();
                         let region_id = piano_controller_lane_region(&notes, track_id);
+                        if event.button == Some(ame_ui::event::PointerButton::Secondary) {
+                            // Right-click erases the nearest lane point
+                            // within 6px in x and 8px in y.
+                            let Some(kind) = lane.kind() else {
+                                return true;
+                            };
+                            let Some(core) = &self.core else {
+                                self.status.set("CONTROLLER POINT REMOVE FAILED".to_owned());
+                                return true;
+                            };
+                            let events =
+                                core.clip_controller_events_lane(track_id, region_id, kind);
+                            let mut nearest: Option<(f64, usize)> = None;
+                            for (index, existing) in events.iter().enumerate() {
+                                let beat = core.samples_to_beats(existing.sample) as f32;
+                                let x = f64::from(geometry.x_for_beat(beat));
+                                let y = f64::from(controller_lane_y(
+                                    canvas_height,
+                                    lane,
+                                    existing.value,
+                                ));
+                                let (dx, dy) = (x - event.x, y - event.y);
+                                if dx.abs() <= 6.0 && dy.abs() <= 8.0 {
+                                    let distance = dx * dx + dy * dy;
+                                    if nearest.is_none_or(|(best, _)| distance < best) {
+                                        nearest = Some((distance, index));
+                                    }
+                                }
+                            }
+                            if let Some((_, index)) = nearest {
+                                let mut remaining = events;
+                                remaining.remove(index);
+                                if core.set_clip_controller_events(
+                                    track_id, region_id, kind, remaining,
+                                ) {
+                                    self.status.set("CONTROLLER LANE POINT REMOVED".to_owned());
+                                } else {
+                                    self.status.set("CONTROLLER POINT REMOVE FAILED".to_owned());
+                                }
+                            } else {
+                                self.status
+                                    .set("CONTROLLER LANE POINT NOT FOUND".to_owned());
+                            }
+                            return true;
+                        }
                         let column_x = event.x.round().max(0.0) as i32;
                         begin_piano_controller_drag(PianoControllerDrag::new(
                             track_id,
@@ -1284,5 +1329,76 @@ mod tests {
         assert!(piano_note_expression_drag_snapshot().is_none());
         set_piano_controller_lane(PianoControllerLane::Velocity);
         set_piano_note_expression_parameter(NoteExpressionParameter::Timbre);
+    }
+
+    #[test]
+    fn controller_lane_right_click_removes_the_nearest_point() {
+        use crate::ameui::shell::draw_piano::{controller_lane_y, set_piano_controller_lane};
+        use hirari_core_bridge::project_contracts::{
+            ClipControllerEventContract, ClipControllerKind,
+        };
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("offline core must exist");
+        let track = core.add_midi_track();
+        assert_ne!(track, 0);
+        app.piano_track.set(track);
+        app.piano_geometry = PianoRollGeometry {
+            px_per_beat: 10.0,
+            px_per_pitch: 10.0,
+            top_pitch: 72,
+            bottom_pitch: 60,
+        };
+        app.piano_canvas_height = 200.0;
+        let lane_before = piano_controller_lane();
+        set_piano_controller_lane(PianoControllerLane::PitchBend);
+        let bend = |beat: f64, value: i32| ClipControllerEventContract {
+            track_id: track,
+            region_id: 0,
+            kind: ClipControllerKind::PitchBend,
+            sample: core.beats_to_samples(beat),
+            value,
+        };
+        assert!(core.set_clip_controller_events(
+            track,
+            0,
+            ClipControllerKind::PitchBend,
+            vec![bend(0.0, 0), bend(5.0, 8_191), bend(10.0, -8_192)],
+        ));
+        let top_y = f64::from(controller_lane_y(
+            200.0,
+            PianoControllerLane::PitchBend,
+            8_191,
+        ));
+        let mut erase = pointer(CanvasPointerPhase::Down, 50.0, top_y);
+        erase.button = Some(ame_ui::event::PointerButton::Secondary);
+        assert!(app.on_piano_pointer(erase));
+        assert_eq!(app.status.get(), "CONTROLLER LANE POINT REMOVED");
+        let remaining: Vec<(u64, i32)> = core
+            .clip_controller_events_lane(track, 0, ClipControllerKind::PitchBend)
+            .into_iter()
+            .map(|event| (event.sample, event.value))
+            .collect();
+        assert_eq!(
+            remaining,
+            vec![
+                (core.beats_to_samples(0.0), 0),
+                (core.beats_to_samples(10.0), -8_192)
+            ]
+        );
+        let mut miss = pointer(CanvasPointerPhase::Down, 25.0, top_y);
+        miss.button = Some(ame_ui::event::PointerButton::Secondary);
+        assert!(app.on_piano_pointer(miss));
+        assert_eq!(app.status.get(), "CONTROLLER LANE POINT NOT FOUND");
+        assert_eq!(
+            core.clip_controller_events_lane(track, 0, ClipControllerKind::PitchBend)
+                .len(),
+            2
+        );
+        // A normal press still starts a stroke drag.
+        assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Down, 60.0, top_y)));
+        assert!(crate::ameui::shell::draw_piano::piano_controller_drag_snapshot().is_some());
+        assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Cancelled, 60.0, top_y)));
+        set_piano_controller_lane(lane_before);
     }
 }
