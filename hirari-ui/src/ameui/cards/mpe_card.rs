@@ -106,6 +106,41 @@ impl HirariAmeApp {
                     note_range_status.set("MPE NOTE RANGE FAILED".to_owned());
                 }
             });
+        let master_timbre_core = self.core.clone();
+        let master_timbre_status = self.mpe_status.clone();
+        let master_timbre = core.map_or(0.0, |core| core.mpe_master_timbre());
+        let master_timbre_button = ButtonView::new(format!(
+            "MASTER TIMBRE {:.0}%",
+            master_timbre * 100.0
+        ))
+        .action_id("mpe.master_timbre")
+        .secondary()
+        .tooltip(
+            "Cycle the zone-wide master-channel timbre offset (0 / 25 / 50 / 75 / 100 percent)",
+        )
+        .on_press(move |_| {
+            let Some(core) = &master_timbre_core else {
+                master_timbre_status.set("MPE UNAVAILABLE".to_owned());
+                return;
+            };
+            let current = core.mpe_master_timbre();
+            let next = if current < 0.25 {
+                0.25
+            } else if current < 0.5 {
+                0.5
+            } else if current < 0.75 {
+                0.75
+            } else if current < 1.0 {
+                1.0
+            } else {
+                0.0
+            };
+            if core.set_mpe_master_timbre(next) {
+                master_timbre_status.set(format!("MPE MASTER TIMBRE {:.0}%", next * 100.0));
+            } else {
+                master_timbre_status.set("MPE MASTER TIMBRE FAILED".to_owned());
+            }
+        });
         let mut views: Vec<View> = vec![
             icon("midi"),
             View::Text("MPE".to_owned()),
@@ -113,11 +148,13 @@ impl HirariAmeApp {
                 toggle_button.into(),
                 range_button.into(),
                 note_range_button.into(),
+                master_timbre_button.into(),
             ]),
             View::Caption(format!("{voices} SOUNDING MPE VOICE(S)")),
             View::Caption(format!(
-                "MASTER BEND RANGE: +/-{master_range:.1} ST / NOTE CH 2: +/-{:.1} ST",
-                core.map_or(0.0, |core| core.mpe_pitch_bend_range(2))
+                "MASTER BEND RANGE: +/-{master_range:.1} ST / NOTE CH 2: +/-{:.1} ST / MASTER TIMBRE {:.0}%",
+                core.map_or(0.0, |core| core.mpe_pitch_bend_range(2)),
+                master_timbre * 100.0
             )),
             View::Caption(self.mpe_status.get()),
             View::Caption(
@@ -297,6 +334,12 @@ mod tests {
                     .expect("note range button must paint without a core");
                 let _ = harness.click_button(note_range);
                 assert_eq!(harness.app().mpe_status.get(), "MPE UNAVAILABLE");
+                harness.app().mpe_status.set(String::new());
+                let master_timbre = harness
+                    .find_button_by_action("mpe.master_timbre")
+                    .expect("master timbre button must paint without a core");
+                let _ = harness.click_button(master_timbre);
+                assert_eq!(harness.app().mpe_status.get(), "MPE UNAVAILABLE");
             })
             .unwrap()
             .join()
@@ -364,6 +407,51 @@ mod tests {
                 );
                 // Other member channels keep their own 48-semitone range.
                 assert_eq!(core.mpe_pitch_bend_range(3), 48.0);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn mpe_master_timbre_button_cycles_the_zone_offset() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                assert_eq!(core.mpe_master_timbre(), 0.0);
+                app.workspace_screen.set("MIDI".to_owned());
+                app.show_genesis.set(false);
+                app.show_mpe.set(true);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1600,
+                    },
+                )
+                .unwrap();
+                let master_timbre = harness
+                    .find_button_by_action("mpe.master_timbre")
+                    .expect("master timbre button must paint");
+                assert_eq!(harness.app().mpe_status.get(), "MPE READY");
+                let _ = harness.click_button(master_timbre);
+                assert_eq!(core.mpe_master_timbre(), 0.25);
+                assert_eq!(harness.app().mpe_status.get(), "MPE MASTER TIMBRE 25%");
+                let _ = harness.click_button(master_timbre);
+                assert_eq!(core.mpe_master_timbre(), 0.5);
+                assert_eq!(harness.app().mpe_status.get(), "MPE MASTER TIMBRE 50%");
+                let _ = harness.click_button(master_timbre);
+                assert_eq!(core.mpe_master_timbre(), 0.75);
+                assert_eq!(harness.app().mpe_status.get(), "MPE MASTER TIMBRE 75%");
+                let _ = harness.click_button(master_timbre);
+                assert_eq!(core.mpe_master_timbre(), 1.0);
+                assert_eq!(harness.app().mpe_status.get(), "MPE MASTER TIMBRE 100%");
+                let _ = harness.click_button(master_timbre);
+                assert_eq!(core.mpe_master_timbre(), 0.0);
+                assert_eq!(harness.app().mpe_status.get(), "MPE MASTER TIMBRE 0%");
             })
             .unwrap()
             .join()

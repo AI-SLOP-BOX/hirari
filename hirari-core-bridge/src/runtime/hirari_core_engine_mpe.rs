@@ -1,8 +1,9 @@
 use crate::mpe_manager::{
     hirari_mpe_manager_copy_voices, hirari_mpe_manager_enabled,
     hirari_mpe_manager_frequency_multiplier, hirari_mpe_manager_master_pitch_bend_range,
-    hirari_mpe_manager_pitch_bend_range, hirari_mpe_manager_set_enabled,
-    hirari_mpe_manager_set_master_pitch_bend_range, hirari_mpe_manager_set_note_pitch_bend_range,
+    hirari_mpe_manager_master_timbre, hirari_mpe_manager_pitch_bend_range,
+    hirari_mpe_manager_set_enabled, hirari_mpe_manager_set_master_pitch_bend_range,
+    hirari_mpe_manager_set_master_timbre, hirari_mpe_manager_set_note_pitch_bend_range,
     hirari_mpe_manager_voice_count, MpeVoiceSnapshot, MPE_MEMBER_VOICES,
 };
 use std::ffi::c_void;
@@ -37,6 +38,20 @@ impl HirariCore {
         self.mpe_manager_ptr().map_or(0, |manager| unsafe {
             hirari_mpe_manager_voice_count(manager)
         })
+    }
+
+    /// The zone-wide timbre offset from CC 74 on the master channel
+    /// (0.0..=1.0); 0.0 when the engine is unavailable.
+    pub fn mpe_master_timbre(&self) -> f32 {
+        self.mpe_manager_ptr().map_or(0.0, |manager| unsafe {
+            hirari_mpe_manager_master_timbre(manager)
+        })
+    }
+
+    /// Sets the zone-wide master-channel timbre offset (0.0..=1.0).
+    pub fn set_mpe_master_timbre(&self, value: f32) -> bool {
+        self.mpe_manager_ptr()
+            .is_some_and(|manager| unsafe { hirari_mpe_manager_set_master_timbre(manager, value) })
     }
 
     /// The zone's effective master-channel pitch-bend sensitivity
@@ -139,6 +154,14 @@ mod mpe_core_tests {
             serde_json::from_str(&core.mpe_state_json()).expect("state JSON must parse");
         assert_eq!(state["enabled"], serde_json::json!(true));
 
+        // The zone timbre offset is gated to 0..=1 and starts cleared.
+        assert_eq!(core.mpe_master_timbre(), 0.0);
+        assert!(!core.set_mpe_master_timbre(f32::NAN));
+        assert!(!core.set_mpe_master_timbre(-0.1));
+        assert!(!core.set_mpe_master_timbre(1.1));
+        assert!(core.set_mpe_master_timbre(0.5));
+        assert_eq!(core.mpe_master_timbre(), 0.5);
+
         // Zone and note pitch-bend sensitivity readouts and the master
         // range setter follow the same shared 0..=96 range.
         assert_eq!(core.mpe_master_pitch_bend_range(), 2.0);
@@ -156,6 +179,7 @@ mod mpe_core_tests {
         assert!(!core.mpe_enabled());
         assert_eq!(core.mpe_voice_count(), 0);
         assert_eq!(core.mpe_master_pitch_bend_range(), 2.0);
+        assert_eq!(core.mpe_master_timbre(), 0.0);
         assert!(core.set_mpe_enabled(true));
         assert!(core.mpe_enabled());
     }

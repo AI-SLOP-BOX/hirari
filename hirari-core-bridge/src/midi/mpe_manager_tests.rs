@@ -315,6 +315,50 @@ fn master_channel_timbre_adds_to_the_member_timbre() {
 }
 
 #[test]
+fn master_timbre_setter_gates_the_zone_offset() {
+    let manager = hirari_mpe_manager_create();
+    assert!(unsafe { hirari_mpe_manager_set_enabled(manager, true) });
+    assert_eq!(unsafe { hirari_mpe_manager_master_timbre(manager) }, 0.0);
+    assert_eq!(send(manager, &[&[0x91, 60, 100], &[0xb1, 74, 64]]), 2);
+    for rejected in [f32::NAN, -0.1, 1.1] {
+        assert!(!unsafe { hirari_mpe_manager_set_master_timbre(manager, rejected) });
+        assert_eq!(unsafe { hirari_mpe_manager_master_timbre(manager) }, 0.0);
+        let voice = snapshot(manager, 2).expect("voice must sound");
+        assert!((voice.timbre - 64.0 / 127.0).abs() < 1.0e-6);
+    }
+    assert!(unsafe { hirari_mpe_manager_set_master_timbre(manager, 0.25) });
+    assert_eq!(unsafe { hirari_mpe_manager_master_timbre(manager) }, 0.25);
+    let voice = snapshot(manager, 2).expect("voice must sound");
+    assert!(
+        (voice.timbre - f32::min(0.25 + 64.0 / 127.0, 1.0)).abs() < 1.0e-6,
+        "timbre {}",
+        voice.timbre
+    );
+    // The zone offset saturates the sounding voice's timbre at 1.0; a
+    // master CC 74 message replaces the offset with its own value.
+    assert!(unsafe { hirari_mpe_manager_set_master_timbre(manager, 0.75) });
+    assert_eq!(send(manager, &[&[0xb1, 74, 127]]), 1);
+    let voice = snapshot(manager, 2).expect("voice must sound");
+    assert_eq!(voice.timbre, 1.0);
+    assert_eq!(send(manager, &[&[0xb0, 74, 64]]), 1);
+    assert_eq!(
+        unsafe { hirari_mpe_manager_master_timbre(manager) },
+        64.0 / 127.0
+    );
+    assert!(unsafe { hirari_mpe_manager_audit(manager) });
+    // Disabling clears the offset with the voices, and reset clears a
+    // freshly set offset in place.
+    assert!(unsafe { hirari_mpe_manager_set_enabled(manager, false) });
+    assert_eq!(unsafe { hirari_mpe_manager_master_timbre(manager) }, 0.0);
+    assert!(unsafe { hirari_mpe_manager_set_enabled(manager, true) });
+    assert!(unsafe { hirari_mpe_manager_set_master_timbre(manager, 0.5) });
+    assert_eq!(unsafe { hirari_mpe_manager_master_timbre(manager) }, 0.5);
+    unsafe { hirari_mpe_manager_reset(manager) };
+    assert_eq!(unsafe { hirari_mpe_manager_master_timbre(manager) }, 0.0);
+    unsafe { hirari_mpe_manager_destroy(manager) };
+}
+
+#[test]
 fn master_range_setter_and_readouts_feed_the_voice_bend() {
     let manager = hirari_mpe_manager_create();
     assert!(unsafe { hirari_mpe_manager_set_enabled(manager, true) });

@@ -363,6 +363,22 @@ impl MpeManager {
         true
     }
 
+    /// The zone-wide timbre offset from CC 74 on the master channel
+    /// (0.0..=1.0), added to every member note's own timbre.
+    pub fn master_timbre(&self) -> f32 {
+        self.master_timbre
+    }
+
+    /// Sets the zone-wide master-channel timbre offset (0.0..=1.0); a
+    /// refusal leaves the offset alone.
+    pub fn set_master_timbre(&mut self, value: f32) -> bool {
+        if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+            return false;
+        }
+        self.master_timbre = value;
+        true
+    }
+
     /// The zone's effective master-channel pitch-bend sensitivity:
     /// the RPN 0 master semitones plus its fine cents, capped at the ceiling.
     pub fn master_pitch_bend_range(&self) -> f32 {
@@ -633,6 +649,22 @@ pub unsafe extern "C" fn hirari_mpe_manager_pitch_bend_range(
 ) -> f32 {
     unsafe { state.cast::<MpeManager>().as_ref() }
         .map_or(0.0, |manager| manager.note_pitch_bend_range(channel))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hirari_mpe_manager_master_timbre(state: *const c_void) -> f32 {
+    unsafe { state.cast::<MpeManager>().as_ref() }.map_or(0.0, MpeManager::master_timbre)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hirari_mpe_manager_set_master_timbre(
+    state: *mut c_void,
+    value: f32,
+) -> bool {
+    let Some(manager) = (unsafe { state.cast::<MpeManager>().as_mut() }) else {
+        return false;
+    };
+    manager.set_master_timbre(value)
 }
 
 #[no_mangle]
