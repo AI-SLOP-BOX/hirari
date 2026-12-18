@@ -4354,11 +4354,20 @@ pub(in crate::ameui) enum PianoControllerLane {
     PitchBend,
     Mod,
     Expression,
+    /// The selected note's own expression curve for the cycled parameter
+    /// (a graphical Note Expression editor lane, not a clip controller
+    /// lane: dragging writes the note's expression points through the core).
+    NoteExpression,
 }
 
 impl PianoControllerLane {
-    pub(in crate::ameui) const ALL: [Self; 4] =
-        [Self::Velocity, Self::PitchBend, Self::Mod, Self::Expression];
+    pub(in crate::ameui) const ALL: [Self; 5] = [
+        Self::Velocity,
+        Self::PitchBend,
+        Self::Mod,
+        Self::Expression,
+        Self::NoteExpression,
+    ];
 
     pub(in crate::ameui) fn label(self) -> &'static str {
         match self {
@@ -4366,6 +4375,7 @@ impl PianoControllerLane {
             Self::PitchBend => "PITCHBEND",
             Self::Mod => "MOD",
             Self::Expression => "EXPRESSION",
+            Self::NoteExpression => "NOTE EXPR",
         }
     }
 
@@ -4376,6 +4386,7 @@ impl PianoControllerLane {
             Self::PitchBend => "PITCHBEND",
             Self::Mod => "MOD CC1",
             Self::Expression => "EXPRESSION CC11",
+            Self::NoteExpression => "NOTE EXPRESSION",
         }
     }
 
@@ -4384,7 +4395,7 @@ impl PianoControllerLane {
     ) -> Option<hirari_core_bridge::project_contracts::ClipControllerKind> {
         use hirari_core_bridge::project_contracts::ClipControllerKind;
         match self {
-            Self::Velocity => None,
+            Self::Velocity | Self::NoteExpression => None,
             Self::PitchBend => Some(ClipControllerKind::PitchBend),
             Self::Mod => Some(ClipControllerKind::Cc { number: 1 }),
             Self::Expression => Some(ClipControllerKind::Cc { number: 11 }),
@@ -4402,6 +4413,7 @@ impl PianoControllerLane {
             Self::PitchBend => "piano.controller_lane.pitchbend",
             Self::Mod => "piano.controller_lane.mod_cc1",
             Self::Expression => "piano.controller_lane.expression_cc11",
+            Self::NoteExpression => "piano.controller_lane.note_expression",
         }
     }
 }
@@ -4492,6 +4504,111 @@ pub(in crate::ameui) fn with_piano_controller_drag<R>(
     PIANO_CONTROLLER_DRAG.with(|cell| cell.borrow_mut().as_mut().map(f))
 }
 
+/// The expression parameter the NOTE EXPRESSION lane edits (a UI display
+/// choice; the EXPR PARAM button cycles it; default Timbre).
+thread_local! {
+    static PIANO_NOTE_EXPRESSION_PARAMETER: std::cell::Cell<
+        hirari_core_bridge::mpe::NoteExpressionParameter,
+    > = const { std::cell::Cell::new(hirari_core_bridge::mpe::NoteExpressionParameter::Timbre) };
+    /// In-flight NOTE EXPRESSION lane stroke: previewed live and committed
+    /// as one core expression-curve replace on release.
+    static PIANO_NOTE_EXPRESSION_DRAG: std::cell::RefCell<Option<PianoNoteExpressionDrag>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(in crate::ameui) fn piano_note_expression_parameter(
+) -> hirari_core_bridge::mpe::NoteExpressionParameter {
+    PIANO_NOTE_EXPRESSION_PARAMETER.with(|cell| cell.get())
+}
+
+pub(in crate::ameui) fn set_piano_note_expression_parameter(
+    parameter: hirari_core_bridge::mpe::NoteExpressionParameter,
+) {
+    PIANO_NOTE_EXPRESSION_PARAMETER.with(|cell| cell.set(parameter));
+}
+
+pub(in crate::ameui) fn piano_note_expression_parameter_label(
+    parameter: hirari_core_bridge::mpe::NoteExpressionParameter,
+) -> String {
+    use hirari_core_bridge::mpe::NoteExpressionParameter;
+    match parameter {
+        NoteExpressionParameter::Pitch => "PITCH".to_owned(),
+        NoteExpressionParameter::Pressure => "PRESSURE".to_owned(),
+        NoteExpressionParameter::Timbre => "TIMBRE".to_owned(),
+        NoteExpressionParameter::Controller(controller) => format!("CC{controller}"),
+    }
+}
+
+/// Cycles the NOTE EXPRESSION lane parameter: Pitch -> Pressure ->
+/// Timbre -> Controller(74) -> Pitch.
+pub(in crate::ameui) fn cycle_piano_note_expression_parameter(
+) -> hirari_core_bridge::mpe::NoteExpressionParameter {
+    use hirari_core_bridge::mpe::NoteExpressionParameter;
+    let next = match piano_note_expression_parameter() {
+        NoteExpressionParameter::Pitch => NoteExpressionParameter::Pressure,
+        NoteExpressionParameter::Pressure => NoteExpressionParameter::Timbre,
+        NoteExpressionParameter::Timbre => NoteExpressionParameter::Controller(74),
+        NoteExpressionParameter::Controller(_) => NoteExpressionParameter::Pitch,
+    };
+    set_piano_note_expression_parameter(next);
+    next
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(in crate::ameui) struct PianoNoteExpressionStrokePoint {
+    pub(in crate::ameui) column_x: i32,
+    pub(in crate::ameui) beat: f64,
+    pub(in crate::ameui) value: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::ameui) struct PianoNoteExpressionDrag {
+    pub(in crate::ameui) track_id: u32,
+    pub(in crate::ameui) start_sample: u64,
+    pub(in crate::ameui) pitch: u8,
+    pub(in crate::ameui) length_samples: u64,
+    pub(in crate::ameui) parameter: hirari_core_bridge::mpe::NoteExpressionParameter,
+    pub(in crate::ameui) last_x: f64,
+    pub(in crate::ameui) points: Vec<PianoNoteExpressionStrokePoint>,
+}
+
+pub(in crate::ameui) fn piano_note_expression_drag_snapshot() -> Option<PianoNoteExpressionDrag> {
+    PIANO_NOTE_EXPRESSION_DRAG.with(|cell| cell.borrow().clone())
+}
+
+pub(in crate::ameui) fn begin_piano_note_expression_drag(drag: PianoNoteExpressionDrag) {
+    PIANO_NOTE_EXPRESSION_DRAG.with(|cell| *cell.borrow_mut() = Some(drag));
+}
+
+pub(in crate::ameui) fn take_piano_note_expression_drag() -> Option<PianoNoteExpressionDrag> {
+    PIANO_NOTE_EXPRESSION_DRAG.with(|cell| cell.borrow_mut().take())
+}
+
+pub(in crate::ameui) fn with_piano_note_expression_drag<R>(
+    f: impl FnOnce(&mut PianoNoteExpressionDrag) -> R,
+) -> Option<R> {
+    PIANO_NOTE_EXPRESSION_DRAG.with(|cell| cell.borrow_mut().as_mut().map(f))
+}
+
+/// Lane y for a normalized note-expression value (-1 at the bottom, +1 at
+/// the top).
+pub(in crate::ameui) fn lane_y_for_note_expression(canvas_height: f32, value: f32) -> f32 {
+    let rect = piano_lane_rect(canvas_height);
+    let normalized = value.clamp(-1.0, 1.0) * 0.5 + 0.5;
+    rect.span_top + (1.0 - normalized) * rect.travel
+}
+
+/// Normalized note-expression value at a lane y (inverse of
+/// `lane_y_for_note_expression`), clamped to -1..=1.
+pub(in crate::ameui) fn note_expression_at_lane_y(canvas_height: f32, y: f32) -> f32 {
+    let rect = piano_lane_rect(canvas_height);
+    if !(rect.travel > 0.0) {
+        return if y <= rect.span_top { 1.0 } else { -1.0 };
+    }
+    let normalized = (1.0 - (y - rect.span_top) / rect.travel).clamp(0.0, 1.0);
+    (normalized * 2.0 - 1.0).clamp(-1.0, 1.0)
+}
+
 /// Region scope for the controller lane painted under the roll.
 ///
 /// Scoping decision (round-13 F5 UI): the roll itself is
@@ -4556,7 +4673,8 @@ pub(in crate::ameui) fn controller_lane_y(
         PianoControllerLane::PitchBend => lane_y_for_pitch_bend(canvas_height, value),
         PianoControllerLane::Velocity
         | PianoControllerLane::Mod
-        | PianoControllerLane::Expression => lane_y_for_cc(canvas_height, value),
+        | PianoControllerLane::Expression
+        | PianoControllerLane::NoteExpression => lane_y_for_cc(canvas_height, value),
     }
 }
 
@@ -4570,7 +4688,8 @@ pub(in crate::ameui) fn controller_value_at_lane_y(
         PianoControllerLane::PitchBend => pitch_bend_at_lane_y(canvas_height, y),
         PianoControllerLane::Velocity
         | PianoControllerLane::Mod
-        | PianoControllerLane::Expression => cc_at_lane_y(canvas_height, y),
+        | PianoControllerLane::Expression
+        | PianoControllerLane::NoteExpression => cc_at_lane_y(canvas_height, y),
     }
 }
 
@@ -5144,6 +5263,105 @@ impl HirariAmeApp {
         // (no stacked lanes this wave): velocity by default, or the
         // pitch-bend / CC lane selected in the piano toolbar.
         let selected_lane = piano_controller_lane();
+        if selected_lane == PianoControllerLane::NoteExpression {
+            // Graphical NOTE EXPRESSION lane: the selected note's core
+            // curve for the cycled parameter plus the in-flight stroke
+            // preview. Release commits the points through the core.
+            let canvas_height = bounds.height;
+            let parameter = piano_note_expression_parameter();
+            let baseline_y = y0 + f64::from(lane_y_for_note_expression(canvas_height, 0.0));
+            scene.stroke(
+                &Stroke::new(1.0),
+                Affine::IDENTITY,
+                themed(context.theme().secondary_text, 150),
+                None,
+                &Line::new((x0, baseline_y), (x0 + width, baseline_y)),
+            );
+            let mut points: Vec<(f64, f64)> = Vec::new();
+            if let (Some(core), Some(note)) = (
+                &self.core,
+                self.selected_note.get().and_then(|index| notes.get(index)),
+            ) {
+                if note.track_id == track_id {
+                    let start_sample = core.beats_to_samples(f64::from(note.start_beat.max(0.0)));
+                    let curves: Vec<(
+                        hirari_core_bridge::mpe::NoteExpressionParameter,
+                        Vec<hirari_core_bridge::mpe::NoteExpressionPoint>,
+                    )> = serde_json::from_str(&core.midi_note_expression_json(
+                        note.track_id,
+                        start_sample,
+                        note.pitch,
+                    ))
+                    .unwrap_or_default();
+                    for (curve_parameter, curve_points) in curves {
+                        if curve_parameter != parameter {
+                            continue;
+                        }
+                        for point in curve_points {
+                            let beat = core
+                                .samples_to_beats(start_sample.saturating_add(point.offset_samples))
+                                as f32;
+                            let x = x_for_beat(beat);
+                            let y = y0
+                                + f64::from(lane_y_for_note_expression(canvas_height, point.value));
+                            points.push((x, y));
+                        }
+                    }
+                }
+            }
+            if let Some(drag) = piano_note_expression_drag_snapshot() {
+                if drag.track_id == track_id && drag.parameter == parameter {
+                    for point in drag.points {
+                        let x = x_for_beat(point.beat as f32);
+                        let y =
+                            y0 + f64::from(lane_y_for_note_expression(canvas_height, point.value));
+                        points.push((x, y));
+                    }
+                }
+            }
+            points.sort_by(|left, right| left.0.total_cmp(&right.0));
+            for pair in points.windows(2) {
+                scene.stroke(
+                    &Stroke::new(1.5),
+                    Affine::IDENTITY,
+                    themed(context.theme().accent, 220),
+                    None,
+                    &Line::new(pair[0], pair[1]),
+                );
+            }
+            for &(x, y) in &points {
+                scene.fill(
+                    Fill::NonZero,
+                    Affine::IDENTITY,
+                    themed(context.theme().accent, 255),
+                    None,
+                    &Circle::new((x, y), 2.4),
+                );
+            }
+            let lane_label = match piano_note_expression_drag_snapshot() {
+                Some(_) => format!(
+                    "NOTE EXPR {} - DRAG",
+                    piano_note_expression_parameter_label(parameter)
+                ),
+                None => format!(
+                    "NOTE EXPR {}",
+                    piano_note_expression_parameter_label(parameter)
+                ),
+            };
+            context.draw_text_glyphs_in_rect(
+                scene,
+                &bounds,
+                &lane_label,
+                x0 + 4.0,
+                y0 + height - 12.0,
+                104.0,
+                11.0,
+                8.5,
+                context.theme().secondary_text,
+                None,
+                CanvasTextVAlign::Top,
+            );
+        }
         if selected_lane == PianoControllerLane::Velocity {
             let selected = self.selected_note.get();
             for (global_index, note) in notes.iter().enumerate() {
@@ -5901,6 +6119,16 @@ mod tests {
         assert_eq!(PianoControllerLane::PitchBend.label(), "PITCHBEND");
         assert_eq!(PianoControllerLane::Mod.label(), "MOD");
         assert_eq!(PianoControllerLane::Expression.label(), "EXPRESSION");
+        assert_eq!(PianoControllerLane::NoteExpression.kind(), None);
+        assert_eq!(PianoControllerLane::NoteExpression.label(), "NOTE EXPR");
+        assert_eq!(
+            PianoControllerLane::NoteExpression.commit_label(),
+            "NOTE EXPRESSION"
+        );
+        assert_eq!(
+            PianoControllerLane::NoteExpression.selector_action(),
+            "piano.controller_lane.note_expression"
+        );
         assert_eq!(PianoControllerLane::Mod.commit_label(), "MOD CC1");
         assert_eq!(
             PianoControllerLane::Expression.commit_label(),
@@ -5912,11 +6140,62 @@ mod tests {
             PianoControllerLane::PitchBend,
             PianoControllerLane::Mod,
             PianoControllerLane::Expression,
+            PianoControllerLane::NoteExpression,
             PianoControllerLane::Velocity,
         ] {
             lane = lane.next();
             assert_eq!(lane, expected);
         }
+    }
+
+    #[test]
+    fn note_expression_lane_mapping_and_parameter_cycle() {
+        use hirari_core_bridge::mpe::NoteExpressionParameter;
+        let rect = piano_lane_rect(200.0);
+        assert_eq!(lane_y_for_note_expression(200.0, 1.0), rect.span_top);
+        assert_eq!(lane_y_for_note_expression(200.0, -1.0), rect.span_bottom);
+        assert!((note_expression_at_lane_y(200.0, rect.span_top) - 1.0).abs() < 1.0e-6);
+        assert!((note_expression_at_lane_y(200.0, rect.span_bottom) + 1.0).abs() < 1.0e-6);
+        let quarter = lane_y_for_note_expression(200.0, 0.25);
+        assert!((note_expression_at_lane_y(200.0, quarter) - 0.25).abs() < 1.0e-5);
+        assert_eq!(note_expression_at_lane_y(0.0, 0.0), 1.0);
+        assert_eq!(note_expression_at_lane_y(0.0, 1.0), -1.0);
+        assert_eq!(
+            piano_note_expression_parameter_label(NoteExpressionParameter::Pitch),
+            "PITCH"
+        );
+        assert_eq!(
+            piano_note_expression_parameter_label(NoteExpressionParameter::Pressure),
+            "PRESSURE"
+        );
+        assert_eq!(
+            piano_note_expression_parameter_label(NoteExpressionParameter::Timbre),
+            "TIMBRE"
+        );
+        assert_eq!(
+            piano_note_expression_parameter_label(NoteExpressionParameter::Controller(74)),
+            "CC74"
+        );
+        let before = piano_note_expression_parameter();
+        set_piano_note_expression_parameter(NoteExpressionParameter::Pitch);
+        assert_eq!(
+            cycle_piano_note_expression_parameter(),
+            NoteExpressionParameter::Pressure
+        );
+        assert_eq!(
+            cycle_piano_note_expression_parameter(),
+            NoteExpressionParameter::Timbre
+        );
+        assert_eq!(
+            cycle_piano_note_expression_parameter(),
+            NoteExpressionParameter::Controller(74)
+        );
+        assert_eq!(
+            cycle_piano_note_expression_parameter(),
+            NoteExpressionParameter::Pitch
+        );
+        assert!(piano_note_expression_drag_snapshot().is_none());
+        set_piano_note_expression_parameter(before);
     }
 
     #[test]

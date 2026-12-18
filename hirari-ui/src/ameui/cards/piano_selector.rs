@@ -152,6 +152,9 @@ impl HirariAmeApp {
                     crate::ameui::shell::draw_piano::PianoControllerLane::Expression => {
                         "Show the expression (CC11) lane below the roll"
                     }
+                    crate::ameui::shell::draw_piano::PianoControllerLane::NoteExpression => {
+                        "Show the selected note's expression curve lane (drag to draw it; EXPR PARAM cycles the parameter)"
+                    }
                 })
                 .on_press(move |_| {
                     let chosen = crate::ameui::shell::draw_piano::set_piano_controller_lane(lane);
@@ -164,6 +167,25 @@ impl HirariAmeApp {
             };
             piano_tool_buttons.push(lane_button.into());
         }
+        let expr_parameter_feedback = self.transport_feedback.clone();
+        let expr_parameter_button = ButtonView::new(format!(
+            "EXPR {}",
+            crate::ameui::shell::draw_piano::piano_note_expression_parameter_label(
+                crate::ameui::shell::draw_piano::piano_note_expression_parameter(),
+            )
+        ))
+        .action_id("piano.note_expression.parameter")
+        .secondary()
+        .tooltip("Cycle the note-expression lane parameter (pitch, pressure, timbre, CC74)")
+        .on_press(move |_| {
+            let parameter =
+                crate::ameui::shell::draw_piano::cycle_piano_note_expression_parameter();
+            expr_parameter_feedback.set(Some(format!(
+                "Note expression parameter {}",
+                crate::ameui::shell::draw_piano::piano_note_expression_parameter_label(parameter),
+            )));
+        });
+        piano_tool_buttons.push(expr_parameter_button.into());
         // Convert the track's clip controller lanes (pitch bend / CC) into
         // per-note expression curves following the Cubase-default Note
         // Expression MIDI setup. The core conversion records one undo

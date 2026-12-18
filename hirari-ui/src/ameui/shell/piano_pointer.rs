@@ -1,10 +1,13 @@
 //! Engine-bound shell methods for the AmeUI app, split out of ameui/mod.rs.
 use super::draw_piano::{
-    apply_controller_stroke, begin_piano_controller_drag, controller_stroke_events,
-    controller_value_at_lane_y, piano_controller_lane, piano_controller_lane_region,
-    piano_lane_rect, set_piano_controller_lane, take_piano_controller_drag, velocity_at_lane_y,
-    velocity_bar_x, velocity_note_at, with_piano_controller_drag, PianoControllerDrag,
-    PianoControllerLane, PianoControllerStrokePoint,
+    apply_controller_stroke, begin_piano_controller_drag, begin_piano_note_expression_drag,
+    controller_stroke_events, controller_value_at_lane_y, note_expression_at_lane_y,
+    piano_controller_lane, piano_controller_lane_region, piano_lane_rect,
+    piano_note_expression_parameter, set_piano_controller_lane, take_piano_controller_drag,
+    take_piano_note_expression_drag, velocity_at_lane_y, velocity_bar_x, velocity_note_at,
+    with_piano_controller_drag, with_piano_note_expression_drag, PianoControllerDrag,
+    PianoControllerLane, PianoControllerStrokePoint, PianoNoteExpressionDrag,
+    PianoNoteExpressionStrokePoint,
 };
 use crate::ameui::*;
 
@@ -186,6 +189,40 @@ impl HirariAmeApp {
                     // release — see `commit_controller_drag`). No note
                     // hit test: the lane draws anywhere in the strip.
                     let lane = piano_controller_lane();
+                    if lane == PianoControllerLane::NoteExpression {
+                        let notes = self.piano_notes.get();
+                        let Some(note) =
+                            self.selected_note.get().and_then(|index| notes.get(index))
+                        else {
+                            return false;
+                        };
+                        if note.track_id != track_id {
+                            return false;
+                        }
+                        let Some(core) = &self.core else {
+                            return false;
+                        };
+                        let start_sample =
+                            core.beats_to_samples(f64::from(note.start_beat.max(0.0)));
+                        let end_sample = core.beats_to_samples(f64::from(
+                            note.start_beat.max(0.0) + note.length_beats.max(0.015625),
+                        ));
+                        let column_x = event.x.round().max(0.0) as i32;
+                        begin_piano_note_expression_drag(PianoNoteExpressionDrag {
+                            track_id,
+                            start_sample,
+                            pitch: note.pitch,
+                            length_samples: end_sample.saturating_sub(start_sample).max(1),
+                            parameter: piano_note_expression_parameter(),
+                            last_x: event.x,
+                            points: vec![PianoNoteExpressionStrokePoint {
+                                column_x,
+                                beat: f64::from(geometry.beat_at_x(column_x as f32)),
+                                value: note_expression_at_lane_y(canvas_height, event.y as f32),
+                            }],
+                        });
+                        return true;
+                    }
                     if lane != PianoControllerLane::Velocity {
                         if track_id == 0 {
                             return false;
@@ -390,6 +427,31 @@ impl HirariAmeApp {
                     self.status.set(format!("VELOCITY {velocity}"));
                     return true;
                 }
+                if with_piano_note_expression_drag(|drag| {
+                    let value = note_expression_at_lane_y(self.piano_canvas_height, event.y as f32);
+                    let column_x = event.x.round().max(0.0) as i32;
+                    let beat = f64::from(geometry.beat_at_x(column_x as f32));
+                    if drag.points.last().is_some_and(|point| {
+                        point.column_x == column_x && drag.last_x.round() as i32 == column_x
+                    }) {
+                        if let Some(last) = drag.points.last_mut() {
+                            last.beat = beat;
+                            last.value = value;
+                        }
+                    } else if drag.last_x.round() as i32 != column_x {
+                        drag.points.push(PianoNoteExpressionStrokePoint {
+                            column_x,
+                            beat,
+                            value,
+                        });
+                    }
+                    drag.last_x = event.x;
+                    self.status.set(format!("NOTE EXPRESSION {value:.2}"));
+                })
+                .is_some()
+                {
+                    return true;
+                }
                 if with_piano_controller_drag(|drag| {
                     extend_controller_drag(
                         drag,
@@ -420,6 +482,44 @@ impl HirariAmeApp {
                 true
             }
             CanvasPointerPhase::Up => {
+                if let Some(drag) = take_piano_note_expression_drag() {
+                    let Some(core) = self.core.clone() else {
+                        self.status.set("NOTE EXPRESSION FAILED".to_owned());
+                        return true;
+                    };
+                    let mut points: Vec<hirari_core_bridge::mpe::NoteExpressionPoint> = drag
+                        .points
+                        .iter()
+                        .map(|point| {
+                            let sample = core.beats_to_samples(point.beat.max(0.0));
+                            hirari_core_bridge::mpe::NoteExpressionPoint {
+                                offset_samples: sample.saturating_sub(drag.start_sample),
+                                value: point.value.clamp(-1.0, 1.0),
+                            }
+                        })
+                        .filter(|point| point.offset_samples <= drag.length_samples)
+                        .collect();
+                    points.sort_by_key(|point| point.offset_samples);
+                    points.dedup_by_key(|point| point.offset_samples);
+                    if points.is_empty() {
+                        self.status.set("NOTE EXPRESSION FAILED".to_owned());
+                        return true;
+                    }
+                    if core.set_midi_note_expression(
+                        drag.track_id,
+                        drag.start_sample,
+                        drag.pitch,
+                        drag.parameter,
+                        points.clone(),
+                    ) {
+                        republish_notes_from_engine(&core, &self.piano_notes);
+                        self.status
+                            .set(format!("NOTE EXPRESSION {} POINTS", points.len()));
+                    } else {
+                        self.status.set("NOTE EXPRESSION FAILED".to_owned());
+                    }
+                    return true;
+                }
                 if let Some(drag) = take_piano_controller_drag() {
                     self.commit_controller_drag(drag);
                     return true;
@@ -506,6 +606,7 @@ impl HirariAmeApp {
                 // A cancelled stroke discards its preview; nothing was
                 // committed yet, so the core lane stays untouched.
                 let _ = take_piano_controller_drag();
+                let _ = take_piano_note_expression_drag();
                 if self.piano_velocity_drag.take().is_some() {
                     if let Some(core) = self.core.clone() {
                         republish_notes_from_engine(&core, &self.piano_notes);
@@ -915,5 +1016,82 @@ mod tests {
             .render_frame_png(std::path::Path::new(&output))
             .unwrap();
         set_piano_controller_lane(lane_before);
+    }
+
+    #[test]
+    fn note_expression_lane_drag_commits_on_release_and_cancel_discards() {
+        use crate::ameui::shell::draw_piano::{
+            lane_y_for_note_expression, piano_note_expression_drag_snapshot,
+            set_piano_controller_lane, set_piano_note_expression_parameter,
+        };
+        use hirari_core_bridge::mpe::NoteExpressionParameter;
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("offline core must exist");
+        let track = core.add_midi_track();
+        assert_ne!(track, 0);
+        let start = core.beats_to_samples(0.0);
+        let length = core.beats_to_samples(8.0) - start;
+        core.set_midi_note(track, 60, 100, start, length);
+        app.piano_track.set(track);
+        app.refresh_arrange_state(&core);
+        app.selected_note.set(Some(0));
+        app.piano_geometry = PianoRollGeometry {
+            px_per_beat: 10.0,
+            px_per_pitch: 10.0,
+            top_pitch: 72,
+            bottom_pitch: 60,
+        };
+        app.piano_canvas_height = 200.0;
+        set_piano_controller_lane(PianoControllerLane::NoteExpression);
+        set_piano_note_expression_parameter(NoteExpressionParameter::Timbre);
+
+        let center = f64::from(lane_y_for_note_expression(200.0, 0.0));
+        let top = f64::from(lane_y_for_note_expression(200.0, 1.0));
+        let bottom = f64::from(lane_y_for_note_expression(200.0, -1.0));
+        assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Down, 0.0, center)));
+        assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Moved, 20.0, top)));
+        assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Moved, 40.0, bottom)));
+        assert_eq!(
+            core.midi_note_expression_json(track, start, 60),
+            "[]",
+            "the stroke is preview-only until release commits it"
+        );
+        assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Up, 40.0, bottom)));
+
+        let curves: serde_json::Value =
+            serde_json::from_str(&core.midi_note_expression_json(track, start, 60))
+                .expect("expression JSON must parse");
+        assert_eq!(curves[0]["parameter"], serde_json::json!("timbre"));
+        let points = curves[0]["points"].as_array().expect("points");
+        assert_eq!(points.len(), 3);
+        assert_eq!(points[0]["offset_samples"], 0);
+        assert_eq!(points[0]["value"].as_f64(), Some(0.0));
+        assert_eq!(points[1]["offset_samples"], core.beats_to_samples(2.0));
+        let up = points[1]["value"].as_f64().expect("value");
+        assert!((up - 1.0).abs() < 1.0e-5, "drawn at the lane top: {up}");
+        assert_eq!(points[2]["offset_samples"], core.beats_to_samples(4.0));
+        let down = points[2]["value"].as_f64().expect("value");
+        assert!(
+            (down + 1.0).abs() < 1.0e-5,
+            "drawn at the lane bottom: {down}"
+        );
+        assert_eq!(app.status.get(), "NOTE EXPRESSION 3 POINTS");
+        assert!(
+            !app.piano_notes.get()[0].note_expression.is_empty(),
+            "the committed curve must mirror back into the UI note"
+        );
+
+        // A cancelled stroke leaves the committed curve untouched.
+        assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Down, 0.0, center)));
+        assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Moved, 10.0, top)));
+        assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Cancelled, 10.0, top)));
+        let curves: serde_json::Value =
+            serde_json::from_str(&core.midi_note_expression_json(track, start, 60))
+                .expect("expression JSON must parse");
+        assert_eq!(curves[0]["points"].as_array().expect("points").len(), 3);
+        assert!(piano_note_expression_drag_snapshot().is_none());
+        set_piano_controller_lane(PianoControllerLane::Velocity);
+        set_piano_note_expression_parameter(NoteExpressionParameter::Timbre);
     }
 }
