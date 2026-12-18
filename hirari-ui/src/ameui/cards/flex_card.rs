@@ -308,7 +308,93 @@ impl HirariAmeApp {
                         }
                     });
                 groove_row.push(quantize_hitpoints_button.into());
-                View::Card(vec![View::VStack(vec![
+                // Audio Alignment: the first selected audio clip is the
+                // reference; the other selected audio clips are targets.
+                // Analysis is an engine job, and ALIGN APPLY is enabled
+                // only once the job reports READY.
+                let multiple = self.selected_clips.get();
+                let selection_list: Vec<(u32, i32)> = if multiple.is_empty() {
+                    self.selected_clip.get().into_iter().collect()
+                } else {
+                    multiple
+                };
+                let tracks_snapshot = self.tracks.get();
+                let mut align_pairs: Vec<(u32, u32)> = Vec::new();
+                for (selection_track, selection_clip) in selection_list {
+                    if selection_clip <= 0 {
+                        continue;
+                    }
+                    let pair = (selection_track, selection_clip as u32);
+                    let audio = tracks_snapshot
+                        .iter()
+                        .find(|item| item.id == selection_track)
+                        .and_then(|item| item.clips.iter().find(|clip| clip.id == selection_clip))
+                        .is_some_and(|clip| !clip.midi);
+                    if audio && !align_pairs.contains(&pair) {
+                        align_pairs.push(pair);
+                    }
+                }
+                let align_row = if align_pairs.len() >= 2 {
+                    let (reference_track, reference_region) = align_pairs[0];
+                    let targets: Vec<(u32, u32)> = align_pairs[1..].to_vec();
+                    let status = self.core.as_ref().map_or(0, |core| {
+                        core.region_alignment_status(reference_track, reference_region)
+                    });
+                    let status_label = match status {
+                        1 => "ALIGNING",
+                        2 => "ALIGN READY",
+                        3 => "ALIGNED",
+                        4 => "ALIGN FAILED",
+                        _ => "ALIGN IDLE",
+                    };
+                    let align_core = self.core.clone();
+                    let align_feedback = self.transport_feedback.clone();
+                    let align_targets = targets.clone();
+                    let align_button = ButtonView::new("ALIGN TO REFERENCE")
+                        .action_id("flex.align_to_reference")
+                        .secondary()
+                        .disabled(self.core.is_none())
+                        .tooltip("Align the other selected audio clips to the first selected clip (phase-refined warp markers)")
+                        .on_press(move |_| {
+                            let Some(core) = &align_core else { return };
+                            align_feedback.set(Some(
+                                if core.align_regions_to_reference(
+                                    reference_track,
+                                    reference_region,
+                                    &align_targets,
+                                ) {
+                                    "ALIGN ANALYZING".to_owned()
+                                } else {
+                                    "ALIGN REJECTED".to_owned()
+                                },
+                            ));
+                        });
+                    let apply_core = self.core.clone();
+                    let apply_feedback = self.transport_feedback.clone();
+                    let apply_refresh = self.tracks.clone();
+                    let apply_button = ButtonView::new("ALIGN APPLY")
+                        .action_id("flex.align_apply")
+                        .secondary()
+                        .disabled(self.core.is_none() || status != 2)
+                        .tooltip("Apply the ready alignment markers in one undo step")
+                        .on_press(move |_| {
+                            let Some(core) = &apply_core else { return };
+                            if core.finalize_region_alignment(reference_track, reference_region) {
+                                apply_feedback.set(Some("ALIGN APPLIED".to_owned()));
+                                apply_refresh.set(HirariAmeApp::read_arrange_tracks(core));
+                            } else {
+                                apply_feedback.set(Some("ALIGN APPLY FAILED".to_owned()));
+                            }
+                        });
+                    Some(View::HStack(vec![
+                        View::Caption(format!("AUDIO ALIGN · {status_label}")),
+                        align_button.into(),
+                        apply_button.into(),
+                    ]))
+                } else {
+                    None
+                };
+                let mut flex_rows = vec![
                     View::HStack(vec![icon("pitch"), View::Text("FLEX & PITCH".to_owned())]),
                     View::HStack(vec![
                         View::Caption("MODE".to_owned()),
@@ -328,7 +414,11 @@ impl HirariAmeApp {
                     View::HStack(vec![View::Caption("GRID".to_owned()), grid_button.into()]),
                     View::HStack(vec![View::Caption("SWING".to_owned()), swing_slider.into()]),
                     View::HStack(vec![quantize_button.into()]),
-                ])])
+                ];
+                if let Some(row) = align_row {
+                    flex_rows.push(row);
+                }
+                View::Card(vec![View::VStack(flex_rows)])
             } else {
                 View::Card(vec![View::HStack(vec![View::Caption(
                     "Flex & Pitch edits require an Audio or Vocal region selected.".to_owned(),
@@ -511,6 +601,89 @@ mod tests {
                     " 5 ",
                 ));
                 assert_eq!(sync_group(&app), 5);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn alignment_buttons_analyze_and_apply_to_the_reference_clip() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let reference_track = core.add_audio_track();
+                let target_track = core.add_audio_track();
+                assert_ne!(reference_track, 0);
+                assert_ne!(target_track, 0);
+                let media = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("resources/demo_audio/drums_short.wav");
+                assert!(core.add_region_at_beat(reference_track, media.to_str().unwrap(), 0.0));
+                assert!(core.add_region_at_beat(target_track, media.to_str().unwrap(), 0.0));
+                app.show_genesis.set(false);
+                app.workspace_screen.set("AUDIO".to_owned());
+                app.refresh_arrange_state(&core);
+                let clip_on = |track: u32| -> i32 {
+                    app.tracks
+                        .get()
+                        .iter()
+                        .find(|item| item.id == track)
+                        .and_then(|item| item.clips.first())
+                        .map(|clip| clip.id)
+                        .expect("audio clip must exist")
+                };
+                let reference_clip = clip_on(reference_track);
+                let target_clip = clip_on(target_track);
+                assert!(reference_clip > 0 && target_clip > 0);
+                app.selected_clip
+                    .set(Some((reference_track, reference_clip)));
+                app.selected_clips.set(vec![
+                    (reference_track, reference_clip),
+                    (target_track, target_clip),
+                ]);
+                app.viewport_height.set(1400);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1400,
+                    },
+                )
+                .unwrap();
+                assert!(harness.scroll_at(800.0, 600.0, 0.0, -300.0, false).unwrap());
+                let align = harness
+                    .find_button_by_action("flex.align_to_reference")
+                    .expect("align button must paint for two selected audio clips");
+                assert!(harness.click_button(align).unwrap());
+                assert_eq!(
+                    harness.app().transport_feedback.get().as_deref(),
+                    Some("ALIGN ANALYZING")
+                );
+                let mut status = 0;
+                for _ in 0..500 {
+                    status = core.region_alignment_status(reference_track, reference_clip as u32);
+                    if status == 2 || status == 4 {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                assert_eq!(status, 2, "alignment analysis must reach READY");
+                harness.refresh().unwrap();
+                let apply = harness
+                    .find_button_by_action("flex.align_apply")
+                    .expect("apply button must paint once alignment is ready");
+                assert!(harness.click_button(apply).unwrap());
+                assert_eq!(
+                    harness.app().transport_feedback.get().as_deref(),
+                    Some("ALIGN APPLIED")
+                );
+                assert_eq!(
+                    core.region_alignment_status(reference_track, reference_clip as u32),
+                    3
+                );
             })
             .unwrap()
             .join()

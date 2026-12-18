@@ -4,6 +4,16 @@ const ALIGNMENT_BINS: usize = 1024;
 const MAX_ALIGNMENT_SAMPLES: usize = 16 * 1024 * 1024;
 const MAX_ALIGNMENT_CHANNELS: usize = 32;
 const MAX_OUTPUT_MARKERS: usize = 257;
+/// Half-width of the waveform window compared around each DTW marker,
+/// and how far (in target source frames) the timeline position may move
+/// to lock onto the reference waveform.
+const PHASE_WINDOW: isize = 32;
+const PHASE_SEARCH: isize = 192;
+/// The refined marker must reach at least this zero-mean normalized
+/// cross-correlation with the reference, and beat the DTW position by a
+/// clear margin, or the DTW timeline position is kept.
+const PHASE_MIN_CORRELATION: f64 = 0.5;
+const PHASE_MIN_IMPROVEMENT: f64 = 0.02;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -100,6 +110,169 @@ unsafe fn normalized_envelope(
         *value = (*value - mean) / scale;
     }
     Some(smoothed)
+}
+
+/// Mixes all finite channels at a fractional source-frame position
+/// (linear interpolation), returning the channel average.
+unsafe fn mixed_sample(
+    channels: &[*const f32],
+    base: usize,
+    span: usize,
+    position: f64,
+) -> Option<f64> {
+    if channels.is_empty() || span == 0 || !position.is_finite() {
+        return None;
+    }
+    let last = span - 1;
+    let clamped = position.clamp(0.0, last as f64);
+    let left = clamped.floor() as usize;
+    let right = (left + 1).min(last);
+    let fraction = clamped - left as f64;
+    let mut sum = 0.0_f64;
+    let mut count = 0_u32;
+    for &channel in channels {
+        if channel.is_null() {
+            continue;
+        }
+        let a = unsafe { *channel.add(base + left) };
+        let b = unsafe { *channel.add(base + right) };
+        if a.is_finite() && b.is_finite() {
+            sum += a as f64 + (b as f64 - a as f64) * fraction;
+            count += 1;
+        }
+    }
+    (count > 0).then_some(sum / count as f64)
+}
+
+/// Refines the interior DTW warp markers to sample-accurate, phase-
+/// coherent positions: each marker's timeline position searches a local
+/// window around the DTW position for the zero-mean normalized cross-
+/// correlation peak between the reference waveform and the target
+/// waveform at that source sample. Endpoints stay fixed, markers stay
+/// strictly ordered with the same 0.25..=4.0 local ratio bounds, and a
+/// marker keeps its DTW position when no clearly better correlation is
+/// found.
+unsafe fn refine_warp_phase(
+    reference_channels: &[*const f32],
+    reference_offset: usize,
+    reference_span: usize,
+    target_channels: &[*const f32],
+    target_offset: usize,
+    target_span: usize,
+    target_timeline_length: u64,
+    markers: &mut [HirariWarpMarker],
+) {
+    if markers.len() < 3 || target_span == 0 || target_timeline_length == 0 {
+        return;
+    }
+    let timeline_limit = (target_timeline_length - 1) as f64;
+    let target_limit = (target_span - 1) as f64;
+    let reference_last = (reference_span - 1) as f64;
+    let mut last_timeline = markers[0].timeline_sample;
+    for index in 1..markers.len() - 1 {
+        let source = markers[index].source_sample as f64;
+        let original = markers[index].timeline_sample;
+        let previous_source = markers[index - 1].source_sample as f64;
+        let next_source = markers[index + 1].source_sample as f64;
+        let next_timeline = markers[index + 1].timeline_sample;
+        let mut chosen = original;
+        if markers[index].transient != 0 && original > last_timeline && next_timeline > original + 1
+        {
+            let mut best_delta = 0_i64;
+            let mut best_score = f64::NEG_INFINITY;
+            let mut zero_score = f64::NEG_INFINITY;
+            for delta in -PHASE_SEARCH..=PHASE_SEARCH {
+                let candidate = original as i64 + delta as i64;
+                if candidate < 0 || candidate as u64 > target_timeline_length {
+                    continue;
+                }
+                let candidate_f = candidate as f64;
+                let mut sum_r = 0.0_f64;
+                let mut sum_t = 0.0_f64;
+                let mut sum_rr = 0.0_f64;
+                let mut sum_tt = 0.0_f64;
+                let mut sum_rt = 0.0_f64;
+                let mut count = 0_u64;
+                for window in -PHASE_WINDOW..=PHASE_WINDOW {
+                    let target_position = source + window as f64;
+                    if target_position < 0.0 || target_position > target_limit {
+                        continue;
+                    }
+                    let timeline_position = candidate_f + window as f64;
+                    if timeline_position < 0.0 || timeline_position > timeline_limit {
+                        continue;
+                    }
+                    let reference_position = (timeline_position * reference_span as f64
+                        / target_timeline_length as f64)
+                        .clamp(0.0, reference_last);
+                    let Some(reference_sample) = (unsafe {
+                        mixed_sample(
+                            reference_channels,
+                            reference_offset,
+                            reference_span,
+                            reference_position,
+                        )
+                    }) else {
+                        continue;
+                    };
+                    let Some(target_sample) = (unsafe {
+                        mixed_sample(target_channels, target_offset, target_span, target_position)
+                    }) else {
+                        continue;
+                    };
+                    sum_r += reference_sample;
+                    sum_t += target_sample;
+                    sum_rr += reference_sample * reference_sample;
+                    sum_tt += target_sample * target_sample;
+                    sum_rt += reference_sample * target_sample;
+                    count += 1;
+                }
+                if count < (2 * PHASE_WINDOW + 1) as u64 / 2 {
+                    continue;
+                }
+                let n = count as f64;
+                let var_r = sum_rr - sum_r * sum_r / n;
+                let var_t = sum_tt - sum_t * sum_t / n;
+                if var_r <= 1.0e-12 || var_t <= 1.0e-12 {
+                    continue;
+                }
+                let covariance = sum_rt - sum_r * sum_t / n;
+                let score = covariance / (var_r * var_t).sqrt();
+                if !score.is_finite() {
+                    continue;
+                }
+                if delta == 0 {
+                    zero_score = score;
+                }
+                if score > best_score {
+                    best_score = score;
+                    best_delta = delta as i64;
+                }
+            }
+            if best_delta != 0
+                && best_score >= PHASE_MIN_CORRELATION
+                && best_score > zero_score + PHASE_MIN_IMPROVEMENT
+            {
+                let candidate = original as i64 + best_delta;
+                if candidate > last_timeline as i64 && candidate < next_timeline as i64 {
+                    let new_timeline = candidate as u64;
+                    let left_ratio =
+                        (source - previous_source) / (new_timeline - last_timeline) as f64;
+                    let right_ratio =
+                        (next_source - source) / (next_timeline - new_timeline) as f64;
+                    if left_ratio.is_finite()
+                        && right_ratio.is_finite()
+                        && (0.25..=4.0).contains(&left_ratio)
+                        && (0.25..=4.0).contains(&right_ratio)
+                    {
+                        chosen = new_timeline;
+                    }
+                }
+            }
+        }
+        markers[index].timeline_sample = chosen;
+        last_timeline = chosen;
+    }
 }
 
 fn calculate_warp(
@@ -264,7 +437,7 @@ pub unsafe extern "C" fn hirari_region_align_audio(
     else {
         return false;
     };
-    let Some(markers) = calculate_warp(
+    let Some(mut markers) = calculate_warp(
         &reference,
         &target,
         target_span as u64,
@@ -272,6 +445,18 @@ pub unsafe extern "C" fn hirari_region_align_audio(
     ) else {
         return false;
     };
+    unsafe {
+        refine_warp_phase(
+            reference_channels,
+            reference_offset,
+            reference_span,
+            target_channels,
+            target_offset,
+            target_span,
+            target_timeline_length,
+            &mut markers,
+        );
+    }
     std::slice::from_raw_parts_mut(output_markers, markers.len()).copy_from_slice(&markers);
     *output_count = markers.len();
     true
@@ -279,7 +464,7 @@ pub unsafe extern "C" fn hirari_region_align_audio(
 
 #[cfg(test)]
 mod tests {
-    use super::hirari_region_align_audio;
+    use super::{hirari_region_align_audio, PHASE_WINDOW};
     use crate::region_warp::HirariWarpMarker;
 
     #[test]
@@ -364,5 +549,81 @@ mod tests {
                 &mut count,
             )
         });
+    }
+
+    #[test]
+    fn phase_refinement_locks_markers_onto_a_shifted_waveform() {
+        let span = 8192usize;
+        let shift = 37usize;
+        let mut state = 0x1234_5678u32;
+        let mut base = Vec::with_capacity(span);
+        for index in 0..span {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            let noise = (state as f32 / u32::MAX as f32) * 2.0 - 1.0;
+            let block = index / 512;
+            let envelope = if block % 2 == 0 { 0.2 } else { 0.8 };
+            base.push(noise * envelope);
+        }
+        // The target carries the same waveform delayed by `shift`
+        // source frames; only the waveform correlation can recover an
+        // exact offset (the RMS envelope bins are eight samples wide).
+        let mut target = vec![0.0_f32; span];
+        target[shift..].copy_from_slice(&base[..span - shift]);
+        let reference_channels = [base.as_ptr()];
+        let target_channels = [target.as_ptr()];
+        let mut markers = [HirariWarpMarker::default(); 257];
+        let mut count = 0;
+        assert!(unsafe {
+            hirari_region_align_audio(
+                reference_channels.as_ptr(),
+                1,
+                0,
+                span,
+                target_channels.as_ptr(),
+                1,
+                0,
+                span,
+                span as u64,
+                markers.as_mut_ptr(),
+                markers.len(),
+                &mut count,
+            )
+        });
+        assert!(count >= 3, "alignment must produce interior markers");
+        assert_eq!(markers[0].source_sample, 0);
+        assert_eq!(markers[0].timeline_sample, 0);
+        assert_eq!(markers[count - 1].source_sample, span as u64);
+        assert_eq!(markers[count - 1].timeline_sample, span as u64);
+        let mut checked = 0usize;
+        for marker in &markers[..count] {
+            if marker.transient == 0 {
+                continue;
+            }
+            let source = marker.source_sample as i64;
+            if source < (PHASE_WINDOW as i64 + shift as i64)
+                || source > (span as i64 - PHASE_WINDOW as i64)
+            {
+                continue;
+            }
+            checked += 1;
+            let expected = source - shift as i64;
+            let timeline = marker.timeline_sample as i64;
+            assert!(
+                (timeline - expected).abs() <= 1,
+                "marker source {source} timeline {timeline} expected {expected}"
+            );
+            // Confirm the aligned samples really correlate: the
+            // reference at the refined timeline matches the target at
+            // the marker's source sample.
+            let reference_sample = base[timeline as usize];
+            let target_sample = target[source as usize];
+            assert!(
+                (reference_sample - target_sample).abs() < 1.0e-6,
+                "aligned waveform must match at source {source}"
+            );
+        }
+        assert!(checked >= 4, "phase refinement must be checked on markers");
     }
 }
