@@ -1,6 +1,31 @@
 //! View card for the project MPE voice router on the MIDI page.
 use crate::ameui::*;
 
+/// One caption per sounding MPE member voice: channel, note, pressure,
+/// timbre, bend and the channel's pitch-bend range.
+fn mpe_voice_lines(json: &str) -> Vec<String> {
+    let voices: serde_json::Value = serde_json::from_str(json).unwrap_or(serde_json::Value::Null);
+    voices
+        .as_array()
+        .map(|voices| {
+            voices
+                .iter()
+                .map(|voice| {
+                    format!(
+                        "CH {} / NOTE {} / P {:.2} / T {:.2} / B {:+.2} (+/-{:.0} ST)",
+                        voice["channel"].as_u64().unwrap_or(0),
+                        voice["note"].as_u64().unwrap_or(0),
+                        voice["pressure"].as_f64().unwrap_or(0.0),
+                        voice["timbre"].as_f64().unwrap_or(0.0),
+                        voice["pitch_bend"].as_f64().unwrap_or(0.0),
+                        voice["pitch_bend_range_semitones"].as_f64().unwrap_or(0.0),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 impl HirariAmeApp {
     pub(crate) fn mpe_card_view(&self) -> View {
         // MPE card (MIDI page): the engine's project-scoped MPE voice router
@@ -53,7 +78,7 @@ impl HirariAmeApp {
                     range_status.set("MPE MASTER RANGE FAILED".to_owned());
                 }
             });
-        let views: Vec<View> = vec![
+        let mut views: Vec<View> = vec![
             icon("midi"),
             View::Text("MPE".to_owned()),
             View::HStack(vec![toggle_button.into(), range_button.into()]),
@@ -68,6 +93,16 @@ impl HirariAmeApp {
                     .to_owned(),
             ),
         ];
+        let voice_lines = core
+            .map(|core| mpe_voice_lines(&core.mpe_voices_json()))
+            .unwrap_or_default();
+        if voice_lines.is_empty() {
+            views.push(View::Caption("NO SOUNDING MPE VOICES".to_owned()));
+        } else {
+            for line in voice_lines {
+                views.push(View::Caption(line));
+            }
+        }
         View::Card(views)
     }
 }
@@ -228,5 +263,23 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn mpe_voice_lines_format_the_sounding_voices() {
+        assert_eq!(
+            mpe_voice_lines(
+                r#"[{"channel":2,"note":60,"pressure":0.5,"timbre":0.25,"pitch_bend":-0.5,"pitch_bend_range_semitones":48.0}]"#
+            ),
+            vec!["CH 2 / NOTE 60 / P 0.50 / T 0.25 / B -0.50 (+/-48 ST)"]
+        );
+        assert!(mpe_voice_lines("[]").is_empty());
+        assert!(mpe_voice_lines("not json").is_empty());
+        assert_eq!(
+            mpe_voice_lines(
+                r#"[{"channel":16,"note":127,"pressure":1.0,"timbre":1.0,"pitch_bend":1.0,"pitch_bend_range_semitones":96.0}]"#
+            ),
+            vec!["CH 16 / NOTE 127 / P 1.00 / T 1.00 / B +1.00 (+/-96 ST)"]
+        );
     }
 }

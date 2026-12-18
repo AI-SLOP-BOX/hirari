@@ -4568,6 +4568,9 @@ pub(in crate::ameui) struct PianoNoteExpressionDrag {
     pub(in crate::ameui) pitch: u8,
     pub(in crate::ameui) length_samples: u64,
     pub(in crate::ameui) parameter: hirari_core_bridge::mpe::NoteExpressionParameter,
+    /// Shift-drag draws a straight line from the press point to the
+    /// pointer instead of a freehand stroke.
+    pub(in crate::ameui) line: bool,
     pub(in crate::ameui) last_x: f64,
     pub(in crate::ameui) points: Vec<PianoNoteExpressionStrokePoint>,
 }

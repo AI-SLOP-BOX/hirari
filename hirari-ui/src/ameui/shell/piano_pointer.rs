@@ -286,6 +286,7 @@ impl HirariAmeApp {
                             pitch: note.pitch,
                             length_samples: end_sample.saturating_sub(start_sample).max(1),
                             parameter: piano_note_expression_parameter(),
+                            line: event.modifiers.shift,
                             last_x: event.x,
                             points: vec![PianoNoteExpressionStrokePoint {
                                 column_x,
@@ -383,6 +384,20 @@ impl HirariAmeApp {
                     }) else {
                         return false;
                     };
+                    if event.button == Some(ame_ui::event::PointerButton::Secondary) {
+                        // Right-click resets the nearest note's velocity to
+                        // the default as one undo entry (no entry when it
+                        // already is the default).
+                        if notes[global_index].velocity == 100 {
+                            self.status.set("VELOCITY 100".to_owned());
+                            return true;
+                        }
+                        let mut notes = notes.clone();
+                        notes[global_index].velocity = 100;
+                        self.replace_notes(notes);
+                        self.status.set("VELOCITY RESET TO 100".to_owned());
+                        return true;
+                    }
                     // Note velocities live in 1..=127 (the VEL-
                     // button clamp and the commit clamp): the lane
                     // floor maps to raw 0, clamped here so the live
@@ -548,19 +563,27 @@ impl HirariAmeApp {
                     let value = note_expression_at_lane_y(self.piano_canvas_height, event.y as f32);
                     let column_x = event.x.round().max(0.0) as i32;
                     let beat = f64::from(geometry.beat_at_x(column_x as f32));
-                    if drag.points.last().is_some_and(|point| {
-                        point.column_x == column_x && drag.last_x.round() as i32 == column_x
+                    let point = PianoNoteExpressionStrokePoint {
+                        column_x,
+                        beat,
+                        value,
+                    };
+                    if drag.line {
+                        // Shift draws a straight line: only the press
+                        // point and the current pointer point.
+                        drag.points.truncate(1);
+                        if drag.points[0].column_x != column_x {
+                            drag.points.push(point);
+                        }
+                    } else if drag.points.last().is_some_and(|last| {
+                        last.column_x == column_x && drag.last_x.round() as i32 == column_x
                     }) {
                         if let Some(last) = drag.points.last_mut() {
                             last.beat = beat;
                             last.value = value;
                         }
                     } else if drag.last_x.round() as i32 != column_x {
-                        drag.points.push(PianoNoteExpressionStrokePoint {
-                            column_x,
-                            beat,
-                            value,
-                        });
+                        drag.points.push(point);
                     }
                     drag.last_x = event.x;
                     self.status.set(format!("NOTE EXPRESSION {value:.2}"));
@@ -1327,6 +1350,49 @@ mod tests {
                 .expect("expression JSON must parse");
         assert_eq!(curves[0]["points"].as_array().expect("points").len(), 3);
         assert!(piano_note_expression_drag_snapshot().is_none());
+
+        // Shift-drag draws a straight line between the press and the
+        // pointer: intermediate moves add no points, and the painted span
+        // replaces the committed points inside it (columns 0 and 10 stay).
+        let mut line_down = pointer(CanvasPointerPhase::Down, 20.0, top);
+        line_down.modifiers.shift = true;
+        assert!(app.on_piano_pointer(line_down));
+        assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Moved, 35.0, center)));
+        assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Moved, 50.0, bottom)));
+        let preview = piano_note_expression_drag_snapshot().expect("line drag must be active");
+        assert_eq!(
+            preview
+                .points
+                .iter()
+                .map(|point| (point.column_x, point.value))
+                .collect::<Vec<_>>(),
+            vec![(20, 1.0), (50, -1.0)],
+            "the line keeps only the press point and the pointer point"
+        );
+        assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Up, 50.0, bottom)));
+        let curves: serde_json::Value =
+            serde_json::from_str(&core.midi_note_expression_json(track, start, 60))
+                .expect("expression JSON must parse");
+        let line: Vec<(u64, f64)> = curves[0]["points"]
+            .as_array()
+            .expect("points")
+            .iter()
+            .map(|point| {
+                (
+                    point["offset_samples"].as_u64().expect("offset"),
+                    point["value"].as_f64().expect("value"),
+                )
+            })
+            .collect();
+        assert_eq!(line.len(), 4);
+        assert_eq!(line[0], (0, 0.0));
+        assert_eq!(line[1], (core.beats_to_samples(1.0), 1.0));
+        assert_eq!(line[2].0, core.beats_to_samples(2.0));
+        assert!((line[2].1 - 1.0).abs() < 1.0e-5);
+        assert_eq!(line[3].0, core.beats_to_samples(5.0));
+        assert!((line[3].1 + 1.0).abs() < 1.0e-5);
+        assert_eq!(app.status.get(), "NOTE EXPRESSION 4 POINTS");
+
         set_piano_controller_lane(PianoControllerLane::Velocity);
         set_piano_note_expression_parameter(NoteExpressionParameter::Timbre);
     }
@@ -1400,5 +1466,41 @@ mod tests {
         assert!(crate::ameui::shell::draw_piano::piano_controller_drag_snapshot().is_some());
         assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Cancelled, 60.0, top_y)));
         set_piano_controller_lane(lane_before);
+    }
+
+    #[test]
+    fn velocity_lane_right_click_resets_the_nearest_note_to_default() {
+        let (mut app, core, track) = velocity_test_app();
+        let x = f64::from(velocity_bar_x(
+            &app.piano_geometry,
+            &app.piano_notes.get()[0],
+        ));
+        let mut reset = pointer(CanvasPointerPhase::Down, x, 180.0);
+        reset.button = Some(ame_ui::event::PointerButton::Secondary);
+        assert!(app.on_piano_pointer(reset));
+        assert_eq!(engine_velocities(&core), vec![100, 80, 70]);
+        assert_eq!(mirror_velocities(&app), vec![100, 80, 70]);
+        assert_eq!(app.status.get(), "VELOCITY RESET TO 100");
+        assert!(app.piano_velocity_drag.is_none(), "no drag is armed");
+
+        // One undo step restores the previous velocity.
+        core.undo();
+        assert_eq!(engine_velocities(&core), vec![90, 80, 70]);
+        app.refresh_arrange_state(&core);
+        assert_eq!(mirror_velocities(&app), vec![90, 80, 70]);
+
+        // Resetting the already-default velocity reports without an edit.
+        core.set_midi_note(
+            track,
+            60,
+            100,
+            core.beats_to_samples(1.0),
+            core.beats_to_samples(0.5),
+        );
+        app.refresh_arrange_state(&core);
+        let mut already = pointer(CanvasPointerPhase::Down, x, 180.0);
+        already.button = Some(ame_ui::event::PointerButton::Secondary);
+        assert!(app.on_piano_pointer(already));
+        assert_eq!(app.status.get(), "VELOCITY 100");
     }
 }
