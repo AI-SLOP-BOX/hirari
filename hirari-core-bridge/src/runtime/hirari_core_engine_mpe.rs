@@ -1,7 +1,9 @@
 use crate::mpe_manager::{
-    hirari_mpe_manager_copy_voices, hirari_mpe_manager_enabled, hirari_mpe_manager_frequency_multiplier,
-    hirari_mpe_manager_set_enabled, hirari_mpe_manager_voice_count, MpeVoiceSnapshot,
-    MPE_MEMBER_VOICES,
+    hirari_mpe_manager_copy_voices, hirari_mpe_manager_enabled,
+    hirari_mpe_manager_frequency_multiplier, hirari_mpe_manager_master_pitch_bend_range,
+    hirari_mpe_manager_pitch_bend_range, hirari_mpe_manager_set_enabled,
+    hirari_mpe_manager_set_master_pitch_bend_range, hirari_mpe_manager_voice_count,
+    MpeVoiceSnapshot, MPE_MEMBER_VOICES,
 };
 use std::ffi::c_void;
 
@@ -22,9 +24,8 @@ impl HirariCore {
     /// it off releases the sounding voices; the per-channel pitch bend
     /// sensitivity survives until the project changes.
     pub fn set_mpe_enabled(&self, enabled: bool) -> bool {
-        self.mpe_manager_ptr().is_some_and(|manager| unsafe {
-            hirari_mpe_manager_set_enabled(manager, enabled)
-        })
+        self.mpe_manager_ptr()
+            .is_some_and(|manager| unsafe { hirari_mpe_manager_set_enabled(manager, enabled) })
     }
 
     pub fn mpe_enabled(&self) -> bool {
@@ -33,8 +34,32 @@ impl HirariCore {
     }
 
     pub fn mpe_voice_count(&self) -> u32 {
-        self.mpe_manager_ptr()
-            .map_or(0, |manager| unsafe { hirari_mpe_manager_voice_count(manager) })
+        self.mpe_manager_ptr().map_or(0, |manager| unsafe {
+            hirari_mpe_manager_voice_count(manager)
+        })
+    }
+
+    /// The zone's effective master-channel pitch-bend sensitivity
+    /// (semitones); 0.0 when the engine is unavailable.
+    pub fn mpe_master_pitch_bend_range(&self) -> f32 {
+        self.mpe_manager_ptr().map_or(0.0, |manager| unsafe {
+            hirari_mpe_manager_master_pitch_bend_range(manager)
+        })
+    }
+
+    /// Sets the master-channel pitch-bend sensitivity (0.0..=96 semitones).
+    pub fn set_mpe_master_pitch_bend_range(&self, semitones: f32) -> bool {
+        self.mpe_manager_ptr().is_some_and(|manager| unsafe {
+            hirari_mpe_manager_set_master_pitch_bend_range(manager, semitones)
+        })
+    }
+
+    /// The effective pitch-bend sensitivity of member channel
+    /// `channel` (2..=16); 0.0 for any other channel.
+    pub fn mpe_pitch_bend_range(&self, channel: u32) -> f32 {
+        self.mpe_manager_ptr().map_or(0.0, |manager| unsafe {
+            hirari_mpe_manager_pitch_bend_range(manager, channel)
+        })
     }
 
     /// The frequency ratio of one member channel's sounding note (channels
@@ -51,9 +76,8 @@ impl HirariCore {
             return "[]".to_owned();
         };
         let mut voices = [MpeVoiceSnapshot::default(); MPE_MEMBER_VOICES];
-        let count = unsafe {
-            hirari_mpe_manager_copy_voices(manager, voices.as_mut_ptr(), voices.len())
-        };
+        let count =
+            unsafe { hirari_mpe_manager_copy_voices(manager, voices.as_mut_ptr(), voices.len()) };
         let voices: Vec<_> = voices[..count]
             .iter()
             .map(|voice| {
@@ -107,10 +131,23 @@ mod mpe_core_tests {
             serde_json::from_str(&core.mpe_state_json()).expect("state JSON must parse");
         assert_eq!(state["enabled"], serde_json::json!(true));
 
+        // Zone and note pitch-bend sensitivity readouts and the master
+        // range setter follow the same shared 0..=96 range.
+        assert_eq!(core.mpe_master_pitch_bend_range(), 2.0);
+        assert_eq!(core.mpe_pitch_bend_range(2), 48.0);
+        assert!(!core.set_mpe_master_pitch_bend_range(f32::NAN));
+        assert!(!core.set_mpe_master_pitch_bend_range(96.5));
+        assert!(core.set_mpe_master_pitch_bend_range(6.0));
+        assert_eq!(core.mpe_master_pitch_bend_range(), 6.0);
+        assert_eq!(core.mpe_pitch_bend_range(2), 48.0);
+        assert_eq!(core.mpe_pitch_bend_range(3), 48.0);
+        assert_eq!(core.mpe_pitch_bend_range(1), 0.0);
+
         // A new project clears the router in place and turns MPE back off.
         core.new_project();
         assert!(!core.mpe_enabled());
         assert_eq!(core.mpe_voice_count(), 0);
+        assert_eq!(core.mpe_master_pitch_bend_range(), 2.0);
         assert!(core.set_mpe_enabled(true));
         assert!(core.mpe_enabled());
     }

@@ -64,8 +64,7 @@ impl MemberVoice {
     /// The channel's effective pitch bend sensitivity: RPN 0 semitones
     /// plus its fine cents, capped at the MPE ceiling.
     fn effective_range(&self) -> f32 {
-        (self.note_range + f32::from(self.note_range_cents) / 100.0)
-            .min(MPE_MAX_PITCH_BEND_RANGE)
+        (self.note_range + f32::from(self.note_range_cents) / 100.0).min(MPE_MAX_PITCH_BEND_RANGE)
     }
 }
 
@@ -353,6 +352,37 @@ impl MpeManager {
         true
     }
 
+    /// The zone's effective master-channel pitch-bend sensitivity:
+    /// the RPN 0 master semitones plus its fine cents, capped at the ceiling.
+    pub fn master_pitch_bend_range(&self) -> f32 {
+        (self.master_range + f32::from(self.master_range_cents) / 100.0)
+            .min(MPE_MAX_PITCH_BEND_RANGE)
+    }
+
+    /// The effective pitch-bend sensitivity of member channel `channel`
+    /// (2..=16); 0.0 for any channel outside the member range.
+    pub fn note_pitch_bend_range(&self, channel: u32) -> f32 {
+        let Ok(channel) = u8::try_from(channel) else {
+            return 0.0;
+        };
+        if !(MPE_FIRST_MEMBER_CHANNEL..=MPE_LAST_MEMBER_CHANNEL).contains(&channel) {
+            return 0.0;
+        }
+        self.voices[usize::from(channel - MPE_FIRST_MEMBER_CHANNEL)].effective_range()
+    }
+
+    /// Sets the zone-wide master-channel pitch-bend sensitivity in
+    /// semitones (RPN 0 on channel 1), clearing its fine cents; values
+    /// must be finite in 0.0..=96 and a refusal leaves the range alone.
+    pub fn set_master_pitch_bend_range(&mut self, semitones: f32) -> bool {
+        if !semitones.is_finite() || !(0.0..=MPE_MAX_PITCH_BEND_RANGE).contains(&semitones) {
+            return false;
+        }
+        self.master_range = semitones;
+        self.master_range_cents = 0;
+        true
+    }
+
     /// The frequency ratio for one member channel's sounding note: the
     /// per-note bend at its channel's sensitivity plus the master bend at
     /// the master sensitivity, in twelve-tone equal temperament. Inactive or
@@ -368,10 +398,8 @@ impl MpeManager {
         if !voice.active {
             return 1.0;
         }
-        let master_range = (self.master_range + f32::from(self.master_range_cents) / 100.0)
-            .min(MPE_MAX_PITCH_BEND_RANGE);
         let semitones = f64::from(voice.pitch_bend * voice.effective_range())
-            + f64::from(self.master_bend * master_range);
+            + f64::from(self.master_bend * self.master_pitch_bend_range());
         2.0f64.powf(semitones / 12.0)
     }
 
@@ -510,9 +538,8 @@ pub unsafe extern "C" fn hirari_mpe_manager_note_for_channel(
     state: *const c_void,
     channel: u32,
 ) -> i32 {
-    unsafe { state.cast::<MpeManager>().as_ref() }.map_or(-1, |manager| {
-        manager.note_for_channel(channel)
-    })
+    unsafe { state.cast::<MpeManager>().as_ref() }
+        .map_or(-1, |manager| manager.note_for_channel(channel))
 }
 
 #[no_mangle]
@@ -520,9 +547,8 @@ pub unsafe extern "C" fn hirari_mpe_manager_frequency_multiplier(
     state: *const c_void,
     channel: u32,
 ) -> f64 {
-    unsafe { state.cast::<MpeManager>().as_ref() }.map_or(1.0, |manager| {
-        manager.frequency_multiplier(channel)
-    })
+    unsafe { state.cast::<MpeManager>().as_ref() }
+        .map_or(1.0, |manager| manager.frequency_multiplier(channel))
 }
 
 /// Copies the sounding member-channel voices in channel order.
@@ -561,6 +587,31 @@ pub unsafe extern "C" fn hirari_mpe_manager_copy_voices(
 #[no_mangle]
 pub unsafe extern "C" fn hirari_mpe_manager_audit(state: *const c_void) -> bool {
     unsafe { state.cast::<MpeManager>().as_ref() }.is_some_and(MpeManager::audit)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hirari_mpe_manager_master_pitch_bend_range(state: *const c_void) -> f32 {
+    unsafe { state.cast::<MpeManager>().as_ref() }.map_or(0.0, MpeManager::master_pitch_bend_range)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hirari_mpe_manager_pitch_bend_range(
+    state: *const c_void,
+    channel: u32,
+) -> f32 {
+    unsafe { state.cast::<MpeManager>().as_ref() }
+        .map_or(0.0, |manager| manager.note_pitch_bend_range(channel))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hirari_mpe_manager_set_master_pitch_bend_range(
+    state: *mut c_void,
+    semitones: f32,
+) -> bool {
+    let Some(manager) = (unsafe { state.cast::<MpeManager>().as_mut() }) else {
+        return false;
+    };
+    manager.set_master_pitch_bend_range(semitones)
 }
 
 #[cfg(test)]

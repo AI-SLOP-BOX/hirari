@@ -28,11 +28,40 @@ impl HirariAmeApp {
                 }
             });
         let voices = core.map_or(0, |core| core.mpe_voice_count());
+        let master_range = core.map_or(0.0, |core| core.mpe_master_pitch_bend_range());
+        let range_core = self.core.clone();
+        let range_status = self.mpe_status.clone();
+        let range_button = ButtonView::new(format!("MASTER +/-{master_range:.0} ST"))
+            .action_id("mpe.master_range")
+            .secondary()
+            .tooltip("Cycle the zone master-channel pitch-bend sensitivity (2 / 6 / 12 / 24 / 48 / 2 semitones)")
+            .on_press(move |_| {
+                let Some(core) = &range_core else {
+                    range_status.set("MPE UNAVAILABLE".to_owned());
+                    return;
+                };
+                let next = match core.mpe_master_pitch_bend_range() {
+                    value if value < 6.0 => 6.0,
+                    value if value < 12.0 => 12.0,
+                    value if value < 24.0 => 24.0,
+                    value if value < 48.0 => 48.0,
+                    _ => 2.0,
+                };
+                if core.set_mpe_master_pitch_bend_range(next) {
+                    range_status.set(format!("MPE MASTER BEND RANGE +/-{next:.0} ST"));
+                } else {
+                    range_status.set("MPE MASTER RANGE FAILED".to_owned());
+                }
+            });
         let views: Vec<View> = vec![
             icon("midi"),
             View::Text("MPE".to_owned()),
-            View::HStack(vec![toggle_button.into()]),
+            View::HStack(vec![toggle_button.into(), range_button.into()]),
             View::Caption(format!("{voices} SOUNDING MPE VOICE(S)")),
+            View::Caption(format!(
+                "MASTER BEND RANGE: +/-{master_range:.1} ST / NOTE CH 2: +/-{:.1} ST",
+                core.map_or(0.0, |core| core.mpe_pitch_bend_range(2))
+            )),
             View::Caption(self.mpe_status.get()),
             View::Caption(
                 "MPE: master channel 1 bend, member channels 2-16 carry per-note pitch, pressure and timbre. Live MIDI on MIDI and Instrument tracks feeds the project voice router."
@@ -115,6 +144,86 @@ mod tests {
                     "MPE UNAVAILABLE",
                     "toggling without a core must report on the card status"
                 );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn mpe_master_range_button_cycles_the_zone_sensitivity() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                assert_eq!(core.mpe_master_pitch_bend_range(), 2.0);
+                app.workspace_screen.set("MIDI".to_owned());
+                app.show_genesis.set(false);
+                app.show_mpe.set(true);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1600,
+                    },
+                )
+                .unwrap();
+                let range = harness
+                    .find_button_by_action("mpe.master_range")
+                    .expect("master range button must paint");
+                let _ = harness.click_button(range);
+                assert_eq!(core.mpe_master_pitch_bend_range(), 6.0);
+                assert_eq!(
+                    harness.app().mpe_status.get(),
+                    "MPE MASTER BEND RANGE +/-6 ST"
+                );
+                let _ = harness.click_button(range);
+                assert_eq!(core.mpe_master_pitch_bend_range(), 12.0);
+                assert_eq!(
+                    harness.app().mpe_status.get(),
+                    "MPE MASTER BEND RANGE +/-12 ST"
+                );
+                let _ = harness.click_button(range);
+                assert_eq!(core.mpe_master_pitch_bend_range(), 24.0);
+                let _ = harness.click_button(range);
+                assert_eq!(core.mpe_master_pitch_bend_range(), 48.0);
+                let _ = harness.click_button(range);
+                assert_eq!(core.mpe_master_pitch_bend_range(), 2.0);
+                // The member channel's own 48-semitone default is untouched.
+                assert_eq!(core.mpe_pitch_bend_range(2), 48.0);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn mpe_master_range_button_reports_without_a_core() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                app.core = None;
+                app.workspace_screen.set("MIDI".to_owned());
+                app.show_genesis.set(false);
+                app.show_mpe.set(true);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1600,
+                    },
+                )
+                .unwrap();
+                harness.app().mpe_status.set(String::new());
+                let range = harness
+                    .find_button_by_action("mpe.master_range")
+                    .expect("master range button must paint without a core");
+                let _ = harness.click_button(range);
+                assert_eq!(harness.app().mpe_status.get(), "MPE UNAVAILABLE");
             })
             .unwrap()
             .join()

@@ -16,9 +16,7 @@ fn send(manager: *mut c_void, messages: &[&[u8]]) -> usize {
     let mut routed = 0;
     for message in messages {
         let data = message_events(&[message]);
-        if unsafe {
-            hirari_mpe_manager_process_message(manager, data[0].as_ptr(), message.len())
-        } {
+        if unsafe { hirari_mpe_manager_process_message(manager, data[0].as_ptr(), message.len()) } {
             routed += 1;
         }
     }
@@ -27,9 +25,8 @@ fn send(manager: *mut c_void, messages: &[&[u8]]) -> usize {
 
 fn snapshot(manager: *mut c_void, channel: u32) -> Option<MpeVoiceSnapshot> {
     let mut voices = [MpeVoiceSnapshot::default(); MPE_MEMBER_VOICES];
-    let count = unsafe {
-        hirari_mpe_manager_copy_voices(manager, voices.as_mut_ptr(), voices.len())
-    };
+    let count =
+        unsafe { hirari_mpe_manager_copy_voices(manager, voices.as_mut_ptr(), voices.len()) };
     voices[..count]
         .iter()
         .copied()
@@ -47,9 +44,18 @@ fn member_channel_messages_route_one_voice_with_its_expression() {
     assert_eq!(send(manager, &[&[0x90, 60, 100], &[0x8f, 60, 0]]), 0);
     assert_eq!(send(manager, &[&[0x91, 60, 100]]), 1);
     assert_eq!(unsafe { hirari_mpe_manager_voice_count(manager) }, 1);
-    assert_eq!(unsafe { hirari_mpe_manager_note_for_channel(manager, 2) }, 60);
-    assert_eq!(unsafe { hirari_mpe_manager_note_for_channel(manager, 3) }, -1);
-    assert_eq!(unsafe { hirari_mpe_manager_note_for_channel(manager, 1) }, -1);
+    assert_eq!(
+        unsafe { hirari_mpe_manager_note_for_channel(manager, 2) },
+        60
+    );
+    assert_eq!(
+        unsafe { hirari_mpe_manager_note_for_channel(manager, 3) },
+        -1
+    );
+    assert_eq!(
+        unsafe { hirari_mpe_manager_note_for_channel(manager, 1) },
+        -1
+    );
 
     // Pressure, poly pressure, timbre (CC 74) and per-note bend land on the
     // one voice that owns channel 2; the master channel does not touch it.
@@ -75,8 +81,14 @@ fn member_channel_messages_route_one_voice_with_its_expression() {
     assert_eq!(voice.pitch_bend_range_semitones, 48.0);
     // 0.5 * 48 = 24 semitones: two octaves up.
     let multiplier = unsafe { hirari_mpe_manager_frequency_multiplier(manager, 2) };
-    assert!((multiplier - 4.0).abs() < 1.0e-12, "multiplier {multiplier}");
-    assert_eq!(unsafe { hirari_mpe_manager_frequency_multiplier(manager, 3) }, 1.0);
+    assert!(
+        (multiplier - 4.0).abs() < 1.0e-12,
+        "multiplier {multiplier}"
+    );
+    assert_eq!(
+        unsafe { hirari_mpe_manager_frequency_multiplier(manager, 3) },
+        1.0
+    );
     assert!(unsafe { hirari_mpe_manager_audit(manager) });
 
     // A stale note-off for another pitch leaves the voice sounding; the
@@ -85,8 +97,14 @@ fn member_channel_messages_route_one_voice_with_its_expression() {
     assert_eq!(unsafe { hirari_mpe_manager_voice_count(manager) }, 1);
     assert_eq!(send(manager, &[&[0x81, 60, 0]]), 1);
     assert_eq!(unsafe { hirari_mpe_manager_voice_count(manager) }, 0);
-    assert_eq!(unsafe { hirari_mpe_manager_note_for_channel(manager, 2) }, -1);
-    assert_eq!(unsafe { hirari_mpe_manager_frequency_multiplier(manager, 2) }, 1.0);
+    assert_eq!(
+        unsafe { hirari_mpe_manager_note_for_channel(manager, 2) },
+        -1
+    );
+    assert_eq!(
+        unsafe { hirari_mpe_manager_frequency_multiplier(manager, 2) },
+        1.0
+    );
     assert!(unsafe { hirari_mpe_manager_audit(manager) });
     unsafe { hirari_mpe_manager_destroy(manager) };
 }
@@ -102,7 +120,10 @@ fn master_channel_bend_moves_every_member_voice() {
     let expected = 2.0f64.powf(1.0 / 12.0);
     for channel in [2u32, 5] {
         let multiplier = unsafe { hirari_mpe_manager_frequency_multiplier(manager, channel) };
-        assert!((multiplier - expected).abs() < 1.0e-9, "{channel}: {multiplier}");
+        assert!(
+            (multiplier - expected).abs() < 1.0e-9,
+            "{channel}: {multiplier}"
+        );
     }
     // Centre bend restores both voices.
     assert_eq!(send(manager, &[&[0xe0, 0x00, 0x40]]), 1);
@@ -123,10 +144,7 @@ fn rpn_zero_sets_per_note_and_master_sensitivities() {
     assert_eq!(send(manager, &[&[0x91, 60, 100]]), 1);
     // RPN 0 on channel 2: two semitones per note.
     assert_eq!(
-        send(
-            manager,
-            &[&[0xb1, 101, 0], &[0xb1, 100, 0], &[0xb1, 6, 2]]
-        ),
+        send(manager, &[&[0xb1, 101, 0], &[0xb1, 100, 0], &[0xb1, 6, 2]]),
         3
     );
     let voice = snapshot(manager, 2).expect("voice must still sound");
@@ -147,10 +165,7 @@ fn rpn_zero_sets_per_note_and_master_sensitivities() {
 
     // A different RPN addressed does not change the sensitivity.
     assert_eq!(
-        send(
-            manager,
-            &[&[0xb1, 101, 1], &[0xb1, 100, 0], &[0xb1, 6, 24]]
-        ),
+        send(manager, &[&[0xb1, 101, 1], &[0xb1, 100, 0], &[0xb1, 6, 24]]),
         2
     );
     let voice = snapshot(manager, 2).expect("voice must still sound");
@@ -158,13 +173,13 @@ fn rpn_zero_sets_per_note_and_master_sensitivities() {
 
     // Master RPN 0: twelve semitones for the zone-wide bend.
     assert_eq!(
-        send(
-            manager,
-            &[&[0xb0, 101, 0], &[0xb0, 100, 0], &[0xb0, 6, 12]]
-        ),
+        send(manager, &[&[0xb0, 101, 0], &[0xb0, 100, 0], &[0xb0, 6, 12]]),
         3
     );
-    assert_eq!(send(manager, &[&[0xe1, 0x00, 0x20], &[0xe0, 0x00, 0x20]]), 2);
+    assert_eq!(
+        send(manager, &[&[0xe1, 0x00, 0x20], &[0xe0, 0x00, 0x20]]),
+        2
+    );
     // Per-note -1 semitone plus master -6 semitones: -7 semitones.
     let multiplier = unsafe { hirari_mpe_manager_frequency_multiplier(manager, 2) };
     assert!(
@@ -199,11 +214,7 @@ fn rpn_zero_sets_per_note_and_master_sensitivities() {
     assert_eq!(
         send(
             manager,
-            &[
-                &[0xb1, 6, 127],
-                &[0xb1, 38, 99],
-                &[0xb1, 38, 127],
-            ]
+            &[&[0xb1, 6, 127], &[0xb1, 38, 99], &[0xb1, 38, 127],]
         ),
         3
     );
@@ -227,14 +238,82 @@ fn rpn_zero_sets_per_note_and_master_sensitivities() {
 }
 
 #[test]
+fn master_range_setter_and_readouts_feed_the_voice_bend() {
+    let manager = hirari_mpe_manager_create();
+    assert!(unsafe { hirari_mpe_manager_set_enabled(manager, true) });
+    assert_eq!(
+        unsafe { hirari_mpe_manager_master_pitch_bend_range(manager) },
+        2.0
+    );
+    assert_eq!(
+        unsafe { hirari_mpe_manager_pitch_bend_range(manager, 2) },
+        48.0
+    );
+    assert_eq!(
+        unsafe { hirari_mpe_manager_pitch_bend_range(manager, 1) },
+        0.0
+    );
+    assert_eq!(
+        unsafe { hirari_mpe_manager_pitch_bend_range(manager, 17) },
+        0.0
+    );
+    for rejected in [f32::NAN, -1.0, 96.5] {
+        assert!(!unsafe { hirari_mpe_manager_set_master_pitch_bend_range(manager, rejected) });
+        assert_eq!(
+            unsafe { hirari_mpe_manager_master_pitch_bend_range(manager) },
+            2.0
+        );
+    }
+    assert!(unsafe { hirari_mpe_manager_set_master_pitch_bend_range(manager, 6.0) });
+    assert_eq!(
+        unsafe { hirari_mpe_manager_master_pitch_bend_range(manager) },
+        6.0
+    );
+    // Member bend -0.5 (-24 semitones) plus master +0.5 * 6 (+3 semitones).
+    assert_eq!(
+        send(
+            manager,
+            &[&[0x91, 60, 100], &[0xe1, 0x00, 0x20], &[0xe0, 0x00, 0x60],]
+        ),
+        3
+    );
+    let multiplier = unsafe { hirari_mpe_manager_frequency_multiplier(manager, 2) };
+    assert!(
+        (multiplier - 2.0f64.powf(-21.0 / 12.0)).abs() < 1.0e-12,
+        "multiplier {multiplier}"
+    );
+    // RPN 0 on the master replaces its range (and clears the fine cents).
+    assert_eq!(
+        send(manager, &[&[0xb0, 101, 0], &[0xb0, 100, 0], &[0xb0, 6, 12]]),
+        3
+    );
+    assert_eq!(
+        unsafe { hirari_mpe_manager_master_pitch_bend_range(manager) },
+        12.0
+    );
+    assert_eq!(
+        unsafe { hirari_mpe_manager_pitch_bend_range(manager, 2) },
+        48.0
+    );
+    assert!(unsafe { hirari_mpe_manager_audit(manager) });
+    unsafe { hirari_mpe_manager_destroy(manager) };
+}
+
+#[test]
 fn channel_utilities_release_reset_and_disabling_clears_voices() {
     let manager = hirari_mpe_manager_create();
     // While disabled, nothing routes and every readout is neutral.
     assert_eq!(send(manager, &[&[0x91, 60, 100]]), 0);
     assert!(!unsafe { hirari_mpe_manager_enabled(manager) });
     assert_eq!(unsafe { hirari_mpe_manager_voice_count(manager) }, 0);
-    assert_eq!(unsafe { hirari_mpe_manager_note_for_channel(manager, 2) }, -1);
-    assert_eq!(unsafe { hirari_mpe_manager_frequency_multiplier(manager, 2) }, 1.0);
+    assert_eq!(
+        unsafe { hirari_mpe_manager_note_for_channel(manager, 2) },
+        -1
+    );
+    assert_eq!(
+        unsafe { hirari_mpe_manager_frequency_multiplier(manager, 2) },
+        1.0
+    );
 
     assert!(unsafe { hirari_mpe_manager_set_enabled(manager, true) });
     assert_eq!(
@@ -255,7 +334,9 @@ fn channel_utilities_release_reset_and_disabling_clears_voices() {
     assert_eq!(unsafe { hirari_mpe_manager_voice_count(manager) }, 0);
     assert_eq!(send(manager, &[&[0x91, 60, 100]]), 1);
     assert_eq!(
-        snapshot(manager, 2).expect("voice must sound").pitch_bend_range_semitones,
+        snapshot(manager, 2)
+            .expect("voice must sound")
+            .pitch_bend_range_semitones,
         2.0
     );
     // Disabling releases voices and keeps the sensitivity.
@@ -264,7 +345,9 @@ fn channel_utilities_release_reset_and_disabling_clears_voices() {
     assert!(unsafe { hirari_mpe_manager_set_enabled(manager, true) });
     assert_eq!(send(manager, &[&[0x91, 60, 100]]), 1);
     assert_eq!(
-        snapshot(manager, 2).expect("voice must sound").pitch_bend_range_semitones,
+        snapshot(manager, 2)
+            .expect("voice must sound")
+            .pitch_bend_range_semitones,
         2.0
     );
     // Reset all controllers clears expression and restores default ranges.
@@ -280,7 +363,10 @@ fn channel_utilities_release_reset_and_disabling_clears_voices() {
     assert!(unsafe { hirari_mpe_manager_audit(manager) });
     assert!(unsafe { hirari_mpe_manager_set_enabled(manager, true) });
     assert_eq!(send(manager, &[&[0x91, 64, 100]]), 1);
-    assert_eq!(unsafe { hirari_mpe_manager_note_for_channel(manager, 2) }, 64);
+    assert_eq!(
+        unsafe { hirari_mpe_manager_note_for_channel(manager, 2) },
+        64
+    );
 
     // Malformed input is ignored without poisoning the state.
     for message in [&[][..], &[0x91][..], &[0x91, 60][..], &[0xb1, 74][..]] {
@@ -289,15 +375,16 @@ fn channel_utilities_release_reset_and_disabling_clears_voices() {
             hirari_mpe_manager_process_message(manager, data[0].as_ptr(), message.len())
         });
     }
-    assert!(!unsafe {
-        hirari_mpe_manager_process_message(manager, std::ptr::null(), 3)
-    });
+    assert!(!unsafe { hirari_mpe_manager_process_message(manager, std::ptr::null(), 3) });
     assert!(unsafe { hirari_mpe_manager_audit(manager) });
     unsafe { hirari_mpe_manager_destroy(manager) };
 
     // Null handles report neutral values rather than panicking.
     assert!(!unsafe { hirari_mpe_manager_audit(std::ptr::null()) });
-    assert_eq!(unsafe { hirari_mpe_manager_voice_count(std::ptr::null()) }, 0);
+    assert_eq!(
+        unsafe { hirari_mpe_manager_voice_count(std::ptr::null()) },
+        0
+    );
     assert_eq!(
         unsafe { hirari_mpe_manager_note_for_channel(std::ptr::null(), 2) },
         -1
