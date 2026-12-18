@@ -27,6 +27,7 @@ mod pool_card;
 mod project_bar;
 mod recording_recovery_card;
 mod sends_card;
+mod spatial_card;
 mod spotlight_card;
 mod stacks_card;
 mod step_seq_card;

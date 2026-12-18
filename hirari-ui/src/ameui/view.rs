@@ -1104,6 +1104,7 @@ impl HirariAmeApp {
         let note_expression_card = self.note_expression_card_view();
         let audio_edit_card = self.audio_edit_card_view();
         let flex_card = self.flex_card_view();
+        let spatial_card = self.spatial_card_view();
         let stacks_card = self.stacks_card_view();
         let comping_card = self.comping_card_view();
         let master_card = self.master_card_view();
@@ -2930,7 +2931,13 @@ impl HirariAmeApp {
                 }
             }
             "AUDIO" => {
-                page_views.extend([waveform_card, audio_edit_card, flex_card, comping_card]);
+                page_views.extend([
+                    waveform_card,
+                    audio_edit_card,
+                    flex_card,
+                    spatial_card,
+                    comping_card,
+                ]);
                 page_views.push(self.recording_recovery_card());
                 page_views.push(openutau_card);
             }

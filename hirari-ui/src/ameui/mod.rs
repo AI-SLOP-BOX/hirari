@@ -1395,6 +1395,10 @@ pub struct HirariAmeApp {
     /// Piano roll track (0 = unset; defaults to the first track with
     /// notes) and its parsed notes.
     piano_track: State<u32>,
+    /// Spatial audio speaker layout cycler (stereo / quad / 5.1 / 7.1 / 7.1.4).
+    spatial_layout: State<String>,
+    /// Spatial card status line (position moves, HRTF install/clear).
+    spatial_status: State<String>,
     /// Add-track footer kind cycler index:
     /// 0=Audio, 1=MIDI, 2=Instrument, 3=Vocal, 4=Bus, 5=Aux.
     add_track_kind: State<u32>,
@@ -2150,6 +2154,8 @@ pub fn create_app(
         selected_midi_onsets: Cell::new(None),
         clip_peaks: context.state(HashMap::new()),
         piano_track: context.state(0u32),
+        spatial_layout: context.state("7.1.4".to_owned()),
+        spatial_status: context.state("SPATIAL READY".to_owned()),
         add_track_kind: context.state(0u32),
         piano_notes: context.state(Vec::<PianoNote>::new()),
         piano_notes_clipboard: context.state(Vec::<PianoNote>::new()),

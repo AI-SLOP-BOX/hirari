@@ -209,6 +209,8 @@ pub mod hirari_wavetable_synth;
 pub mod history;
 #[path = "routing/immersive.rs"]
 pub mod immersive;
+#[path = "routing/spatial_audio.rs"]
+pub mod spatial_audio;
 #[path = "plugins/internal_plugin_catalog.rs"]
 pub mod internal_plugin_catalog;
 #[path = "project/interchange.rs"]

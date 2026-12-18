@@ -6,6 +6,7 @@ include!("hirari_core_arrangement_midi_editing.rs");
 include!("hirari_core_arrangement_midi_expression.rs");
 include!("hirari_core_arrangement_midi_upsert.rs");
 include!("hirari_core_arrangement_spatial.rs");
+include!("hirari_core_spatial_audio.rs");
 include!("hirari_core_arrangement_history.rs");
 include!("hirari_core_arrangement_scale.rs");
 include!("hirari_core_arrangement_project_io.rs");
