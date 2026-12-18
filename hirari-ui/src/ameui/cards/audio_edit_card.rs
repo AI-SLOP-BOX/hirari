@@ -2092,6 +2092,12 @@ impl HirariAmeApp {
                 "pitch_shift_formant",
                 12.0,
             );
+            let dop_add_formant = add_dop_step(
+                "DOP +FORMANT +12",
+                "audioedit.dop.add_formant",
+                "formant_shift",
+                12.0,
+            );
             let dop_apply_core = self.core.clone();
             let dop_apply_feedback = self.transport_feedback.clone();
             let dop_apply_refresh = self.tracks.clone();
@@ -2138,6 +2144,7 @@ impl HirariAmeApp {
                 dop_add_reverse,
                 dop_add_pitch,
                 dop_add_pitch_formant,
+                dop_add_formant,
                 dop_apply.into(),
                 dop_clear.into(),
             ])];
@@ -2227,6 +2234,7 @@ impl HirariAmeApp {
                     "reverse" => "REVERSE".to_owned(),
                     "pitch_shift" => format!("PITCH {:+.2} st", parameter),
                     "pitch_shift_formant" => format!("PITCH(F) {:+.2} st", parameter),
+                    "formant_shift" => format!("FORMANT {:+.2} st", parameter),
                     other => format!("{} {:.2}", other.to_uppercase(), parameter),
                 };
                 dop_rows.push(View::HStack(vec![
@@ -3024,6 +3032,24 @@ mod tests {
         assert_eq!(steps.len(), 2);
         assert_eq!(steps[1]["operation"], "pitch_shift_formant");
         assert_eq!(steps[1]["parameter"], 12.0);
+
+        // The formant-only shift button appends formant_shift.
+        let add_formant = harness
+            .find_button_by_action("audioedit.dop.add_formant")
+            .expect("DOP formant button must paint");
+        assert!(harness.click_button(add_formant).unwrap());
+        assert_eq!(
+            harness.app().transport_feedback.get().as_deref(),
+            Some("DOP FORMANT_SHIFT ADDED")
+        );
+        harness.refresh().unwrap();
+        let history: serde_json::Value =
+            serde_json::from_str(&core.region_processing_history_json(track, clip_id as u32))
+                .expect("history JSON");
+        let steps = history["steps"].as_array().expect("steps");
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[2]["operation"], "formant_shift");
+        assert_eq!(steps[2]["parameter"], 12.0);
 
         let _ = std::fs::remove_file(&wav);
     }

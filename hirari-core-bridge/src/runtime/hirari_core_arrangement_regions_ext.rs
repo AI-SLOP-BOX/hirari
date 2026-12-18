@@ -5048,6 +5048,23 @@ impl HirariCore {
                     outcome.applied += 1;
                     outcome.changed = true;
                 }
+                RegionProcessOp::FormantShift { semitones } => {
+                    let peak = interleaved
+                        .iter()
+                        .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+                    if semitones.abs() < 1.0e-9 || peak == 0.0 {
+                        continue;
+                    }
+                    formant_shift_interleaved(
+                        &mut interleaved,
+                        channels_usize,
+                        span_usize,
+                        source_rate,
+                        semitones as f32,
+                    )?;
+                    outcome.applied += 1;
+                    outcome.changed = true;
+                }
                 RegionProcessOp::Reverse => {
                     if span_usize <= 1 {
                         continue;
@@ -5368,6 +5385,9 @@ enum RegionProcessOp {
         semitones: f64,
         preserve_formant: bool,
     },
+    FormantShift {
+        semitones: f64,
+    },
 }
 
 impl RegionProcessOp {
@@ -5396,6 +5416,11 @@ impl RegionProcessOp {
                 semitones: f64::from(parameter),
                 preserve_formant: true,
             },
+            "formant_shift" | "formantshift" | "formant-shift" | "formant" => {
+                RegionProcessOp::FormantShift {
+                    semitones: f64::from(parameter),
+                }
+            }
             _ => return None,
         };
         Some(op)
@@ -5420,6 +5445,11 @@ impl RegionProcessOp {
             {
                 Err("invalid_pitch_semitones")
             }
+            RegionProcessOp::FormantShift { semitones }
+                if !semitones.is_finite() || semitones.abs() > 24.0 =>
+            {
+                Err("invalid_formant_semitones")
+            }
             _ => Ok(()),
         }
     }
@@ -5437,6 +5467,7 @@ impl RegionProcessOp {
                 ..
             } => "pitch-shift-formant",
             RegionProcessOp::PitchShift { .. } => "pitch-shift",
+            RegionProcessOp::FormantShift { .. } => "formant-shift",
         }
     }
 
@@ -5455,6 +5486,7 @@ impl RegionProcessOp {
                 ..
             } => "Formant-Preserving Pitch Shift Region",
             RegionProcessOp::PitchShift { .. } => "Pitch Shift Region",
+            RegionProcessOp::FormantShift { .. } => "Formant Shift Region",
         }
     }
 }
@@ -5483,6 +5515,47 @@ fn pitch_shift_interleaved(
     semitones: f32,
     preserve_formant: bool,
 ) -> Result<(), &'static str> {
+    spectral_stretch_interleaved(
+        interleaved,
+        channels,
+        span,
+        sample_rate,
+        semitones,
+        0.0,
+        preserve_formant,
+    )
+}
+
+/// Offline formant shift (no transposition): moves the spectral envelope
+/// while the fundamental stays in place, same length and latency
+/// alignment as the pitch shift.
+fn formant_shift_interleaved(
+    interleaved: &mut [f32],
+    channels: usize,
+    span: usize,
+    sample_rate: f64,
+    semitones: f32,
+) -> Result<(), &'static str> {
+    spectral_stretch_interleaved(
+        interleaved,
+        channels,
+        span,
+        sample_rate,
+        0.0,
+        semitones,
+        false,
+    )
+}
+
+fn spectral_stretch_interleaved(
+    interleaved: &mut [f32],
+    channels: usize,
+    span: usize,
+    sample_rate: f64,
+    transpose_semitones: f32,
+    formant_semitones: f32,
+    formant_compensation: bool,
+) -> Result<(), &'static str> {
     if channels == 0 || span == 0 {
         return Ok(());
     }
@@ -5491,8 +5564,8 @@ fn pitch_shift_interleaved(
     }
     let mut kernel = crate::signalsmith_stretch::SignalsmithStretch::new();
     kernel.preset_default(channels, sample_rate as f32, true);
-    kernel.set_transpose_semitones(semitones, 0.0);
-    kernel.set_formant_semitones(0.0, preserve_formant);
+    kernel.set_transpose_semitones(transpose_semitones, 0.0);
+    kernel.set_formant_semitones(formant_semitones, formant_compensation);
     // The kernel delays its output by input_latency + output_latency
     // samples: prepend that much silence, then write each output sample
     // back latency_pad earlier so the result lines up with the input.
@@ -6423,6 +6496,74 @@ mod region_process_tests {
             (down_hz - 220.0).abs() < 12.0,
             "formant octave down {down_hz} Hz"
         );
+
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn processing_chain_formant_shift_changes_the_harmonic_balance() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let directory = fixture_directory("dop-formant");
+        let frames: u32 = 24_000;
+        let (track, region) = seed_region(&core, &directory, frames, |frame| {
+            let seconds = frame as f32 / 48_000.0;
+            let mut sample = 0.0f32;
+            for harmonic in 1..=8 {
+                let phase = std::f32::consts::TAU * 220.0 * harmonic as f32 * seconds;
+                sample += phase.sin() / harmonic as f32;
+            }
+            (sample * 0.08 * 32_767.0) as i16
+        });
+        let before = read_region_samples(&core, track, region, frames);
+        let frequency_of = |samples: &[f32]| -> f32 {
+            let mut previous = 0.0f32;
+            let mut crossings = 0u32;
+            for sample in samples {
+                if previous <= 0.0 && *sample > 0.0 {
+                    crossings += 1;
+                }
+                previous = *sample;
+            }
+            crossings as f32 * 48_000.0 / samples.len() as f32
+        };
+        assert!((frequency_of(&before) - 220.0).abs() < 10.0);
+
+        assert!(core.append_region_processing(track, region, 1, "formant_shift", 12.0, true));
+        assert!(core.apply_region_processing_chain(track, region));
+        let after = read_region_samples(&core, track, region, frames);
+        assert_eq!(after.len(), frames as usize);
+        assert!(after.iter().all(|sample| sample.is_finite()));
+        assert!(peak(&after) > 0.05, "formant shift must carry signal");
+        // Shifting the formant up brightens the harmonic stack: the
+        // zero-crossing rate rises from the 220 Hz fundamental rate even
+        // though no transposition was requested.
+        let brightened = frequency_of(&after);
+        assert!(
+            brightened > 300.0,
+            "formant shift up must brighten the stack, got {brightened} Hz"
+        );
+        // ...while the spectral envelope move changes the waveform.
+        let changed = before
+            .iter()
+            .zip(&after)
+            .filter(|(left, right)| (*left - *right).abs() > 0.005)
+            .count();
+        assert!(
+            changed > frames as usize / 4,
+            "formant shift must reshape the waveform ({changed} samples changed)"
+        );
+
+        // Out-of-range formant is refused before the audio is touched.
+        let kept = after.clone();
+        assert!(core.append_region_processing(track, region, 2, "formant_shift", 30.0, true));
+        assert!(!core.apply_region_processing_chain(track, region));
+        let diagnostic: serde_json::Value = serde_json::from_str(
+            &core.apply_region_processing_chain_diagnostic_json(track, region),
+        )
+        .expect("diagnostic JSON");
+        assert_eq!(diagnostic["code"], "invalid_formant_semitones");
+        assert_eq!(read_region_samples(&core, track, region, frames), kept);
 
         let _ = std::fs::remove_dir_all(&directory);
     }
