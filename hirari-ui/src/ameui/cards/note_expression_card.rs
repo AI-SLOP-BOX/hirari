@@ -189,6 +189,65 @@ impl HirariAmeApp {
             button("CLEAR CURVES", "note_expr.clear", None),
         ]));
         views.push(View::Caption(self.note_expr_status.get()));
+        let copy_core = self.core.clone();
+        let copy_notes = self.piano_notes.clone();
+        let copy_selected = self.selected_note.clone();
+        let copy_multi = self.selected_notes.clone();
+        let copy_locked = self.arrange_locked.clone();
+        let copy_status = self.note_expr_status.clone();
+        let copy_button = ButtonView::new("COPY TO SELECTED")
+            .action_id("note_expr.copy_selected")
+            .secondary()
+            .disabled(self.arrange_locked.get())
+            .tooltip(
+                "Copy this note's expression curves onto the other selected notes (one undo entry)",
+            )
+            .on_press(move |_| {
+                if copy_locked.get() {
+                    return;
+                }
+                let Some(core) = &copy_core else {
+                    copy_status.set("NOTE EXPRESSION COPY FAILED".to_owned());
+                    return;
+                };
+                let index = copy_selected.get();
+                let Some(source) = index.and_then(|index| copy_notes.get().get(index).cloned())
+                else {
+                    copy_status.set("NOTE EXPRESSION NEEDS A SELECTED NOTE".to_owned());
+                    return;
+                };
+                let targets: Vec<(u64, u8)> = copy_multi
+                    .get()
+                    .into_iter()
+                    .filter(|selected| Some(*selected) != index)
+                    .filter_map(|selected| copy_notes.get().get(selected).cloned())
+                    .map(|note| {
+                        (
+                            core.beats_to_samples(f64::from(note.start_beat.max(0.0))),
+                            note.pitch,
+                        )
+                    })
+                    .collect();
+                if targets.is_empty() {
+                    copy_status.set("NOTE EXPRESSION NEEDS ANOTHER SELECTED NOTE".to_owned());
+                    return;
+                }
+                let start = core.beats_to_samples(f64::from(source.start_beat.max(0.0)));
+                let copied = core.copy_midi_note_expression(
+                    source.track_id,
+                    start,
+                    source.pitch,
+                    targets,
+                    None,
+                );
+                if copied > 0 {
+                    copy_status.set(format!("NOTE EXPRESSION COPIED TO {copied} NOTES"));
+                } else {
+                    copy_status.set("NOTE EXPRESSION COPY FAILED".to_owned());
+                }
+            });
+        views.push(View::HStack(vec![copy_button.into()]));
+        views.push(View::Caption(self.note_expr_status.get()));
         views.push(View::Caption(
             "Each curve ramps 0.0 -> 1.0 across the selected note as one undo step; CLEAR removes every curve on the note.".to_owned(),
         ));
@@ -333,6 +392,91 @@ mod tests {
                     "NOTE EXPRESSION PITCH CURVE SET"
                 );
                 assert_ne!(core.midi_note_expression_json(track, 0, 60), "[]");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn note_expression_copies_to_the_other_selected_notes() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let track = core.add_midi_track();
+                assert_ne!(track, 0);
+                let first_start = core.beats_to_samples(0.0);
+                let first_length = core.beats_to_samples(1.0) - first_start;
+                let second_start = core.beats_to_samples(2.0);
+                core.set_midi_note(track, 60, 100, first_start, first_length);
+                core.set_midi_note(track, 64, 100, second_start, first_length);
+                assert!(core.set_midi_note_expression(
+                    track,
+                    first_start,
+                    60,
+                    hirari_core_bridge::mpe::NoteExpressionParameter::Pitch,
+                    vec![hirari_core_bridge::mpe::NoteExpressionPoint {
+                        offset_samples: 0,
+                        value: 0.75,
+                    }],
+                ));
+                app.show_genesis.set(false);
+                app.workspace_screen.set("MIDI".to_owned());
+                app.piano_track.set(track);
+                app.refresh_arrange_state(&core);
+                let first = app
+                    .piano_notes
+                    .get()
+                    .iter()
+                    .position(|note| note.pitch == 60)
+                    .expect("first note must mirror");
+                let second = app
+                    .piano_notes
+                    .get()
+                    .iter()
+                    .position(|note| note.pitch == 64)
+                    .expect("second note must mirror");
+                app.selected_note.set(Some(first));
+                app.selected_notes.set(vec![second]);
+                app.show_note_expr.set(true);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1400,
+                    },
+                )
+                .unwrap();
+                let copy = harness
+                    .find_button_by_action("note_expr.copy_selected")
+                    .expect("copy button must paint");
+                assert!(harness.click_button(copy).unwrap());
+                assert_eq!(
+                    harness.app().note_expr_status.get(),
+                    "NOTE EXPRESSION COPIED TO 1 NOTES"
+                );
+                let copied: serde_json::Value =
+                    serde_json::from_str(&core.midi_note_expression_json(track, second_start, 64))
+                        .expect("expression JSON");
+                assert_eq!(copied.as_array().expect("curves").len(), 1);
+                assert_eq!(copied[0]["parameter"], serde_json::json!("pitch"));
+                assert_eq!(copied[0]["points"][0]["value"].as_f64(), Some(0.75));
+
+                // Without another selected note the copy reports and writes
+                // nothing; the source note stays untouched by its own copy.
+                harness.app().selected_notes.set(Vec::new());
+                harness.refresh().unwrap();
+                let copy = harness
+                    .find_button_by_action("note_expr.copy_selected")
+                    .expect("copy button must still paint");
+                assert!(harness.click_button(copy).unwrap());
+                assert_eq!(
+                    harness.app().note_expr_status.get(),
+                    "NOTE EXPRESSION NEEDS ANOTHER SELECTED NOTE"
+                );
             })
             .unwrap()
             .join()

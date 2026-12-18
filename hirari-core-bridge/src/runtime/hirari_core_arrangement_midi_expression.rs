@@ -401,3 +401,100 @@ impl HirariCore {
         .to_string()
     }
 }
+
+impl HirariCore {
+    /// Copies per-note expression curves from one note to other notes on
+    /// the same track, as Cubase's copy/paste of note expression does it:
+    /// with `parameter == None` every curve of the source replaces the
+    /// target's curves; with `Some(parameter)` only that parameter is
+    /// copied. Points beyond a shorter target note are dropped (a curve
+    /// that empties is removed from the target). One undo step; returns
+    /// the number of notes whose curves changed, 0 on refusal.
+    pub fn copy_midi_note_expression(
+        &self,
+        track_id: u32,
+        source_start: u64,
+        source_pitch: u8,
+        targets: Vec<(u64, u8)>,
+        parameter: Option<NoteExpressionParameter>,
+    ) -> usize {
+        if track_id == 0
+            || source_pitch > 127
+            || targets.is_empty()
+            || targets.len() > 1_000_000
+            || targets.iter().any(|(_, pitch)| *pitch > 127)
+            || parameter.is_some_and(|parameter| !note_expression_parameter_valid(parameter))
+        {
+            return 0;
+        }
+        let targets: std::collections::BTreeSet<(u64, u8)> =
+            targets.into_iter().filter(|(_, pitch)| *pitch <= 127).collect();
+        let mut copied = 0usize;
+        self.mutate_midi_note_contracts(true, |notes| {
+            let Some(source) = notes
+                .iter()
+                .find(|note| {
+                    note.track_id == track_id
+                        && note.start_sample == source_start
+                        && note.pitch == source_pitch
+                })
+                .map(|note| note.note_expression.clone())
+            else {
+                return false;
+            };
+            let curves: Vec<(NoteExpressionParameter, Vec<NoteExpressionPoint>)> = source
+                .into_iter()
+                .filter(|(source_parameter, _)| {
+                    parameter.is_none_or(|parameter| parameter == *source_parameter)
+                })
+                .collect();
+            if curves.is_empty() {
+                return false;
+            }
+            for note in notes.iter_mut() {
+                if note.track_id != track_id
+                    || !targets.contains(&(note.start_sample, note.pitch))
+                    || (note.start_sample == source_start && note.pitch == source_pitch)
+                {
+                    continue;
+                }
+                let truncated: Vec<(NoteExpressionParameter, Vec<NoteExpressionPoint>)> = curves
+                    .iter()
+                    .filter_map(|(source_parameter, points)| {
+                        let kept: Vec<NoteExpressionPoint> = points
+                            .iter()
+                            .copied()
+                            .take_while(|point| point.offset_samples <= note.length_samples)
+                            .collect();
+                        (!kept.is_empty()).then_some((*source_parameter, kept))
+                    })
+                    .collect();
+                let next: Vec<(NoteExpressionParameter, Vec<NoteExpressionPoint>)> =
+                    match parameter {
+                        None => truncated,
+                        Some(parameter) => {
+                            let mut expression: Vec<_> = note
+                                .note_expression
+                                .iter()
+                                .filter(|(existing, _)| *existing != parameter)
+                                .cloned()
+                                .collect();
+                            if let Some(curve) =
+                                truncated.into_iter().find(|(source, _)| *source == parameter)
+                            {
+                                expression.push(curve);
+                            }
+                            expression.sort_by(|left, right| left.0.cmp(&right.0));
+                            expression
+                        }
+                    };
+                if next != note.note_expression {
+                    note.note_expression = next;
+                    copied += 1;
+                }
+            }
+            copied > 0
+        });
+        copied
+    }
+}

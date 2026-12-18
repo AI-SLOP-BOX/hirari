@@ -508,3 +508,132 @@ fn note_expression_curves_render_back_into_controller_lanes() {
     assert_eq!(invalid["ok"], serde_json::json!(false));
     assert_eq!(invalid["code"], serde_json::json!("invalid_track"));
 }
+
+#[test]
+fn note_expression_copies_to_selected_notes_with_length_truncation() {
+    use crate::mpe::{NoteExpressionParameter, NoteExpressionPoint};
+
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core");
+    assert!(core.apply_audio_config(48_000, 1_024));
+    let track = core.add_midi_track();
+    assert_ne!(track, 0);
+    let other = core.add_midi_track();
+    assert_ne!(other, 0);
+    let mut source = note_expression_test_note(track);
+    source.start_sample = 0;
+    source.length_samples = 1_000;
+    let mut short = note_expression_test_note(track);
+    short.start_sample = 2_000;
+    short.length_samples = 400;
+    let mut long = note_expression_test_note(track);
+    long.start_sample = 4_000;
+    long.length_samples = 2_000;
+    let mut foreign = note_expression_test_note(other);
+    foreign.start_sample = 0;
+    assert!(core.replace_midi_note_contracts(vec![source, short, long, foreign], true));
+    assert!(core.set_midi_note_expression(
+        track,
+        0,
+        60,
+        NoteExpressionParameter::Pitch,
+        vec![
+            NoteExpressionPoint {
+                offset_samples: 0,
+                value: -1.0,
+            },
+            NoteExpressionPoint {
+                offset_samples: 1_000,
+                value: 1.0,
+            },
+        ],
+    ));
+    assert!(core.set_midi_note_expression(
+        track,
+        2_000,
+        60,
+        NoteExpressionParameter::Pitch,
+        vec![NoteExpressionPoint {
+            offset_samples: 0,
+            value: 0.25,
+        }],
+    ));
+    assert!(core.set_midi_note_expression(
+        track,
+        2_000,
+        60,
+        NoteExpressionParameter::Pressure,
+        vec![NoteExpressionPoint {
+            offset_samples: 0,
+            value: 0.5,
+        }],
+    ));
+
+    // Only the selected parameter is copied: the source's Pitch lands on
+    // both targets, truncated to the shorter note, which keeps its Pressure.
+    assert_eq!(
+        core.copy_midi_note_expression(
+            track,
+            0,
+            60,
+            vec![(2_000, 60), (4_000, 60), (2_000, 60)],
+            Some(NoteExpressionParameter::Pitch),
+        ),
+        2
+    );
+    let copied: serde_json::Value = serde_json::from_str(
+        &core.midi_note_expression_json(track, 2_000, 60),
+    )
+    .expect("expression JSON");
+    assert_eq!(copied.as_array().expect("curves").len(), 2);
+    assert_eq!(copied[0]["parameter"], serde_json::json!("pitch"));
+    assert_eq!(copied[0]["points"].as_array().expect("points").len(), 1);
+    assert_eq!(copied[0]["points"][0]["offset_samples"], 0);
+    assert_eq!(copied[0]["points"][0]["value"].as_f64(), Some(-1.0));
+    assert_eq!(copied[1]["parameter"], serde_json::json!("pressure"));
+    let copied_long: serde_json::Value = serde_json::from_str(
+        &core.midi_note_expression_json(track, 4_000, 60),
+    )
+    .expect("expression JSON");
+    assert_eq!(copied_long[0]["points"].as_array().expect("points").len(), 2);
+    assert_eq!(copied_long[0]["points"][1]["value"].as_f64(), Some(1.0));
+
+    // Copying every curve replaces all of the target's curves; the source
+    // and the other track's note are untouched. A track without curves
+    // copies nothing.
+    assert_eq!(
+        core.copy_midi_note_expression(track, 0, 60, vec![(2_000, 60)], None),
+        1
+    );
+    let all: serde_json::Value = serde_json::from_str(
+        &core.midi_note_expression_json(track, 2_000, 60),
+    )
+    .expect("expression JSON");
+    assert_eq!(all.as_array().expect("curves").len(), 1);
+    assert_eq!(all[0]["parameter"], serde_json::json!("pitch"));
+    assert_eq!(all[0]["points"].as_array().expect("points").len(), 1);
+    assert_eq!(
+        core.copy_midi_note_expression(track, 0, 60, vec![(4_000, 61)], None),
+        0
+    );
+    assert_eq!(
+        core.copy_midi_note_expression(other, 0, 60, vec![(0, 60)], None),
+        0
+    );
+
+    // One undo step reverts the last copy; refusals write nothing.
+    core.undo();
+    let undone: serde_json::Value = serde_json::from_str(
+        &core.midi_note_expression_json(track, 2_000, 60),
+    )
+    .expect("expression JSON");
+    assert_eq!(undone.as_array().expect("curves").len(), 2);
+    assert_eq!(
+        core.copy_midi_note_expression(0, 0, 60, vec![(2_000, 60)], None),
+        0
+    );
+    assert_eq!(
+        core.copy_midi_note_expression(track, 0, 60, Vec::new(), None),
+        0
+    );
+}
