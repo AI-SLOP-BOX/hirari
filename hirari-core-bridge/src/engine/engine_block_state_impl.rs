@@ -148,6 +148,26 @@ impl EngineBlockState {
         }
     }
 
+    /// Sends one playback note-expression message as raw MIDI into the
+    /// owning track's plugin buffer at `offset` within the block.
+    pub(super) fn expression_message(
+        &self,
+        view: View,
+        expression: crate::midi_expression_playback::PlaybackExpression,
+        offset: u64,
+    ) {
+        let target = view.track_id(expression.track_id);
+        if target.is_null() || !self.midi_input(target) {
+            return;
+        }
+        let midi = self.plugin_midi(target);
+        if midi.is_null() || unsafe { hirari_midi_buffer_remaining_capacity(midi) } == 0 {
+            return;
+        }
+        let (bytes, size) = crate::midi_expression_playback::expression_midi_bytes(expression);
+        unsafe { hirari_midi_buffer_add(midi, offset, bytes.as_ptr(), size, 0) };
+    }
+
     pub(super) fn note_on(
         &self,
         track: *mut c_void,
@@ -502,6 +522,16 @@ impl EngineBlockState {
                 &tracks_to_chase[..chase_count],
             )
         };
+        if playback_active {
+            let state = self;
+            crate::midi_expression_playback::schedule_block(
+                self.midi_expressions.cast_const(),
+                playhead..playhead.saturating_add(u64::from(frames)),
+                |expression, offset| {
+                    state.expression_message(view, expression, offset);
+                },
+            );
+        }
         // Live audition drains after the head clear (which emptied each
         // track's input at block head) and after timeline staging, so a
         // panic reconcile above cannot release a live note-on drained

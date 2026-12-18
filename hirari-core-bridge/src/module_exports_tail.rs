@@ -53,6 +53,8 @@ pub mod wavetable_oscillator;
 pub mod stem_separator_validation;
 #[path = "midi/mpe_manager.rs"]
 pub mod mpe_manager;
+#[path = "midi/midi_expression_playback.rs"]
+pub mod midi_expression_playback;
 #[path = "support/forensic_journaler.rs"]
 pub mod forensic_journaler;
 #[path = "support/forensic_scratchpad.rs"]

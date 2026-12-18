@@ -579,3 +579,31 @@ impl HirariCore {
         })
     }
 }
+
+impl HirariCore {
+    /// Diagnostic: the published playback expression messages in one block
+    /// (time order), read back from the engine's expression store.
+    pub(crate) fn midi_expression_playback_events(
+        &self,
+        from_sample: u64,
+        frames: u32,
+    ) -> Vec<crate::midi_expression_playback::PlaybackExpression> {
+        use crate::midi_expression_playback::PlaybackExpression;
+        let Some(engine) = self.engine_opt() else {
+            return Vec::new();
+        };
+        let store = crate::get_unified_engine(engine).midi_expression_store();
+        let mut events = vec![PlaybackExpression::default(); 64];
+        let count = unsafe {
+            crate::midi_expression_playback::hirari_midi_expression_store_schedule_block(
+                store as *const std::ffi::c_void,
+                from_sample,
+                frames,
+                events.as_mut_ptr(),
+                events.len(),
+            )
+        };
+        events.truncate(count);
+        events
+    }
+}

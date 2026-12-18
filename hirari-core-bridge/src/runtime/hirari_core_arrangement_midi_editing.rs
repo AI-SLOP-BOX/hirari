@@ -643,6 +643,7 @@ impl HirariCore {
             Ok(entry_id) => entry_id,
             Err(()) => return false,
         };
+        self.publish_midi_expressions(engine, &notes);
         let next_rates = midi_rates_for_notes(&notes);
         *metadata = notes;
         *rates = next_rates;
@@ -849,5 +850,12 @@ impl HirariCore {
             })
             .collect::<Vec<_>>();
         serde_json::to_string(&enriched).unwrap_or_else(|_| "[]".to_owned())
+    }
+}
+
+impl HirariCore {
+    fn publish_midi_expressions(&self, engine: &crate::AudioEngine, notes: &[MidiNoteContract]) {
+        let events = crate::midi_expression_playback::playback_expressions_from_notes(notes);
+        let _ = engine.publish_midi_expressions(events);
     }
 }

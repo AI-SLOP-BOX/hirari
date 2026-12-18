@@ -197,6 +197,9 @@ pub struct HirariEngineBlockHandles {
     pub rings: *mut c_void,
     pub midi_clock: *mut c_void,
     pub midi_snapshots: *mut c_void,
+    /// The project's playback expression points: every pitch-bend, CC and
+    /// channel-pressure message the notes schedule for the audio callback.
+    pub midi_expressions: *mut c_void,
     pub preview_synth: *mut c_void,
     pub preview_sampler: *mut c_void,
     pub mpe: *mut c_void,
@@ -331,6 +334,7 @@ pub struct EngineBlockState {
     rings: *mut c_void,
     midi_clock: *mut c_void,
     midi_snapshots: *mut c_void,
+    midi_expressions: *mut c_void,
     preview_synth: *mut c_void,
     preview_sampler: *mut c_void,
     mpe: *mut c_void,

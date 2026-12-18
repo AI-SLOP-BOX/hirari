@@ -758,3 +758,68 @@ fn note_expression_points_upsert_in_offset_order() {
     assert_eq!(curves[0]["points"].as_array().expect("points").len(), 3);
     assert_eq!(curves[0]["points"][1]["value"].as_f64(), Some(0.75));
 }
+
+#[test]
+fn note_expression_points_publish_for_playback_blocks() {
+    use crate::mpe::{NoteExpressionParameter, NoteExpressionPoint};
+
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core");
+    assert!(core.apply_audio_config(44_100, 128));
+    let track = core.add_midi_track();
+    assert_ne!(track, 0);
+    core.set_midi_note(track, 60, 100, 0, 96);
+    assert!(core.set_midi_note_expression(
+        track,
+        0,
+        60,
+        NoteExpressionParameter::Pitch,
+        vec![
+            NoteExpressionPoint {
+                offset_samples: 0,
+                value: -1.0,
+            },
+            NoteExpressionPoint {
+                offset_samples: 32,
+                value: 0.5,
+            },
+            NoteExpressionPoint {
+                offset_samples: 64,
+                value: 1.0,
+            },
+        ],
+    ));
+    assert!(core.set_midi_note_expression(
+        track,
+        0,
+        60,
+        NoteExpressionParameter::Controller(74),
+        vec![NoteExpressionPoint {
+            offset_samples: 80,
+            value: 0.75,
+        }],
+    ));
+
+    let first = core.midi_expression_playback_events(0, 64);
+    assert_eq!(first.len(), 2);
+    assert_eq!((first[0].sample, first[0].kind, first[0].channel), (0, 0, 1));
+    assert_eq!(first[0].value, -8_192);
+    assert_eq!((first[1].sample, first[1].kind, first[1].value), (32, 0, 4_096));
+    let second = core.midi_expression_playback_events(64, 64);
+    assert_eq!(second.len(), 2);
+    assert_eq!((second[0].sample, second[0].kind, second[0].value), (64, 0, 8_191));
+    assert_eq!(
+        (
+            second[1].sample,
+            second[1].kind,
+            second[1].controller,
+            second[1].value
+        ),
+        (80, 1, 74, 111)
+    );
+    assert!(core.midi_expression_playback_events(128, 64).is_empty());
+
+    // A new project clears the published playback expressions.
+    core.new_project();
+    assert!(core.midi_expression_playback_events(0, 64).is_empty());
+}

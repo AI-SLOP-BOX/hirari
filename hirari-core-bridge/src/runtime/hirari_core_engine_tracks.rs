@@ -1052,6 +1052,7 @@ impl HirariCore {
                 }
                 reset
             });
+            e.publish_midi_expressions(Vec::new());
         } else {
             self.reset_midi_authoring_transaction();
             self.scheduled_midi_notes.lock_recover().clear();

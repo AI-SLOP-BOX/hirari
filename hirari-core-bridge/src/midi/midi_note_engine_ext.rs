@@ -3,6 +3,7 @@
 //! the packed wire format are Rust-owned; only the store handle it renders
 //! with crosses back here.
 
+use crate::midi_expression_playback::{hirari_midi_expression_store_publish, PlaybackExpression};
 use std::ffi::c_void;
 
 use crate::midi_note_edit::{
@@ -367,6 +368,25 @@ impl crate::AudioEngine {
                 amount,
                 self.undo_state() as *mut c_void,
                 self.log_state() as *const c_void,
+            )
+        }
+    }
+}
+
+fn expression_store(engine: &crate::AudioEngine) -> *mut c_void {
+    let core: *const crate::HirariUnifiedEngine = crate::get_unified_engine(engine);
+    unsafe { (*core).midi_expression_store() as *mut c_void }
+}
+
+impl crate::AudioEngine {
+    /// Publishes the playable projection of the project's note-expression
+    /// curves for the audio callback's playback blocks.
+    pub(crate) fn publish_midi_expressions(&self, events: Vec<PlaybackExpression>) -> bool {
+        unsafe {
+            hirari_midi_expression_store_publish(
+                expression_store(self),
+                events.as_ptr(),
+                events.len(),
             )
         }
     }

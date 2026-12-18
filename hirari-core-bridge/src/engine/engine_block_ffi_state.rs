@@ -105,6 +105,7 @@ pub unsafe extern "C" fn hirari_engine_block_create(
         rings: handles.rings,
         midi_clock: handles.midi_clock,
         midi_snapshots: handles.midi_snapshots,
+        midi_expressions: handles.midi_expressions,
         preview_synth: handles.preview_synth,
         preview_sampler: handles.preview_sampler,
         mpe: handles.mpe,

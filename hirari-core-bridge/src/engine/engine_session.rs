@@ -134,7 +134,8 @@ pub const H_HYDRATION_GUARD: u32 = 30;
 /// the caller's planes into it every block, so building it per callback would
 /// put a malloc/free pair on the realtime thread.
 pub const H_CALLBACK_WRAP: u32 = 31;
-const HANDLE_COUNT: usize = 32;
+pub const H_MIDI_EXPRESSION_STORE: u32 = 32;
+const HANDLE_COUNT: usize = 33;
 
 /// The bags built so far, keyed by the engine host that built them. Rust code
 /// driven from a `void* host` callback argument reads a store through this map;
@@ -212,6 +213,8 @@ extern "C" {
     fn hirari_sidechain_routes_destroy(state: *mut c_void);
     fn hirari_midi_snapshot_store_create() -> *mut c_void;
     fn hirari_midi_snapshot_store_destroy(store: *mut c_void);
+    fn hirari_midi_expression_store_create() -> *mut c_void;
+    fn hirari_midi_expression_store_destroy(state: *mut c_void);
     fn hirari_native_pdc_create() -> *mut c_void;
     fn hirari_native_pdc_destroy(state: *mut c_void);
     fn hirari_native_pdc_bind_control_thread(state: *const c_void) -> bool;
@@ -268,6 +271,8 @@ impl EngineSession {
         handles[H_ENGINE_RINGS as usize] = unsafe { hirari_engine_rings_create() };
         handles[H_MIDI_PLAYBACK_CLOCK as usize] = unsafe { hirari_midi_playback_clock_create() };
         handles[H_MIDI_SNAPSHOT_STORE as usize] = unsafe { hirari_midi_snapshot_store_create() };
+        handles[H_MIDI_EXPRESSION_STORE as usize] =
+            unsafe { hirari_midi_expression_store_create() };
         handles[H_MPE_STATE as usize] = unsafe { hirari_mpe_state_create() };
         handles[H_PREVIEW_SYNTH as usize] = unsafe { hirari_preview_synth_create() };
         handles[H_PREVIEW_SAMPLER as usize] = unsafe { hirari_preview_sampler_create() };
@@ -314,6 +319,7 @@ impl EngineSession {
                 rings: handles[H_ENGINE_RINGS as usize],
                 midi_clock: handles[H_MIDI_PLAYBACK_CLOCK as usize],
                 midi_snapshots: handles[H_MIDI_SNAPSHOT_STORE as usize],
+                midi_expressions: handles[H_MIDI_EXPRESSION_STORE as usize],
                 preview_synth: handles[H_PREVIEW_SYNTH as usize],
                 preview_sampler: handles[H_PREVIEW_SAMPLER as usize],
                 mpe: handles[H_MPE_STATE as usize],
@@ -355,6 +361,7 @@ impl EngineSession {
             hirari_bounce_session_destroy(take(self, H_BOUNCE_SESSION));
             hirari_engine_rings_destroy(take(self, H_ENGINE_RINGS));
             hirari_midi_snapshot_store_destroy(take(self, H_MIDI_SNAPSHOT_STORE));
+            hirari_midi_expression_store_destroy(take(self, H_MIDI_EXPRESSION_STORE));
             hirari_midi_playback_clock_destroy(take(self, H_MIDI_PLAYBACK_CLOCK));
             hirari_control_room_state_destroy(take(self, H_CONTROL_ROOM));
             hirari_native_pdc_destroy(take(self, H_PDC));

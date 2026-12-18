@@ -643,6 +643,10 @@ impl HirariUnifiedEngine {
         self.handle(H_MIDI_SNAPSHOT_STORE) as usize
     }
 
+    pub fn midi_expression_store(&self) -> usize {
+        self.handle(crate::engine_session::H_MIDI_EXPRESSION_STORE) as usize
+    }
+
     pub fn midi_learn_state(&self) -> usize {
         self.handle(H_MIDI_LEARN) as usize
     }
