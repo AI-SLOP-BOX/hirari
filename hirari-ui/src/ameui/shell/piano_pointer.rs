@@ -487,20 +487,82 @@ impl HirariAmeApp {
                         self.status.set("NOTE EXPRESSION FAILED".to_owned());
                         return true;
                     };
-                    let mut points: Vec<hirari_core_bridge::mpe::NoteExpressionPoint> = drag
-                        .points
+                    // The stroke paints only the columns it crosses:
+                    // existing points outside that span stay, points inside
+                    // it are replaced (the same merge idiom the CC lanes
+                    // use), and the stroke points come out in offset order.
+                    let painted: Vec<i32> = drag.points.iter().map(|p| p.column_x).collect();
+                    let span = painted
                         .iter()
-                        .map(|point| {
-                            let sample = core.beats_to_samples(point.beat.max(0.0));
-                            hirari_core_bridge::mpe::NoteExpressionPoint {
-                                offset_samples: sample.saturating_sub(drag.start_sample),
-                                value: point.value.clamp(-1.0, 1.0),
+                        .copied()
+                        .min()
+                        .zip(painted.iter().copied().max());
+                    let existing_tag = match drag.parameter {
+                        hirari_core_bridge::mpe::NoteExpressionParameter::Pitch => {
+                            "pitch".to_owned()
+                        }
+                        hirari_core_bridge::mpe::NoteExpressionParameter::Pressure => {
+                            "pressure".to_owned()
+                        }
+                        hirari_core_bridge::mpe::NoteExpressionParameter::Timbre => {
+                            "timbre".to_owned()
+                        }
+                        hirari_core_bridge::mpe::NoteExpressionParameter::Controller(
+                            controller,
+                        ) => {
+                            format!("controller:{controller}")
+                        }
+                    };
+                    let existing: serde_json::Value =
+                        serde_json::from_str(&core.midi_note_expression_json(
+                            drag.track_id,
+                            drag.start_sample,
+                            drag.pitch,
+                        ))
+                        .unwrap_or(serde_json::Value::Null);
+                    let mut merged: Vec<(u64, f32)> = Vec::new();
+                    for curve in existing.as_array().into_iter().flatten() {
+                        if curve["parameter"].as_str() != Some(existing_tag.as_str()) {
+                            continue;
+                        }
+                        for point in curve["points"].as_array().into_iter().flatten() {
+                            let Some(offset_samples) = point["offset_samples"].as_u64() else {
+                                continue;
+                            };
+                            let Some(value) = point["value"].as_f64() else {
+                                continue;
+                            };
+                            let sample = drag.start_sample.saturating_add(offset_samples);
+                            let column = geometry
+                                .x_for_beat(core.samples_to_beats(sample) as f32)
+                                .round() as i32;
+                            let inside =
+                                span.is_some_and(|(start, end)| column >= start && column <= end);
+                            if !inside && offset_samples <= drag.length_samples {
+                                merged.push((offset_samples, value as f32));
                             }
-                        })
-                        .filter(|point| point.offset_samples <= drag.length_samples)
-                        .collect();
-                    points.sort_by_key(|point| point.offset_samples);
-                    points.dedup_by_key(|point| point.offset_samples);
+                        }
+                    }
+                    for point in &drag.points {
+                        let sample = core.beats_to_samples(point.beat.max(0.0));
+                        let offset = sample.saturating_sub(drag.start_sample);
+                        if offset <= drag.length_samples {
+                            merged.push((offset, point.value.clamp(-1.0, 1.0)));
+                        }
+                    }
+                    merged.sort_by_key(|(offset, _)| *offset);
+                    let mut points: Vec<hirari_core_bridge::mpe::NoteExpressionPoint> = Vec::new();
+                    for (offset, value) in merged {
+                        match points.last_mut() {
+                            Some(last) if last.offset_samples == offset => {
+                                last.value = value;
+                            }
+                            _ => points.push(hirari_core_bridge::mpe::NoteExpressionPoint {
+                                offset_samples: offset,
+                                value,
+                            }),
+                        }
+                    }
                     if points.is_empty() {
                         self.status.set("NOTE EXPRESSION FAILED".to_owned());
                         return true;
@@ -1082,6 +1144,35 @@ mod tests {
             "the committed curve must mirror back into the UI note"
         );
 
+        // A second stroke only repaints the columns it crosses: points
+        // outside its span keep their committed values.
+        assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Down, 10.0, top)));
+        assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Moved, 30.0, center)));
+        assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Up, 30.0, center)));
+        let curves: serde_json::Value =
+            serde_json::from_str(&core.midi_note_expression_json(track, start, 60))
+                .expect("expression JSON must parse");
+        let merged: Vec<(u64, f64)> = curves[0]["points"]
+            .as_array()
+            .expect("points")
+            .iter()
+            .map(|point| {
+                (
+                    point["offset_samples"].as_u64().expect("offset"),
+                    point["value"].as_f64().expect("value"),
+                )
+            })
+            .collect();
+        assert_eq!(merged.len(), 4);
+        assert_eq!(merged[0], (0, 0.0));
+        assert_eq!(merged[1].0, core.beats_to_samples(1.0));
+        assert!((merged[1].1 - 1.0).abs() < 1.0e-5);
+        assert_eq!(merged[2].0, core.beats_to_samples(3.0));
+        assert!(merged[2].1.abs() < 1.0e-5);
+        assert_eq!(merged[3].0, core.beats_to_samples(4.0));
+        assert!((merged[3].1 + 1.0).abs() < 1.0e-5);
+        assert_eq!(app.status.get(), "NOTE EXPRESSION 4 POINTS");
+
         // A cancelled stroke leaves the committed curve untouched.
         assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Down, 0.0, center)));
         assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Moved, 10.0, top)));
@@ -1089,7 +1180,7 @@ mod tests {
         let curves: serde_json::Value =
             serde_json::from_str(&core.midi_note_expression_json(track, start, 60))
                 .expect("expression JSON must parse");
-        assert_eq!(curves[0]["points"].as_array().expect("points").len(), 3);
+        assert_eq!(curves[0]["points"].as_array().expect("points").len(), 4);
         assert!(piano_note_expression_drag_snapshot().is_none());
         set_piano_controller_lane(PianoControllerLane::Velocity);
         set_piano_note_expression_parameter(NoteExpressionParameter::Timbre);
