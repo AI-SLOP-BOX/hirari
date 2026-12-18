@@ -1,6 +1,7 @@
 //! Arrange-model canvas hit-testing, trim-edge selection, piano roll
 //! geometry and note lookup tables; split out of arrange_model.rs.
 use super::*;
+use hirari_core_bridge::mpe::{NoteExpressionParameter, NoteExpressionPoint};
 
 /// Minimum comp-take row height (px) for the drag-to-swipe gesture to
 /// engage. Rows are always *drawn* (see
@@ -472,6 +473,11 @@ pub struct PianoNote {
     /// (batch 533). Carried through notes_to_contracts like
     /// take_id.
     pub parenthesized: bool,
+    /// Per-note expression curves mirrored from the contract (Note
+    /// Expression / MPE): each entry pairs a parameter with its points,
+    /// ordered by offset from the note start with normalized -1..=1 values.
+    /// Carried through notes_to_contracts so UI note edits keep them.
+    pub note_expression: Vec<(NoteExpressionParameter, Vec<NoteExpressionPoint>)>,
 }
 
 /// Formats a MIDI pitch without underflowing at note 0 (`C-1`). Values above
@@ -594,6 +600,8 @@ pub(crate) fn try_parse_midi_notes_with_onsets(
         string_number: u8,
         #[serde(default)]
         parenthesized: bool,
+        #[serde(default)]
+        note_expression: Vec<(NoteExpressionParameter, Vec<NoteExpressionPoint>)>,
     }
     let layouts = serde_json::from_str::<Vec<NoteLayout>>(notes_json).ok()?;
     let mut notes = layouts
@@ -646,6 +654,7 @@ pub(crate) fn try_parse_midi_notes_with_onsets(
                     slash_head: layout.slash_head,
                     string_number: layout.string_number,
                     parenthesized: layout.parenthesized,
+                    note_expression: layout.note_expression,
                 },
                 layout.start_sample,
             ))

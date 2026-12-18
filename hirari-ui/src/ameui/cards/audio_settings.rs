@@ -172,7 +172,8 @@ fn external_sync_candidate_with_source(
 /// One-episode press-fallback warning latch (batch 442): the
 /// engine re-read failure warns once until a successful re-read
 /// clears it (mirrors the poll-mirror once-per-episode contract).
-static EXT_SYNC_PRESS_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static EXT_SYNC_PRESS_WARNED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// The `(protocol index, source value, enabled)` a press handler
 /// other than the source cycler builds from: the engine truth
@@ -846,15 +847,11 @@ impl HirariAmeApp {
                     &sync_source_status,
                     &sync_source_feedback,
                 ) {
-                    if let Some(position) =
-                        entries.iter().position(|entry| *entry == next_source)
-                    {
+                    if let Some(position) = entries.iter().position(|entry| *entry == next_source) {
                         sync_source_state.set(position as u32);
                     }
-                    sync_source_readout.set(readout_with_source(
-                        &sync_source_readout.get(),
-                        next_source,
-                    ));
+                    sync_source_readout
+                        .set(readout_with_source(&sync_source_readout.get(), next_source));
                 }
             });
         let sync_enable_core = self.core.clone();
@@ -1538,7 +1535,10 @@ mod tests {
         // Entries are Internal, then enumerated MIDI endpoints
         // (host unique ids) — no Audio/Network tail (removed from
         // the cycler; stored values are off-entry, see below).
-        let endpoints = vec![(777u32, "LaunchKey 49".to_owned()), (258, "MPK mini".to_owned())];
+        let endpoints = vec![
+            (777u32, "LaunchKey 49".to_owned()),
+            (258, "MPK mini".to_owned()),
+        ];
         let entries = crate::ameui::shell::polling_engine::sync_source_entries(&endpoints);
         assert_eq!(
             entries,
@@ -1592,8 +1592,7 @@ mod tests {
     fn sync_source_cycler_next_advances_entries_and_reports_off_entry() {
         use hirari_core_bridge::sync_transport::SyncSource;
         let endpoints = vec![(777u32, "LaunchKey 49".to_owned())];
-        let entries =
-            crate::ameui::shell::polling_engine::sync_source_entries(&endpoints);
+        let entries = crate::ameui::shell::polling_engine::sync_source_entries(&endpoints);
         // On-list: advance one entry (wrapping), no entry reported.
         assert_eq!(
             sync_source_cycler_next(&entries, SyncSource::Internal),

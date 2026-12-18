@@ -824,7 +824,9 @@ mod tests {
                                 return Some(node.id);
                             }
                         }
-                        node.children.iter().find_map(|child| walk(child, action_id))
+                        node.children
+                            .iter()
+                            .find_map(|child| walk(child, action_id))
                     }
                     walk(&tree.root, action_id)
                 }

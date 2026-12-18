@@ -983,8 +983,7 @@ pub(in crate::ameui) fn cycle_stem_override_on_selected_notes(
         return;
     };
     let target = next_stem_override(primary_override);
-    let Some(outcome) = set_stem_override_on_selection(&notes, track_id, &indexes, target)
-    else {
+    let Some(outcome) = set_stem_override_on_selection(&notes, track_id, &indexes, target) else {
         feedback.set(Some("Stem override already set".to_owned()));
         return;
     };
@@ -1265,8 +1264,7 @@ pub(in crate::ameui) fn toggle_fermata_on_selected_notes(
         return;
     }
     let target_fermata = !on_track.iter().all(|note| note.fermata);
-    let Some(outcome) = set_fermata_on_selection(&notes, track_id, &indexes, target_fermata)
-    else {
+    let Some(outcome) = set_fermata_on_selection(&notes, track_id, &indexes, target_fermata) else {
         feedback.set(Some("Fermata toggle FAILED".to_owned()));
         return;
     };
@@ -1527,7 +1525,11 @@ pub(in crate::ameui) fn toggle_slur_on_selection(
     let mut on_track: Vec<usize> = selected
         .iter()
         .copied()
-        .filter(|index| notes.get(*index).is_some_and(|note| note.track_id == track_id))
+        .filter(|index| {
+            notes
+                .get(*index)
+                .is_some_and(|note| note.track_id == track_id)
+        })
         .collect();
     on_track.sort_by(|&a, &b| {
         notes[a]
@@ -1666,7 +1668,11 @@ pub(in crate::ameui) fn toggle_slur_on_selected_notes(
     selected_note.set(new_primary);
     selected_notes.set(retained_new);
     if applied {
-        let verb = if marked { "SLUR MARKED ON" } else { "SLUR CLEARED FROM" };
+        let verb = if marked {
+            "SLUR MARKED ON"
+        } else {
+            "SLUR CLEARED FROM"
+        };
         status.set(if skipped_note == 0 {
             format!("{verb} {changed_count} NOTES")
         } else {
@@ -1708,7 +1714,11 @@ pub(in crate::ameui) fn toggle_hairpin_on_selection(
     let mut on_track: Vec<usize> = selected
         .iter()
         .copied()
-        .filter(|index| notes.get(*index).is_some_and(|note| note.track_id == track_id))
+        .filter(|index| {
+            notes
+                .get(*index)
+                .is_some_and(|note| note.track_id == track_id)
+        })
         .collect();
     on_track.sort_by(|&a, &b| {
         notes[a]
@@ -1796,10 +1806,13 @@ pub(in crate::ameui) fn toggle_hairpin_on_selected_notes(
     let skipped_note = selected_other_track_indexes(&notes, track_id, &indexes).len();
     let on_track_count = indexes
         .iter()
-        .filter(|index| notes.get(**index).is_some_and(|note| note.track_id == track_id))
+        .filter(|index| {
+            notes
+                .get(**index)
+                .is_some_and(|note| note.track_id == track_id)
+        })
         .count();
-    let Some(outcome) = toggle_hairpin_on_selection(&notes, track_id, &indexes, crescendo)
-    else {
+    let Some(outcome) = toggle_hairpin_on_selection(&notes, track_id, &indexes, crescendo) else {
         feedback.set(Some(if on_track_count == 0 {
             format!(
                 "No selected note on this track; \
@@ -1971,8 +1984,7 @@ pub(in crate::ameui) fn toggle_breath_on_selected_notes(
         return;
     }
     let target_breath = !on_track.iter().all(|note| note.breath);
-    let Some(outcome) = set_breath_on_selection(&notes, track_id, &indexes, target_breath)
-    else {
+    let Some(outcome) = set_breath_on_selection(&notes, track_id, &indexes, target_breath) else {
         feedback.set(Some("Breath toggle FAILED".to_owned()));
         return;
     };
@@ -2207,7 +2219,11 @@ pub(in crate::ameui) fn toggle_ottava_on_selection(
     let mut on_track: Vec<usize> = selected
         .iter()
         .copied()
-        .filter(|index| notes.get(*index).is_some_and(|note| note.track_id == track_id))
+        .filter(|index| {
+            notes
+                .get(*index)
+                .is_some_and(|note| note.track_id == track_id)
+        })
         .collect();
     on_track.sort_by(|&a, &b| {
         notes[a]
@@ -2291,7 +2307,11 @@ pub(in crate::ameui) fn toggle_ottava_on_selected_notes(
     let skipped_note = selected_other_track_indexes(&notes, track_id, &indexes).len();
     let on_track_count = indexes
         .iter()
-        .filter(|index| notes.get(**index).is_some_and(|note| note.track_id == track_id))
+        .filter(|index| {
+            notes
+                .get(**index)
+                .is_some_and(|note| note.track_id == track_id)
+        })
         .count();
     let Some(outcome) = toggle_ottava_on_selection(&notes, track_id, &indexes, above) else {
         feedback.set(Some(if on_track_count == 0 {
@@ -2422,7 +2442,11 @@ pub(in crate::ameui) fn cycle_ornament_on_selection(
     let mut on_track: Vec<usize> = selected
         .iter()
         .copied()
-        .filter(|index| notes.get(*index).is_some_and(|note| note.track_id == track_id))
+        .filter(|index| {
+            notes
+                .get(*index)
+                .is_some_and(|note| note.track_id == track_id)
+        })
         .collect();
     on_track.sort_by(|&a, &b| {
         notes[a]
@@ -2751,7 +2775,11 @@ pub(in crate::ameui) fn cycle_tremolo_on_selection(
     let mut on_track: Vec<usize> = selected
         .iter()
         .copied()
-        .filter(|index| notes.get(*index).is_some_and(|note| note.track_id == track_id))
+        .filter(|index| {
+            notes
+                .get(*index)
+                .is_some_and(|note| note.track_id == track_id)
+        })
         .collect();
     on_track.sort_by(|&a, &b| {
         notes[a]
@@ -2918,7 +2946,11 @@ pub(in crate::ameui) fn toggle_gliss_on_selection(
     let mut on_track: Vec<usize> = selected
         .iter()
         .copied()
-        .filter(|index| notes.get(*index).is_some_and(|note| note.track_id == track_id))
+        .filter(|index| {
+            notes
+                .get(*index)
+                .is_some_and(|note| note.track_id == track_id)
+        })
         .collect();
     on_track.sort_by(|&a, &b| {
         notes[a]
@@ -3153,8 +3185,7 @@ pub(in crate::ameui) fn toggle_cue_on_selected_notes(
         return;
     }
     let target_cue = !on_track.iter().all(|note| note.cue);
-    let Some(outcome) = set_cue_on_selection(&notes, track_id, &indexes, target_cue)
-    else {
+    let Some(outcome) = set_cue_on_selection(&notes, track_id, &indexes, target_cue) else {
         feedback.set(Some("Cue toggle FAILED".to_owned()));
         return;
     };
@@ -3407,7 +3438,11 @@ pub(in crate::ameui) fn cycle_fingering_on_selection(
     let mut on_track: Vec<usize> = selected
         .iter()
         .copied()
-        .filter(|index| notes.get(*index).is_some_and(|note| note.track_id == track_id))
+        .filter(|index| {
+            notes
+                .get(*index)
+                .is_some_and(|note| note.track_id == track_id)
+        })
         .collect();
     on_track.sort_by(|&a, &b| {
         notes[a]
@@ -3894,7 +3929,11 @@ pub(in crate::ameui) fn cycle_string_number_on_selection(
     let mut on_track: Vec<usize> = selected
         .iter()
         .copied()
-        .filter(|index| notes.get(*index).is_some_and(|note| note.track_id == track_id))
+        .filter(|index| {
+            notes
+                .get(*index)
+                .is_some_and(|note| note.track_id == track_id)
+        })
         .collect();
     on_track.sort_by(|&a, &b| {
         notes[a]
@@ -3939,7 +3978,9 @@ pub(in crate::ameui) fn cycle_string_number_on_selected_notes(
     status: &State<String>,
 ) {
     if arrange_locked.get() {
-        feedback.set(Some("Arrange locked: string-number cycle refused".to_owned()));
+        feedback.set(Some(
+            "Arrange locked: string-number cycle refused".to_owned(),
+        ));
         return;
     }
     let track_id = piano_track.get();
@@ -4093,7 +4134,9 @@ pub(in crate::ameui) fn toggle_parenthesized_on_selected_notes(
     status: &State<String>,
 ) {
     if arrange_locked.get() {
-        feedback.set(Some("Arrange locked: parenthesized toggle refused".to_owned()));
+        feedback.set(Some(
+            "Arrange locked: parenthesized toggle refused".to_owned(),
+        ));
         return;
     }
     let track_id = piano_track.get();
@@ -5451,6 +5494,7 @@ mod tests {
             slash_head: false,
             string_number: 0,
             parenthesized: false,
+            note_expression: Vec::new(),
         }
     }
 
@@ -6020,8 +6064,8 @@ mod tests {
         assert_eq!(marked.notes[2], notes[2]);
         assert_eq!(marked.notes[3], notes[3]);
 
-        let cleared = set_grace_on_selection(&notes, 1, &[0, 3], false)
-            .expect("the grace note clears");
+        let cleared =
+            set_grace_on_selection(&notes, 1, &[0, 3], false).expect("the grace note clears");
         assert_eq!(cleared.changed_indexes, vec![3]);
         assert!(!cleared.notes[3].grace);
 
@@ -6100,11 +6144,26 @@ mod tests {
         assert_eq!(cleared.changed_indexes, vec![3]);
         assert_eq!(cleared.notes[3].stem_up, None);
 
-        assert_eq!(set_stem_override_on_selection(&notes, 1, &[3], Some(true)), None);
-        assert_eq!(set_stem_override_on_selection(&notes, 1, &[1], Some(true)), None);
-        assert_eq!(set_stem_override_on_selection(&notes, 1, &[], Some(true)), None);
-        assert_eq!(set_stem_override_on_selection(&notes, 0, &[0], Some(true)), None);
-        assert_eq!(set_stem_override_on_selection(&notes, 1, &[9], Some(true)), None);
+        assert_eq!(
+            set_stem_override_on_selection(&notes, 1, &[3], Some(true)),
+            None
+        );
+        assert_eq!(
+            set_stem_override_on_selection(&notes, 1, &[1], Some(true)),
+            None
+        );
+        assert_eq!(
+            set_stem_override_on_selection(&notes, 1, &[], Some(true)),
+            None
+        );
+        assert_eq!(
+            set_stem_override_on_selection(&notes, 0, &[0], Some(true)),
+            None
+        );
+        assert_eq!(
+            set_stem_override_on_selection(&notes, 1, &[9], Some(true)),
+            None
+        );
     }
 
     #[test]
@@ -6124,8 +6183,7 @@ mod tests {
         assert_eq!(marked.notes[2], notes[2]);
         assert_eq!(marked.notes[3], notes[3]);
 
-        let cleared = set_fermata_on_selection(&notes, 1, &[3], false)
-            .expect("the mark clears");
+        let cleared = set_fermata_on_selection(&notes, 1, &[3], false).expect("the mark clears");
         assert_eq!(cleared.changed_indexes, vec![3]);
         assert!(!cleared.notes[3].fermata);
 
@@ -6148,8 +6206,7 @@ mod tests {
 
         // Mark: first on-track selected (onset order) starts, the
         // last ends; the foreign selection is untouched.
-        let marked = toggle_slur_on_selection(&notes, 1, &[0, 1, 2, 3])
-            .expect("pair sets");
+        let marked = toggle_slur_on_selection(&notes, 1, &[0, 1, 2, 3]).expect("pair sets");
         assert_eq!(marked.changed_indexes, vec![0, 2]);
         assert!(marked.marked);
         assert!(marked.notes[0].slur_start && !marked.notes[0].slur_end);
@@ -6158,8 +6215,7 @@ mod tests {
         assert_eq!(marked.notes[3], notes[3]);
 
         // Retoggle over the same notes clears both flags.
-        let cleared = toggle_slur_on_selection(&marked.notes, 1, &[0, 1, 2])
-            .expect("pair clears");
+        let cleared = toggle_slur_on_selection(&marked.notes, 1, &[0, 1, 2]).expect("pair clears");
         assert_eq!(cleared.changed_indexes, vec![0, 2]);
         assert!(!cleared.marked);
         assert!(!cleared.notes[0].slur_start && !cleared.notes[2].slur_end);
@@ -6168,8 +6224,7 @@ mod tests {
         // changes, and `marked` still reports the new pair state.
         let mut half = notes.clone();
         half[0].slur_start = true;
-        let completed = toggle_slur_on_selection(&half, 1, &[0, 1, 2])
-            .expect("pair completes");
+        let completed = toggle_slur_on_selection(&half, 1, &[0, 1, 2]).expect("pair completes");
         assert_eq!(completed.changed_indexes, vec![2]);
         assert!(completed.marked);
 
@@ -6195,8 +6250,8 @@ mod tests {
 
         // Crescendo: first on-track selected starts (1), last
         // ends (2); foreign selection untouched.
-        let marked = toggle_hairpin_on_selection(&notes, 1, &[0, 1, 2, 3], true)
-            .expect("cresc pair sets");
+        let marked =
+            toggle_hairpin_on_selection(&notes, 1, &[0, 1, 2, 3], true).expect("cresc pair sets");
         assert_eq!(marked.changed_indexes, vec![0, 2]);
         assert!(marked.marked);
         assert_eq!(marked.notes[0].hairpin, 1);
@@ -6222,8 +6277,8 @@ mod tests {
         // Edge already carrying its role: only the other changes.
         let mut half = notes.clone();
         half[0].hairpin = 1;
-        let completed = toggle_hairpin_on_selection(&half, 1, &[0, 2], true)
-            .expect("cresc pair completes");
+        let completed =
+            toggle_hairpin_on_selection(&half, 1, &[0, 2], true).expect("cresc pair completes");
         assert_eq!(completed.changed_indexes, vec![2]);
         assert!(completed.marked);
 
@@ -6251,8 +6306,7 @@ mod tests {
         assert_eq!(marked.notes[2], notes[2]);
         assert_eq!(marked.notes[3], notes[3]);
 
-        let cleared = set_breath_on_selection(&notes, 1, &[3], false)
-            .expect("the mark clears");
+        let cleared = set_breath_on_selection(&notes, 1, &[3], false).expect("the mark clears");
         assert_eq!(cleared.changed_indexes, vec![3]);
         assert!(!cleared.notes[3].breath);
 
@@ -6297,8 +6351,8 @@ mod tests {
         let foreign = piano_note(2, 81);
         let notes = vec![first, middle, last, foreign];
 
-        let marked = toggle_ottava_on_selection(&notes, 1, &[0, 1, 2, 3], true)
-            .expect("8va pair sets");
+        let marked =
+            toggle_ottava_on_selection(&notes, 1, &[0, 1, 2, 3], true).expect("8va pair sets");
         assert_eq!(marked.changed_indexes, vec![0, 2]);
         assert!(marked.marked);
         assert_eq!(marked.notes[0].ottava, 1);
@@ -6313,8 +6367,8 @@ mod tests {
         assert_eq!(cleared.notes[0].ottava, 0);
         assert_eq!(cleared.notes[2].ottava, 0);
 
-        let below = toggle_ottava_on_selection(&marked.notes, 1, &[0, 2], false)
-            .expect("8vb pair sets");
+        let below =
+            toggle_ottava_on_selection(&marked.notes, 1, &[0, 2], false).expect("8vb pair sets");
         assert!(below.marked);
         assert_eq!(below.notes[0].ottava, 3);
         assert_eq!(below.notes[2].ottava, 4);
@@ -6336,8 +6390,8 @@ mod tests {
         let notes = vec![first, middle, last, foreign];
 
         // None -> trill on every on-track selected note.
-        let trill = cycle_ornament_on_selection(&notes, 1, &[0, 1, 2, 3])
-            .expect("cycle sets trill");
+        let trill =
+            cycle_ornament_on_selection(&notes, 1, &[0, 1, 2, 3]).expect("cycle sets trill");
         assert_eq!(trill.target, 1);
         assert_eq!(trill.changed_indexes, vec![0, 1, 2]);
         assert_eq!(trill.notes[0].ornament, 1);
@@ -6345,8 +6399,8 @@ mod tests {
 
         // Trill -> turn (first note already at target stays out
         // of changed_indexes only when it already matches).
-        let turn = cycle_ornament_on_selection(&trill.notes, 1, &[0, 1, 2])
-            .expect("cycle sets turn");
+        let turn =
+            cycle_ornament_on_selection(&trill.notes, 1, &[0, 1, 2]).expect("cycle sets turn");
         assert_eq!(turn.target, 2);
         assert_eq!(turn.changed_indexes, vec![0, 1, 2]);
 
@@ -6357,8 +6411,8 @@ mod tests {
         mixed[0].ornament = 5;
         mixed[1].ornament = 6;
         mixed[2].ornament = 3;
-        let shake = cycle_ornament_on_selection(&mixed, 1, &[0, 1, 2])
-            .expect("cycle advances to shake");
+        let shake =
+            cycle_ornament_on_selection(&mixed, 1, &[0, 1, 2]).expect("cycle advances to shake");
         assert_eq!(shake.target, 6);
         assert_eq!(shake.changed_indexes, vec![0, 2]);
         assert_eq!(shake.notes[0].ornament, 6);
@@ -6419,8 +6473,7 @@ mod tests {
         assert_eq!(marked.notes[2], notes[2]);
         assert_eq!(marked.notes[3], notes[3]);
 
-        let cleared = set_arpeggio_on_selection(&notes, 1, &[3], false)
-            .expect("the mark clears");
+        let cleared = set_arpeggio_on_selection(&notes, 1, &[3], false).expect("the mark clears");
         assert_eq!(cleared.changed_indexes, vec![3]);
         assert!(!cleared.notes[3].arpeggio);
 
@@ -6441,14 +6494,14 @@ mod tests {
         let foreign = piano_note(2, 69);
         let notes = vec![first, middle, last, foreign];
 
-        let one = cycle_tremolo_on_selection(&notes, 1, &[0, 1, 2, 3])
-            .expect("cycle sets one slash");
+        let one =
+            cycle_tremolo_on_selection(&notes, 1, &[0, 1, 2, 3]).expect("cycle sets one slash");
         assert_eq!(one.target, 1);
         assert_eq!(one.changed_indexes, vec![0, 1, 2]);
         assert_eq!(one.notes[3], notes[3]);
 
-        let two = cycle_tremolo_on_selection(&one.notes, 1, &[0, 1, 2])
-            .expect("cycle sets two slashes");
+        let two =
+            cycle_tremolo_on_selection(&one.notes, 1, &[0, 1, 2]).expect("cycle sets two slashes");
         assert_eq!(two.target, 2);
         assert_eq!(two.changed_indexes, vec![0, 1, 2]);
 
@@ -6458,8 +6511,8 @@ mod tests {
         mixed[0].tremolo = 3;
         mixed[1].tremolo = 0;
         mixed[2].tremolo = 2;
-        let cleared = cycle_tremolo_on_selection(&mixed, 1, &[0, 1, 2])
-            .expect("cycle wraps to none");
+        let cleared =
+            cycle_tremolo_on_selection(&mixed, 1, &[0, 1, 2]).expect("cycle wraps to none");
         assert_eq!(cleared.target, 0);
         assert_eq!(cleared.changed_indexes, vec![0, 2]);
 
@@ -6478,16 +6531,14 @@ mod tests {
         let foreign = piano_note(2, 69);
         let notes = vec![first, middle, last, foreign];
 
-        let marked = toggle_gliss_on_selection(&notes, 1, &[0, 1, 2, 3])
-            .expect("pair sets");
+        let marked = toggle_gliss_on_selection(&notes, 1, &[0, 1, 2, 3]).expect("pair sets");
         assert_eq!(marked.changed_indexes, vec![0, 2]);
         assert!(marked.marked);
         assert!(marked.notes[0].gliss_start && !marked.notes[0].gliss_end);
         assert!(!marked.notes[2].gliss_start && marked.notes[2].gliss_end);
         assert_eq!(marked.notes[3], notes[3]);
 
-        let cleared = toggle_gliss_on_selection(&marked.notes, 1, &[0, 1, 2])
-            .expect("pair clears");
+        let cleared = toggle_gliss_on_selection(&marked.notes, 1, &[0, 1, 2]).expect("pair clears");
         assert_eq!(cleared.changed_indexes, vec![0, 2]);
         assert!(!cleared.marked);
         assert!(!cleared.notes[0].gliss_start && !cleared.notes[2].gliss_end);
@@ -6518,8 +6569,7 @@ mod tests {
         assert_eq!(marked.notes[2], notes[2]);
         assert_eq!(marked.notes[3], notes[3]);
 
-        let cleared = set_cue_on_selection(&notes, 1, &[3], false)
-            .expect("the mark clears");
+        let cleared = set_cue_on_selection(&notes, 1, &[3], false).expect("the mark clears");
         assert_eq!(cleared.changed_indexes, vec![3]);
         assert!(!cleared.notes[3].cue);
 
@@ -6547,8 +6597,7 @@ mod tests {
         assert_eq!(marked.notes[2], notes[2]);
         assert_eq!(marked.notes[3], notes[3]);
 
-        let cleared = set_harmonic_on_selection(&notes, 1, &[3], false)
-            .expect("the mark clears");
+        let cleared = set_harmonic_on_selection(&notes, 1, &[3], false).expect("the mark clears");
         assert_eq!(cleared.changed_indexes, vec![3]);
         assert!(!cleared.notes[3].harmonic);
 
@@ -6569,8 +6618,8 @@ mod tests {
         let foreign = piano_note(2, 69);
         let notes = vec![first, middle, last, foreign];
 
-        let one = cycle_fingering_on_selection(&notes, 1, &[0, 1, 2, 3])
-            .expect("cycle sets digit one");
+        let one =
+            cycle_fingering_on_selection(&notes, 1, &[0, 1, 2, 3]).expect("cycle sets digit one");
         assert_eq!(one.target, 1);
         assert_eq!(one.changed_indexes, vec![0, 1, 2]);
         assert_eq!(one.notes[1].fingering, 1);
@@ -6582,8 +6631,8 @@ mod tests {
         mixed[0].fingering = 5;
         mixed[1].fingering = 0;
         mixed[2].fingering = 3;
-        let cleared = cycle_fingering_on_selection(&mixed, 1, &[0, 1, 2])
-            .expect("cycle wraps to none");
+        let cleared =
+            cycle_fingering_on_selection(&mixed, 1, &[0, 1, 2]).expect("cycle wraps to none");
         assert_eq!(cleared.target, 0);
         assert_eq!(cleared.changed_indexes, vec![0, 2]);
 
@@ -6609,8 +6658,7 @@ mod tests {
         assert_eq!(marked.notes[2], notes[2]);
         assert_eq!(marked.notes[3], notes[3]);
 
-        let cleared = set_let_ring_on_selection(&notes, 1, &[3], false)
-            .expect("the mark clears");
+        let cleared = set_let_ring_on_selection(&notes, 1, &[3], false).expect("the mark clears");
         assert_eq!(cleared.changed_indexes, vec![3]);
         assert!(!cleared.notes[3].let_ring);
 
@@ -6638,8 +6686,7 @@ mod tests {
         assert_eq!(marked.notes[2], notes[2]);
         assert_eq!(marked.notes[3], notes[3]);
 
-        let cleared = set_slash_head_on_selection(&notes, 1, &[3], false)
-            .expect("the mark clears");
+        let cleared = set_slash_head_on_selection(&notes, 1, &[3], false).expect("the mark clears");
         assert_eq!(cleared.changed_indexes, vec![3]);
         assert!(!cleared.notes[3].slash_head);
 
@@ -6673,8 +6720,8 @@ mod tests {
         mixed[0].string_number = 6;
         mixed[1].string_number = 0;
         mixed[2].string_number = 3;
-        let cleared = cycle_string_number_on_selection(&mixed, 1, &[0, 1, 2])
-            .expect("cycle wraps to none");
+        let cleared =
+            cycle_string_number_on_selection(&mixed, 1, &[0, 1, 2]).expect("cycle wraps to none");
         assert_eq!(cleared.target, 0);
         assert_eq!(cleared.changed_indexes, vec![0, 2]);
 
@@ -6700,8 +6747,8 @@ mod tests {
         assert_eq!(marked.notes[2], notes[2]);
         assert_eq!(marked.notes[3], notes[3]);
 
-        let cleared = set_parenthesized_on_selection(&notes, 1, &[3], false)
-            .expect("the mark clears");
+        let cleared =
+            set_parenthesized_on_selection(&notes, 1, &[3], false).expect("the mark clears");
         assert_eq!(cleared.changed_indexes, vec![3]);
         assert!(!cleared.notes[3].parenthesized);
 

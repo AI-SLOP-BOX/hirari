@@ -24,10 +24,8 @@ mod tests {
         // data-dependent surfaces (inspector sliders, mixer
         // strips) actually paint during the audit.
         if let Some(core) = app.core.clone() {
-            let dir = std::env::temp_dir().join(format!(
-                "hirari-a11y-smoke-{}",
-                std::process::id()
-            ));
+            let dir =
+                std::env::temp_dir().join(format!("hirari-a11y-smoke-{}", std::process::id()));
             std::fs::create_dir_all(&dir).ok();
             let wav = dir.join("seed.wav");
             let samples: Vec<f32> = (0..48_000)
@@ -70,18 +68,13 @@ mod tests {
             if screen == "MIXER" {
                 harness.app_mut().show_native_mixer_controls.set(true);
             }
-            harness
-                .app_mut()
-                .workspace_screen
-                .set(screen.to_owned());
+            harness.app_mut().workspace_screen.set(screen.to_owned());
             harness.refresh().expect("surface refresh must succeed");
             let _ = harness.advance_time_by(std::time::Duration::from_millis(120));
             let report = harness.audit_accessibility();
             eprintln!(
                 "a11y-smoke {screen}: total={} interactive={} unlabeled={}",
-                report.total_nodes,
-                report.interactive_nodes,
-                report.unlabeled_interactive_count
+                report.total_nodes, report.interactive_nodes, report.unlabeled_interactive_count
             );
             assert_eq!(
                 report.unlabeled_interactive_count, 0,

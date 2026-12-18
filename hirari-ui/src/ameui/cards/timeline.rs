@@ -318,10 +318,7 @@ mod tests {
             4.0,
             8.0,
         ));
-        assert_eq!(
-            feedback.get().as_deref(),
-            Some("Set loop range FAILED")
-        );
+        assert_eq!(feedback.get().as_deref(), Some("Set loop range FAILED"));
         assert!(!loop_enabled.get());
         assert_eq!(cycle_start_beats.get(), 1.0);
         assert_eq!(cycle_end_beats.get(), 2.0);
@@ -354,10 +351,7 @@ mod tests {
             8.0,
             4.0,
         ));
-        assert_eq!(
-            feedback.get().as_deref(),
-            Some("Set loop range FAILED")
-        );
+        assert_eq!(feedback.get().as_deref(), Some("Set loop range FAILED"));
         assert!(loop_enabled.get());
         assert_eq!(cycle_start_beats.get(), 4.0);
         assert_eq!(cycle_end_beats.get(), 8.0);

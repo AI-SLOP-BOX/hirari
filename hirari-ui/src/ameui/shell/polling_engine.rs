@@ -91,8 +91,9 @@ impl HirariAmeApp {
         self.note_import_request.set(None);
         match result {
             Ok(diagnostic) => self.report_note_import_result(core, &diagnostic, kind_label),
-            Err(error) => self
-                .set_transport_feedback(format!("{kind_label} import failed: {error}")),
+            Err(error) => {
+                self.set_transport_feedback(format!("{kind_label} import failed: {error}"))
+            }
         }
     }
 
@@ -332,22 +333,23 @@ impl HirariAmeApp {
             // opens the host MIDI client (ALSA seq/CoreMIDI walk), so
             // it only runs while the AUDIO card can paint/press it
             // (batch 425 gate); other screens reuse the last mirror.
-            let endpoints =
-                if self.workspace_screen.get() == "AUDIO" || !self.ext_sync_endpoints_filled.get() {
-                    // (425 gate + 443 filled latch: enumerate on the
-                    // AUDIO card, and until the first enumeration has
-                    // run — an empty result fills the latch too, so the
-                    // bootstrap does not re-open the host client every
-                    // tick on device-less machines. The SRC cycler only
-                    // paints on AUDIO, so a stale mirror elsewhere is
-                    // harmless until the next visit.)
-                    let endpoints = parse_midi_input_endpoints(&core.list_midi_devices_json());
-                    self.ext_sync_midi_endpoints.set(endpoints.clone());
-                    self.ext_sync_endpoints_filled.set(true);
-                    endpoints
-                } else {
-                    self.ext_sync_midi_endpoints.get()
-                };
+            let endpoints = if self.workspace_screen.get() == "AUDIO"
+                || !self.ext_sync_endpoints_filled.get()
+            {
+                // (425 gate + 443 filled latch: enumerate on the
+                // AUDIO card, and until the first enumeration has
+                // run — an empty result fills the latch too, so the
+                // bootstrap does not re-open the host client every
+                // tick on device-less machines. The SRC cycler only
+                // paints on AUDIO, so a stale mirror elsewhere is
+                // harmless until the next visit.)
+                let endpoints = parse_midi_input_endpoints(&core.list_midi_devices_json());
+                self.ext_sync_midi_endpoints.set(endpoints.clone());
+                self.ext_sync_endpoints_filled.set(true);
+                endpoints
+            } else {
+                self.ext_sync_midi_endpoints.get()
+            };
             match parse_external_sync_status(&core.external_sync_status_json()) {
                 Some((protocol, source, enabled, readout)) => {
                     self.clear_poll_mirror_error("external sync status");
@@ -690,9 +692,7 @@ impl HirariAmeApp {
                         .set(format!("IMPORT REJECTED: {diagnostic}"));
                 } else {
                     let track_id = core.add_track(4);
-                    if track_id == 0
-                        || !core.add_region(track_id, &render.to_string_lossy(), 0.0)
-                    {
+                    if track_id == 0 || !core.add_region(track_id, &render.to_string_lossy(), 0.0) {
                         self.openutau_caption.set(
                             "OPENUTAU IMPORT FAILED: COULD NOT CREATE VOCAL REGION".to_owned(),
                         );
@@ -717,10 +717,8 @@ impl HirariAmeApp {
                             .is_ok(),
                             "Preview registration",
                             move |_| {
-                                report.set(format!(
-                                    "{} · PREVIEW REGISTRATION FAILED",
-                                    report.get()
-                                ));
+                                report
+                                    .set(format!("{} · PREVIEW REGISTRATION FAILED", report.get()));
                             },
                         );
                         self.tracks.set(HirariAmeApp::read_arrange_tracks(&core));
@@ -739,11 +737,12 @@ impl HirariAmeApp {
                         &path.to_string_lossy(),
                     ) {
                         Ok(()) => {
-                            self.pending_export
-                                .set(Some(crate::ameui::shell::close_guard::PendingExport {
+                            self.pending_export.set(Some(
+                                crate::ameui::shell::close_guard::PendingExport {
                                     kind_label: "MusicXML",
                                     path_display: path.display().to_string(),
-                                }));
+                                },
+                            ));
                         }
                         Err(error) => self.set_transport_feedback(format!(
                             "MusicXML export failed for {}: {error}",
@@ -766,11 +765,12 @@ impl HirariAmeApp {
                         &path.to_string_lossy(),
                     ) {
                         Ok(()) => {
-                            self.pending_export
-                                .set(Some(crate::ameui::shell::close_guard::PendingExport {
+                            self.pending_export.set(Some(
+                                crate::ameui::shell::close_guard::PendingExport {
                                     kind_label: "MIDI",
                                     path_display: path.display().to_string(),
-                                }));
+                                },
+                            ));
                         }
                         Err(error) => self.set_transport_feedback(format!(
                             "MIDI export failed for {}: {error}",
@@ -1711,10 +1711,7 @@ pub(in crate::ameui) fn parse_midi_input_endpoints(json: &str) -> Vec<(u32, Stri
         if out.iter().any(|(existing, _)| *existing == unique_id) {
             continue;
         }
-        let name = item["name"]
-            .as_str()
-            .unwrap_or("MIDI device")
-            .to_owned();
+        let name = item["name"].as_str().unwrap_or("MIDI device").to_owned();
         out.push((unique_id, name));
     }
     out
@@ -1910,7 +1907,10 @@ mod peak_hold_tests {
             paint("MIDI CLOCK · MidiPort(99) · OFF · beat 0.0", &[]),
             "MIDI 99"
         );
-        assert_eq!(paint("LTC · AudioDevice(3) · OFF · beat 0.0", &[]), "AUDIO 3");
+        assert_eq!(
+            paint("LTC · AudioDevice(3) · OFF · beat 0.0", &[]),
+            "AUDIO 3"
+        );
         assert_eq!(
             paint("MIDI CLOCK · Network(1234) · ARMED · beat 2.0", &[]),
             "NET 1234"

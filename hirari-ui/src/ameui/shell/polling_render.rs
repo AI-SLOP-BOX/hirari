@@ -247,16 +247,14 @@ fn spawn_single_wav_loudness_settle(
 > {
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let result =
-            normalize_published_wav_loudness_measured(&path, target_lufs, ceiling_dbtp).map_err(
-                |error| {
-                    let silent = matches!(
-                        error,
-                        hirari_core_bridge::export::WavExportError::SilentBuffer
-                    );
-                    (silent, loudness_normalize_refusal(&error))
-                },
-            );
+        let result = normalize_published_wav_loudness_measured(&path, target_lufs, ceiling_dbtp)
+            .map_err(|error| {
+                let silent = matches!(
+                    error,
+                    hirari_core_bridge::export::WavExportError::SilentBuffer
+                );
+                (silent, loudness_normalize_refusal(&error))
+            });
         let _ = sender.send(result);
     });
     receiver
@@ -275,15 +273,14 @@ fn spawn_queue_wav_loudness_settle(
 > {
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let result = normalize_published_wav_loudness(&path, target_lufs, ceiling_dbtp).map_err(
-            |error| {
+        let result =
+            normalize_published_wav_loudness(&path, target_lufs, ceiling_dbtp).map_err(|error| {
                 let silent = matches!(
                     error,
                     hirari_core_bridge::export::WavExportError::SilentBuffer
                 );
                 (silent, loudness_normalize_refusal(&error))
-            },
-        );
+            });
         let _ = sender.send(result);
     });
     receiver
@@ -540,14 +537,6 @@ fn export_queue_job_loudness(core: &HirariCore, name: &str) -> Option<ExportQueu
         bit_depth: job["bit_depth"].as_u64()? as u32,
     })
 }
-
-
-
-
-
-
-
-
 
 /// Scratch WAV for one single (non-queue) FLAC/AIFF/MP3/AAC export:
 /// unique hidden file beside the chosen destination, mirroring the
@@ -1349,7 +1338,9 @@ impl HirariAmeApp {
     fn settle_queue_after_loudness(
         &mut self,
         core: &HirariCore,
-        harvest: Option<Result<hirari_core_bridge::export::LoudnessNormalizeOutcome, (bool, String)>>,
+        harvest: Option<
+            Result<hirari_core_bridge::export::LoudnessNormalizeOutcome, (bool, String)>,
+        >,
         queue_target: Option<f32>,
     ) {
         let Some(harvest) = harvest else {
@@ -1384,11 +1375,9 @@ impl HirariAmeApp {
         } else {
             "completed"
         };
-        if let Some(settled) = self.settle_export_queue_job(
-            core,
-            queue_outcome,
-            queue_normalize_failure.clone(),
-        ) {
+        if let Some(settled) =
+            self.settle_export_queue_job(core, queue_outcome, queue_normalize_failure.clone())
+        {
             // Batch 558: auto-split the finished async-settled
             // queue job's WAV beside it.
             if settled.outcome == "completed" {
@@ -1401,19 +1390,20 @@ impl HirariAmeApp {
             } else if settled.outcome == "cancelled" {
                 self.render_caption.set("Export cancelled".to_owned());
             } else {
-                let suffix = if settled.removed && settled.bridge_outcome == "completed" {
-                    queue_loudness
-                        .as_ref()
-                        .map(|(outcome, target)| loudness_outcome_suffix(outcome, *target))
-                        .or_else(|| queue_normalize_skipped.clone())
-                        .or_else(|| {
-                            settled.loudness.as_ref().zip(queue_target).map(
-                                |(outcome, target)| loudness_outcome_suffix(outcome, target),
-                            )
-                        })
-                } else {
-                    None
-                };
+                let suffix =
+                    if settled.removed && settled.bridge_outcome == "completed" {
+                        queue_loudness
+                            .as_ref()
+                            .map(|(outcome, target)| loudness_outcome_suffix(outcome, *target))
+                            .or_else(|| queue_normalize_skipped.clone())
+                            .or_else(|| {
+                                settled.loudness.as_ref().zip(queue_target).map(
+                                    |(outcome, target)| loudness_outcome_suffix(outcome, target),
+                                )
+                            })
+                    } else {
+                        None
+                    };
                 if settled.finished_all {
                     let message = queue_finished_caption(
                         settled.completed,
@@ -1462,10 +1452,7 @@ impl HirariAmeApp {
         // cancelled through the state-5 path, never from here).
         if self.audio_export_cancelling.get() {
             queue_loudness_settle_with(|slot| {
-                if slot
-                    .as_ref()
-                    .is_some_and(|run| run.core_ptr == core_ptr)
-                {
+                if slot.as_ref().is_some_and(|run| run.core_ptr == core_ptr) {
                     *slot = None;
                 }
             });
@@ -1876,7 +1863,9 @@ impl HirariAmeApp {
                                     ceiling,
                                 ) {
                                     Ok(outcome) => loudness_normalized_caption(&outcome, target),
-                                    Err(hirari_core_bridge::export::WavExportError::SilentBuffer) => {
+                                    Err(
+                                        hirari_core_bridge::export::WavExportError::SilentBuffer,
+                                    ) => {
                                         let _ = std::fs::remove_file(&destination);
                                         "Export failed: loudness normalize refused — silent \
                                          programme has no loudness to normalize"
@@ -2519,7 +2508,9 @@ mod tests {
             );
         }
         assert!(
-            app.render_caption.get().contains("stems separated beside it"),
+            app.render_caption
+                .get()
+                .contains("stems separated beside it"),
             "caption must report the split: {}",
             app.render_caption.get()
         );
@@ -3091,7 +3082,6 @@ mod tests {
         );
     }
 
-
     #[test]
     fn queue_wav_loudness_settle_decision_table() {
         use hirari_core_bridge::export::WavExportError;
@@ -3174,10 +3164,6 @@ mod tests {
         assert!(!normalized.removes_published_file() && !normalized.fails_job());
     }
 
-
-
-
-
     #[test]
     fn spawned_settle_normalizes_and_captions_like_the_sync_path() {
         // Batch 439: the worker-thread settle lands the same gain +
@@ -3189,8 +3175,8 @@ mod tests {
         let path = dir.join("spawn-settle.wav");
         let mut source = Vec::with_capacity(48_000 * 2);
         for frame in 0..48_000 {
-            let sample = 0.1 * (2.0 * std::f64::consts::PI * 1000.0 * frame as f64 / 48_000.0).sin()
-                as f32;
+            let sample =
+                0.1 * (2.0 * std::f64::consts::PI * 1000.0 * frame as f64 / 48_000.0).sin() as f32;
             source.push(sample);
             source.push(sample);
         }
@@ -3240,8 +3226,8 @@ mod tests {
         let path = dir.join("spawn-queue-settle.wav");
         let mut source = Vec::with_capacity(48_000 * 2);
         for frame in 0..48_000 {
-            let sample = 0.1 * (2.0 * std::f64::consts::PI * 1000.0 * frame as f64 / 48_000.0).sin()
-                as f32;
+            let sample =
+                0.1 * (2.0 * std::f64::consts::PI * 1000.0 * frame as f64 / 48_000.0).sin() as f32;
             source.push(sample);
             source.push(sample);
         }
@@ -3271,7 +3257,10 @@ mod tests {
             matches!(&result, Err((true, _))),
             "silent programme must cross as a silent refusal: {result:?}"
         );
-        assert!(silent_path.exists(), "removal is poll-side, not worker-side");
+        assert!(
+            silent_path.exists(),
+            "removal is poll-side, not worker-side"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

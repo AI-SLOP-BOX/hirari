@@ -3840,9 +3840,8 @@ mod mixer_visibility_scroll_tests {
                 app.mixer_canvas_height = 400.0;
                 app.mixer_canvas_scale_x = 1.0;
                 let mut strip = track(1, "One", "Audio", false);
-                strip.plugin_types = vec![
-                    hirari_core_bridge::internal_plugin_catalog::PARAMETRIC_EQ_PLUGIN_TYPE,
-                ];
+                strip.plugin_types =
+                    vec![hirari_core_bridge::internal_plugin_catalog::PARAMETRIC_EQ_PLUGIN_TYPE];
                 strip.plugin_bypass = vec![false];
                 app.tracks.set(vec![strip]);
                 // Thumbnail for channel 0 at scale 1 (see
@@ -3872,24 +3871,20 @@ mod mixer_visibility_scroll_tests {
 
                 // A press outside the thumbnail is not an EQ edit.
                 app.transport_feedback.set(None);
-                assert!(
-                    !app.on_strip_eq_pointer(strip_eq_pointer(
-                        CanvasPointerPhase::Down,
-                        inside_x,
-                        100.0
-                    ))
-                );
+                assert!(!app.on_strip_eq_pointer(strip_eq_pointer(
+                    CanvasPointerPhase::Down,
+                    inside_x,
+                    100.0
+                )));
                 assert_eq!(app.transport_feedback.get(), None);
 
                 // A press on the thumbnail reports like a refusal and
                 // starts no drag.
-                assert!(
-                    !app.on_strip_eq_pointer(strip_eq_pointer(
-                        CanvasPointerPhase::Down,
-                        inside_x,
-                        inside_y
-                    ))
-                );
+                assert!(!app.on_strip_eq_pointer(strip_eq_pointer(
+                    CanvasPointerPhase::Down,
+                    inside_x,
+                    inside_y
+                )));
                 assert_eq!(
                     app.transport_feedback.get().as_deref(),
                     Some("Plugin parameter FAILED")
@@ -3906,13 +3901,11 @@ mod mixer_visibility_scroll_tests {
                 bypassed[0].plugin_bypass[0] = true;
                 app.tracks.set(bypassed);
                 app.transport_feedback.set(None);
-                assert!(
-                    !app.on_strip_eq_pointer(strip_eq_pointer(
-                        CanvasPointerPhase::Down,
-                        inside_x,
-                        inside_y
-                    ))
-                );
+                assert!(!app.on_strip_eq_pointer(strip_eq_pointer(
+                    CanvasPointerPhase::Down,
+                    inside_x,
+                    inside_y
+                )));
                 assert_eq!(app.transport_feedback.get(), None);
             })
             .unwrap()

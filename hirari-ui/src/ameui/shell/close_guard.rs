@@ -355,10 +355,7 @@ impl HirariAmeApp {
             self.set_transport_feedback("SAVE AS: ANOTHER FILE DIALOG IS OPEN".to_owned());
             return;
         }
-        if self.project_transition_active()
-            || self.core.is_none()
-            || self.audio_export_busy()
-        {
+        if self.project_transition_active() || self.core.is_none() || self.audio_export_busy() {
             return;
         }
         self.save_dialog_open.set(true);
@@ -519,9 +516,8 @@ impl HirariAmeApp {
                                     ));
                                 }
                                 Err(error) => {
-                                    self.status.set(format!(
-                                        "SCORE {format} EXPORT FAILED: {error}"
-                                    ));
+                                    self.status
+                                        .set(format!("SCORE {format} EXPORT FAILED: {error}"));
                                     self.set_transport_feedback(format!(
                                         "Score {format} export failed: {error}"
                                     ));
@@ -529,8 +525,7 @@ impl HirariAmeApp {
                             }
                         }
                         Ok(None) => {
-                            self.status
-                                .set(format!("SCORE {format} EXPORT CANCELLED"));
+                            self.status.set(format!("SCORE {format} EXPORT CANCELLED"));
                         }
                         Err(error) => {
                             self.status
@@ -569,24 +564,19 @@ impl HirariAmeApp {
                                 continue;
                             };
                             let document: serde_json::Value = serde_json::from_str(
-                                &core.separate_four_stems_diagnostic_json(
-                                    &path.to_string_lossy(),
-                                ),
+                                &core.separate_four_stems_diagnostic_json(&path.to_string_lossy()),
                             )
                             .unwrap_or_default();
                             if document["ok"].as_bool() == Some(true) {
-                                let vocals = document["paths"]["vocals"]
-                                    .as_str()
-                                    .unwrap_or_default();
-                                self.status
-                                    .set(format!("CENTER STEMS SEPARATED: {vocals}"));
+                                let vocals =
+                                    document["paths"]["vocals"].as_str().unwrap_or_default();
+                                self.status.set(format!("CENTER STEMS SEPARATED: {vocals}"));
                                 self.set_transport_feedback(
                                     "Center stems separated beside the mix (classical separation)"
                                         .to_owned(),
                                 );
                             } else {
-                                let error =
-                                    document["error"].as_str().unwrap_or("unknown error");
+                                let error = document["error"].as_str().unwrap_or("unknown error");
                                 self.status
                                     .set(format!("CENTER SEPARATION FAILED: {error}"));
                                 self.set_transport_feedback(format!(
@@ -620,10 +610,8 @@ impl HirariAmeApp {
         // pending transition (see poll_project_save_harvest).
         match core.start_project_save(&path, true) {
             Ok(()) => {
-                self.save_request.set(Some(SaveRequest {
-                    path,
-                    manual: true,
-                }));
+                self.save_request
+                    .set(Some(SaveRequest { path, manual: true }));
                 self.status.set("SAVING…".to_owned());
             }
             Err(_) => {
@@ -2445,12 +2433,11 @@ mod tests {
         // endpoints enumerated the entry list is Internal-only, the
         // press wraps to Internal itself, and enabling under MTC is
         // rejected — assert that honest outcome instead.
-        let first_endpoint =
-            crate::ameui::shell::polling_engine::parse_midi_input_endpoints(
-                &core.list_midi_devices_json(),
-            )
-            .first()
-            .map(|(unique_id, _)| *unique_id);
+        let first_endpoint = crate::ameui::shell::polling_engine::parse_midi_input_endpoints(
+            &core.list_midi_devices_json(),
+        )
+        .first()
+        .map(|(unique_id, _)| *unique_id);
         let status: serde_json::Value =
             serde_json::from_str(&core.external_sync_status_json()).expect("sync status JSON");
         assert_eq!(status["protocol"], "Mtc");

@@ -281,9 +281,8 @@ mod tests {
                 let _ = harness.click_button(remove);
                 let _ = harness.refresh();
 
-                let groups =
-                    HirariAmeApp::try_parse_vca_groups(&core.get_vca_snapshot_json())
-                        .expect("snapshot must parse after removal");
+                let groups = HirariAmeApp::try_parse_vca_groups(&core.get_vca_snapshot_json())
+                    .expect("snapshot must parse after removal");
                 assert_eq!(
                     groups,
                     vec![(9102, 0.25, vec![track_b])],

@@ -1,6 +1,6 @@
 use crate::mpe::{
-    IncomingExpressionEvent, IncomingExpressionKind, NoteExpressionMidiSetup, NoteExpressionNote,
-    NoteExpressionParameter, NoteExpressionPoint, convert_midi_expression_with_setup,
+    convert_midi_expression_with_setup, IncomingExpressionEvent, IncomingExpressionKind,
+    NoteExpressionMidiSetup, NoteExpressionNote, NoteExpressionParameter, NoteExpressionPoint,
 };
 use crate::project_contracts::{ClipControllerEventContract, ClipControllerKind};
 
@@ -48,7 +48,9 @@ impl HirariCore {
         }
         self.mutate_midi_note_contracts(true, |notes| {
             let Some(note) = notes.iter_mut().find(|note| {
-                note.track_id == track_id && note.start_sample == start_sample && note.pitch == pitch
+                note.track_id == track_id
+                    && note.start_sample == start_sample
+                    && note.pitch == pitch
             }) else {
                 return false;
             };
@@ -97,7 +99,9 @@ impl HirariCore {
     pub fn clear_midi_note_expression(&self, track_id: u32, start_sample: u64, pitch: u8) -> bool {
         self.mutate_midi_note_contracts(true, |notes| {
             let Some(note) = notes.iter_mut().find(|note| {
-                note.track_id == track_id && note.start_sample == start_sample && note.pitch == pitch
+                note.track_id == track_id
+                    && note.start_sample == start_sample
+                    && note.pitch == pitch
             }) else {
                 return false;
             };
@@ -242,12 +246,10 @@ impl HirariCore {
                     ClipControllerKind::PitchBend => IncomingExpressionKind::PitchBend {
                         value: event.value.clamp(-8192, 8191) as i16,
                     },
-                    ClipControllerKind::Cc { number } => {
-                        IncomingExpressionKind::ControlChange {
-                            controller: number,
-                            value: event.value.clamp(0, 127) as u8,
-                        }
-                    }
+                    ClipControllerKind::Cc { number } => IncomingExpressionKind::ControlChange {
+                        controller: number,
+                        value: event.value.clamp(0, 127) as u8,
+                    },
                 };
                 let events: Vec<IncomingExpressionEvent> = channels
                     .iter()
@@ -427,8 +429,10 @@ impl HirariCore {
         {
             return 0;
         }
-        let targets: std::collections::BTreeSet<(u64, u8)> =
-            targets.into_iter().filter(|(_, pitch)| *pitch <= 127).collect();
+        let targets: std::collections::BTreeSet<(u64, u8)> = targets
+            .into_iter()
+            .filter(|(_, pitch)| *pitch <= 127)
+            .collect();
         let mut copied = 0usize;
         self.mutate_midi_note_contracts(true, |notes| {
             let Some(source) = notes
@@ -469,25 +473,26 @@ impl HirariCore {
                         (!kept.is_empty()).then_some((*source_parameter, kept))
                     })
                     .collect();
-                let next: Vec<(NoteExpressionParameter, Vec<NoteExpressionPoint>)> =
-                    match parameter {
-                        None => truncated,
-                        Some(parameter) => {
-                            let mut expression: Vec<_> = note
-                                .note_expression
-                                .iter()
-                                .filter(|(existing, _)| *existing != parameter)
-                                .cloned()
-                                .collect();
-                            if let Some(curve) =
-                                truncated.into_iter().find(|(source, _)| *source == parameter)
-                            {
-                                expression.push(curve);
-                            }
-                            expression.sort_by(|left, right| left.0.cmp(&right.0));
-                            expression
+                let next: Vec<(NoteExpressionParameter, Vec<NoteExpressionPoint>)> = match parameter
+                {
+                    None => truncated,
+                    Some(parameter) => {
+                        let mut expression: Vec<_> = note
+                            .note_expression
+                            .iter()
+                            .filter(|(existing, _)| *existing != parameter)
+                            .cloned()
+                            .collect();
+                        if let Some(curve) = truncated
+                            .into_iter()
+                            .find(|(source, _)| *source == parameter)
+                        {
+                            expression.push(curve);
                         }
-                    };
+                        expression.sort_by(|left, right| left.0.cmp(&right.0));
+                        expression
+                    }
+                };
                 if next != note.note_expression {
                     note.note_expression = next;
                     copied += 1;
@@ -496,5 +501,81 @@ impl HirariCore {
             copied > 0
         });
         copied
+    }
+}
+
+impl HirariCore {
+    /// Upserts one point on a per-note expression curve (the point edit a
+    /// curve drag makes in Cubase): `offset_samples` is from the note start
+    /// and must stay inside the note, `value` is normalized -1.0..=1.0. An
+    /// existing point at the same offset is replaced; otherwise the point is
+    /// inserted in offset order, and a missing curve is created in parameter
+    /// order. One undo step; a refusal leaves every note untouched.
+    pub fn set_midi_note_expression_point(
+        &self,
+        track_id: u32,
+        start_sample: u64,
+        pitch: u8,
+        parameter: NoteExpressionParameter,
+        offset_samples: u64,
+        value: f32,
+    ) -> bool {
+        if track_id == 0
+            || pitch > 127
+            || !note_expression_parameter_valid(parameter)
+            || !value.is_finite()
+            || !(-1.0..=1.0).contains(&value)
+        {
+            return false;
+        }
+        self.mutate_midi_note_contracts(true, |notes| {
+            let Some(note) = notes.iter_mut().find(|note| {
+                note.track_id == track_id
+                    && note.start_sample == start_sample
+                    && note.pitch == pitch
+            }) else {
+                return false;
+            };
+            if offset_samples > note.length_samples {
+                return false;
+            }
+            let point = NoteExpressionPoint {
+                offset_samples,
+                value,
+            };
+            match note
+                .note_expression
+                .iter_mut()
+                .find(|(existing, _)| *existing == parameter)
+            {
+                Some((_, points)) => {
+                    match points
+                        .binary_search_by(|existing| existing.offset_samples.cmp(&offset_samples))
+                    {
+                        Ok(index) => {
+                            if points[index] == point {
+                                return false;
+                            }
+                            points[index] = point;
+                        }
+                        Err(index) => {
+                            if points.len() >= 1_000_000 {
+                                return false;
+                            }
+                            points.insert(index, point);
+                        }
+                    }
+                }
+                None => {
+                    if note.note_expression.len() >= 256 {
+                        return false;
+                    }
+                    note.note_expression.push((parameter, vec![point]));
+                    note.note_expression
+                        .sort_by(|left, right| left.0.cmp(&right.0));
+                }
+            }
+            true
+        })
     }
 }

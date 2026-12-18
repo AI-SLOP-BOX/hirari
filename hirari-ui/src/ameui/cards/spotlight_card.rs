@@ -149,10 +149,12 @@ fn run_local_spotlight_command(deps: &SpotlightDeps, command: SpotlightCommand) 
             deps.arrange_snap_division.set(next as f32);
         }
         SpotlightCommand::ZoomIn => {
-            deps.arrange_zoom.set((deps.arrange_zoom.get() * 1.25).min(ARRANGE_ZOOM_MAX));
+            deps.arrange_zoom
+                .set((deps.arrange_zoom.get() * 1.25).min(ARRANGE_ZOOM_MAX));
         }
         SpotlightCommand::ZoomOut => {
-            deps.arrange_zoom.set((deps.arrange_zoom.get() / 1.25).max(ARRANGE_ZOOM_MIN));
+            deps.arrange_zoom
+                .set((deps.arrange_zoom.get() / 1.25).max(ARRANGE_ZOOM_MIN));
         }
         SpotlightCommand::Fit => {
             deps.arrange_zoom.set(1.0);
@@ -171,8 +173,7 @@ fn run_local_spotlight_command(deps: &SpotlightDeps, command: SpotlightCommand) 
             // A busy deferral reports on the feedback
             // line (the loop/metronome failure channel
             // above) instead of dead-clicking quietly.
-            if deps.save_dialog_open.get() || dialog_slot_pending(&deps.pending_midi)
-            {
+            if deps.save_dialog_open.get() || dialog_slot_pending(&deps.pending_midi) {
                 deps.transport_feedback
                     .set(Some("EXPORT MIDI: ANOTHER FILE DIALOG IS OPEN".to_owned()));
                 return;
@@ -184,7 +185,8 @@ fn run_local_spotlight_command(deps: &SpotlightDeps, command: SpotlightCommand) 
         }
         SpotlightCommand::LockToggle => {
             deps.arrange_locked.set(!deps.arrange_locked.get());
-            deps.dirty_layout.set(deps.dirty_layout.get().wrapping_add(1));
+            deps.dirty_layout
+                .set(deps.dirty_layout.get().wrapping_add(1));
         }
         SpotlightCommand::Undo => {
             let _ = core.undo();

@@ -75,9 +75,8 @@ use crate::ui_shared::arrange_model::{
     parse_track_stacks, piano_roll_geometry, plugin_name, snap_beats, time_signature_at,
     trim_edge_at, valid_time_signatures, visible_arrange_tracks, ArrangeCanvasGeometry,
     ArrangeDrumLaneName, ArrangeMarker, ArrangeRepeatSection, ArrangeTrack, AudioDevice,
-    ClipFadeEdge, CompTake,
-    LibraryAsset, MeasureStart,
-    PianoNote, PianoRollGeometry, TrimEdge, ARRANGE_ZOOM_MAX, ARRANGE_ZOOM_MIN,
+    ClipFadeEdge, CompTake, LibraryAsset, MeasureStart, PianoNote, PianoRollGeometry, TrimEdge,
+    ARRANGE_ZOOM_MAX, ARRANGE_ZOOM_MIN,
 };
 use crate::ui_shared::gpu_canvas::PlotFrameStore;
 use crate::ui_shared::moufu_connection::{load_moufu_address, save_moufu_address};
@@ -660,6 +659,7 @@ mod undo_checked_tests {
             slash_head: false,
             string_number: 0,
             parenthesized: false,
+            note_expression: Vec::new(),
         };
         assert!(replace_notes(
             &core,
@@ -859,8 +859,6 @@ fn themed(color: vello::peniko::Color, alpha: u8) -> Color {
 /// Converts the parsed notes back to engine contracts for a full-list
 /// replace, with the same field clamping as the commit path.
 fn notes_to_contracts(core: &HirariCore, notes: &[PianoNote]) -> Vec<MidiNoteContract> {
-    let existing: Vec<MidiNoteContract> =
-        serde_json::from_str(&core.midi_notes_json()).unwrap_or_default();
     notes
         .iter()
         .map(|note| {
@@ -870,33 +868,21 @@ fn notes_to_contracts(core: &HirariCore, notes: &[PianoNote]) -> Vec<MidiNoteCon
                 note.start_beat.max(0.0) + note.length_beats.max(0.015625),
             ));
             let length = end.saturating_sub(start).max(1);
-            // UI notes carry no curve edits of their own yet: keep the
-            // engine's expression curves for the note this one came from
-            // (nearest onset within 64 samples), truncated to the new
-            // length so a shortened note never carries an out-of-range point.
-            let note_expression = existing
+            // The UI mirror carries the note's own expression curves; only
+            // points past a shortened note are dropped (an emptied curve is
+            // removed from the contract).
+            let note_expression: Vec<_> = note
+                .note_expression
                 .iter()
-                .filter(|contract| {
-                    contract.track_id == note.track_id
-                        && contract.pitch == pitch
-                        && contract.start_sample.abs_diff(start) <= 64
-                })
-                .min_by_key(|contract| contract.start_sample.abs_diff(start))
-                .map(|contract| {
-                    contract
-                        .note_expression
+                .filter_map(|(parameter, points)| {
+                    let kept: Vec<_> = points
                         .iter()
-                        .filter_map(|(parameter, points)| {
-                            let kept: Vec<_> = points
-                                .iter()
-                                .copied()
-                                .take_while(|point| point.offset_samples <= length)
-                                .collect();
-                            (!kept.is_empty()).then_some((*parameter, kept))
-                        })
-                        .collect()
+                        .copied()
+                        .take_while(|point| point.offset_samples <= length)
+                        .collect();
+                    (!kept.is_empty()).then_some((*parameter, kept))
                 })
-                .unwrap_or_default();
+                .collect();
             MidiNoteContract {
                 track_id: note.track_id,
                 region_id: note.region_id,

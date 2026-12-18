@@ -88,7 +88,10 @@ fn sanitize_notation_start(start: f64, fallback: f64) -> f64 {
 /// starts end before the playhead (they only run to the timeline end),
 /// the last supplied bar length (4/4 when unknown) is extrapolated, so
 /// a playhead past the list still snaps to a plausible barline.
-pub(in crate::ameui) fn bar_start_at_or_before(playhead: f64, measure_starts: &[MeasureStart]) -> f64 {
+pub(in crate::ameui) fn bar_start_at_or_before(
+    playhead: f64,
+    measure_starts: &[MeasureStart],
+) -> f64 {
     let playhead = playhead.max(0.0);
     let mut beats: Vec<f64> = measure_starts
         .iter()
@@ -345,8 +348,7 @@ fn notation_chord_symbols(
         .filter_map(|event| {
             let label = event.name.trim();
             let beat = event.tick as f64 / 960.0;
-            if !beat.is_finite() || beat < window_start || beat >= window_end || label.is_empty()
-            {
+            if !beat.is_finite() || beat < window_start || beat >= window_end || label.is_empty() {
                 return None;
             }
             Some(NotationChordSymbol {
@@ -491,10 +493,9 @@ fn notation_repeat_barline_spans(
     let mut spans: Vec<(f64, bool)> = Vec::new();
     let mut push = |beat: f64, is_start: bool, spans: &mut Vec<(f64, bool)>| {
         if beat.is_finite() && beat >= window_start && beat < window_end {
-            if !spans
-                .iter()
-                .any(|(existing, existing_start)| *existing_start == is_start && (existing - beat).abs() <= 1.0e-6)
-            {
+            if !spans.iter().any(|(existing, existing_start)| {
+                *existing_start == is_start && (existing - beat).abs() <= 1.0e-6
+            }) {
                 spans.push((beat, is_start));
             }
         }
@@ -509,10 +510,7 @@ fn notation_repeat_barline_spans(
             push(end, false, &mut spans);
         }
     }
-    spans.sort_by(|a, b| {
-        a.0.total_cmp(&b.0)
-            .then_with(|| b.1.cmp(&a.1))
-    });
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
     spans
 }
 
@@ -628,8 +626,7 @@ fn notation_time_signatures(
             prevailing = (num, den);
         }
     }
-    let mut out: Vec<(f64, u8, u8, bool)> =
-        vec![(window_start, prevailing.0, prevailing.1, true)];
+    let mut out: Vec<(f64, u8, u8, bool)> = vec![(window_start, prevailing.0, prevailing.1, true)];
     for &(beat, num, den) in meters {
         if !beat.is_finite() || beat <= window_start + 1.0e-6 || beat >= window_end {
             continue;
@@ -702,7 +699,11 @@ fn notation_signature_reprints(
     px_per_beat: f64,
     fallback: KeySignatureContract,
 ) -> Vec<(f64, KeySignatureContract, KeySignatureContract, f64)> {
-    if !window_start.is_finite() || !window_end.is_finite() || !px_per_beat.is_finite() || px_per_beat <= 0.0 {
+    if !window_start.is_finite()
+        || !window_end.is_finite()
+        || !px_per_beat.is_finite()
+        || px_per_beat <= 0.0
+    {
         return Vec::new();
     }
     let x_for_beat = |beat: f64| x0 + (beat - window_start) * px_per_beat;
@@ -865,11 +866,7 @@ const NOTATION_CUE_HEAD_SCALE: f64 = 0.78;
 /// the head center at the note's head scale, taller than wide
 /// like the ellipse it replaces. Pure so painter and tests
 /// share one definition.
-fn notation_harmonic_head_points(
-    x: f64,
-    y: f64,
-    scale: f64,
-) -> [(f64, f64); 4] {
+fn notation_harmonic_head_points(x: f64, y: f64, scale: f64) -> [(f64, f64); 4] {
     let rx = NOTATION_HEAD_RADIUS * 0.72 * scale;
     let ry = NOTATION_HEAD_RADIUS * 1.18 * scale;
     [(x, y - ry), (x + rx, y), (x, y + ry), (x - rx, y)]
@@ -1058,9 +1055,7 @@ fn notation_tuplet_nominal(length_beats: f64) -> Option<(NotationDurationClass, 
             if (length_beats - actual).abs() <= NOTATION_JOIN_TOLERANCE_BEATS.max(0.02 * actual) {
                 let better = match best {
                     None => true,
-                    Some((_, best_base, best_n)) => {
-                        n < best_n || (n == best_n && base < best_base)
-                    }
+                    Some((_, best_base, best_n)) => n < best_n || (n == best_n && base < best_base),
                 };
                 if better {
                     best = Some((class, nominal, n));
@@ -1614,8 +1609,10 @@ fn tuplet_stem_up(
             if let Some(override_up) = notes[first].stem_up {
                 override_up
             } else {
-                let group_steps: Vec<i32> =
-                    beam_groups[gi].iter().map(|&idx| notes[idx].steps).collect();
+                let group_steps: Vec<i32> = beam_groups[gi]
+                    .iter()
+                    .map(|&idx| notes[idx].steps)
+                    .collect();
                 notation_beam_group_stem_up(&group_steps)
             }
         }
@@ -1639,7 +1636,8 @@ fn notation_tuplets(
     bars.sort_by(f64::total_cmp);
     bars.dedup_by(|a, b| (*a - *b).abs() < 1.0e-6);
     let barline_inside = |start: f64, end: f64| -> bool {
-        bars.iter().any(|&bar| bar > start + 1.0e-6 && bar < end - 1.0e-6)
+        bars.iter()
+            .any(|&bar| bar > start + 1.0e-6 && bar < end - 1.0e-6)
     };
     /// Beam-group membership by first index (groups are onset-ordered).
     let group_of: std::collections::HashMap<usize, usize> = beam_groups
@@ -1647,79 +1645,85 @@ fn notation_tuplets(
         .enumerate()
         .flat_map(|(gi, group)| group.iter().map(move |&idx| (idx, gi)))
         .collect();
-    let mut out: std::collections::HashMap<usize, NotationTuplet> = std::collections::HashMap::new();
+    let mut out: std::collections::HashMap<usize, NotationTuplet> =
+        std::collections::HashMap::new();
     for on_treble in [true, false] {
-     for voice in 0..=3u8 {
-        let mut order: Vec<usize> = (0..notes.len())
-            .filter(|&index| {
-                (notes[index].steps >= 2) == on_treble && notes[index].voice == voice && !notes[index].grace
-            })
-            .collect();
-        order.sort_by(|&a, &b| {
-            notes[a]
-                .start_beat
-                .total_cmp(&notes[b].start_beat)
-                .then_with(|| notes[b].steps.cmp(&notes[a].steps))
-        });
-        let mut i = 0;
-        while i < order.len() {
-            let first = order[i];
-            let candidates = notation_tuplet_candidates(notes[first].length_beats);
-            if candidates.is_empty() {
-                i += 1;
-                continue;
-            }
-            let member_len = notes[first].length_beats;
-            // Maximal abutting equal-length run from here.
-            let mut run: Vec<usize> = vec![first];
-            let mut j = i + 1;
-            while j < order.len() {
-                let prev = order[j - 1];
-                let cur = order[j];
-                let gap_ok = notation_abuts(
-                    notes[prev].start_beat,
-                    notes[prev].length_beats,
-                    notes[cur].start_beat,
-                );
-                let same_len = (notes[cur].length_beats - member_len).abs()
-                    <= NOTATION_JOIN_TOLERANCE_BEATS.max(0.02 * member_len);
-                if !gap_ok || !same_len {
-                    break;
+        for voice in 0..=3u8 {
+            let mut order: Vec<usize> = (0..notes.len())
+                .filter(|&index| {
+                    (notes[index].steps >= 2) == on_treble
+                        && notes[index].voice == voice
+                        && !notes[index].grace
+                })
+                .collect();
+            order.sort_by(|&a, &b| {
+                notes[a]
+                    .start_beat
+                    .total_cmp(&notes[b].start_beat)
+                    .then_with(|| notes[b].steps.cmp(&notes[a].steps))
+            });
+            let mut i = 0;
+            while i < order.len() {
+                let first = order[i];
+                let candidates = notation_tuplet_candidates(notes[first].length_beats);
+                if candidates.is_empty() {
+                    i += 1;
+                    continue;
                 }
-                if barline_inside(notes[prev].start_beat, notes[cur].start_beat + notes[cur].length_beats) {
-                    break;
+                let member_len = notes[first].length_beats;
+                // Maximal abutting equal-length run from here.
+                let mut run: Vec<usize> = vec![first];
+                let mut j = i + 1;
+                while j < order.len() {
+                    let prev = order[j - 1];
+                    let cur = order[j];
+                    let gap_ok = notation_abuts(
+                        notes[prev].start_beat,
+                        notes[prev].length_beats,
+                        notes[cur].start_beat,
+                    );
+                    let same_len = (notes[cur].length_beats - member_len).abs()
+                        <= NOTATION_JOIN_TOLERANCE_BEATS.max(0.02 * member_len);
+                    if !gap_ok || !same_len {
+                        break;
+                    }
+                    if barline_inside(
+                        notes[prev].start_beat,
+                        notes[cur].start_beat + notes[cur].length_beats,
+                    ) {
+                        break;
+                    }
+                    run.push(cur);
+                    j += 1;
                 }
-                run.push(cur);
-                j += 1;
-            }
-            // Ambiguous lengths (several candidates): the run length
-            // picks the count — prefer the smallest candidate label
-            // the run can satisfy (3 before 6 for a 3-run of 1/6-beat
-            // notes; 6 only when the run actually holds six).
-            let label = candidates
-                .iter()
-                .map(|&(_, label)| label)
-                .filter(|&label| run.len() >= label as usize)
-                .min();
-            if let Some(label) = label {
-                // Label the first `label` members; advance past them
-                // only (a longer run's tail is the next event).
-                let members: Vec<usize> = run.iter().take(label as usize).copied().collect();
-                let stem_up = tuplet_stem_up(first, &members, notes, beam_groups, &group_of);
-                out.insert(
-                    first,
-                    NotationTuplet {
-                        label,
-                        stem_up,
-                        members,
-                    },
-                );
-                i += label as usize;
-            } else {
-                i += 1;
+                // Ambiguous lengths (several candidates): the run length
+                // picks the count — prefer the smallest candidate label
+                // the run can satisfy (3 before 6 for a 3-run of 1/6-beat
+                // notes; 6 only when the run actually holds six).
+                let label = candidates
+                    .iter()
+                    .map(|&(_, label)| label)
+                    .filter(|&label| run.len() >= label as usize)
+                    .min();
+                if let Some(label) = label {
+                    // Label the first `label` members; advance past them
+                    // only (a longer run's tail is the next event).
+                    let members: Vec<usize> = run.iter().take(label as usize).copied().collect();
+                    let stem_up = tuplet_stem_up(first, &members, notes, beam_groups, &group_of);
+                    out.insert(
+                        first,
+                        NotationTuplet {
+                            label,
+                            stem_up,
+                            members,
+                        },
+                    );
+                    i += label as usize;
+                } else {
+                    i += 1;
+                }
             }
         }
-     }
         let _ = barline_inside;
     }
     // Batch 601: mixed-length tuplets (e.g. a triplet quarter +
@@ -1730,9 +1734,11 @@ fn notation_tuplets(
     // binary figures would false-positive). The longest valid
     // prefix of the maximal scaled-binary chain wins.
     let is_binary_total = |value: f64| -> bool {
-        [0.125, 0.1875, 0.25, 0.375, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
-            .iter()
-            .any(|&base| (value - base).abs() <= NOTATION_JOIN_TOLERANCE_BEATS.max(0.02 * base))
+        [
+            0.125, 0.1875, 0.25, 0.375, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+        ]
+        .iter()
+        .any(|&base| (value - base).abs() <= NOTATION_JOIN_TOLERANCE_BEATS.max(0.02 * base))
     };
     // Members already grouped by the equal-length pass are not
     // re-labeled by the mixed pass.
@@ -1790,10 +1796,7 @@ fn notation_tuplets(
                             ) {
                                 break;
                             }
-                            if barline_inside(
-                                notes[prev].start_beat,
-                                notes[idx].start_beat + len,
-                            ) {
+                            if barline_inside(notes[prev].start_beat, notes[idx].start_beat + len) {
                                 break;
                             }
                         }
@@ -1819,7 +1822,11 @@ fn notation_tuplets(
                         // exceed one quarter (a lone pair of
                         // triplet eighths totalling a quarter is
                         // an incomplete group — never labels).
-                        if pos + 1 >= 2 && seen_nonbinary && acc > 1.0 + 1.0e-6 && is_binary_total(acc) {
+                        if pos + 1 >= 2
+                            && seen_nonbinary
+                            && acc > 1.0 + 1.0e-6
+                            && is_binary_total(acc)
+                        {
                             best = Some(pos + 1);
                             best_nonbinary = true;
                         }
@@ -1898,8 +1905,7 @@ fn notation_onset_bucket(beat: f64) -> i64 {
 fn notation_chord_onsets(
     notes: &[NotationRenderNote],
 ) -> std::collections::HashMap<usize, Vec<usize>> {
-    let mut out: std::collections::HashMap<usize, Vec<usize>> =
-        std::collections::HashMap::new();
+    let mut out: std::collections::HashMap<usize, Vec<usize>> = std::collections::HashMap::new();
     for grace in [false, true] {
         for on_treble in [true, false] {
             for voice in 0..=3u8 {
@@ -2058,83 +2064,83 @@ fn notation_beam_groups(
     // still join its neighbour, then <2-event runs drop out.
     let mut runs: Vec<Vec<usize>> = Vec::new();
     for on_treble in [true, false] {
-     for voice in 0..=3u8 {
-        let mut order: Vec<usize> = (0..events.len())
-            .filter(|&ei| {
-                event_on_treble(&events[ei]) == on_treble
-                    && notes[events[ei].members[0]].voice == voice
-            })
-            .collect();
-        order.sort_by(|&a, &b| {
-            events[a]
-                .start_beat
-                .total_cmp(&events[b].start_beat)
-                .then_with(|| {
-                    // Within one onset the event with the highest top
-                    // tone leads (stable, matches note order).
-                    let top = |ei: usize| {
-                        events[ei]
-                            .members
-                            .iter()
-                            .map(|&idx| notes[idx].steps)
-                            .max()
-                            .unwrap_or(i32::MIN)
-                    };
-                    top(b).cmp(&top(a))
+        for voice in 0..=3u8 {
+            let mut order: Vec<usize> = (0..events.len())
+                .filter(|&ei| {
+                    event_on_treble(&events[ei]) == on_treble
+                        && notes[events[ei].members[0]].voice == voice
                 })
-        });
-        let mut current_events: Vec<usize> = Vec::new();
-        let mut flush = |current_events: &mut Vec<usize>, runs: &mut Vec<Vec<usize>>| {
-            if !current_events.is_empty() {
-                runs.push(current_events.clone());
-            }
-            current_events.clear();
-        };
-        for ei in order {
-            if !events[ei].eligible {
-                flush(&mut current_events, &mut runs);
-                continue;
-            }
-            let event = &events[ei];
-            let joins = current_events.last().is_some_and(|&prev_ei| {
-                let prev = &events[prev_ei];
-                // Barline strictly inside the join breaks the run; the
-                // sorted bar list makes that one binary search (first bar
-                // past the previous event, then checked against this one).
-                let crosses_bar = {
-                    let first_past_prev =
-                        bars.partition_point(|&bar| bar <= prev.start_beat + 1.0e-6);
-                    bars.get(first_past_prev)
-                        .is_some_and(|&bar| bar <= event.start_beat + 1.0e-6)
-                };
-                // Batch 538: subdivision boundaries (half-bar /
-                // per-beat / compound groups) break the run too.
-                let crosses_subdivision = {
-                    let sub = notation_beam_subdivision(
-                        meters,
-                        prev.start_beat,
-                        u32::from(notation_flag_count(prev.length_beats)),
-                    );
-                    let bar_start = bars
-                        .iter()
-                        .rev()
-                        .find(|&&bar| bar <= prev.start_beat + 1.0e-6)
-                        .copied()
-                        .unwrap_or(0.0);
-                    let cell = |beat: f64| ((beat - bar_start) / sub).floor();
-                    cell(prev.start_beat) != cell(event.start_beat)
-                };
-                notation_abuts(prev.start_beat, prev.length_beats, event.start_beat)
-                    && !crosses_bar
-                    && !crosses_subdivision
+                .collect();
+            order.sort_by(|&a, &b| {
+                events[a]
+                    .start_beat
+                    .total_cmp(&events[b].start_beat)
+                    .then_with(|| {
+                        // Within one onset the event with the highest top
+                        // tone leads (stable, matches note order).
+                        let top = |ei: usize| {
+                            events[ei]
+                                .members
+                                .iter()
+                                .map(|&idx| notes[idx].steps)
+                                .max()
+                                .unwrap_or(i32::MIN)
+                        };
+                        top(b).cmp(&top(a))
+                    })
             });
-            if !joins {
-                flush(&mut current_events, &mut runs);
+            let mut current_events: Vec<usize> = Vec::new();
+            let mut flush = |current_events: &mut Vec<usize>, runs: &mut Vec<Vec<usize>>| {
+                if !current_events.is_empty() {
+                    runs.push(current_events.clone());
+                }
+                current_events.clear();
+            };
+            for ei in order {
+                if !events[ei].eligible {
+                    flush(&mut current_events, &mut runs);
+                    continue;
+                }
+                let event = &events[ei];
+                let joins = current_events.last().is_some_and(|&prev_ei| {
+                    let prev = &events[prev_ei];
+                    // Barline strictly inside the join breaks the run; the
+                    // sorted bar list makes that one binary search (first bar
+                    // past the previous event, then checked against this one).
+                    let crosses_bar = {
+                        let first_past_prev =
+                            bars.partition_point(|&bar| bar <= prev.start_beat + 1.0e-6);
+                        bars.get(first_past_prev)
+                            .is_some_and(|&bar| bar <= event.start_beat + 1.0e-6)
+                    };
+                    // Batch 538: subdivision boundaries (half-bar /
+                    // per-beat / compound groups) break the run too.
+                    let crosses_subdivision = {
+                        let sub = notation_beam_subdivision(
+                            meters,
+                            prev.start_beat,
+                            u32::from(notation_flag_count(prev.length_beats)),
+                        );
+                        let bar_start = bars
+                            .iter()
+                            .rev()
+                            .find(|&&bar| bar <= prev.start_beat + 1.0e-6)
+                            .copied()
+                            .unwrap_or(0.0);
+                        let cell = |beat: f64| ((beat - bar_start) / sub).floor();
+                        cell(prev.start_beat) != cell(event.start_beat)
+                    };
+                    notation_abuts(prev.start_beat, prev.length_beats, event.start_beat)
+                        && !crosses_bar
+                        && !crosses_subdivision
+                });
+                if !joins {
+                    flush(&mut current_events, &mut runs);
+                }
+                current_events.push(ei);
             }
-            current_events.push(ei);
+            flush(&mut current_events, &mut runs);
         }
-        flush(&mut current_events, &mut runs);
-     }
     }
     // Batch 541: cross-staff beaming (v1). A run may merge across
     // the staff boundary when the neighbouring run abuts it
@@ -2181,8 +2187,7 @@ fn notation_beam_groups(
                 continue;
             }
             let crosses_bar = {
-                let first_past =
-                    bars.partition_point(|&bar| bar <= a_last.start_beat + 1.0e-6);
+                let first_past = bars.partition_point(|&bar| bar <= a_last.start_beat + 1.0e-6);
                 bars.get(first_past)
                     .is_some_and(|&bar| bar <= b_first.start_beat + 1.0e-6)
             };
@@ -2279,9 +2284,7 @@ fn notation_beam_tip_line(
         let raw_last = raw_first + slope * (last_note.x - first_note.x);
         let min_raw = group
             .iter()
-            .map(|&index| {
-                raw_first + slope * (notes[index].x - first_note.x)
-            })
+            .map(|&index| raw_first + slope * (notes[index].x - first_note.x))
             .fold(f64::INFINITY, f64::min);
         let shift = anchor - min_raw;
         (raw_first + shift, raw_last + shift)
@@ -2295,22 +2298,14 @@ fn notation_beam_tip_line(
         let raw_last = raw_first + slope * (last_note.x - first_note.x);
         let max_raw = group
             .iter()
-            .map(|&index| {
-                raw_first + slope * (notes[index].x - first_note.x)
-            })
+            .map(|&index| raw_first + slope * (notes[index].x - first_note.x))
             .fold(f64::NEG_INFINITY, f64::max);
         let shift = anchor - max_raw;
         (raw_first + shift, raw_last + shift)
     }
 }
 
-fn notation_beam_tip_y_at(
-    x: f64,
-    first_x: f64,
-    y_first: f64,
-    y_last: f64,
-    last_x: f64,
-) -> f64 {
+fn notation_beam_tip_y_at(x: f64, first_x: f64, y_first: f64, y_last: f64, last_x: f64) -> f64 {
     if (last_x - first_x).abs() < f64::EPSILON {
         return y_first;
     }
@@ -2322,10 +2317,7 @@ fn notation_beam_tip_y_at(
 /// on the usual clamped first-to-last slope. Bass members stem
 /// up into it and treble members stem down into it, so neither
 /// staff's stems have to cross the whole grand staff.
-fn notation_cross_staff_beam_line(
-    group: &[usize],
-    notes: &[NotationRenderNote],
-) -> (f64, f64) {
+fn notation_cross_staff_beam_line(group: &[usize], notes: &[NotationRenderNote]) -> (f64, f64) {
     let (Some(&first), Some(&last)) = (group.first(), group.last()) else {
         return (0.0, 0.0);
     };
@@ -2334,7 +2326,8 @@ fn notation_cross_staff_beam_line(
     let span_x = last_note.x - first_note.x;
     let mut slope = 0.0;
     if span_x.abs() > 0.0 && first_note.x.is_finite() && last_note.x.is_finite() {
-        slope = ((last_note.y - first_note.y) / span_x).clamp(-NOTATION_BEAM_MAX_SLOPE, NOTATION_BEAM_MAX_SLOPE);
+        slope = ((last_note.y - first_note.y) / span_x)
+            .clamp(-NOTATION_BEAM_MAX_SLOPE, NOTATION_BEAM_MAX_SLOPE);
     }
     let treble_lowest = group
         .iter()
@@ -2350,10 +2343,7 @@ fn notation_cross_staff_beam_line(
     let mid_x = (first_note.x + last_note.x) / 2.0;
     let raw_mid = first_note.y + slope * (mid_x - first_note.x);
     let shift = anchor - raw_mid;
-    (
-        first_note.y + shift,
-        first_note.y + slope * span_x + shift,
-    )
+    (first_note.y + shift, first_note.y + slope * span_x + shift)
 }
 
 /// Assign every note its stem: unbeamed notes keep the individual
@@ -2413,11 +2403,11 @@ fn notation_rest_span_pieces(
             .unwrap_or(0.125);
         let rel = cursor - bar_start;
         let units = rel / beat_len;
-        let on_beat =
-            (rel - units.round() * beat_len).abs() <= NOTATION_JOIN_TOLERANCE_BEATS;
+        let on_beat = (rel - units.round() * beat_len).abs() <= NOTATION_JOIN_TOLERANCE_BEATS;
         if !on_beat {
             let room = (units.floor() + 1.0) * beat_len - rel;
-            if room > NOTATION_JOIN_TOLERANCE_BEATS && value > room + NOTATION_JOIN_TOLERANCE_BEATS {
+            if room > NOTATION_JOIN_TOLERANCE_BEATS && value > room + NOTATION_JOIN_TOLERANCE_BEATS
+            {
                 if let Some(fit) = VALUES
                     .iter()
                     .copied()
@@ -2513,8 +2503,7 @@ fn notation_rests(
                     Some(acc.map_or(start, |current: f64| current.min(start)))
                 })
                 .and_then(|first_start| {
-                    bars
-                        .iter()
+                    bars.iter()
                         .copied()
                         .filter(|bar| *bar <= first_start + 1.0e-6)
                         .next_back()
@@ -2571,9 +2560,7 @@ fn notation_rests(
                     .iter()
                     .any(|bar| (*bar - cursor_end).abs() <= NOTATION_JOIN_TOLERANCE_BEATS);
                 if !on_barline {
-                    if let Some(bar_end) =
-                        bars.iter().copied().find(|bar| *bar > cursor_end)
-                    {
+                    if let Some(bar_end) = bars.iter().copied().find(|bar| *bar > cursor_end) {
                         let trail_bar = bar_start_at(cursor_end);
                         for (piece_start, piece_len) in notation_rest_span_pieces(
                             cursor_end,
@@ -2681,8 +2668,8 @@ fn notation_layout_notes(
         // and no forced voice direction converges into the gap
         // (bass stems up, treble stems down) instead of forcing
         // one direction across both staves.
-        let cross_staff = group.iter().any(|&i| notes[i].steps >= 2)
-            && group.iter().any(|&i| notes[i].steps < 2);
+        let cross_staff =
+            group.iter().any(|&i| notes[i].steps >= 2) && group.iter().any(|&i| notes[i].steps < 2);
         let converging = cross_staff
             && notes[first_index].stem_up.is_none()
             && notation_voice_forces_stem_up(notes[first_index].voice).is_none();
@@ -2703,13 +2690,8 @@ fn notation_layout_notes(
             layout[index].stem_x = notation_stem_x(layout[index].x, member_stem_up);
             // Tip line is defined on head x (slope from head heights);
             // evaluate at the head x, the stem inherits that tip.
-            layout[index].stem_tip_y = notation_beam_tip_y_at(
-                layout[index].x,
-                first_x,
-                y_first,
-                y_last,
-                last_x,
-            );
+            layout[index].stem_tip_y =
+                notation_beam_tip_y_at(layout[index].x, first_x, y_first, y_last, last_x);
             layout[index].beamed = true;
         }
     }
@@ -2730,9 +2712,8 @@ fn notation_layout_notes(
             .iter()
             .copied()
             .max_by(|&a, &b| {
-                let dist = |idx: usize| {
-                    (notes[idx].steps - notation_middle_step(notes[idx].steps)).abs()
-                };
+                let dist =
+                    |idx: usize| (notes[idx].steps - notation_middle_step(notes[idx].steps)).abs();
                 dist(a).cmp(&dist(b)).then_with(|| a.cmp(&b))
             })
             .unwrap_or(members[0]);
@@ -2803,13 +2784,8 @@ fn notation_layout_notes(
             {
                 continue;
             }
-            let beam_y = notation_beam_tip_y_at(
-                note.x,
-                notes[first].x,
-                y_first,
-                y_last,
-                last_note.x,
-            );
+            let beam_y =
+                notation_beam_tip_y_at(note.x, notes[first].x, y_first, y_last, last_note.x);
             note.stem_tip_y = notation_stemlet_tip(beam_y, stem_up);
         }
     }
@@ -2851,10 +2827,8 @@ fn notation_layout_notes(
                 .total_cmp(&layout[b].start_beat)
                 .then_with(|| layout[b].steps.cmp(&layout[a].steps))
         });
-        let mut prevailing: std::collections::HashMap<i32, i8> =
-            std::collections::HashMap::new();
-        let mut previous_bar: std::collections::HashMap<i32, i8> =
-            std::collections::HashMap::new();
+        let mut prevailing: std::collections::HashMap<i32, i8> = std::collections::HashMap::new();
+        let mut previous_bar: std::collections::HashMap<i32, i8> = std::collections::HashMap::new();
         let mut current_bar: Option<f64> = None;
         for index in order {
             let start = layout[index].start_beat;
@@ -2916,9 +2890,7 @@ fn notation_layout_notes(
     // notes neither mark nor move the running level).
     for on_treble in [true, false] {
         let mut order: Vec<usize> = (0..layout.len())
-            .filter(|&index| {
-                (layout[index].steps >= 2) == on_treble && !layout[index].grace
-            })
+            .filter(|&index| (layout[index].steps >= 2) == on_treble && !layout[index].grace)
             .collect();
         order.sort_by(|&a, &b| {
             layout[a]
@@ -3117,7 +3089,8 @@ fn push_beam_level_span(
     // beam off its stem tip by slope * stem offset.
     let first_x = layout[first_index].stem_x;
     let last_x = layout[last_index].stem_x;
-    let tip_at = |x: f64| notation_beam_tip_y_at(x, first_x, level_tip_y_first, level_tip_y_last, last_x);
+    let tip_at =
+        |x: f64| notation_beam_tip_y_at(x, first_x, level_tip_y_first, level_tip_y_last, last_x);
     if start_position == end_position {
         // Isolated member at this level: stub toward the next stem when
         // there is one, else back toward the previous stem.
@@ -3126,7 +3099,13 @@ fn push_beam_level_span(
         } else {
             (start.stem_x - NOTATION_BEAM_STUB_WIDTH, start.stem_x)
         };
-        quads.push(notation_beam_quad(x0, x1, tip_at(x0), tip_at(x1), start.stem_up));
+        quads.push(notation_beam_quad(
+            x0,
+            x1,
+            tip_at(x0),
+            tip_at(x1),
+            start.stem_up,
+        ));
     } else {
         quads.push(notation_beam_quad(
             start.stem_x,
@@ -3409,17 +3388,14 @@ fn notation_slurs(layout: &[NotationLayoutNote]) -> Vec<NotationSlur> {
                     let b = &layout[index];
                     let side = if a.stem_up { 1.0 } else { -1.0 };
                     let (start, end) = if from == index {
-                        (
-                            (a.x - 5.5, a.y + side * 9.0),
-                            (a.x + 5.5, a.y + side * 9.0),
-                        )
+                        ((a.x - 5.5, a.y + side * 9.0), (a.x + 5.5, a.y + side * 9.0))
                     } else {
-                        (
-                            (a.x + 5.5, a.y + side * 4.0),
-                            (b.x - 5.5, b.y + side * 4.0),
-                        )
+                        ((a.x + 5.5, a.y + side * 4.0), (b.x - 5.5, b.y + side * 4.0))
                     };
-                    let control = ((start.0 + end.0) / 2.0, (start.1 + end.1) / 2.0 + side * 7.0);
+                    let control = (
+                        (start.0 + end.0) / 2.0,
+                        (start.1 + end.1) / 2.0 + side * 7.0,
+                    );
                     out.push(NotationSlur {
                         from,
                         to: index,
@@ -3537,9 +3513,7 @@ struct NotationOttavaSpan {
 /// step shift: every note from span start..=end in its line's
 /// onset order shifts by one octave (-7 steps for 8va, +7 for
 /// 8vb); overlapping spans add (declared).
-fn notation_ottava_analysis(
-    inputs: &[NotationOttavaInput],
-) -> (Vec<NotationOttavaSpan>, Vec<i32>) {
+fn notation_ottava_analysis(inputs: &[NotationOttavaInput]) -> (Vec<NotationOttavaSpan>, Vec<i32>) {
     let mut spans: Vec<NotationOttavaSpan> = Vec::new();
     let mut shifts = vec![0i32; inputs.len()];
     for on_treble in [true, false] {
@@ -3823,8 +3797,7 @@ fn paint_notation_hairpins(
         if hairpin.x1 <= x_min || hairpin.x0 >= x_max {
             continue;
         }
-        let (start_top, start_bottom, end_top, end_bottom) =
-            notation_hairpin_endpoints(hairpin);
+        let (start_top, start_bottom, end_top, end_bottom) = notation_hairpin_endpoints(hairpin);
         scene.stroke(
             &stroke,
             Affine::IDENTITY,
@@ -4205,11 +4178,7 @@ impl NotationGeometry {
     /// Attaches content-aware spacing (batch 597) built from
     /// `(start_beat, length_beats)` notes plus measure-start
     /// beats. No notes in the window keeps linear spacing.
-    fn with_spacing_notes(
-        mut self,
-        notes: &[(f64, f64)],
-        measure_beats: &[f64],
-    ) -> Self {
+    fn with_spacing_notes(mut self, notes: &[(f64, f64)], measure_beats: &[f64]) -> Self {
         if let Some(knots) = notation_spacing_knots(
             notes,
             measure_beats,
@@ -4432,11 +4401,7 @@ fn notation_pdf_systems_per_page(paper: (u32, u32)) -> usize {
 /// 12pt gaps; each slot aspect-fits the given image aspect
 /// (width-capped, left-aligned at the margin). Slot 0 is the TOP
 /// system. Pure so both writers and tests share the layout.
-fn notation_pdf_system_slot(
-    paper: (u32, u32),
-    aspect: f64,
-    index: usize,
-) -> (f64, f64, f64, f64) {
+fn notation_pdf_system_slot(paper: (u32, u32), aspect: f64, index: usize) -> (f64, f64, f64, f64) {
     let (page_w, page_h) = (f64::from(paper.0), f64::from(paper.1));
     let avail_w = page_w - 72.0;
     let avail_h = page_h - 72.0;
@@ -4478,8 +4443,7 @@ fn notation_pdf_system_canvas_width(span_beats: f64) -> u32 {
 /// spacing instead of ending short. Pure; clamped to the
 /// 128-beat system clamp.
 fn notation_pdf_system_target_beats(paper: (u32, u32)) -> f64 {
-    (notation_pdf_system_target_canvas_width(paper) / NOTATION_PDF_PX_PER_BEAT)
-        .clamp(16.0, 128.0)
+    (notation_pdf_system_target_canvas_width(paper) / NOTATION_PDF_PX_PER_BEAT).clamp(16.0, 128.0)
 }
 
 /// Canvas width whose aspect exactly fills one page slot of
@@ -4672,8 +4636,8 @@ fn notation_note_at(
         );
         // Batch 502: spanned heads paint one octave displaced;
         // the hit row follows the displayed steps.
-        let displayed_steps =
-            notation_note_spelling(note.pitch, signature).steps + ottava_shift_for(ottava_shifts, *index);
+        let displayed_steps = notation_note_spelling(note.pitch, signature).steps
+            + ottava_shift_for(ottava_shifts, *index);
         if displayed_steps != click_step {
             continue;
         }
@@ -4713,9 +4677,7 @@ fn notation_resize_hit(
         f64::from(note.start_beat.max(0.0)),
         fallback_key,
     );
-    if geometry.steps_at_local_y(y)
-        != notation_note_spelling(note.pitch, signature).steps + shift
-    {
+    if geometry.steps_at_local_y(y) != notation_note_spelling(note.pitch, signature).steps + shift {
         return false;
     }
     let start = f64::from(note.start_beat.max(0.0));
@@ -4810,7 +4772,8 @@ fn paint_notation_rest(
     match notation_duration_class(rest.length_beats) {
         NotationDurationClass::Whole => {
             // Hangs from the second line from the top.
-            let rect = vello::kurbo::Rect::new(x - 5.0, staff_top + s, x + 5.0, staff_top + s + 0.6 * s);
+            let rect =
+                vello::kurbo::Rect::new(x - 5.0, staff_top + s, x + 5.0, staff_top + s + 0.6 * s);
             scene.fill(Fill::NonZero, Affine::IDENTITY, note_color, None, &rect);
         }
         NotationDurationClass::Half => {
@@ -4838,7 +4801,10 @@ fn paint_notation_rest(
                     Affine::IDENTITY,
                     note_color,
                     None,
-                    &Line::new((x + ax * s, middle_y + ay * s), (x + bx * s, middle_y + by * s)),
+                    &Line::new(
+                        (x + ax * s, middle_y + ay * s),
+                        (x + bx * s, middle_y + by * s),
+                    ),
                 );
             }
         }
@@ -4949,9 +4915,17 @@ fn paint_notation_ties(scene: &mut vello::Scene, context: &CanvasContext, ties: 
 fn notation_tuplet_bracket(members: &[NotationLayoutNote]) -> Option<(f64, f64, f64)> {
     let (first, last) = (members.first()?, members.last()?);
     let y = if first.stem_up {
-        members.iter().map(|m| m.stem_tip_y).fold(f64::INFINITY, f64::min) - 10.0
+        members
+            .iter()
+            .map(|m| m.stem_tip_y)
+            .fold(f64::INFINITY, f64::min)
+            - 10.0
     } else {
-        members.iter().map(|m| m.stem_tip_y).fold(f64::NEG_INFINITY, f64::max) + 10.0
+        members
+            .iter()
+            .map(|m| m.stem_tip_y)
+            .fold(f64::NEG_INFINITY, f64::max)
+            + 10.0
     };
     Some((first.stem_x, last.stem_x, y))
 }
@@ -5034,15 +5008,29 @@ fn notation_fermata_geometry(
     stem_up: bool,
 ) -> ((f64, f64), (f64, f64), (f64, f64), (f64, f64)) {
     if stem_up {
-        ((x - 5.5, y + 14.0), (x, y + 21.0), (x + 5.5, y + 14.0), (x, y + 16.5))
+        (
+            (x - 5.5, y + 14.0),
+            (x, y + 21.0),
+            (x + 5.5, y + 14.0),
+            (x, y + 16.5),
+        )
     } else {
-        ((x - 5.5, y - 14.0), (x, y - 21.0), (x + 5.5, y - 14.0), (x, y - 16.5))
+        (
+            (x - 5.5, y - 14.0),
+            (x, y - 21.0),
+            (x + 5.5, y - 14.0),
+            (x, y - 16.5),
+        )
     }
 }
 
 /// Paints one fermata (batch 495): arc + filled dot opposite
 /// the stem, clear of the head ellipse.
-fn paint_notation_fermata(scene: &mut vello::Scene, context: &CanvasContext, note: &NotationLayoutNote) {
+fn paint_notation_fermata(
+    scene: &mut vello::Scene,
+    context: &CanvasContext,
+    note: &NotationLayoutNote,
+) {
     if !note.fermata {
         return;
     }
@@ -5058,9 +5046,14 @@ fn paint_notation_fermata(scene: &mut vello::Scene, context: &CanvasContext, not
         None,
         &path,
     );
-    let dot_shape =
-        vello::kurbo::Ellipse::new(dot, vello::kurbo::Vec2::new(1.8, 1.8), 0.0);
-    scene.fill(Fill::NonZero, Affine::IDENTITY, note_color, None, &dot_shape);
+    let dot_shape = vello::kurbo::Ellipse::new(dot, vello::kurbo::Vec2::new(1.8, 1.8), 0.0);
+    scene.fill(
+        Fill::NonZero,
+        Affine::IDENTITY,
+        note_color,
+        None,
+        &dot_shape,
+    );
 }
 
 /// Breath-mark geometry (batch 499): `(dot, tail_from,
@@ -5069,10 +5062,7 @@ fn paint_notation_fermata(scene: &mut vello::Scene, context: &CanvasContext, not
 /// (a phrase breath after this note), independent of head height
 /// and stem direction. Pure so painter and tests share one
 /// definition.
-fn notation_breath_geometry(
-    x: f64,
-    staff_top: f64,
-) -> ((f64, f64), (f64, f64), (f64, f64)) {
+fn notation_breath_geometry(x: f64, staff_top: f64) -> ((f64, f64), (f64, f64), (f64, f64)) {
     let dot = (x + 10.0, staff_top - 13.0);
     (dot, (dot.0 - 0.5, dot.1 + 2.0), (dot.0 - 3.5, dot.1 + 6.0))
 }
@@ -5095,9 +5085,14 @@ fn paint_notation_breath(
         geometry.bass_top
     };
     let (dot, tail_from, tail_to) = notation_breath_geometry(note.x, staff_top);
-    let dot_shape =
-        vello::kurbo::Ellipse::new(dot, vello::kurbo::Vec2::new(1.9, 2.7), 0.0);
-    scene.fill(Fill::NonZero, Affine::IDENTITY, note_color, None, &dot_shape);
+    let dot_shape = vello::kurbo::Ellipse::new(dot, vello::kurbo::Vec2::new(1.9, 2.7), 0.0);
+    scene.fill(
+        Fill::NonZero,
+        Affine::IDENTITY,
+        note_color,
+        None,
+        &dot_shape,
+    );
     scene.stroke(
         &Stroke::new(1.25),
         Affine::IDENTITY,
@@ -5298,12 +5293,19 @@ fn notation_arpeggio_spans(layout: &[NotationLayoutNote]) -> Vec<NotationArpeggi
                     j += 1;
                 }
                 if members.iter().any(|&m| layout[m].arpeggio) {
-                    let x = members.iter().map(|&m| layout[m].x).fold(f64::INFINITY, f64::min)
+                    let x = members
+                        .iter()
+                        .map(|&m| layout[m].x)
+                        .fold(f64::INFINITY, f64::min)
                         - 11.0;
-                    let mut top =
-                        members.iter().map(|&m| layout[m].y).fold(f64::INFINITY, f64::min);
-                    let mut bottom =
-                        members.iter().map(|&m| layout[m].y).fold(f64::NEG_INFINITY, f64::max);
+                    let mut top = members
+                        .iter()
+                        .map(|&m| layout[m].y)
+                        .fold(f64::INFINITY, f64::min);
+                    let mut bottom = members
+                        .iter()
+                        .map(|&m| layout[m].y)
+                        .fold(f64::NEG_INFINITY, f64::max);
                     if bottom - top < 12.0 {
                         let mid = (top + bottom) / 2.0;
                         top = mid - 6.0;
@@ -5371,7 +5373,8 @@ fn notation_tremolo_slashes(
     let n = i32::from(count.min(3));
     (0..n)
         .map(|i| {
-            let offset = (i32::from(i) - (n - 1) / 2) as f64 * 5.0 - if n % 2 == 0 { 2.5 } else { 0.0 };
+            let offset =
+                (i32::from(i) - (n - 1) / 2) as f64 * 5.0 - if n % 2 == 0 { 2.5 } else { 0.0 };
             let y = mid + offset;
             ((stem_x - 4.0, y + 3.0), (stem_x + 4.0, y - 3.0))
         })
@@ -5380,14 +5383,20 @@ fn notation_tremolo_slashes(
 
 /// Strokes tremolo slashes (batch 516) on stem-owning notes
 /// only (shared chord tones paint no second stem — declared).
-fn paint_notation_tremolos(scene: &mut vello::Scene, context: &CanvasContext, layout: &[NotationLayoutNote]) {
+fn paint_notation_tremolos(
+    scene: &mut vello::Scene,
+    context: &CanvasContext,
+    layout: &[NotationLayoutNote],
+) {
     let note_color = themed(context.theme().text, 235);
     let stroke = Stroke::new(1.25);
     for note in layout {
         if note.tremolo == 0 || note.tremolo > 3 || note.chord_stem_shared.is_some() {
             continue;
         }
-        for (from, to) in notation_tremolo_slashes(note.stem_x, note.y, note.stem_tip_y, note.tremolo) {
+        for (from, to) in
+            notation_tremolo_slashes(note.stem_x, note.y, note.stem_tip_y, note.tremolo)
+        {
             scene.stroke(
                 &stroke,
                 Affine::IDENTITY,
@@ -5718,8 +5727,7 @@ fn paint_notation_lyric(
     if lyric.is_empty() {
         return;
     }
-    let width = ((note.length_beats * geometry.px_per_beat).max(NOTATION_LYRIC_MIN_WIDTH))
-        .max(1.0);
+    let width = ((note.length_beats * geometry.px_per_beat).max(NOTATION_LYRIC_MIN_WIDTH)).max(1.0);
     let y = note.y + notation_lyric_offset_y(geometry, note.steps);
     context.draw_text_glyphs_in_rect(
         scene,
@@ -5864,16 +5872,7 @@ fn paint_notation_note_model(
             note_color,
             None,
         );
-        context.draw_text_glyphs(
-            scene,
-            bounds,
-            ")",
-            x + 7.0,
-            y - 8.0,
-            15.0,
-            note_color,
-            None,
-        );
+        context.draw_text_glyphs(scene, bounds, ")", x + 7.0, y - 8.0, 15.0, note_color, None);
     }
     // Batch 450: a shared chord tone paints no stem line of its own
     // (the owner's single stem covers the chord); whole notes have
@@ -6118,8 +6117,7 @@ fn notation_pdf_system_windows(
         if index < bars.len() {
             bars[index]
         } else {
-            bars[bars.len() - 1]
-                + last_bar_len * ((index - (bars.len() - 1)) as f64)
+            bars[bars.len() - 1] + last_bar_len * ((index - (bars.len() - 1)) as f64)
         }
     };
     let max_systems = NOTATION_PDF_MAX_PAGES * 2;
@@ -6229,9 +6227,7 @@ fn notation_pdf_system_windows(
             if span > 128.0 {
                 break;
             }
-            if units[end_unit - 1].2 + 1 - units[start_unit].2
-                > NOTATION_PDF_MAX_BARS_PER_SYSTEM
-            {
+            if units[end_unit - 1].2 + 1 - units[start_unit].2 > NOTATION_PDF_MAX_BARS_PER_SYSTEM {
                 break;
             }
             if !best[start_unit].is_finite() {
@@ -6314,8 +6310,7 @@ fn score_pdf_image_object(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8
             rgb.extend_from_slice(&pixel[..3]);
         }
     }
-    let mut encoder =
-        flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
     encoder
         .write_all(&rgb)
         .map_err(|error| format!("PDF image compression failed: {error}"))?;
@@ -6365,16 +6360,19 @@ fn score_pdf_bytes_multi_paper(
     let disp_h = disp_w / aspect;
     let content_x = (f64::from(page_w_pt) - disp_w) / 2.0;
     let content_y = (f64::from(page_h_pt) - disp_h) / 2.0;
-    let content = format!(
-        "q\n{disp_w:.2} 0 0 {disp_h:.2} {content_x:.2} {content_y:.2} cm\n/Im1 Do\nQ\n"
-    );
+    let content =
+        format!("q\n{disp_w:.2} 0 0 {disp_h:.2} {content_x:.2} {content_y:.2} cm\n/Im1 Do\nQ\n");
     let kids = (0..images.len())
         .map(|i| format!("{} 0 R", 3 + i * 3))
         .collect::<Vec<_>>()
         .join(" ");
     let mut objects: Vec<Vec<u8>> = vec![
         b"<< /Type /Catalog /Pages 2 0 R >>\n".to_vec(),
-        format!("<< /Type /Pages /Kids [{kids}] /Count {} >>\n", images.len()).into_bytes(),
+        format!(
+            "<< /Type /Pages /Kids [{kids}] /Count {} >>\n",
+            images.len()
+        )
+        .into_bytes(),
     ];
     for (index, image_object) in image_objects.into_iter().enumerate() {
         let page_id = 3 + index * 3;
@@ -6471,11 +6469,7 @@ struct VectorPath {
     line_width: f64,
 }
 
-fn vector_next_point(
-    data: &[u32],
-    ix: &mut usize,
-    f32flag: bool,
-) -> Result<(f64, f64), String> {
+fn vector_next_point(data: &[u32], ix: &mut usize, f32flag: bool) -> Result<(f64, f64), String> {
     if f32flag {
         if *ix + 1 >= data.len() {
             return Err("vector export: truncated path data".to_owned());
@@ -6612,7 +6606,10 @@ fn emit_vector_path(
             VectorSeg::Quad(cx, cy, x, y) => {
                 let c = to_page(transform, (cx, cy));
                 let p = to_page(transform, (x, y));
-                let c1 = (cur.0 + 2.0 / 3.0 * (c.0 - cur.0), cur.1 + 2.0 / 3.0 * (c.1 - cur.1));
+                let c1 = (
+                    cur.0 + 2.0 / 3.0 * (c.0 - cur.0),
+                    cur.1 + 2.0 / 3.0 * (c.1 - cur.1),
+                );
                 let c2 = (p.0 + 2.0 / 3.0 * (c.0 - p.0), p.1 + 2.0 / 3.0 * (c.1 - p.1));
                 out.push_str(&format!(
                     "{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c\n",
@@ -6778,9 +6775,7 @@ fn trace_alpha_mask(mask: &[bool], w: usize, h: usize) -> Vec<Vec<(f64, f64)>> {
             // separate loops instead of one figure-eight.
             for pdir in [(d + 3) % 4, d, (d + 1) % 4, (d + 2) % 4] {
                 let cand = (v, (v.0 + step[pdir].0, v.1 + step[pdir].1));
-                if outgoing.get(&v).is_some_and(|es| es.contains(&cand))
-                    && !used.contains(&cand)
-                {
+                if outgoing.get(&v).is_some_and(|es| es.contains(&cand)) && !used.contains(&cand) {
                     next = Some(cand);
                     break;
                 }
@@ -7133,12 +7128,16 @@ fn glyph_outline_segs(
     }
     impl skrifa::outline::OutlinePen for Sink {
         fn move_to(&mut self, x: f32, y: f32) {
-            self.segs
-                .push(VectorSeg::Move(f64::from(x) * self.scale, f64::from(y) * self.scale));
+            self.segs.push(VectorSeg::Move(
+                f64::from(x) * self.scale,
+                f64::from(y) * self.scale,
+            ));
         }
         fn line_to(&mut self, x: f32, y: f32) {
-            self.segs
-                .push(VectorSeg::Line(f64::from(x) * self.scale, f64::from(y) * self.scale));
+            self.segs.push(VectorSeg::Line(
+                f64::from(x) * self.scale,
+                f64::from(y) * self.scale,
+            ));
         }
         fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
             self.segs.push(VectorSeg::Quad(
@@ -7172,7 +7171,10 @@ fn glyph_outline_segs(
         segs: Vec::new(),
         scale,
     };
-    outline.draw(skrifa::outline::DrawSettings::from(skrifa::instance::Size::unscaled()), &mut sink);
+    outline.draw(
+        skrifa::outline::DrawSettings::from(skrifa::instance::Size::unscaled()),
+        &mut sink,
+    );
     Ok(sink.segs)
 }
 
@@ -7301,9 +7303,7 @@ fn extended_gradient_stops(
     }
     raw.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
     let colors_close = |a: [f64; 3], b: [f64; 3]| {
-        (a[0] - b[0]).abs() < 1.0e-3
-            && (a[1] - b[1]).abs() < 1.0e-3
-            && (a[2] - b[2]).abs() < 1.0e-3
+        (a[0] - b[0]).abs() < 1.0e-3 && (a[1] - b[1]).abs() < 1.0e-3 && (a[2] - b[2]).abs() < 1.0e-3
     };
     let mut out: Vec<(f64, [f64; 3])> = Vec::with_capacity(raw.len());
     for (t, color) in raw {
@@ -7344,13 +7344,7 @@ fn extended_gradient_stops(
 /// `|p - (c0 + t·dc)| = r0 + t·dr` (both roots; only
 /// roots whose interpolated radius is non-negative are
 /// kept), for radial Repeat/Reflect span sizing.
-fn radial_gradient_ts(
-    p: (f64, f64),
-    c0: (f64, f64),
-    dc: (f64, f64),
-    r0: f64,
-    dr: f64,
-) -> Vec<f64> {
+fn radial_gradient_ts(p: (f64, f64), c0: (f64, f64), dc: (f64, f64), r0: f64, dr: f64) -> Vec<f64> {
     let dx = p.0 - c0.0;
     let dy = p.1 - c0.1;
     let a = dc.0 * dc.0 + dc.1 * dc.1 - dr * dr;
@@ -7523,10 +7517,8 @@ fn register_gradient_pattern(
                             t1 = t1.min(-r0_page / dr);
                         }
                         if !(t1 > t0) || t0 > t_min || t1 < t_max {
-                            return Err(
-                                "vector export: unsupported radial gradient extend range"
-                                    .to_owned(),
-                            );
+                            return Err("vector export: unsupported radial gradient extend range"
+                                .to_owned());
                         }
                         let ext_stops = extended_gradient_stops(&stops, extend, t0, t1)?;
                         let ca = (p0.0 + t0 * dc.0, p0.1 + t0 * dc.1);
@@ -7793,7 +7785,9 @@ fn decode_vector_page_rect(
                         encoder
                             .write_all(&raw)
                             .and_then(|_| encoder.finish())
-                            .map_err(|error| format!("vector export: image compression failed: {error}"))
+                            .map_err(|error| {
+                                format!("vector export: image compression failed: {error}")
+                            })
                     };
                     let rgb = compress(rgb)?;
                     let smask = smask.map(compress).transpose()?;
@@ -7825,7 +7819,8 @@ fn decode_vector_page_rect(
                     // top edge, so anchor the matrix at the brush
                     // bottom-left corner (verified via poppler).
                     let origin = to_page(paint_transform, (0.0, image.height as f64));
-                    let x_corner = to_page(paint_transform, (image.width as f64, image.height as f64));
+                    let x_corner =
+                        to_page(paint_transform, (image.width as f64, image.height as f64));
                     let y_corner = to_page(paint_transform, (0.0, 0.0));
                     let cm = format!(
                         "{:.4} {:.4} {:.4} {:.4} {:.4} {:.4}",
@@ -7908,9 +7903,7 @@ fn decode_vector_page_rect(
                 ]
             });
             let (stroke_style, even_odd) = match &run.style {
-                vello::peniko::Style::Fill(fill) => {
-                    (None, *fill == vello::peniko::Fill::EvenOdd)
-                }
+                vello::peniko::Style::Fill(fill) => (None, *fill == vello::peniko::Fill::EvenOdd),
                 vello::peniko::Style::Stroke(stroke) => (Some(stroke.clone()), false),
             };
             if image_paint.is_some() && stroke_style.is_some() {
@@ -7923,12 +7916,7 @@ fn decode_vector_page_rect(
                 if let Some(slot) = gradient_slot {
                     content.push_str(&format!("/Pattern CS\n/GP{slot} SCN\n"));
                 } else {
-                    content.push_str(&format!(
-                        "{:.4} {:.4} {:.4} RG\n",
-                        un(r),
-                        un(g),
-                        un(b)
-                    ));
+                    content.push_str(&format!("{:.4} {:.4} {:.4} RG\n", un(r), un(g), un(b)));
                 }
                 content.push_str(&format!(
                     "{:.2} w\n",
@@ -7937,12 +7925,7 @@ fn decode_vector_page_rect(
             } else if let Some(slot) = gradient_slot {
                 content.push_str(&format!("/Pattern cs\n/GP{slot} scn\n"));
             } else {
-                content.push_str(&format!(
-                    "{:.4} {:.4} {:.4} rg\n",
-                    un(r),
-                    un(g),
-                    un(b)
-                ));
+                content.push_str(&format!("{:.4} {:.4} {:.4} rg\n", un(r), un(g), un(b)));
             }
             for glyph in &enc.resources.glyphs[run.glyphs.clone()] {
                 let segs = glyph_outline_segs(
@@ -8022,12 +8005,7 @@ fn decode_vector_page_rect(
                     content.push_str(&format!("/GS{} gs\n", slot + 1));
                 }
                 if stroke {
-                    content.push_str(&format!(
-                        "{:.4} {:.4} {:.4} RG\n",
-                        un(r),
-                        un(g),
-                        un(b)
-                    ));
+                    content.push_str(&format!("{:.4} {:.4} {:.4} RG\n", un(r), un(g), un(b)));
                     content.push_str(&format!("{:.2} w\n", path.line_width * sx));
                     let cap = match flags & 0x0C00_0000 {
                         0x0800_0000 => 1,
@@ -8047,12 +8025,7 @@ fn decode_vector_page_rect(
                         content.push_str(&format!("{miter:.2} M\n"));
                     }
                 } else {
-                    content.push_str(&format!(
-                        "{:.4} {:.4} {:.4} rg\n",
-                        un(r),
-                        un(g),
-                        un(b)
-                    ));
+                    content.push_str(&format!("{:.4} {:.4} {:.4} rg\n", un(r), un(g), un(b)));
                 }
                 emit_vector_path(&mut content, &path.segs, path.transform, &to_page);
                 content.push_str(if stroke {
@@ -8290,49 +8263,50 @@ fn decode_vector_page_rect(
                         segs.push(VectorSeg::Close);
                         emit_vector_path(content, &segs, path.transform, &to_page);
                     };
-                    let mut paint_wedge = |content: &mut String, a0: f64, a1: f64, color: [f64; 3]| {
-                        content.push_str("q\n");
-                        sector(content, a0, a1);
-                        content.push_str("W n\n");
-                        if stroke {
-                            content.push_str(&format!(
-                                "{:.4} {:.4} {:.4} RG\n",
-                                color[0], color[1], color[2]
-                            ));
-                            content.push_str(&format!("{:.2} w\n", path.line_width * sx));
-                            let cap = match flags & 0x0C00_0000 {
-                                0x0800_0000 => 1,
-                                0x0400_0000 => 2,
-                                _ => 0,
-                            };
-                            content.push_str(&format!("{cap} J\n"));
-                            let join_bits = flags & 0x3000_0000;
-                            let join = match join_bits {
-                                0x1000_0000 => 0,
-                                0x2000_0000 => 1,
-                                _ => 2,
-                            };
-                            content.push_str(&format!("{join} j\n"));
-                            if join_bits == 0x1000_0000 {
-                                let miter = f16_bits_to_f64((flags & 0xFFFF) as u16);
-                                content.push_str(&format!("{miter:.2} M\n"));
+                    let mut paint_wedge =
+                        |content: &mut String, a0: f64, a1: f64, color: [f64; 3]| {
+                            content.push_str("q\n");
+                            sector(content, a0, a1);
+                            content.push_str("W n\n");
+                            if stroke {
+                                content.push_str(&format!(
+                                    "{:.4} {:.4} {:.4} RG\n",
+                                    color[0], color[1], color[2]
+                                ));
+                                content.push_str(&format!("{:.2} w\n", path.line_width * sx));
+                                let cap = match flags & 0x0C00_0000 {
+                                    0x0800_0000 => 1,
+                                    0x0400_0000 => 2,
+                                    _ => 0,
+                                };
+                                content.push_str(&format!("{cap} J\n"));
+                                let join_bits = flags & 0x3000_0000;
+                                let join = match join_bits {
+                                    0x1000_0000 => 0,
+                                    0x2000_0000 => 1,
+                                    _ => 2,
+                                };
+                                content.push_str(&format!("{join} j\n"));
+                                if join_bits == 0x1000_0000 {
+                                    let miter = f16_bits_to_f64((flags & 0xFFFF) as u16);
+                                    content.push_str(&format!("{miter:.2} M\n"));
+                                }
+                            } else {
+                                content.push_str(&format!(
+                                    "{:.4} {:.4} {:.4} rg\n",
+                                    color[0], color[1], color[2]
+                                ));
                             }
-                        } else {
-                            content.push_str(&format!(
-                                "{:.4} {:.4} {:.4} rg\n",
-                                color[0], color[1], color[2]
-                            ));
-                        }
-                        emit_vector_path(content, &path.segs, path.transform, &to_page);
-                        content.push_str(if stroke {
-                            "S\n"
-                        } else if even_odd {
-                            "f*\n"
-                        } else {
-                            "f\n"
-                        });
-                        content.push_str("Q\n");
-                    };
+                            emit_vector_path(content, &path.segs, path.transform, &to_page);
+                            content.push_str(if stroke {
+                                "S\n"
+                            } else if even_odd {
+                                "f*\n"
+                            } else {
+                                "f\n"
+                            });
+                            content.push_str("Q\n");
+                        };
                     for index in 0..wedges {
                         let f0 = index as f64 / wedges as f64;
                         let f1 = (index + 1) as f64 / wedges as f64;
@@ -8435,7 +8409,8 @@ fn decode_vector_page_rect(
                     let mut suffix = 1.0f64;
                     for index in (1..=rings).rev() {
                         let e = index as f64 * step;
-                        let target = 0.5 * (1.0 - erf_approx(e / (std_dev * std::f64::consts::SQRT_2)));
+                        let target =
+                            0.5 * (1.0 - erf_approx(e / (std_dev * std::f64::consts::SQRT_2)));
                         let p_i = 1.0 - target;
                         alphas[index - 1] = (1.0 - p_i / suffix).clamp(0.0, 1.0);
                         suffix = p_i;
@@ -8447,8 +8422,7 @@ fn decode_vector_page_rect(
                 layers.push((0.0, 1.0));
                 content.push_str("q\n");
                 for (expansion, layer_alpha) in layers {
-                    let total_alpha =
-                        (f64::from(a) * layer_alpha).round().clamp(0.0, 255.0) as u8;
+                    let total_alpha = (f64::from(a) * layer_alpha).round().clamp(0.0, 255.0) as u8;
                     if total_alpha == 0 {
                         continue;
                     }
@@ -8459,12 +8433,7 @@ fn decode_vector_page_rect(
                         });
                         content.push_str(&format!("/GS{} gs\n", slot + 1));
                     }
-                    content.push_str(&format!(
-                        "{:.4} {:.4} {:.4} rg\n",
-                        un(r),
-                        un(g),
-                        un(b)
-                    ));
+                    content.push_str(&format!("{:.4} {:.4} {:.4} rg\n", un(r), un(g), un(b)));
                     let segs = rounded_rect_segs(
                         width / 2.0 + expansion,
                         height / 2.0 + expansion,
@@ -8494,7 +8463,10 @@ fn decode_vector_page_rect(
 
 fn assemble_vector_pdf(pages: &[VectorPageContent], paper: (u32, u32)) -> Vec<u8> {
     assemble_vector_pdf_pages(
-        &pages.iter().map(|page| vec![page.clone()]).collect::<Vec<_>>(),
+        &pages
+            .iter()
+            .map(|page| vec![page.clone()])
+            .collect::<Vec<_>>(),
         paper,
     )
 }
@@ -8649,41 +8621,40 @@ fn assemble_vector_pdf_pages(pages: &[Vec<VectorPageContent>], paper: (u32, u32)
         );
         let mut slot = 0usize;
         for system in page {
-        for (rgb, smask, w, h) in system.images.iter() {
-            let (_, smask_id) = layout.image_ids[slot];
-            let mut dict = format!(
-                "<< /Type /XObject /Subtype /Image /Width {w} /Height {h} \
-/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode "
-            );
-            if let Some(sid) = smask_id {
-                dict.push_str(&format!("/SMask {sid} 0 R "));
-            }
-            dict.push_str(&format!("/Length {} >>\nstream\n", rgb.len()));
-            let mut obj = dict.into_bytes();
-            obj.extend_from_slice(rgb);
-            obj.extend_from_slice(b"\nendstream\n");
-            objects.push(obj);
-            if let (Some(smask_stream), Some(_sid)) = (smask, smask_id) {
-                let mut sobj = format!(
+            for (rgb, smask, w, h) in system.images.iter() {
+                let (_, smask_id) = layout.image_ids[slot];
+                let mut dict = format!(
                     "<< /Type /XObject /Subtype /Image /Width {w} /Height {h} \
+/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode "
+                );
+                if let Some(sid) = smask_id {
+                    dict.push_str(&format!("/SMask {sid} 0 R "));
+                }
+                dict.push_str(&format!("/Length {} >>\nstream\n", rgb.len()));
+                let mut obj = dict.into_bytes();
+                obj.extend_from_slice(rgb);
+                obj.extend_from_slice(b"\nendstream\n");
+                objects.push(obj);
+                if let (Some(smask_stream), Some(_sid)) = (smask, smask_id) {
+                    let mut sobj = format!(
+                        "<< /Type /XObject /Subtype /Image /Width {w} /Height {h} \
 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode \
 /Length {} >>\nstream\n",
-                    smask_stream.len()
-                )
-                .into_bytes();
-                sobj.extend_from_slice(smask_stream);
-                sobj.extend_from_slice(b"\nendstream\n");
-                objects.push(sobj);
+                        smask_stream.len()
+                    )
+                    .into_bytes();
+                    sobj.extend_from_slice(smask_stream);
+                    sobj.extend_from_slice(b"\nendstream\n");
+                    objects.push(sobj);
+                }
+                slot += 1;
             }
-            slot += 1;
-        }
         }
         for system in page {
             for alpha in &system.gs_alphas {
                 let a = f64::from(*alpha) / 255.0;
-                objects.push(
-                    format!("<< /Type /ExtGState /CA {a:.4} /ca {a:.4} >>\n").into_bytes(),
-                );
+                objects
+                    .push(format!("<< /Type /ExtGState /CA {a:.4} /ca {a:.4} >>\n").into_bytes());
             }
         }
     }
@@ -8894,7 +8865,10 @@ impl HirariAmeApp {
                 None,
                 &Line::new((x, treble_top), (x, geometry.treble_bottom())),
             );
-            if change_bars.iter().any(|change| (change - beat).abs() <= 1.0e-6) {
+            if change_bars
+                .iter()
+                .any(|change| (change - beat).abs() <= 1.0e-6)
+            {
                 scene.stroke(
                     &bar_s,
                     Affine::IDENTITY,
@@ -8930,7 +8904,10 @@ impl HirariAmeApp {
                         Affine::IDENTITY,
                         bar_color,
                         None,
-                        &Line::new((x + dx, bass_top), (x + dx, bass_top + 4.0 * geometry.line_w)),
+                        &Line::new(
+                            (x + dx, bass_top),
+                            (x + dx, bass_top + 4.0 * geometry.line_w),
+                        ),
                     );
                 }
             }
@@ -9011,7 +8988,8 @@ impl HirariAmeApp {
         // Batch 529: measure numbers above the staff at each
         // barline in the window (canvas clips on short canvases,
         // declared — the row sits above the chord-symbol row).
-        for (beat, number) in notation_measure_numbers(&measure_starts, window_start, window_beats) {
+        for (beat, number) in notation_measure_numbers(&measure_starts, window_start, window_beats)
+        {
             context.draw_text_glyphs(
                 scene,
                 &bounds,
@@ -9295,10 +9273,7 @@ impl HirariAmeApp {
         // where the timeline changes (collision-safe placement
         // via notation_signature_reprints; under the noteheads).
         {
-            let note_starts: Vec<f64> = render_notes
-                .iter()
-                .map(|note| note.start_beat)
-                .collect();
+            let note_starts: Vec<f64> = render_notes.iter().map(|note| note.start_beat).collect();
             let reprints = notation_signature_reprints(
                 &key_events,
                 &note_starts,
@@ -9341,56 +9316,56 @@ impl HirariAmeApp {
                     }
                 }
             }
-        // Batch 528: time-signature glyphs — the prevailing
-        // meter after the initial key glyphs, plus every
-        // mid-window change after any key-reprint run at the
-        // same beat. Numerator over denominator per staff.
-        {
-            let meter_events = self.core.as_ref().map_or_else(Vec::new, |core| {
-                crate::ui_shared::arrange_model::valid_time_signatures(
-                    &core.get_time_signature_events(),
-                )
-            });
-            let initial_key_glyphs =
-                notation_signature_glyphs(glyph_signature, true).len() as f64;
-            for (beat, numerator, denominator, initial) in
-                notation_time_signatures(&meter_events, window_start, window_beats)
+            // Batch 528: time-signature glyphs — the prevailing
+            // meter after the initial key glyphs, plus every
+            // mid-window change after any key-reprint run at the
+            // same beat. Numerator over denominator per staff.
             {
-                let mut x = geometry.x_for_beat(beat) + 6.0;
-                if initial {
-                    x = x0 + 40.0 + initial_key_glyphs * 8.0 + 6.0;
-                } else if let Some((_, new_sig, prev_sig, run_start_x)) = reprints
-                    .iter()
-                    .find(|(reprint_beat, _, _, _)| (reprint_beat - beat).abs() <= 1.0e-6)
+                let meter_events = self.core.as_ref().map_or_else(Vec::new, |core| {
+                    crate::ui_shared::arrange_model::valid_time_signatures(
+                        &core.get_time_signature_events(),
+                    )
+                });
+                let initial_key_glyphs =
+                    notation_signature_glyphs(glyph_signature, true).len() as f64;
+                for (beat, numerator, denominator, initial) in
+                    notation_time_signatures(&meter_events, window_start, window_beats)
                 {
-                    let run_glyphs = notation_signature_glyphs(*prev_sig, true).len()
-                        + notation_signature_glyphs(*new_sig, true).len();
-                    x = x.max(run_start_x + run_glyphs as f64 * 8.0 + 4.0);
-                }
-                for staff_top in [treble_top, bass_top] {
-                    context.draw_text_glyphs(
-                        scene,
-                        &bounds,
-                        &numerator.to_string(),
-                        x,
-                        staff_top + 1.0,
-                        11.0,
-                        context.theme().text,
-                        None,
-                    );
-                    context.draw_text_glyphs(
-                        scene,
-                        &bounds,
-                        &denominator.to_string(),
-                        x,
-                        staff_top + 13.0,
-                        11.0,
-                        context.theme().text,
-                        None,
-                    );
+                    let mut x = geometry.x_for_beat(beat) + 6.0;
+                    if initial {
+                        x = x0 + 40.0 + initial_key_glyphs * 8.0 + 6.0;
+                    } else if let Some((_, new_sig, prev_sig, run_start_x)) = reprints
+                        .iter()
+                        .find(|(reprint_beat, _, _, _)| (reprint_beat - beat).abs() <= 1.0e-6)
+                    {
+                        let run_glyphs = notation_signature_glyphs(*prev_sig, true).len()
+                            + notation_signature_glyphs(*new_sig, true).len();
+                        x = x.max(run_start_x + run_glyphs as f64 * 8.0 + 4.0);
+                    }
+                    for staff_top in [treble_top, bass_top] {
+                        context.draw_text_glyphs(
+                            scene,
+                            &bounds,
+                            &numerator.to_string(),
+                            x,
+                            staff_top + 1.0,
+                            11.0,
+                            context.theme().text,
+                            None,
+                        );
+                        context.draw_text_glyphs(
+                            scene,
+                            &bounds,
+                            &denominator.to_string(),
+                            x,
+                            staff_top + 13.0,
+                            11.0,
+                            context.theme().text,
+                            None,
+                        );
+                    }
                 }
             }
-        }
         }
         // Interior rests (batch 460) under the noteheads: gaps in
         // each (staff, voice) line's own timeline. Batch 485:
@@ -9434,11 +9409,9 @@ impl HirariAmeApp {
         {
             let cycle_end = f64::from(self.cycle_end_beats.get());
             let y = treble_top - 47.0;
-            for (start_beat, end_beat, ending) in notation_volta_brackets(
-                &layout_notes,
-                &measure_starts,
-                cycle_end,
-            ) {
+            for (start_beat, end_beat, ending) in
+                notation_volta_brackets(&layout_notes, &measure_starts, cycle_end)
+            {
                 if end_beat <= window_start || start_beat >= window_start + window_beats {
                     continue;
                 }
@@ -9812,11 +9785,7 @@ impl HirariAmeApp {
         self.render_score_image_at(NOTATION_EXPORT_WIDTH, scale)
     }
 
-    fn render_score_image_at(
-        &self,
-        width: u32,
-        scale: f32,
-    ) -> Result<ame_ui::RgbaImage, String> {
+    fn render_score_image_at(&self, width: u32, scale: f32) -> Result<ame_ui::RgbaImage, String> {
         let theme = notation_last_theme();
         ame_ui::render_canvas_offscreen(
             width,
@@ -9849,10 +9818,8 @@ impl HirariAmeApp {
     pub(in crate::ameui) fn export_score_pdf(&self, path: &std::path::Path) -> Result<(), String> {
         let image = self.render_score_image(NOTATION_PDF_EXPORT_SCALE)?;
         let paper = notation_pdf_paper(notation_view_snapshot().pdf_paper);
-        let bytes = score_pdf_bytes_multi_paper(
-            &[(image.width(), image.height(), image.as_raw())],
-            paper,
-        )?;
+        let bytes =
+            score_pdf_bytes_multi_paper(&[(image.width(), image.height(), image.as_raw())], paper)?;
         std::fs::write(path, bytes).map_err(|error| format!("PDF write failed: {error}"))
     }
 
@@ -10036,9 +10003,7 @@ impl HirariAmeApp {
                 // slot width; the final keeps its natural width.
                 let justified = system_index + 1 < systems.len();
                 self.capture_score_scene_at(notation_pdf_system_canvas_width_justified(
-                    *sys_span,
-                    paper,
-                    justified,
+                    *sys_span, paper, justified,
                 ))
             })
             .collect();
@@ -10321,8 +10286,7 @@ impl HirariAmeApp {
                             // space marquees notes (selection-only, so
                             // it also works under the arrange lock);
                             // it must not accidentally add a note.
-                            self.notation_marquee =
-                                Some((event.x, event.y, event.x, event.y));
+                            self.notation_marquee = Some((event.x, event.y, event.x, event.y));
                             return true;
                         }
                         if self.arrange_locked.get() {
@@ -10487,25 +10451,26 @@ mod tests {
         // get relatively more width per beat than whole-note
         // spans (sqrt weights), and the geometry inverse
         // round-trips through the knots.
-        let notes = [
-            (0.0f64, 1.0f64),
-            (1.0, 0.25),
-            (2.0, 0.25),
-            (3.0, 1.0),
-        ];
-        let knots = notation_spacing_knots(&notes, &[], 0.0, 4.0, 300.0)
-            .expect("spacing knots must build");
+        let notes = [(0.0f64, 1.0f64), (1.0, 0.25), (2.0, 0.25), (3.0, 1.0)];
+        let knots =
+            notation_spacing_knots(&notes, &[], 0.0, 4.0, 300.0).expect("spacing knots must build");
         assert_eq!(knots.len(), 5, "edges plus one knot per onset: {knots:?}");
         assert_eq!(knots[0], (0.0, 0.0));
         assert_eq!(knots[4], (4.0, 300.0));
         // weights 1, .5, .5, 1 (total 3): knots at 0/100/150/200/300
-        assert!((knots[1].1 - 100.0).abs() < 1.0e-9, "whole-note span: {knots:?}");
+        assert!(
+            (knots[1].1 - 100.0).abs() < 1.0e-9,
+            "whole-note span: {knots:?}"
+        );
         assert!((knots[2].1 - 150.0).abs() < 1.0e-9, "dense span: {knots:?}");
         assert!((knots[3].1 - 200.0).abs() < 1.0e-9, "dense span: {knots:?}");
         for beat in [0.0, 0.5, 1.0, 1.5, 2.25, 3.0, 3.9, 4.0] {
             let offset = spacing_offset_at(&knots, beat);
             let back = spacing_beat_at(&knots, offset);
-            assert!((back - beat).abs() < 1.0e-9, "round trip {beat} -> {offset} -> {back}");
+            assert!(
+                (back - beat).abs() < 1.0e-9,
+                "round trip {beat} -> {offset} -> {back}"
+            );
         }
         // No notes in window: linear fallback (None).
         assert!(notation_spacing_knots(&[(100.0, 1.0)], &[], 0.0, 4.0, 300.0).is_none());
@@ -10517,7 +10482,10 @@ mod tests {
             .with_spacing_notes(&notes, &[]);
         assert_eq!(spaced.x_for_beat(0.0), 0.0);
         assert_eq!(spaced.x_for_beat(4.0), 640.0);
-        assert!(spaced.x_for_beat(1.0) > 160.0, "whole-note span is wider than linear");
+        assert!(
+            spaced.x_for_beat(1.0) > 160.0,
+            "whole-note span is wider than linear"
+        );
         assert!((f64::from(spaced.beat_at_local_x(spaced.x_for_beat(1.5))) - 1.5).abs() < 1.0e-6);
     }
 
@@ -10589,6 +10557,7 @@ mod tests {
             slash_head: false,
             string_number: 0,
             parenthesized: false,
+            note_expression: Vec::new(),
         }
     }
 
@@ -10664,8 +10633,9 @@ mod tests {
                 KeySignatureContract::default(),
                 &visible,
                 head.0,
-                head.1
-            , &[]),
+                head.1,
+                &[]
+            ),
             Some(7)
         );
         // Just left of the head still grabs it (painted-head tolerance).
@@ -10676,8 +10646,9 @@ mod tests {
                 KeySignatureContract::default(),
                 &visible,
                 head.0 - 5.0,
-                head.1
-            , &[]),
+                head.1,
+                &[]
+            ),
             Some(7)
         );
         // Inside the body's span on the same row.
@@ -10688,8 +10659,9 @@ mod tests {
                 KeySignatureContract::default(),
                 &visible,
                 head.0 + 5.0,
-                head.1
-            , &[]),
+                head.1,
+                &[]
+            ),
             Some(7)
         );
         // The next staff step up at the same beat is empty staff space
@@ -10702,8 +10674,9 @@ mod tests {
                 KeySignatureContract::default(),
                 &visible,
                 head.0,
-                f_row
-            , &[]),
+                f_row,
+                &[]
+            ),
             None
         );
         // Same row, well past the note and its head: empty.
@@ -10714,8 +10687,9 @@ mod tests {
                 KeySignatureContract::default(),
                 &visible,
                 head.0 + 100.0,
-                head.1
-            , &[]),
+                head.1,
+                &[]
+            ),
             None
         );
     }
@@ -10892,15 +10866,43 @@ mod tests {
             slash_head: false,
             string_number: 0,
             parenthesized: false,
+            note_expression: Vec::new(),
         };
         let (hx, hy) = head_at(&geometry, 64, 4.0);
         let end_x = geometry.x_for_beat(5.0) - geometry.x0;
-        assert!(notation_resize_hit(&geometry, &[], key, &note, 0, end_x, hy, 8.0));
-        assert!(notation_resize_hit(&geometry, &[], key, &note, 0, end_x + 5.0, hy, 8.0));
-        assert!(!notation_resize_hit(&geometry, &[], key, &note, 0, hx, hy, 8.0), "head is a Move handle");
-        assert!(!notation_resize_hit(&geometry, &[], key, &note, 0, end_x + 30.0, hy, 8.0), "far past the end");
+        assert!(notation_resize_hit(
+            &geometry,
+            &[],
+            key,
+            &note,
+            0,
+            end_x,
+            hy,
+            8.0
+        ));
+        assert!(notation_resize_hit(
+            &geometry,
+            &[],
+            key,
+            &note,
+            0,
+            end_x + 5.0,
+            hy,
+            8.0
+        ));
+        assert!(
+            !notation_resize_hit(&geometry, &[], key, &note, 0, hx, hy, 8.0),
+            "head is a Move handle"
+        );
+        assert!(
+            !notation_resize_hit(&geometry, &[], key, &note, 0, end_x + 30.0, hy, 8.0),
+            "far past the end"
+        );
         let other_row_y = geometry.y_for_pitch(65) - geometry.y0;
-        assert!(!notation_resize_hit(&geometry, &[], key, &note, 0, end_x, other_row_y, 8.0), "wrong row");
+        assert!(
+            !notation_resize_hit(&geometry, &[], key, &note, 0, end_x, other_row_y, 8.0),
+            "wrong row"
+        );
     }
 
     #[test]
@@ -10912,15 +10914,24 @@ mod tests {
         let (hx, hy) = head_at(&geometry, 64, 4.0);
         let end_x = geometry.x_for_beat(5.0) - geometry.x0;
         let depth_before = core.undo_depth();
-        assert!(app.on_canvas_pointer_event("notation", pointer(CanvasPointerPhase::Down, end_x, hy)));
         assert!(
-            matches!(app.piano_edit.as_ref().map(|e| &e.kind), Some(PianoEditKind::Resize)),
+            app.on_canvas_pointer_event("notation", pointer(CanvasPointerPhase::Down, end_x, hy))
+        );
+        assert!(
+            matches!(
+                app.piano_edit.as_ref().map(|e| &e.kind),
+                Some(PianoEditKind::Resize)
+            ),
             "end-edge press must arm Resize"
         );
         // Drag right by 2 beats (snap division 16th = 0.25 beat).
         let drag_x = end_x + 2.0 * geometry.px_per_beat;
-        assert!(app.on_canvas_pointer_event("notation", pointer(CanvasPointerPhase::Moved, drag_x, hy)));
-        assert!(app.on_canvas_pointer_event("notation", pointer(CanvasPointerPhase::Up, drag_x, hy)));
+        assert!(
+            app.on_canvas_pointer_event("notation", pointer(CanvasPointerPhase::Moved, drag_x, hy))
+        );
+        assert!(
+            app.on_canvas_pointer_event("notation", pointer(CanvasPointerPhase::Up, drag_x, hy))
+        );
         let notes = core_notes(&core, track);
         assert_eq!(notes.len(), 1);
         assert!(
@@ -10954,15 +10965,24 @@ mod tests {
         let geometry = test_geometry();
         let (_, hy) = head_at(&geometry, 64, 4.0);
         let end_x = geometry.x_for_beat(5.0) - geometry.x0;
-        assert!(app.on_canvas_pointer_event("notation", pointer(CanvasPointerPhase::Down, end_x, hy)));
         assert!(
-            matches!(app.piano_edit.as_ref().map(|e| &e.kind), Some(PianoEditKind::Resize)),
+            app.on_canvas_pointer_event("notation", pointer(CanvasPointerPhase::Down, end_x, hy))
+        );
+        assert!(
+            matches!(
+                app.piano_edit.as_ref().map(|e| &e.kind),
+                Some(PianoEditKind::Resize)
+            ),
             "exclusive-end press must arm Resize, not Add"
         );
         // A no-delta release is a click-select: no commit, no new note.
         assert!(app.on_canvas_pointer_event("notation", pointer(CanvasPointerPhase::Up, end_x, hy)));
         assert!(app.piano_edit.is_none());
-        assert_eq!(core_notes(&core, track).len(), 1, "no note may be added at the end beat");
+        assert_eq!(
+            core_notes(&core, track).len(),
+            1,
+            "no note may be added at the end beat"
+        );
     }
 
     #[test]
@@ -10991,16 +11011,39 @@ mod tests {
             y67 - 2.0,
             x_hi,
             y64 + 2.0,
-        &[]);
+            &[],
+        );
         assert_eq!(hits, vec![3, 5], "E4+G4 inside, C4 below the rect");
         // Reversed corners give the same set.
-        let hits_rev = notation_notes_in_marquee(&geometry, &[], key, &visible, x_hi, y64, x_lo, y67, &[]);
+        let hits_rev =
+            notation_notes_in_marquee(&geometry, &[], key, &visible, x_hi, y64, x_lo, y67, &[]);
         assert_eq!(hits_rev, vec![3, 5]);
         // A rect on C4's row only.
-        let hits_c = notation_notes_in_marquee(&geometry, &[], key, &visible, x_lo, y60 - 1.0, x_hi, y60 + 1.0, &[]);
+        let hits_c = notation_notes_in_marquee(
+            &geometry,
+            &[],
+            key,
+            &visible,
+            x_lo,
+            y60 - 1.0,
+            x_hi,
+            y60 + 1.0,
+            &[],
+        );
         assert_eq!(hits_c, vec![9]);
         // Non-finite corners never hit.
-        assert!(notation_notes_in_marquee(&geometry, &[], key, &visible, f64::NAN, y64, x_hi, y67, &[]).is_empty());
+        assert!(notation_notes_in_marquee(
+            &geometry,
+            &[],
+            key,
+            &visible,
+            f64::NAN,
+            y64,
+            x_hi,
+            y67,
+            &[]
+        )
+        .is_empty());
         let _ = (x64, x67, x60);
     }
 
@@ -11028,7 +11071,10 @@ mod tests {
             "notation",
             shift_pointer(CanvasPointerPhase::Down, x_hi, y67 - 4.0)
         ));
-        assert!(app.notation_marquee.is_some(), "marquee must be live mid-drag");
+        assert!(
+            app.notation_marquee.is_some(),
+            "marquee must be live mid-drag"
+        );
         assert!(app.piano_edit.is_none(), "marquee must not arm an edit");
         assert!(app.on_canvas_pointer_event(
             "notation",
@@ -11040,20 +11086,39 @@ mod tests {
         ));
         assert!(app.notation_marquee.is_none());
         let selected = app.selected_notes.get();
-        assert!(selected.contains(&g64) && selected.contains(&g67), "both notes selected: {selected:?}");
+        assert!(
+            selected.contains(&g64) && selected.contains(&g67),
+            "both notes selected: {selected:?}"
+        );
         assert_eq!(app.selected_note.get(), Some(g64), "first hit is primary");
         assert_eq!(core_notes(&core, track).len(), 2, "marquee adds no note");
         // Shift-click on G4 toggles it back out.
         let (gx, gy) = head_at(&geometry, 67, 6.0);
-        assert!(app.on_canvas_pointer_event("notation", shift_pointer(CanvasPointerPhase::Down, gx, gy)));
-        assert!(app.on_canvas_pointer_event("notation", shift_pointer(CanvasPointerPhase::Up, gx, gy)));
+        assert!(app
+            .on_canvas_pointer_event("notation", shift_pointer(CanvasPointerPhase::Down, gx, gy)));
+        assert!(
+            app.on_canvas_pointer_event("notation", shift_pointer(CanvasPointerPhase::Up, gx, gy))
+        );
         assert_eq!(app.selected_notes.get(), vec![g64]);
         // Empty marquee preserves the selection.
         let (ex, ey) = head_at(&geometry, 64, 20.0);
-        assert!(app.on_canvas_pointer_event("notation", shift_pointer(CanvasPointerPhase::Down, ex, ey - 30.0)));
-        assert!(app.on_canvas_pointer_event("notation", shift_pointer(CanvasPointerPhase::Moved, ex + 10.0, ey - 10.0)));
-        assert!(app.on_canvas_pointer_event("notation", shift_pointer(CanvasPointerPhase::Up, ex + 10.0, ey - 10.0)));
-        assert_eq!(app.selected_notes.get(), vec![g64], "empty marquee preserves selection");
+        assert!(app.on_canvas_pointer_event(
+            "notation",
+            shift_pointer(CanvasPointerPhase::Down, ex, ey - 30.0)
+        ));
+        assert!(app.on_canvas_pointer_event(
+            "notation",
+            shift_pointer(CanvasPointerPhase::Moved, ex + 10.0, ey - 10.0)
+        ));
+        assert!(app.on_canvas_pointer_event(
+            "notation",
+            shift_pointer(CanvasPointerPhase::Up, ex + 10.0, ey - 10.0)
+        ));
+        assert_eq!(
+            app.selected_notes.get(),
+            vec![g64],
+            "empty marquee preserves selection"
+        );
     }
 
     #[test]
@@ -11364,7 +11429,15 @@ mod tests {
         let visible = vec![(7usize, test_note(64, 68.0, 1.0))];
         let (hx, hy) = head_at(&geometry, 64, 68.0);
         assert_eq!(
-            notation_note_at(&geometry, &[], KeySignatureContract::default(), &visible, hx, hy, &[]),
+            notation_note_at(
+                &geometry,
+                &[],
+                KeySignatureContract::default(),
+                &visible,
+                hx,
+                hy,
+                &[]
+            ),
             Some(7)
         );
         // A click at the window's left edge is beat 64, not beat 0:
@@ -11376,8 +11449,9 @@ mod tests {
                 KeySignatureContract::default(),
                 &visible,
                 0.0,
-                hy
-            , &[]),
+                hy,
+                &[]
+            ),
             None
         );
     }
@@ -11417,10 +11491,7 @@ mod tests {
         let pdf = score_pdf_bytes(3, 2, &rgba).expect("PDF bytes");
         assert!(pdf.starts_with(b"%PDF-1.4\n"));
         assert!(pdf.windows(5).any(|window| window == b"%%EOF"));
-        let contains = |needle: &[u8]| {
-            pdf.windows(needle.len())
-                .any(|window| window == needle)
-        };
+        let contains = |needle: &[u8]| pdf.windows(needle.len()).any(|window| window == needle);
         assert!(
             contains(b"/MediaBox [0 0 842 595]"),
             "pinned A4 landscape page"
@@ -11449,11 +11520,10 @@ mod tests {
             .position(|byte| !byte.is_ascii_digit())
             .expect("xref offset end")
             + digit_start;
-        let xref_pos: usize =
-            std::str::from_utf8(&after_label[digit_start..number_end])
-                .unwrap()
-                .parse()
-                .unwrap();
+        let xref_pos: usize = std::str::from_utf8(&after_label[digit_start..number_end])
+            .unwrap()
+            .parse()
+            .unwrap();
         let mut lines = pdf[xref_pos..].split(|byte| *byte == b'\n');
         assert_eq!(lines.next(), Some(b"xref".as_slice()));
         assert_eq!(lines.next(), Some(b"0 7".as_slice()));
@@ -11483,22 +11553,19 @@ mod tests {
             .iter()
             .position(|byte| !byte.is_ascii_digit())
             .expect("image length digits");
-        let stream_len: usize =
-            std::str::from_utf8(&pdf[length_pos..length_pos + length_end])
-                .unwrap()
-                .parse()
-                .unwrap();
+        let stream_len: usize = std::str::from_utf8(&pdf[length_pos..length_pos + length_end])
+            .unwrap()
+            .parse()
+            .unwrap();
         let stream_pos = pdf
             .windows(7)
             .position(|window| window == b"stream\n")
             .expect("image stream") as usize
             + 7;
         let mut decoded = Vec::new();
-        flate2::read::ZlibDecoder::new(
-            &pdf[stream_pos..stream_pos + stream_len],
-        )
-        .read_to_end(&mut decoded)
-        .expect("image stream inflates");
+        flate2::read::ZlibDecoder::new(&pdf[stream_pos..stream_pos + stream_len])
+            .read_to_end(&mut decoded)
+            .expect("image stream inflates");
         assert_eq!(
             decoded,
             vec![
@@ -11548,10 +11615,7 @@ mod tests {
                 let height = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
                 assert_eq!(
                     (width, height),
-                    (
-                        NOTATION_EXPORT_WIDTH * 2,
-                        NOTATION_EXPORT_HEIGHT * 2
-                    ),
+                    (NOTATION_EXPORT_WIDTH * 2, NOTATION_EXPORT_HEIGHT * 2),
                     "exported PNG must carry the pinned 2x geometry"
                 );
                 assert!(
@@ -11590,11 +11654,8 @@ mod tests {
                 let bytes = std::fs::read(&path).expect("exported PDF exists");
                 assert!(bytes.starts_with(b"%PDF-1.4\n"), "PDF signature");
                 assert!(bytes.windows(5).any(|window| window == b"%%EOF"));
-                let contains = |needle: &[u8]| {
-                    bytes
-                        .windows(needle.len())
-                        .any(|window| window == needle)
-                };
+                let contains =
+                    |needle: &[u8]| bytes.windows(needle.len()).any(|window| window == needle);
                 assert!(contains(b"/MediaBox [0 0 842 595]"), "pinned page");
                 assert!(contains(b"/Width 3840"), "3x image width");
                 assert!(contains(b"/Height 1560"), "3x image height");
@@ -11628,7 +11689,10 @@ mod tests {
             notation_pdf_page_starts(100_000.0, 64.0, &[]).len(),
             NOTATION_PDF_MAX_PAGES
         );
-        assert_eq!(notation_pdf_page_starts(65.0, f64::NAN, &[]), vec![0.0, 64.0]);
+        assert_eq!(
+            notation_pdf_page_starts(65.0, f64::NAN, &[]),
+            vec![0.0, 64.0]
+        );
 
         // Batch 546: with a measure map each start snaps back to
         // the bar at-or-before the nominal offset (3/4 here:
@@ -11657,8 +11721,14 @@ mod tests {
         // A bar longer than the span cannot stall paging: the
         // nominal offset stands in for that step.
         let long_bar = vec![
-            MeasureStart { beat: 0.0, number: 1 },
-            MeasureStart { beat: 100.0, number: 2 },
+            MeasureStart {
+                beat: 0.0,
+                number: 1,
+            },
+            MeasureStart {
+                beat: 100.0,
+                number: 2,
+            },
         ];
         assert_eq!(
             notation_pdf_page_starts(200.0, 32.0, &long_bar)[..5],
@@ -11705,8 +11775,14 @@ mod tests {
         // continuations instead of losing its tail past the
         // clamp; chunks starting at/after the end are dropped.
         let huge_bar = vec![
-            MeasureStart { beat: 0.0, number: 1 },
-            MeasureStart { beat: 200.0, number: 2 },
+            MeasureStart {
+                beat: 0.0,
+                number: 1,
+            },
+            MeasureStart {
+                beat: 200.0,
+                number: 2,
+            },
         ];
         assert_eq!(
             notation_pdf_system_windows(250.0, &huge_bar, 64.0, a4l, &[]),
@@ -11772,18 +11848,24 @@ mod tests {
         // A mark inside a bar never breaks (declared v1); a
         // mark at beat 0 is the first system start anyway.
         let mid_bar = notation_pdf_system_windows(130.0, &measures_4_4, 64.0, a4l, &[0.0, 66.0]);
-        assert_eq!(mid_bar, vec![(0.0, 80.0), (80.0, 52.0)], "mid-bar mark: {mid_bar:?}");
+        assert_eq!(
+            mid_bar,
+            vec![(0.0, 80.0), (80.0, 52.0)],
+            "mid-bar mark: {mid_bar:?}"
+        );
         // Batch 579: meter/key change beats join the same break
         // set (composed through the painter's change helper):
         // the discount breaks the system at the beat-64 meter
         // change; the beat-32 key change's discount cannot
         // outweigh its deviation, so it is passed through.
         let meters = [(0.0, 4u8, 4u8), (64.0, 3, 4)];
-        let key_events = [hirari_core_bridge::project_contracts::KeySignatureEventContract {
-            beat: 32.0,
-            fifths: 1,
-            minor: false,
-        }];
+        let key_events = [
+            hirari_core_bridge::project_contracts::KeySignatureEventContract {
+                beat: 32.0,
+                fifths: 1,
+                minor: false,
+            },
+        ];
         let change_beats = notation_change_barline_beats(&meters, &key_events);
         assert_eq!(change_beats, vec![32.0, 64.0]);
         let changed = notation_pdf_system_windows(200.0, &measures_4_4, 64.0, a4l, &change_beats);
@@ -11796,9 +11878,20 @@ mod tests {
         // Batch 570 justification: non-final systems render at
         // the slot-filling width, bounded to 0.8x..=1.5x of
         // natural; the final system keeps its natural width.
-        assert_eq!(notation_pdf_system_canvas_width_justified(80.0, a4l, true), 1600, "snaps to the 80px grid (natural)");
-        assert_eq!(notation_pdf_system_canvas_width_justified(80.0, a4l, false), 1600);
-        assert_eq!(notation_pdf_system_canvas_width_justified(64.0, a4l, true), 1536, "snaps to the 64px grid near the 1567 target");
+        assert_eq!(
+            notation_pdf_system_canvas_width_justified(80.0, a4l, true),
+            1600,
+            "snaps to the 80px grid (natural)"
+        );
+        assert_eq!(
+            notation_pdf_system_canvas_width_justified(80.0, a4l, false),
+            1600
+        );
+        assert_eq!(
+            notation_pdf_system_canvas_width_justified(64.0, a4l, true),
+            1536,
+            "snaps to the 64px grid near the 1567 target"
+        );
         assert_eq!(
             notation_pdf_system_canvas_width_justified(4.0, a4l, true),
             300,
@@ -11809,18 +11902,25 @@ mod tests {
             2048,
             "long systems floor the compression at 0.8x natural (2560)"
         );
-        assert_eq!(notation_pdf_system_canvas_width_justified(56.0, a4p, true), 1120, "snaps to the 56px grid (natural)");
+        assert_eq!(
+            notation_pdf_system_canvas_width_justified(56.0, a4p, true),
+            1120,
+            "snaps to the 56px grid (natural)"
+        );
 
         let red = vec![255u8, 0, 0, 255];
         let blue = vec![0u8, 0, 255, 255];
         let pdf = score_pdf_bytes_multi(&[(1, 1, &red), (1, 1, &blue)]).expect("2-page PDF");
-        let contains = |needle: &[u8]| {
-            pdf.windows(needle.len())
-                .any(|window| window == needle)
-        };
+        let contains = |needle: &[u8]| pdf.windows(needle.len()).any(|window| window == needle);
         assert!(contains(b"/Count 2"), "two pages counted");
-        assert!(contains(b"/Kids [3 0 R 6 0 R]"), "page kids pinned: {pdf:?}");
-        assert!(score_pdf_bytes_multi(&[]).is_err(), "empty page list rejected");
+        assert!(
+            contains(b"/Kids [3 0 R 6 0 R]"),
+            "page kids pinned: {pdf:?}"
+        );
+        assert!(
+            score_pdf_bytes_multi(&[]).is_err(),
+            "empty page list rejected"
+        );
 
         // Batch 547: paper table + portrait fit placement.
         assert_eq!(notation_pdf_paper(0), (842, 595));
@@ -11832,12 +11932,9 @@ mod tests {
             255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, //
             0, 0, 0, 255, 255, 255, 255, 255, 10, 20, 30, 255,
         ];
-        let portrait =
-            score_pdf_bytes_multi_paper(&[(3, 2, &rgba_3x2)], notation_pdf_paper(1))
-                .expect("portrait PDF");
-        let pcontains = |needle: &[u8]| {
-            portrait.windows(needle.len()).any(|w| w == needle)
-        };
+        let portrait = score_pdf_bytes_multi_paper(&[(3, 2, &rgba_3x2)], notation_pdf_paper(1))
+            .expect("portrait PDF");
+        let pcontains = |needle: &[u8]| portrait.windows(needle.len()).any(|w| w == needle);
         assert!(pcontains(b"/MediaBox [0 0 595 842]"), "A4 portrait box");
         assert!(
             pcontains(b"523.00 0 0 348.67 36.00 246.67 cm"),
@@ -11878,11 +11975,8 @@ mod tests {
             Ok(()) => {
                 let bytes = std::fs::read(&path).expect("exported PDF exists");
                 assert!(bytes.starts_with(b"%PDF-1.4\n"), "PDF signature");
-                let contains = |needle: &[u8]| {
-                    bytes
-                        .windows(needle.len())
-                        .any(|window| window == needle)
-                };
+                let contains =
+                    |needle: &[u8]| bytes.windows(needle.len()).any(|window| window == needle);
                 assert!(contains(b"/Count 3"), "note at beat 330 needs page 3");
                 assert!(
                     contains(b"/Width 4800"),
@@ -11918,9 +12012,9 @@ mod tests {
             &Line::new((0.0, 0.0), (30.0, 40.0)),
         );
         let image = vello::peniko::ImageData {
-            data: vello::peniko::Blob::new(
-                std::sync::Arc::new(vec![255u8, 255, 255, 255, 255, 255, 255, 128].into_boxed_slice()),
-            ),
+            data: vello::peniko::Blob::new(std::sync::Arc::new(
+                vec![255u8, 255, 255, 255, 255, 255, 255, 128].into_boxed_slice(),
+            )),
             format: vello::peniko::ImageFormat::Rgba8,
             alpha_type: vello::peniko::ImageAlphaType::Alpha,
             width: 2,
@@ -11932,9 +12026,7 @@ mod tests {
         );
         let pdf = score_pdf_vector_bytes(&scene, 1280.0, 520.0).expect("vector PDF");
         assert!(pdf.starts_with(b"%PDF-1.4\n"), "PDF signature");
-        let contains = |needle: &[u8]| {
-            pdf.windows(needle.len()).any(|window| window == needle)
-        };
+        let contains = |needle: &[u8]| pdf.windows(needle.len()).any(|window| window == needle);
         assert!(contains(b"/MediaBox [0 0 842 595]"), "A4 landscape");
         assert!(contains(b"1.0000 0.0000 0.0000 rg"), "red fill: {pdf:?}");
         assert!(contains(b"0.0000 0.0000 1.0000 RG"), "blue stroke");
@@ -11964,11 +12056,10 @@ mod tests {
             .position(|byte| !byte.is_ascii_digit())
             .expect("xref offset end")
             + digit_start;
-        let xref_pos: usize =
-            std::str::from_utf8(&after_label[digit_start..number_end])
-                .unwrap()
-                .parse()
-                .unwrap();
+        let xref_pos: usize = std::str::from_utf8(&after_label[digit_start..number_end])
+            .unwrap()
+            .parse()
+            .unwrap();
         let mut lines = pdf[xref_pos..].split(|byte| *byte == b'\n');
         assert_eq!(lines.next(), Some(b"xref".as_slice()));
         let count_line = lines.next().expect("xref count");
@@ -12024,9 +12115,7 @@ mod tests {
             &Rect::new(0.0, 30.0, 100.0, 100.0),
         );
         let pdf = score_pdf_vector_bytes(&scene, 1280.0, 520.0).expect("gradient PDF");
-        let contains = |needle: &[u8]| {
-            pdf.windows(needle.len()).any(|window| window == needle)
-        };
+        let contains = |needle: &[u8]| pdf.windows(needle.len()).any(|window| window == needle);
         assert!(contains(b"/PatternType 2"), "pattern shading: {pdf:?}");
         assert!(contains(b"/ShadingType 2"), "linear shading");
         assert!(contains(b"/ShadingType 3"), "radial shading");
@@ -12039,8 +12128,8 @@ mod tests {
         // (solid mid-angle colors); Repeat/Reflect remainders
         // cycle/mirror the ramp (asserted below).
         let mut sweep_scene = vello::Scene::new();
-        let sweep = vello::peniko::Gradient::new_sweep((50.0, 50.0), 0.0, 6.283_185_5)
-            .with_stops([
+        let sweep =
+            vello::peniko::Gradient::new_sweep((50.0, 50.0), 0.0, 6.283_185_5).with_stops([
                 (0.0, Color::from_rgba8(255, 0, 0, 255)),
                 (1.0, Color::from_rgba8(0, 0, 255, 255)),
             ]);
@@ -12054,7 +12143,9 @@ mod tests {
         let sweep_pdf = score_pdf_vector_bytes(&sweep_scene, 1280.0, 520.0)
             .expect("sweep gradients decode as wedges");
         let sweep_contains = |needle: &[u8]| {
-            sweep_pdf.windows(needle.len()).any(|window| window == needle)
+            sweep_pdf
+                .windows(needle.len())
+                .any(|window| window == needle)
         };
         assert!(sweep_contains(b" rg\n"), "wedge fills paint");
         let sweep_text = String::from_utf8_lossy(&sweep_pdf);
@@ -12070,11 +12161,15 @@ mod tests {
             })
             .collect();
         assert!(
-            wedge_colors.first().is_some_and(|c| c[0] > 0.98 && c[2] < 0.02),
+            wedge_colors
+                .first()
+                .is_some_and(|c| c[0] > 0.98 && c[2] < 0.02),
             "first wedge samples near the red stop: {wedge_colors:?}"
         );
         assert!(
-            wedge_colors.last().is_some_and(|c| c[2] > 0.98 && c[0] < 0.02),
+            wedge_colors
+                .last()
+                .is_some_and(|c| c[2] > 0.98 && c[0] < 0.02),
             "last wedge samples near the blue stop: {wedge_colors:?}"
         );
         assert!(
@@ -12222,7 +12317,9 @@ mod tests {
             let mut rest: &str = &text;
             while let Some(i) = rest.find(&needle) {
                 let after = &rest[i + needle.len()..];
-                let Some(j) = after.find("/Coords [") else { break };
+                let Some(j) = after.find("/Coords [") else {
+                    break;
+                };
                 let after2 = &after[j + "/Coords [".len()..];
                 let Some(end) = after2.find(']') else { break };
                 out.push(
@@ -12270,8 +12367,8 @@ mod tests {
             vello::peniko::Extend::Repeat,
             vello::peniko::Extend::Reflect,
         ] {
-            let mut gradient =
-                vello::peniko::Gradient::new_linear((0.0, 0.0), (100.0, 0.0)).with_stops([
+            let mut gradient = vello::peniko::Gradient::new_linear((0.0, 0.0), (100.0, 0.0))
+                .with_stops([
                     (0.0, Color::from_rgba8(255, 0, 0, 255)),
                     (1.0, Color::from_rgba8(0, 0, 255, 255)),
                 ]);
@@ -12310,10 +12407,21 @@ mod tests {
             if extend == vello::peniko::Extend::Repeat {
                 // Integer-aligned periods: red->blue, a narrow
                 // blue->red jump segment, red->blue again.
-                assert!(fwd(&pairs[0]), "repeat first period red->blue: {:?}", pairs[0]);
-                assert!(rev(&pairs[1]), "repeat jump segment blue->red: {:?}", pairs[1]);
+                assert!(
+                    fwd(&pairs[0]),
+                    "repeat first period red->blue: {:?}",
+                    pairs[0]
+                );
+                assert!(
+                    rev(&pairs[1]),
+                    "repeat jump segment blue->red: {:?}",
+                    pairs[1]
+                );
                 assert!(fwd(&pairs[2]), "repeat restarts red->blue: {:?}", pairs[2]);
-                assert!(min_width < 0.01, "repeat jump segments are narrow: {min_width}");
+                assert!(
+                    min_width < 0.01,
+                    "repeat jump segments are narrow: {min_width}"
+                );
             } else {
                 // Mirrored periods alternate direction (the
                 // first direction depends on the extrapolated
@@ -12335,14 +12443,17 @@ mod tests {
                     "reflect mirrors back: {:?}",
                     pairs[2]
                 );
-                assert!(min_width > 0.01, "reflect has no jump segments: {min_width}");
+                assert!(
+                    min_width > 0.01,
+                    "reflect has no jump segments: {min_width}"
+                );
             }
         }
 
         // Multi-stop Repeat: each period runs red->green->
         // blue, and the restart jump segment follows.
-        let mut gradient =
-            vello::peniko::Gradient::new_linear((0.0, 0.0), (100.0, 0.0)).with_stops([
+        let mut gradient = vello::peniko::Gradient::new_linear((0.0, 0.0), (100.0, 0.0))
+            .with_stops([
                 (0.0, Color::from_rgba8(255, 0, 0, 255)),
                 (0.5, Color::from_rgba8(0, 255, 0, 255)),
                 (1.0, Color::from_rgba8(0, 0, 255, 255)),
@@ -12418,15 +12529,21 @@ mod tests {
             let widths = bounds_widths(&pdf);
             let min_width = widths.iter().copied().fold(f64::INFINITY, f64::min);
             if extend == vello::peniko::Extend::Repeat {
-                assert!(min_width < 0.01, "repeat jump segments are narrow: {min_width}");
+                assert!(
+                    min_width < 0.01,
+                    "repeat jump segments are narrow: {min_width}"
+                );
             } else {
-                assert!(min_width > 0.01, "reflect has no jump segments: {min_width}");
+                assert!(
+                    min_width > 0.01,
+                    "reflect has no jump segments: {min_width}"
+                );
             }
         }
 
         // Stroke paints share the same registration.
-        let mut gradient =
-            vello::peniko::Gradient::new_linear((0.0, 0.0), (100.0, 0.0)).with_stops([
+        let mut gradient = vello::peniko::Gradient::new_linear((0.0, 0.0), (100.0, 0.0))
+            .with_stops([
                 (0.0, Color::from_rgba8(255, 0, 0, 255)),
                 (1.0, Color::from_rgba8(0, 0, 255, 255)),
             ]);
@@ -12463,9 +12580,7 @@ mod tests {
             6.0,
         );
         let pdf = score_pdf_vector_bytes(&scene, 1280.0, 520.0).expect("blur PDF");
-        let contains = |needle: &[u8]| {
-            pdf.windows(needle.len()).any(|window| window == needle)
-        };
+        let contains = |needle: &[u8]| pdf.windows(needle.len()).any(|window| window == needle);
         assert!(contains(b"1.0000 0.0000 0.0000 rg"), "blur color: {pdf:?}");
         let fills = pdf.windows(2).filter(|w| *w == b"f\n").count();
         assert!(fills >= 6, "layered falloff fills: {fills}");
@@ -12520,10 +12635,11 @@ mod tests {
                 .into_iter(),
             );
         let pdf = score_pdf_vector_bytes(&scene, 1280.0, 520.0).expect("glyph PDF decodes");
-        let contains = |needle: &[u8]| {
-            pdf.windows(needle.len()).any(|window| window == needle)
-        };
-        assert!(contains(b"0.7843 0.0000 0.0000 rg"), "glyph brush color: {pdf:?}");
+        let contains = |needle: &[u8]| pdf.windows(needle.len()).any(|window| window == needle);
+        assert!(
+            contains(b"0.7843 0.0000 0.0000 rg"),
+            "glyph brush color: {pdf:?}"
+        );
         assert!(contains(b"\nf\n"), "glyph outlines fill");
         let fills = pdf.windows(2).filter(|w| *w == b"f\n").count();
         assert!(fills >= 2, "both glyphs painted: {fills}");
@@ -12556,10 +12672,18 @@ mod tests {
         let gradient_pdf =
             score_pdf_vector_bytes(&gradient_scene, 1280.0, 520.0).expect("gradient glyph PDF");
         let gcontains = |needle: &[u8]| {
-            gradient_pdf.windows(needle.len()).any(|window| window == needle)
+            gradient_pdf
+                .windows(needle.len())
+                .any(|window| window == needle)
         };
-        assert!(gcontains(b"/PatternType 2"), "glyph gradient pattern: {gradient_pdf:?}");
-        assert!(gcontains(b"/GP1 scn"), "glyph outlines paint with the pattern");
+        assert!(
+            gcontains(b"/PatternType 2"),
+            "glyph gradient pattern: {gradient_pdf:?}"
+        );
+        assert!(
+            gcontains(b"/GP1 scn"),
+            "glyph outlines paint with the pattern"
+        );
         assert!(gcontains(b"\nf\n"), "glyph outline fills");
 
         // Batch 595: an image brush paints glyph outlines via
@@ -12595,9 +12719,14 @@ mod tests {
         let image_pdf =
             score_pdf_vector_bytes(&image_scene, 1280.0, 520.0).expect("image glyph PDF");
         let icontains = |needle: &[u8]| {
-            image_pdf.windows(needle.len()).any(|window| window == needle)
+            image_pdf
+                .windows(needle.len())
+                .any(|window| window == needle)
         };
-        assert!(icontains(b"/Im1 Do"), "glyphs paint through the image: {image_pdf:?}");
+        assert!(
+            icontains(b"/Im1 Do"),
+            "glyphs paint through the image: {image_pdf:?}"
+        );
         assert!(icontains(b"W n"), "glyph outline clips the image");
         assert!(icontains(b" cm\n"), "image matrix emitted");
     }
@@ -12644,7 +12773,9 @@ mod tests {
             let mut rest: &str = &text;
             while let Some(i) = rest.find(&needle) {
                 let after = &rest[i + needle.len()..];
-                let Some(j) = after.find("/Coords [") else { break };
+                let Some(j) = after.find("/Coords [") else {
+                    break;
+                };
                 let after2 = &after[j + "/Coords [".len()..];
                 let Some(end) = after2.find(']') else { break };
                 out.push(
@@ -12710,8 +12841,8 @@ mod tests {
                 vello::peniko::Blob::new(std::sync::Arc::new(font_bytes.clone())),
                 0,
             );
-            let mut gradient =
-                vello::peniko::Gradient::new_linear((0.0, 0.0), (100.0, 0.0)).with_stops([
+            let mut gradient = vello::peniko::Gradient::new_linear((0.0, 0.0), (100.0, 0.0))
+                .with_stops([
                     (0.0, Color::from_rgba8(255, 0, 0, 255)),
                     (1.0, Color::from_rgba8(0, 0, 255, 255)),
                 ]);
@@ -12731,11 +12862,9 @@ mod tests {
                     }]
                     .into_iter(),
                 );
-            let pdf = score_pdf_vector_bytes(&scene, 1280.0, 520.0)
-                .expect("glyph gradient PDF decodes");
-            let contains = |needle: &[u8]| {
-                pdf.windows(needle.len()).any(|window| window == needle)
-            };
+            let pdf =
+                score_pdf_vector_bytes(&scene, 1280.0, 520.0).expect("glyph gradient PDF decodes");
+            let contains = |needle: &[u8]| pdf.windows(needle.len()).any(|window| window == needle);
             assert!(
                 contains(b"/PatternType 2"),
                 "{extend:?} glyph gradient pattern: {pdf:?}"
@@ -12770,10 +12899,21 @@ mod tests {
             if extend == vello::peniko::Extend::Repeat {
                 // Integer-aligned periods: red->blue, a narrow
                 // blue->red jump segment, red->blue again.
-                assert!(fwd(&pairs[0]), "repeat first period red->blue: {:?}", pairs[0]);
-                assert!(rev(&pairs[1]), "repeat jump segment blue->red: {:?}", pairs[1]);
+                assert!(
+                    fwd(&pairs[0]),
+                    "repeat first period red->blue: {:?}",
+                    pairs[0]
+                );
+                assert!(
+                    rev(&pairs[1]),
+                    "repeat jump segment blue->red: {:?}",
+                    pairs[1]
+                );
                 assert!(fwd(&pairs[2]), "repeat restarts red->blue: {:?}", pairs[2]);
-                assert!(min_width < 0.01, "repeat jump segments are narrow: {min_width}");
+                assert!(
+                    min_width < 0.01,
+                    "repeat jump segments are narrow: {min_width}"
+                );
             } else {
                 // Mirrored periods alternate direction (the
                 // first direction depends on the extrapolated
@@ -12795,7 +12935,10 @@ mod tests {
                     "reflect mirrors back: {:?}",
                     pairs[2]
                 );
-                assert!(min_width > 0.01, "reflect has no jump segments: {min_width}");
+                assert!(
+                    min_width > 0.01,
+                    "reflect has no jump segments: {min_width}"
+                );
             }
         }
     }
@@ -12821,11 +12964,8 @@ mod tests {
             Ok(()) => {
                 let bytes = std::fs::read(&path).expect("exported PDF exists");
                 assert!(bytes.starts_with(b"%PDF-1.4\n"), "PDF signature");
-                let contains = |needle: &[u8]| {
-                    bytes
-                        .windows(needle.len())
-                        .any(|window| window == needle)
-                };
+                let contains =
+                    |needle: &[u8]| bytes.windows(needle.len()).any(|window| window == needle);
                 assert!(contains(b"/MediaBox [0 0 842 595]"), "A4 landscape");
                 assert!(contains(b" rg\n"), "vector fills present");
                 assert!(
@@ -12872,9 +13012,7 @@ mod tests {
         );
         let pdf = score_pdf_vector_bytes_multi(&[first, second], 1280.0, 520.0)
             .expect("2-page vector PDF");
-        let contains = |needle: &[u8]| {
-            pdf.windows(needle.len()).any(|window| window == needle)
-        };
+        let contains = |needle: &[u8]| pdf.windows(needle.len()).any(|window| window == needle);
         assert!(contains(b"/Count 2"), "two vector pages");
         // Page 1: page(3) content(4); page 2 starts at 5.
         assert!(contains(b"/Kids [3 0 R 5 0 R]"), "kids pinned");
@@ -12916,11 +13054,8 @@ mod tests {
         match app.export_score_pdf_vector_all(&path) {
             Ok(()) => {
                 let bytes = std::fs::read(&path).expect("exported PDF exists");
-                let contains = |needle: &[u8]| {
-                    bytes
-                        .windows(needle.len())
-                        .any(|window| window == needle)
-                };
+                let contains =
+                    |needle: &[u8]| bytes.windows(needle.len()).any(|window| window == needle);
                 assert!(contains(b"/Count 3"), "note at beat 330 needs page 3");
                 assert!(contains(b" rg\n"), "vector fills present");
             }
@@ -12940,9 +13075,7 @@ mod tests {
         let raster = score_pdf_bytes_multi_paper(&[(1, 1, &rgba)], notation_pdf_paper(2))
             .expect("letter raster PDF");
         assert!(
-            raster
-                .windows(23)
-                .any(|w| w == b"/MediaBox [0 0 792 612]"),
+            raster.windows(23).any(|w| w == b"/MediaBox [0 0 792 612]"),
             "letter landscape box"
         );
         let mut scene = vello::Scene::new();
@@ -12956,9 +13089,7 @@ mod tests {
         let vector = score_pdf_vector_bytes_paper(&scene, 1280.0, 520.0, notation_pdf_paper(1))
             .expect("portrait vector PDF");
         assert!(
-            vector
-                .windows(23)
-                .any(|w| w == b"/MediaBox [0 0 595 842]"),
+            vector.windows(23).any(|w| w == b"/MediaBox [0 0 595 842]"),
             "vector portrait box"
         );
     }
@@ -12986,9 +13117,7 @@ mod tests {
             Ok(()) => {
                 let bytes = std::fs::read(&path).expect("exported PDF exists");
                 assert!(
-                    bytes
-                        .windows(23)
-                        .any(|w| w == b"/MediaBox [0 0 595 842]"),
+                    bytes.windows(23).any(|w| w == b"/MediaBox [0 0 595 842]"),
                     "portrait MediaBox"
                 );
             }
@@ -13048,12 +13177,9 @@ mod tests {
         let page_top =
             decode_vector_page_rect(&top, 1280.0, 520.0, rect(0), 595.0).expect("decode top");
         let page_bottom =
-            decode_vector_page_rect(&bottom, 1280.0, 520.0, rect(1), 595.0)
-                .expect("decode bottom");
+            decode_vector_page_rect(&bottom, 1280.0, 520.0, rect(1), 595.0).expect("decode bottom");
         let pdf = assemble_vector_pdf_pages(&[vec![page_top, page_bottom]], (842, 595));
-        let contains = |needle: &[u8]| {
-            pdf.windows(needle.len()).any(|window| window == needle)
-        };
+        let contains = |needle: &[u8]| pdf.windows(needle.len()).any(|window| window == needle);
         assert!(contains(b"/Count 1"), "both systems on one page");
         assert!(contains(b"/Kids [3 0 R]"), "single kid pinned");
         assert!(contains(b"1.0000 0.0000 0.0000 rg"), "top system fill");
@@ -13236,12 +13362,17 @@ mod tests {
         // hit testing follows the per-onset spelling exactly as
         // painted.
         let geometry = test_geometry();
-        let visible = vec![(0usize, test_note(63, 4.0, 1.0)), (1, test_note(63, 0.0, 1.0))];
-        let events = [hirari_core_bridge::project_contracts::KeySignatureEventContract {
-            beat: 4.0,
-            fifths: -3,
-            minor: false,
-        }];
+        let visible = vec![
+            (0usize, test_note(63, 4.0, 1.0)),
+            (1, test_note(63, 0.0, 1.0)),
+        ];
+        let events = [
+            hirari_core_bridge::project_contracts::KeySignatureEventContract {
+                beat: 4.0,
+                fifths: -3,
+                minor: false,
+            },
+        ];
         let fallback = KeySignatureContract::default();
         let (ex, ey) = head_at(&geometry, 64, 4.0);
         assert_eq!(
@@ -13342,8 +13473,26 @@ mod tests {
             "shifted run that still collides skips: {crowded:?}"
         );
         // Degenerate guards.
-        assert!(notation_signature_reprints(&events, &note_starts, 0.0, 64.0, 100.0, 0.0, KeySignatureContract::default()).is_empty());
-        assert!(notation_signature_reprints(&[], &note_starts, 0.0, 64.0, 100.0, 20.0, KeySignatureContract::default()).is_empty());
+        assert!(notation_signature_reprints(
+            &events,
+            &note_starts,
+            0.0,
+            64.0,
+            100.0,
+            0.0,
+            KeySignatureContract::default()
+        )
+        .is_empty());
+        assert!(notation_signature_reprints(
+            &[],
+            &note_starts,
+            0.0,
+            64.0,
+            100.0,
+            20.0,
+            KeySignatureContract::default()
+        )
+        .is_empty());
     }
 
     #[test]
@@ -13376,9 +13525,15 @@ mod tests {
         let geometry = test_geometry();
         let visible = vec![(3usize, test_note(63, 4.0, 1.0))];
         let (hx, hy) = head_at(&geometry, 64, 4.0);
-        assert_eq!(notation_note_at(&geometry, &[], eb, &visible, hx, hy, &[]), Some(3));
+        assert_eq!(
+            notation_note_at(&geometry, &[], eb, &visible, hx, hy, &[]),
+            Some(3)
+        );
         let (dx, dy) = head_at(&geometry, 62, 4.0);
-        assert_eq!(notation_note_at(&geometry, &[], eb, &visible, dx, dy, &[]), None);
+        assert_eq!(
+            notation_note_at(&geometry, &[], eb, &visible, dx, dy, &[]),
+            None
+        );
 
         // Sharp-key contrast (G major): F# is in key on the F row with
         // no glyph; F natural cancels with a natural sign.
@@ -13567,7 +13722,15 @@ mod tests {
         let visible = vec![(7usize, test_note(64, 84.0, 1.0))];
         let (hx, hy) = head_at(&geometry, 64, 84.0);
         assert_eq!(
-            notation_note_at(&geometry, &[], KeySignatureContract::default(), &visible, hx, hy, &[]),
+            notation_note_at(
+                &geometry,
+                &[],
+                KeySignatureContract::default(),
+                &visible,
+                hx,
+                hy,
+                &[]
+            ),
             Some(7),
             "the head hits at its zoomed, manually offset position"
         );
@@ -13578,8 +13741,9 @@ mod tests {
                 KeySignatureContract::default(),
                 &visible,
                 0.0,
-                hy
-            , &[]),
+                hy,
+                &[]
+            ),
             None,
             "the window left edge is beat 80, not the note's beat 84"
         );
@@ -13749,7 +13913,10 @@ mod tests {
         let notes = vec![grace, chord_mate, main1, main2];
         let (layout, groups) = notation_layout_notes(&notes, &[0.0, 4.0], &[]);
         assert!(layout[0].grace);
-        assert!(layout[0].beamed, "grace beams into the following run (batch 539): {groups:?}");
+        assert!(
+            layout[0].beamed,
+            "grace beams into the following run (batch 539): {groups:?}"
+        );
         assert!(
             groups.iter().any(|group| group == &vec![0, 2, 3]),
             "grace + abutting mains beam together: {groups:?}"
@@ -13767,9 +13934,11 @@ mod tests {
         let mut lone_grace = render_test_note(62, 0.0, 0.5);
         lone_grace.grace = true;
         let quarter = render_test_note(64, 1.0, 1.0);
-        let (layout, groups) =
-            notation_layout_notes(&[lone_grace, quarter], &[0.0, 4.0], &[]);
-        assert!(!layout[0].beamed && groups.is_empty(), "isolated grace stands alone");
+        let (layout, groups) = notation_layout_notes(&[lone_grace, quarter], &[0.0, 4.0], &[]);
+        assert!(
+            !layout[0].beamed && groups.is_empty(),
+            "isolated grace stands alone"
+        );
         // Slash geometry: crosses the stem a quarter from the tip.
         let (from, to) = notation_grace_slash(100.0, 50.0, 28.0);
         assert_eq!(from, (97.0, 36.5));
@@ -13891,10 +14060,7 @@ mod tests {
             notation_duration_class(0.25),
             NotationDurationClass::Sixteenth
         );
-        assert_eq!(
-            notation_duration_class(0.5),
-            NotationDurationClass::Eighth
-        );
+        assert_eq!(notation_duration_class(0.5), NotationDurationClass::Eighth);
         // A chord + abutting run filling its bar mints only the
         // leading rest before the bar's first onset; ending
         // exactly on the barline mints no trailing rest.
@@ -13928,7 +14094,11 @@ mod tests {
             .iter()
             .map(|rest| (rest.start_beat, rest.length_beats))
             .collect();
-        assert_eq!(spans, vec![(1.0, 3.0), (4.0, 3.0)], "barline split: {rests:?}");
+        assert_eq!(
+            spans,
+            vec![(1.0, 3.0), (4.0, 3.0)],
+            "barline split: {rests:?}"
+        );
 
         // Odd in-bar gap 2.5 decomposes 2.0 + 0.5; a 5-beat gap in
         // one long bar decomposes 4.0 + 1.0.
@@ -13958,7 +14128,10 @@ mod tests {
             notation_rest_span_pieces(0.5, 2.5, 0.0, 1.0),
             vec![(0.5, 0.5), (1.0, 2.0)]
         );
-        assert_eq!(notation_rest_span_pieces(0.0, 3.0, 0.0, 1.0), vec![(0.0, 3.0)]);
+        assert_eq!(
+            notation_rest_span_pieces(0.0, 3.0, 0.0, 1.0),
+            vec![(0.0, 3.0)]
+        );
         // Batch 485 compound meter: in 6/8 the beat is 1.5 beats,
         // so an off-beat span caps at the DOTTED boundary (1.5),
         // not the integer beat (1.0): [0.5,3.0) reads quarter +
@@ -13982,15 +14155,9 @@ mod tests {
         );
         // The pieces sum back to the gaps and paint at the
         // expected classes (3.0 = dotted half, 4.0 = whole).
-        assert_eq!(
-            notation_duration_class(3.0),
-            NotationDurationClass::Half
-        );
+        assert_eq!(notation_duration_class(3.0), NotationDurationClass::Half);
         assert_eq!(notation_augmentation_dots(3.0), 1);
-        assert_eq!(
-            notation_duration_class(4.0),
-            NotationDurationClass::Whole
-        );
+        assert_eq!(notation_duration_class(4.0), NotationDurationClass::Whole);
     }
 
     #[test]
@@ -14028,12 +14195,12 @@ mod tests {
         let mut grace = at(69, 2.0, 120);
         grace.grace = true;
         let notes = vec![
-            at(64, 0.0, 90),   // mf: marks
-            at(67, 0.5, 85),   // mf: same level, silent
-            grace,             // grace ff: skipped entirely
-            at(71, 2.5, 100),  // f: marks (grace did not move the level)
-            at(72, 3.0, 102),  // f: silent
-            at(48, 0.0, 50),   // bass p: marks on its own staff line
+            at(64, 0.0, 90),  // mf: marks
+            at(67, 0.5, 85),  // mf: same level, silent
+            grace,            // grace ff: skipped entirely
+            at(71, 2.5, 100), // f: marks (grace did not move the level)
+            at(72, 3.0, 102), // f: silent
+            at(48, 0.0, 50),  // bass p: marks on its own staff line
         ];
         let (layout, _) = notation_layout_notes(&notes, &[0.0, 4.0], &[]);
         let dynamics: Vec<Option<&str>> = layout.iter().map(|note| note.dynamic).collect();
@@ -14063,7 +14230,9 @@ mod tests {
         let (layout, _) = notation_layout_notes(&notes, &[0.0, 8.0], &[]);
         let ties = notation_ties(&layout);
         assert_eq!(
-            ties.iter().map(|tie| (tie.from, tie.to)).collect::<Vec<_>>(),
+            ties.iter()
+                .map(|tie| (tie.from, tie.to))
+                .collect::<Vec<_>>(),
             vec![(2, 3)],
             "only the plain abutting pair ties: {ties:?}"
         );
@@ -14093,7 +14262,8 @@ mod tests {
         let mut first = render_test_note(79, 0.0, 0.5);
         first.stem_up = Some(true);
         let second = render_test_note(77, 0.5, 0.5);
-        let (layout, groups) = notation_layout_notes(&[first.clone(), second.clone()], &[0.0, 4.0], &[]);
+        let (layout, groups) =
+            notation_layout_notes(&[first.clone(), second.clone()], &[0.0, 4.0], &[]);
         assert_eq!(groups, vec![vec![0, 1]]);
         assert!(
             layout[0].stem_up && layout[1].stem_up,
@@ -14133,7 +14303,10 @@ mod tests {
         );
         top.stem_up = Some(true);
         let (layout, _) = notation_layout_notes(&[low, top], &[0.0, 4.0], &[]);
-        assert!(layout[1].stem_up && layout[0].stem_up, "owner override flips the chord up");
+        assert!(
+            layout[1].stem_up && layout[0].stem_up,
+            "owner override flips the chord up"
+        );
         assert_eq!(layout[0].chord_stem_shared, Some(1));
         assert_eq!(layout[1].chord_stem_shared, None);
     }
@@ -14153,8 +14326,7 @@ mod tests {
             render_test_note(66, 4.0, 1.0),
         ];
         let (layout, _) = notation_layout_notes(&notes, &[0.0, 4.0, 8.0], &[]);
-        let accidentals: Vec<Option<&str>> =
-            layout.iter().map(|note| note.accidental).collect();
+        let accidentals: Vec<Option<&str>> = layout.iter().map(|note| note.accidental).collect();
         assert_eq!(
             accidentals,
             vec![Some("#"), None, Some("\u{266e}"), Some("#")],
@@ -14167,7 +14339,10 @@ mod tests {
         // Batch 510: standard names map (trimmed, case-folded);
         // free-form names stay text.
         assert_eq!(notation_articulation_glyph("staccato"), Some("\u{2022}"));
-        assert_eq!(notation_articulation_glyph("Staccatissimo"), Some("\u{00b7}"));
+        assert_eq!(
+            notation_articulation_glyph("Staccatissimo"),
+            Some("\u{00b7}")
+        );
         assert_eq!(notation_articulation_glyph(" accent "), Some(">"));
         assert_eq!(notation_articulation_glyph("MARCATO"), Some("^"));
         assert_eq!(notation_articulation_glyph("Tenuto"), Some("-"));
@@ -14188,8 +14363,8 @@ mod tests {
     fn articulation_mark_resolves_names_and_carries_to_layout() {
         // Batch 482 resolution: id 0 and unknown ids never mark;
         // blank names never mark; found names trim and carry.
-        let entry = |id: u8, name: &str| {
-            hirari_core_bridge::project_contracts::ExpressionMapEntry {
+        let entry =
+            |id: u8, name: &str| hirari_core_bridge::project_contracts::ExpressionMapEntry {
                 articulation_id: id,
                 name: name.to_owned(),
                 keyswitch_pitch: None,
@@ -14198,8 +14373,7 @@ mod tests {
                 outputs: Vec::new(),
                 off_outputs: Vec::new(),
                 transition_off_outputs: Vec::new(),
-            }
-        };
+            };
         let entries = vec![entry(1, " legato "), entry(2, "  "), entry(3, "staccato")];
         assert_eq!(notation_articulation_mark(&entries, 0), None);
         assert_eq!(notation_articulation_mark(&entries, 9), None);
@@ -14210,8 +14384,7 @@ mod tests {
         );
 
         let mut marked = render_test_note(64, 0.0, 1.0);
-        marked.articulation_mark =
-            notation_articulation_mark(&entries, 3);
+        marked.articulation_mark = notation_articulation_mark(&entries, 3);
         let plain = render_test_note(64, 1.0, 1.0);
         let (layout, _) = notation_layout_notes(&[marked, plain], &[0.0, 4.0], &[]);
         assert_eq!(layout[0].articulation_mark.as_deref(), Some("staccato"));
@@ -14230,8 +14403,7 @@ mod tests {
             render_test_note(65, 5.0, 1.0),
         ];
         let (layout, _) = notation_layout_notes(&notes, &[0.0, 4.0, 8.0], &[]);
-        let accidentals: Vec<Option<&str>> =
-            layout.iter().map(|note| note.accidental).collect();
+        let accidentals: Vec<Option<&str>> = layout.iter().map(|note| note.accidental).collect();
         assert_eq!(
             accidentals,
             vec![Some("#"), None, Some("\u{266e}"), None],
@@ -14289,7 +14461,10 @@ mod tests {
         let (layout, _) = notation_layout_notes(&notes, &[0.0, 8.0], &[]);
         let slurs = notation_slurs(&layout);
         assert_eq!(
-            slurs.iter().map(|slur| (slur.from, slur.to)).collect::<Vec<_>>(),
+            slurs
+                .iter()
+                .map(|slur| (slur.from, slur.to))
+                .collect::<Vec<_>>(),
             vec![(0, 2), (3, 3)],
             "FIFO pairing per line, unclosed dropped: {slurs:?}"
         );
@@ -14340,12 +14515,12 @@ mod tests {
         // the left; both sit on the treble dynamics row.
         let cresc = notation_hairpin_endpoints(&hairpins[0]);
         assert_eq!(cresc.0, cresc.1, "cresc start is a point");
-        assert!(cresc.2.1 < hairpins[0].center_y && cresc.3.1 > hairpins[0].center_y);
-        assert_eq!(cresc.2.0, hairpins[0].x1);
+        assert!(cresc.2 .1 < hairpins[0].center_y && cresc.3 .1 > hairpins[0].center_y);
+        assert_eq!(cresc.2 .0, hairpins[0].x1);
         let decresc = notation_hairpin_endpoints(&hairpins[1]);
         assert_eq!(decresc.2, decresc.3, "decresc end is a point");
-        assert!(decresc.0.1 < hairpins[1].center_y && decresc.1.1 > hairpins[1].center_y);
-        assert_eq!(decresc.0.0, hairpins[1].x0);
+        assert!(decresc.0 .1 < hairpins[1].center_y && decresc.1 .1 > hairpins[1].center_y);
+        assert_eq!(decresc.0 .0, hairpins[1].x0);
         assert_eq!(
             hairpins[0].center_y,
             geometry.treble_bottom() + NOTATION_HAIRPIN_OFFSET_BELOW_STAFF
@@ -14461,8 +14636,7 @@ mod tests {
 
         // Hit-test resolves the displaced head only with shifts.
         let visible = vec![(3usize, test_note(76, 4.0, 1.0))];
-        let displayed =
-            notation_note_spelling(76, KeySignatureContract::default()).steps - 7;
+        let displayed = notation_note_spelling(76, KeySignatureContract::default()).steps - 7;
         let (hx, hy) = (
             geometry.x_for_beat(4.0) - geometry.x0,
             geometry.y_for_steps(displayed) - geometry.y0,
@@ -14558,7 +14732,9 @@ mod tests {
         assert_eq!(shake.first().unwrap().0, 94.0);
         assert_eq!(shake.last().unwrap().0, 106.0);
         assert!(shake.iter().all(|&(_, y)| (y - 50.0).abs() == 3.0));
-        assert!(shake.windows(2).all(|pair| (pair[1].0 - pair[0].0 - 1.5).abs() < 1.0e-9));
+        assert!(shake
+            .windows(2)
+            .all(|pair| (pair[1].0 - pair[0].0 - 1.5).abs() < 1.0e-9));
         // Shake oscillates far more than the turn family: sign
         // changes of the y offset from the center (zero offsets
         // skipped, as the turn S passes through the center).
@@ -14580,8 +14756,14 @@ mod tests {
             }
             changes
         };
-        assert!(sign_changes(&shake) > sign_changes(&turn), "shake oscillates more than turn");
-        assert!(sign_changes(&shake) > sign_changes(&inv_turn), "shake beats inverted turn");
+        assert!(
+            sign_changes(&shake) > sign_changes(&turn),
+            "shake oscillates more than turn"
+        );
+        assert!(
+            sign_changes(&shake) > sign_changes(&inv_turn),
+            "shake beats inverted turn"
+        );
         assert_eq!(notation_ornament_points(1, 100.0, 50.0), (Vec::new(), None));
         assert_eq!(notation_ornament_points(9, 100.0, 50.0), (Vec::new(), None));
         // Layout carries the mark through untouched.
@@ -14612,7 +14794,11 @@ mod tests {
         assert_eq!(chord.top, layout[2].y, "top head is the highest tone");
         assert_eq!(chord.bottom, layout[0].y);
         let lone_span = &spans[1];
-        assert_eq!(lone_span.bottom - lone_span.top, 12.0, "lone note pads to a minimal span");
+        assert_eq!(
+            lone_span.bottom - lone_span.top,
+            12.0,
+            "lone note pads to a minimal span"
+        );
         assert_eq!((lone_span.top + lone_span.bottom) / 2.0, layout[3].y);
         // Wiggle points alternate sides every 4px, end centred.
         let points = notation_arpeggio_points(chord);
@@ -14674,7 +14860,10 @@ mod tests {
         assert_eq!(gliss[0].start, (layout[0].x + 5.5, layout[0].y));
         assert_eq!(gliss[0].end, (layout[2].x - 5.5, layout[2].y));
         assert!(gliss[0].end.0 > gliss[0].start.0);
-        assert!(gliss[0].end.1 < gliss[0].start.1, "line rises with the pitch");
+        assert!(
+            gliss[0].end.1 < gliss[0].start.1,
+            "line rises with the pitch"
+        );
     }
 
     #[test]
@@ -14685,7 +14874,9 @@ mod tests {
         assert_eq!(notation_head_scale(true, false), NOTATION_GRACE_HEAD_SCALE);
         assert_eq!(notation_head_scale(false, true), NOTATION_CUE_HEAD_SCALE);
         assert_eq!(notation_head_scale(true, true), NOTATION_GRACE_HEAD_SCALE);
-        assert!(NOTATION_CUE_HEAD_SCALE < 1.0 && NOTATION_CUE_HEAD_SCALE > NOTATION_GRACE_HEAD_SCALE);
+        assert!(
+            NOTATION_CUE_HEAD_SCALE < 1.0 && NOTATION_CUE_HEAD_SCALE > NOTATION_GRACE_HEAD_SCALE
+        );
         // Layout carries the flag through untouched.
         let mut marked = render_test_note(64, 0.0, 1.0);
         marked.cue = true;
@@ -14704,7 +14895,10 @@ mod tests {
         assert_eq!(points[2], (100.0, 50.0 + NOTATION_HEAD_RADIUS * 1.18));
         assert_eq!(points[3], (100.0 - NOTATION_HEAD_RADIUS * 0.72, 50.0));
         let cued = notation_harmonic_head_points(100.0, 50.0, NOTATION_CUE_HEAD_SCALE);
-        assert!(cued[0].1 > points[0].1, "cue scale shrinks the diamond vertically");
+        assert!(
+            cued[0].1 > points[0].1,
+            "cue scale shrinks the diamond vertically"
+        );
         // Layout carries the flag through untouched.
         let mut marked = render_test_note(64, 0.0, 1.0);
         marked.harmonic = true;
@@ -14717,8 +14911,14 @@ mod tests {
     fn fingering_position_sits_beyond_ornament_row_and_layout_carries_digit() {
         // Batch 522: digits sit farther opposite the stem than
         // ornaments (±26 vs ±17) so both marks coexist.
-        assert_eq!(notation_fingering_position(100.0, 50.0, true), (100.0, 76.0));
-        assert_eq!(notation_fingering_position(100.0, 50.0, false), (100.0, 24.0));
+        assert_eq!(
+            notation_fingering_position(100.0, 50.0, true),
+            (100.0, 76.0)
+        );
+        assert_eq!(
+            notation_fingering_position(100.0, 50.0, false),
+            (100.0, 24.0)
+        );
         assert_eq!(notation_ornament_center(100.0, 50.0, true), (100.0, 67.0));
         // Layout carries the digit through untouched.
         let mut marked = render_test_note(64, 0.0, 1.0);
@@ -14743,7 +14943,8 @@ mod tests {
             n.voice = 1;
             n
         };
-        let (layout, _) = notation_layout_notes(&[trill, next, trailing, other_voice], &[0.0, 8.0], &[]);
+        let (layout, _) =
+            notation_layout_notes(&[trill, next, trailing, other_voice], &[0.0, 8.0], &[]);
         let lines = notation_trill_lines(&layout);
         assert_eq!(
             lines.iter().map(|l| (l.from, l.to)).collect::<Vec<_>>(),
@@ -14803,13 +15004,19 @@ mod tests {
             .collect();
         let (layout, _) = notation_layout_notes(&notes, &[0.0, 4.0], &[]);
         assert_eq!(layout[0].tuplet_label, Some(3));
-        let (x0, x1, y) = layout[0].tuplet_bracket.expect("bracket rides first member");
+        let (x0, x1, y) = layout[0]
+            .tuplet_bracket
+            .expect("bracket rides first member");
         assert_eq!(x0, layout[0].stem_x);
         assert_eq!(x1, layout[2].stem_x);
         assert!(!layout[0].stem_up, "high triplet stems down");
         assert_eq!(
             y,
-            layout.iter().map(|n| n.stem_tip_y).fold(f64::NEG_INFINITY, f64::max) + 10.0
+            layout
+                .iter()
+                .map(|n| n.stem_tip_y)
+                .fold(f64::NEG_INFINITY, f64::max)
+                + 10.0
         );
         assert!(layout[1].tuplet_bracket.is_none() && layout[2].tuplet_bracket.is_none());
 
@@ -14824,7 +15031,11 @@ mod tests {
         assert!(layout[0].stem_up, "low triplet stems up");
         assert_eq!(
             y,
-            layout.iter().map(|n| n.stem_tip_y).fold(f64::INFINITY, f64::min) - 10.0
+            layout
+                .iter()
+                .map(|n| n.stem_tip_y)
+                .fold(f64::INFINITY, f64::min)
+                - 10.0
         );
     }
 
@@ -14853,8 +15064,13 @@ mod tests {
         // Batch 528: prevailing meter at window start (default
         // 4/4 before any event), changes inside the window,
         // consecutive duplicates collapsed.
-        let meters: Vec<(f64, u8, u8)> =
-            vec![(0.0, 3, 4), (4.0, 3, 4), (8.0, 6, 8), (16.0, 2, 2), (40.0, 5, 4)];
+        let meters: Vec<(f64, u8, u8)> = vec![
+            (0.0, 3, 4),
+            (4.0, 3, 4),
+            (8.0, 6, 8),
+            (16.0, 2, 2),
+            (40.0, 5, 4),
+        ];
         assert_eq!(
             notation_time_signatures(&meters, 0.0, 64.0),
             vec![
@@ -14883,11 +15099,7 @@ mod tests {
         // span 32 ends at 32, so the beat-40 change is excluded.
         assert_eq!(
             notation_time_signatures(&meters, 0.0, 32.0),
-            vec![
-                (0.0, 3, 4, true),
-                (8.0, 6, 8, false),
-                (16.0, 2, 2, false),
-            ]
+            vec![(0.0, 3, 4, true), (8.0, 6, 8, false), (16.0, 2, 2, false),]
         );
     }
 
@@ -14931,7 +15143,10 @@ mod tests {
         // (±26) and ornament (±17) rows on the same stem side.
         assert_eq!(notation_string_position(100.0, 50.0, true), (100.0, 85.0));
         assert_eq!(notation_string_position(100.0, 50.0, false), (100.0, 15.0));
-        assert_eq!(notation_fingering_position(100.0, 50.0, true), (100.0, 76.0));
+        assert_eq!(
+            notation_fingering_position(100.0, 50.0, true),
+            (100.0, 76.0)
+        );
         // Layout carries the digit through untouched.
         let mut marked = render_test_note(64, 0.0, 1.0);
         marked.string_number = 4;
@@ -14955,17 +15170,47 @@ mod tests {
     fn repeat_barlines_follow_the_active_cycle_window() {
         // Batch 566: both endpoints inside the window paint;
         // inactive/inverted ranges and out-of-window ends do not.
-        assert_eq!(notation_repeat_barlines(4.0, 12.0, 0.0, 64.0), vec![4.0, 12.0]);
-        assert_eq!(notation_repeat_barlines(4.0, 12.0, 8.0, 64.0), vec![12.0], "start scrolled out");
-        assert_eq!(notation_repeat_barlines(4.0, 12.0, 0.0, 12.0), vec![4.0], "end at window edge excluded");
-        assert!(notation_repeat_barlines(0.0, 0.0, 0.0, 64.0).is_empty(), "inactive");
-        assert!(notation_repeat_barlines(12.0, 4.0, 0.0, 64.0).is_empty(), "inverted");
-        assert!(notation_repeat_barlines(f64::NAN, 12.0, 0.0, 64.0).is_empty(), "NaN");
-        assert_eq!(notation_repeat_barlines(0.0, 8.0, 0.0, 64.0), vec![0.0, 8.0], "start at beat 0 paints");
+        assert_eq!(
+            notation_repeat_barlines(4.0, 12.0, 0.0, 64.0),
+            vec![4.0, 12.0]
+        );
+        assert_eq!(
+            notation_repeat_barlines(4.0, 12.0, 8.0, 64.0),
+            vec![12.0],
+            "start scrolled out"
+        );
+        assert_eq!(
+            notation_repeat_barlines(4.0, 12.0, 0.0, 12.0),
+            vec![4.0],
+            "end at window edge excluded"
+        );
+        assert!(
+            notation_repeat_barlines(0.0, 0.0, 0.0, 64.0).is_empty(),
+            "inactive"
+        );
+        assert!(
+            notation_repeat_barlines(12.0, 4.0, 0.0, 64.0).is_empty(),
+            "inverted"
+        );
+        assert!(
+            notation_repeat_barlines(f64::NAN, 12.0, 0.0, 64.0).is_empty(),
+            "NaN"
+        );
+        assert_eq!(
+            notation_repeat_barlines(0.0, 8.0, 0.0, 64.0),
+            vec![0.0, 8.0],
+            "start at beat 0 paints"
+        );
         // Batch 572: authored sections join the cycle spans,
         // deduplicated by (beat, direction); inverted rows drop.
         assert_eq!(
-            notation_repeat_barline_spans(4.0, 12.0, &[(4.0, 12.0), (20.0, 28.0), (30.0, 30.0)], 0.0, 64.0),
+            notation_repeat_barline_spans(
+                4.0,
+                12.0,
+                &[(4.0, 12.0), (20.0, 28.0), (30.0, 30.0)],
+                0.0,
+                64.0
+            ),
             vec![(4.0, true), (12.0, false), (20.0, true), (28.0, false)],
             "cycle twin dedupes, authored section paints"
         );
@@ -15001,8 +15246,11 @@ mod tests {
         let mut second = render_test_note(64, 8.0, 4.0);
         second.volta = 2;
         let plain = render_test_note(60, 0.0, 4.0);
-        let (layout, _) =
-            notation_layout_notes(&[plain, first, chord_mate, second], &[0.0, 4.0, 8.0, 12.0], &[]);
+        let (layout, _) = notation_layout_notes(
+            &[plain, first, chord_mate, second],
+            &[0.0, 4.0, 8.0, 12.0],
+            &[],
+        );
         assert_eq!(
             notation_volta_brackets(&layout, &measures, 0.0),
             vec![(4.0, 8.0, 1), (8.0, 12.0, 2)]
@@ -15020,14 +15268,24 @@ mod tests {
         // meter length; outside the window it does not paint.
         let measure = |beat: f32, number: i32| MeasureStart { beat, number };
         let measures = vec![measure(0.0, 1), measure(4.0, 2), measure(8.0, 3)];
-        assert_eq!(notation_final_barline(&[(0.0, 4, 4)], &measures, 0.0, 64.0), Some(12.0));
+        assert_eq!(
+            notation_final_barline(&[(0.0, 4, 4)], &measures, 0.0, 64.0),
+            Some(12.0)
+        );
         assert_eq!(
             notation_final_barline(&[(0.0, 4, 4), (8.0, 3, 4)], &measures, 0.0, 64.0),
             Some(11.0),
             "prevailing meter at the last measure decides the length"
         );
-        assert_eq!(notation_final_barline(&[], &measures, 0.0, 64.0), Some(12.0), "4/4 default");
-        assert_eq!(notation_final_barline(&[(0.0, 4, 4)], &measures, 16.0, 32.0), None);
+        assert_eq!(
+            notation_final_barline(&[], &measures, 0.0, 64.0),
+            Some(12.0),
+            "4/4 default"
+        );
+        assert_eq!(
+            notation_final_barline(&[(0.0, 4, 4)], &measures, 16.0, 32.0),
+            None
+        );
         assert_eq!(notation_final_barline(&[(0.0, 4, 4)], &[], 0.0, 64.0), None);
     }
 
@@ -15035,18 +15293,11 @@ mod tests {
     fn change_barline_beats_collect_meter_and_key_changes() {
         // Batch 535: real meter changes + key events, deduped;
         // an initial 4/4 event and repeat meters do not count.
-        let meters: Vec<(f64, u8, u8)> = vec![
-            (0.0, 4, 4),
-            (8.0, 3, 4),
-            (12.0, 3, 4),
-            (16.0, 6, 8),
-        ];
-        let key = |beat: f64| {
-            hirari_core_bridge::project_contracts::KeySignatureEventContract {
-                beat,
-                fifths: 1,
-                minor: false,
-            }
+        let meters: Vec<(f64, u8, u8)> = vec![(0.0, 4, 4), (8.0, 3, 4), (12.0, 3, 4), (16.0, 6, 8)];
+        let key = |beat: f64| hirari_core_bridge::project_contracts::KeySignatureEventContract {
+            beat,
+            fifths: 1,
+            minor: false,
         };
         let beats = notation_change_barline_beats(&meters, &[key(8.0), key(20.0), key(0.0)]);
         assert_eq!(beats, vec![8.0, 16.0, 20.0]);
@@ -15068,7 +15319,10 @@ mod tests {
         assert_eq!(layout[1].accidental, Some("#"), "G# paints");
         assert_eq!(layout[0].accidental_stagger, 11.0, "lower step shifts left");
         assert_eq!(layout[1].accidental_stagger, 0.0, "highest stays closest");
-        assert_eq!(layout[2].accidental_stagger, 0.0, "single accidental unstaggered");
+        assert_eq!(
+            layout[2].accidental_stagger, 0.0,
+            "single accidental unstaggered"
+        );
     }
 
     #[test]
@@ -15122,7 +15376,11 @@ mod tests {
             .map(|(pitch, start)| render_test_note(pitch, start, 0.5))
             .collect();
         let (layout, groups) = notation_layout_notes(&crossing, &[0.0, 4.0], &[]);
-        assert_eq!(groups, vec![vec![0, 1, 2, 3]], "one cross-staff group: {groups:?}");
+        assert_eq!(
+            groups,
+            vec![vec![0, 1, 2, 3]],
+            "one cross-staff group: {groups:?}"
+        );
         assert!(layout.iter().all(|note| note.beamed), "every member beamed");
         // Converging stems (batch 541): bass members stem up and
         // treble members stem down into the shared gap beam, so
@@ -15165,11 +15423,10 @@ mod tests {
 
         // Subdivision guard: the same crossing at the half-bar
         // boundary still breaks (batch 538 wins over the merge).
-        let at_half_bar: Vec<NotationRenderNote> =
-            [(60u8, 1.0), (59, 1.5), (64, 2.0), (65, 2.5)]
-                .into_iter()
-                .map(|(pitch, start)| render_test_note(pitch, start, 0.5))
-                .collect();
+        let at_half_bar: Vec<NotationRenderNote> = [(60u8, 1.0), (59, 1.5), (64, 2.0), (65, 2.5)]
+            .into_iter()
+            .map(|(pitch, start)| render_test_note(pitch, start, 0.5))
+            .collect();
         let (_, groups) = notation_layout_notes(&at_half_bar, &[0.0, 4.0], &[]);
         assert_eq!(
             groups,
@@ -15297,7 +15554,14 @@ mod tests {
             (0.5, NotationDurationClass::Eighth, true, 1, false, 0),
             (0.375, NotationDurationClass::Sixteenth, true, 2, true, 1),
             (0.25, NotationDurationClass::Sixteenth, true, 2, false, 0),
-            (0.125, NotationDurationClass::ThirtySecond, true, 3, false, 0),
+            (
+                0.125,
+                NotationDurationClass::ThirtySecond,
+                true,
+                3,
+                false,
+                0,
+            ),
             (0.0, NotationDurationClass::Quarter, true, 0, false, 0),
             (f64::NAN, NotationDurationClass::Quarter, true, 0, false, 0),
         ];
@@ -15442,8 +15706,7 @@ mod tests {
         let (layout, groups) = notation_layout_notes(&notes, &[], &[]);
         assert_eq!(groups.len(), 2, "one beam group per voice: {groups:?}");
         assert!(groups.iter().all(|g| {
-            let voices: std::collections::HashSet<u8> =
-                g.iter().map(|&i| notes[i].voice).collect();
+            let voices: std::collections::HashSet<u8> = g.iter().map(|&i| notes[i].voice).collect();
             voices.len() == 1
         }));
         // Voice 1: middle-line rule (E4/F4 below B4 -> up).
@@ -15527,7 +15790,10 @@ mod tests {
         // Batch 446: triplet eighths (1/3 beat each) read as Eighth
         // class with label 3 and NO augmentation dots; quintuplet
         // eighths (0.4 beat) label 5; binary lengths never label.
-        assert_eq!(notation_duration_class(1.0 / 3.0), NotationDurationClass::Eighth);
+        assert_eq!(
+            notation_duration_class(1.0 / 3.0),
+            NotationDurationClass::Eighth
+        );
         assert_eq!(notation_tuplet_label_for(1.0 / 3.0), Some(3));
         assert_eq!(notation_augmentation_dots(1.0 / 3.0), 0);
         assert!(!notation_is_tuplet_length(0.5));
@@ -15650,7 +15916,10 @@ mod tests {
             .map(|i| render_test_note(64 + i as u8, f64::from(i) / 6.0, 1.0 / 6.0))
             .collect::<Vec<_>>();
         let found6 = notation_tuplets(&amb6, &[], &[]);
-        assert_eq!(found6[&0].label, 3, "six in a row still labels the first triplet");
+        assert_eq!(
+            found6[&0].label, 3,
+            "six in a row still labels the first triplet"
+        );
 
         // Layout carries the digit on the first member only.
         let (layout, _) = notation_layout_notes(&triplet, &[], &[]);
@@ -15663,7 +15932,10 @@ mod tests {
     fn lyric_paint_normalization_and_row_offsets() {
         // Batch 449: printable-lyric normalization + staff-row offsets.
         assert_eq!(notation_lyric_for_paint("la"), Some("la".to_owned()));
-        assert_eq!(notation_lyric_for_paint("  hello world  "), Some("hello world".to_owned()));
+        assert_eq!(
+            notation_lyric_for_paint("  hello world  "),
+            Some("hello world".to_owned())
+        );
         assert_eq!(notation_lyric_for_paint(""), None);
         assert_eq!(notation_lyric_for_paint("   \n\t  "), None);
         assert_eq!(notation_lyric_for_paint("bad\0lyric"), None);
@@ -15674,16 +15946,17 @@ mod tests {
         let geometry = test_geometry();
         // Treble: lyric row is a fixed gap below the treble bottom
         // line, independent of which treble step the note sits on.
-        let treble_row = geometry.y_for_steps(6)
-            + notation_lyric_offset_y(&geometry, 6);
-        assert_eq!(treble_row, geometry.treble_bottom() + NOTATION_LYRIC_GAP_BELOW_STAFF);
+        let treble_row = geometry.y_for_steps(6) + notation_lyric_offset_y(&geometry, 6);
+        assert_eq!(
+            treble_row,
+            geometry.treble_bottom() + NOTATION_LYRIC_GAP_BELOW_STAFF
+        );
         for steps in [2, 6, 10, 14] {
             let y = geometry.y_for_steps(steps) + notation_lyric_offset_y(&geometry, steps);
             assert_eq!(y, treble_row, "treble step {steps} shares the lyric row");
         }
         // Bass: fixed gap below the bass staff.
-        let bass_row = geometry.y_for_steps(-6)
-            + notation_lyric_offset_y(&geometry, -6);
+        let bass_row = geometry.y_for_steps(-6) + notation_lyric_offset_y(&geometry, -6);
         assert_eq!(
             bass_row,
             geometry.bass_top + 4.0 * geometry.line_w + NOTATION_LYRIC_GAP_BELOW_STAFF
@@ -15790,7 +16063,10 @@ mod tests {
         );
         // Farthest head (minimum tip y for up-stems; here the last
         // note) sits exactly one nominal stem from its head.
-        let min_tip = layout.iter().map(|n| n.stem_tip_y).fold(f64::INFINITY, f64::min);
+        let min_tip = layout
+            .iter()
+            .map(|n| n.stem_tip_y)
+            .fold(f64::INFINITY, f64::min);
         let farthest_head_y = notes
             .iter()
             .map(|note| note.y)
@@ -15824,8 +16100,7 @@ mod tests {
         let quads = notation_beam_quads(&layout, &groups);
         assert_eq!(quads.len(), 2);
         assert_eq!(
-            quads[0].points[0].1,
-            layout[0].stem_tip_y,
+            quads[0].points[0].1, layout[0].stem_tip_y,
             "down-stem primary tip edge sits at the (slanted) first tip"
         );
 
@@ -15903,7 +16178,10 @@ mod tests {
         // DOWN (measured ups=[false,false,false]: the notes sit above
         // the middle line), so the anchor is the MAXIMUM tip ==
         // lowest head + stem length.
-        let max_tip = layout.iter().map(|n| n.stem_tip_y).fold(f64::NEG_INFINITY, f64::max);
+        let max_tip = layout
+            .iter()
+            .map(|n| n.stem_tip_y)
+            .fold(f64::NEG_INFINITY, f64::max);
         let lowest_head_y = steep.iter().map(|n| n.y).fold(f64::NEG_INFINITY, f64::max);
         assert_eq!(max_tip, lowest_head_y + NOTATION_STEM_LENGTH);
         // Clip a slanted primary mid-span: edges interpolate.
@@ -15946,8 +16224,7 @@ mod tests {
         assert_eq!(quads[0].points[0], (layout[0].stem_x, tip));
         assert_eq!(quads[0].points[1].0, layout[3].stem_x);
         assert_eq!(
-            quads[0].points[1].1,
-            layout[3].stem_tip_y,
+            quads[0].points[1].1, layout[3].stem_tip_y,
             "slanted primary reaches the last tip at the far end"
         );
         assert_eq!(
@@ -16044,10 +16321,7 @@ mod tests {
                 last_stem_x,
             )
         };
-        assert_eq!(
-            quads[1].points[0].1,
-            stub_y(NOTATION_BEAM_SECONDARY_OFFSET)
-        );
+        assert_eq!(quads[1].points[0].1, stub_y(NOTATION_BEAM_SECONDARY_OFFSET));
         assert_eq!(
             quads[2].points[0].1,
             stub_y(NOTATION_BEAM_SECONDARY_OFFSET + NOTATION_BEAM_TERTIARY_OFFSET)
@@ -16138,8 +16412,7 @@ mod tests {
         // Batch 538: the run subdivides at the half-bar boundary
         // (beat 2) even though it crosses both window edges.
         assert!(
-            groups.contains(&vec![0, 1, 2, 3])
-                && groups.contains(&vec![4, 5, 6, 7]),
+            groups.contains(&vec![0, 1, 2, 3]) && groups.contains(&vec![4, 5, 6, 7]),
             "the crossing run groups per subdivision over the full list: {groups:?}"
         );
         assert!(
@@ -16151,7 +16424,9 @@ mod tests {
             "low pre-window cell stems up"
         );
         assert!(
-            layout[4..=7].iter().all(|note| note.beamed && !note.stem_up),
+            layout[4..=7]
+                .iter()
+                .all(|note| note.beamed && !note.stem_up),
             "high in-window cell stems down on its own"
         );
         assert!(

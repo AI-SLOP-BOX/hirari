@@ -755,9 +755,7 @@ impl HirariAmeApp {
             }
         }
         rows.push(View::Caption(track_presets_footer(
-            &presets,
-            page_start,
-            page_end,
+            &presets, page_start, page_end,
         )));
 
         // Page navigation over the fixed slots. The row always paints
@@ -775,8 +773,7 @@ impl HirariAmeApp {
                 preset_rows.len()
             )
         };
-        let previous_target =
-            track_presets_previous_page_start(page_start, preset_rows.len());
+        let previous_target = track_presets_previous_page_start(page_start, preset_rows.len());
         let previous_button = ButtonView::new("PREVIOUS PRESETS")
             .small()
             .secondary()
@@ -859,8 +856,7 @@ mod tests {
         );
         assert!(track_presets_footer(&Some(Vec::new()), 0, 0).starts_with("No track presets yet"));
         let overflow_rows = vec![sample_row(); TRACK_PRESET_VISIBLE_ROWS + 1];
-        let (page_start, page_end) =
-            track_presets_page_range(0, overflow_rows.len());
+        let (page_start, page_end) = track_presets_page_range(0, overflow_rows.len());
         let overflow = track_presets_footer(&Some(overflow_rows), page_start, page_end);
         assert!(
             overflow.contains(&format!(
@@ -1203,12 +1199,12 @@ mod tests {
                     "DeltaChain",
                     "EchoChain",
                 ] {
-                    let saved = core.save_track_preset_json_in_dir(
-                        source,
-                        name,
-                        &dir.to_string_lossy(),
+                    let saved =
+                        core.save_track_preset_json_in_dir(source, name, &dir.to_string_lossy());
+                    assert!(
+                        diagnostic_ok(&saved),
+                        "seed save of {name} must succeed: {saved}"
                     );
-                    assert!(diagnostic_ok(&saved), "seed save of {name} must succeed: {saved}");
                 }
                 let target = core.add_audio_track();
                 assert_ne!(target, 0);
@@ -1227,7 +1223,11 @@ mod tests {
                 // precedent above).
                 let _ = harness.scroll_at(800.0, 600.0, 0.0, -3000.0, false);
                 let _ = harness.refresh();
-                assert_eq!(track_preset_page_start(), 0, "paging starts on the first page");
+                assert_eq!(
+                    track_preset_page_start(),
+                    0,
+                    "paging starts on the first page"
+                );
 
                 let next = harness
                     .find_button_by_action("track_presets.next")

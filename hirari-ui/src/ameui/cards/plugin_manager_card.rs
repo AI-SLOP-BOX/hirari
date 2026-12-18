@@ -1339,9 +1339,8 @@ fn effective_roots_page_range(page_start: usize, total: usize) -> (usize, usize)
     }
     let last_start =
         (total - 1) / EFFECTIVE_SCAN_ROOT_VISIBLE_ROWS * EFFECTIVE_SCAN_ROOT_VISIBLE_ROWS;
-    let start =
-        (page_start / EFFECTIVE_SCAN_ROOT_VISIBLE_ROWS * EFFECTIVE_SCAN_ROOT_VISIBLE_ROWS)
-            .min(last_start);
+    let start = (page_start / EFFECTIVE_SCAN_ROOT_VISIBLE_ROWS * EFFECTIVE_SCAN_ROOT_VISIBLE_ROWS)
+        .min(last_start);
     (start, (start + EFFECTIVE_SCAN_ROOT_VISIBLE_ROWS).min(total))
 }
 
@@ -1400,8 +1399,7 @@ fn changed_plugins_page_range(page_start: usize, total: usize) -> (usize, usize)
         return (0, 0);
     }
     let last_start = (total - 1) / CHANGED_VISIBLE_ROWS * CHANGED_VISIBLE_ROWS;
-    let start =
-        (page_start / CHANGED_VISIBLE_ROWS * CHANGED_VISIBLE_ROWS).min(last_start);
+    let start = (page_start / CHANGED_VISIBLE_ROWS * CHANGED_VISIBLE_ROWS).min(last_start);
     (start, (start + CHANGED_VISIBLE_ROWS).min(total))
 }
 
@@ -1432,8 +1430,7 @@ fn quarantined_plugins_page_range(page_start: usize, total: usize) -> (usize, us
         return (0, 0);
     }
     let last_start = (total - 1) / QUARANTINE_VISIBLE_ROWS * QUARANTINE_VISIBLE_ROWS;
-    let start =
-        (page_start / QUARANTINE_VISIBLE_ROWS * QUARANTINE_VISIBLE_ROWS).min(last_start);
+    let start = (page_start / QUARANTINE_VISIBLE_ROWS * QUARANTINE_VISIBLE_ROWS).min(last_start);
     (start, (start + QUARANTINE_VISIBLE_ROWS).min(total))
 }
 
@@ -1465,8 +1462,7 @@ fn missing_plugins_page_range(page_start: usize, total: usize) -> (usize, usize)
         return (0, 0);
     }
     let last_start = (total - 1) / MISSING_VISIBLE_ROWS * MISSING_VISIBLE_ROWS;
-    let start =
-        (page_start / MISSING_VISIBLE_ROWS * MISSING_VISIBLE_ROWS).min(last_start);
+    let start = (page_start / MISSING_VISIBLE_ROWS * MISSING_VISIBLE_ROWS).min(last_start);
     (start, (start + MISSING_VISIBLE_ROWS).min(total))
 }
 
@@ -1496,8 +1492,7 @@ fn scan_paths_page_range(page_start: usize, total: usize) -> (usize, usize) {
         return (0, 0);
     }
     let last_start = (total - 1) / SCAN_PATH_VISIBLE_ROWS * SCAN_PATH_VISIBLE_ROWS;
-    let start =
-        (page_start / SCAN_PATH_VISIBLE_ROWS * SCAN_PATH_VISIBLE_ROWS).min(last_start);
+    let start = (page_start / SCAN_PATH_VISIBLE_ROWS * SCAN_PATH_VISIBLE_ROWS).min(last_start);
     (start, (start + SCAN_PATH_VISIBLE_ROWS).min(total))
 }
 
@@ -1528,8 +1523,7 @@ fn blocklist_page_range(page_start: usize, total: usize) -> (usize, usize) {
         return (0, 0);
     }
     let last_start = (total - 1) / BLOCKLIST_VISIBLE_ROWS * BLOCKLIST_VISIBLE_ROWS;
-    let start =
-        (page_start / BLOCKLIST_VISIBLE_ROWS * BLOCKLIST_VISIBLE_ROWS).min(last_start);
+    let start = (page_start / BLOCKLIST_VISIBLE_ROWS * BLOCKLIST_VISIBLE_ROWS).min(last_start);
     (start, (start + BLOCKLIST_VISIBLE_ROWS).min(total))
 }
 
@@ -1984,7 +1978,8 @@ impl HirariAmeApp {
                         View::HStack(vec![
                             View::Caption(String::new()),
                             View::Spacer,
-                            View::from(ButtonView::new("").ghost().disabled(true)).with_accessibility_name("Empty scan folder slot"),
+                            View::from(ButtonView::new("").ghost().disabled(true))
+                                .with_accessibility_name("Empty scan folder slot"),
                         ])
                         .frame(None, Some(PLUGIN_MANAGER_ROW_HEIGHT)),
                     );
@@ -2016,8 +2011,7 @@ impl HirariAmeApp {
                 scan_paths.len()
             )
         };
-        let previous_target =
-            scan_paths_previous_page_start(page_start, scan_paths.len());
+        let previous_target = scan_paths_previous_page_start(page_start, scan_paths.len());
         let previous_button = ButtonView::new("PREVIOUS PATHS")
             .small()
             .secondary()
@@ -2052,10 +2046,8 @@ impl HirariAmeApp {
         rows.push(View::Caption("EFFECTIVE ROOTS".to_owned()));
         let effective_root_rows: &[EffectiveScanRootRow] =
             effective_roots.as_deref().unwrap_or(&[]);
-        let (page_start, page_end) = effective_roots_page_range(
-            effective_scan_root_page_start(),
-            effective_root_rows.len(),
-        );
+        let (page_start, page_end) =
+            effective_roots_page_range(effective_scan_root_page_start(), effective_root_rows.len());
         for slot in 0..EFFECTIVE_SCAN_ROOT_VISIBLE_ROWS {
             let label = match effective_root_rows.get(page_start + slot) {
                 Some(entry) => effective_root_row_label(entry),
@@ -2100,8 +2092,7 @@ impl HirariAmeApp {
                     set_effective_scan_root_page_start(target);
                 }
             });
-        let next_target =
-            effective_roots_next_page_start(page_start, effective_root_rows.len());
+        let next_target = effective_roots_next_page_start(page_start, effective_root_rows.len());
         let next_button = ButtonView::new("NEXT ROOTS")
             .small()
             .secondary()
@@ -2122,10 +2113,8 @@ impl HirariAmeApp {
         // empty candidates from the most recent scan, with reasons.
         rows.push(View::Caption("SCAN FAILURES".to_owned()));
         let scan_failure_rows: &[ScanFailureRow] = scan_failures.as_deref().unwrap_or(&[]);
-        let (page_start, page_end) = scan_failures_page_range(
-            scan_failure_page_start(),
-            scan_failure_rows.len(),
-        );
+        let (page_start, page_end) =
+            scan_failures_page_range(scan_failure_page_start(), scan_failure_rows.len());
         for slot in 0..SCAN_FAILURE_VISIBLE_ROWS {
             let label = match scan_failure_rows.get(page_start + slot) {
                 Some(entry) => scan_failure_row_label(entry),
@@ -2223,10 +2212,8 @@ impl HirariAmeApp {
             .frame(None, Some(PLUGIN_MANAGER_ROW_HEIGHT)),
         );
         let missing_rows: &[MissingPluginRow] = missing.as_deref().unwrap_or(&[]);
-        let (page_start, page_end) = missing_plugins_page_range(
-            missing_plugin_page_start(),
-            missing_rows.len(),
-        );
+        let (page_start, page_end) =
+            missing_plugins_page_range(missing_plugin_page_start(), missing_rows.len());
         for slot in 0..MISSING_VISIBLE_ROWS {
             match missing_rows.get(page_start + slot) {
                 Some(entry) => {
@@ -2287,7 +2274,8 @@ impl HirariAmeApp {
                         View::HStack(vec![
                             View::Caption(String::new()),
                             View::Spacer,
-                            View::from(ButtonView::new("").ghost().disabled(true)).with_accessibility_name("Empty missing-plugin slot"),
+                            View::from(ButtonView::new("").ghost().disabled(true))
+                                .with_accessibility_name("Empty missing-plugin slot"),
                         ])
                         .frame(None, Some(PLUGIN_MANAGER_ROW_HEIGHT)),
                     );
@@ -2295,9 +2283,7 @@ impl HirariAmeApp {
             }
         }
         rows.push(View::Caption(missing_footer(
-            &missing,
-            page_start,
-            page_end,
+            &missing, page_start, page_end,
         )));
 
         // Page navigation over the fixed slots. The row always paints
@@ -2326,8 +2312,7 @@ impl HirariAmeApp {
                 missing_rows.len()
             )
         };
-        let previous_target =
-            missing_plugins_previous_page_start(page_start, missing_rows.len());
+        let previous_target = missing_plugins_previous_page_start(page_start, missing_rows.len());
         let previous_button = ButtonView::new("PREVIOUS MISSING")
             .small()
             .secondary()
@@ -2358,10 +2343,8 @@ impl HirariAmeApp {
 
         rows.push(View::Caption("CHANGED PLUGINS".to_owned()));
         let changed_rows: &[ChangedPluginRow] = changed.as_deref().unwrap_or(&[]);
-        let (page_start, page_end) = changed_plugins_page_range(
-            changed_plugin_page_start(),
-            changed_rows.len(),
-        );
+        let (page_start, page_end) =
+            changed_plugins_page_range(changed_plugin_page_start(), changed_rows.len());
         for slot in 0..CHANGED_VISIBLE_ROWS {
             let label = match changed_rows.get(page_start + slot) {
                 Some(entry) => {
@@ -2376,9 +2359,7 @@ impl HirariAmeApp {
             );
         }
         rows.push(View::Caption(changed_footer(
-            &changed,
-            page_start,
-            page_end,
+            &changed, page_start, page_end,
         )));
 
         // Page navigation over the fixed slots. The row always paints
@@ -2399,8 +2380,7 @@ impl HirariAmeApp {
                 changed_rows.len()
             )
         };
-        let previous_target =
-            changed_plugins_previous_page_start(page_start, changed_rows.len());
+        let previous_target = changed_plugins_previous_page_start(page_start, changed_rows.len());
         let previous_button = ButtonView::new("PREVIOUS CHANGED")
             .small()
             .secondary()
@@ -2431,10 +2411,8 @@ impl HirariAmeApp {
 
         rows.push(View::Caption("QUARANTINED PLUGINS".to_owned()));
         let quarantined_rows: &[QuarantinedPluginRow] = quarantined.as_deref().unwrap_or(&[]);
-        let (page_start, page_end) = quarantined_plugins_page_range(
-            quarantined_plugin_page_start(),
-            quarantined_rows.len(),
-        );
+        let (page_start, page_end) =
+            quarantined_plugins_page_range(quarantined_plugin_page_start(), quarantined_rows.len());
         for slot in 0..QUARANTINE_VISIBLE_ROWS {
             match quarantined_rows.get(page_start + slot) {
                 Some(entry) => {
@@ -2490,7 +2468,8 @@ impl HirariAmeApp {
                         View::HStack(vec![
                             View::Caption(String::new()),
                             View::Spacer,
-                            View::from(ButtonView::new("").ghost().disabled(true)).with_accessibility_name("Empty quarantined-plugin slot"),
+                            View::from(ButtonView::new("").ghost().disabled(true))
+                                .with_accessibility_name("Empty quarantined-plugin slot"),
                         ])
                         .frame(None, Some(PLUGIN_MANAGER_ROW_HEIGHT)),
                     );
@@ -2540,8 +2519,7 @@ impl HirariAmeApp {
                     set_quarantined_plugin_page_start(target);
                 }
             });
-        let next_target =
-            quarantined_plugins_next_page_start(page_start, quarantined_rows.len());
+        let next_target = quarantined_plugins_next_page_start(page_start, quarantined_rows.len());
         let next_button = ButtonView::new("NEXT QUARANTINED")
             .small()
             .secondary()
@@ -2568,10 +2546,8 @@ impl HirariAmeApp {
         // frame with no cache to bust.
         rows.push(View::Caption("BLOCKLIST".to_owned()));
         let blocklisted_rows: &[BlocklistRow] = blocklisted.as_deref().unwrap_or(&[]);
-        let (page_start, page_end) = blocklist_page_range(
-            blocklist_page_start(),
-            blocklisted_rows.len(),
-        );
+        let (page_start, page_end) =
+            blocklist_page_range(blocklist_page_start(), blocklisted_rows.len());
         for slot in 0..BLOCKLIST_VISIBLE_ROWS {
             match blocklisted_rows.get(page_start + slot) {
                 Some(entry) => {
@@ -2671,7 +2647,8 @@ impl HirariAmeApp {
                         View::HStack(vec![
                             View::Caption(String::new()),
                             View::Spacer,
-                            View::from(ButtonView::new("").ghost().disabled(true)).with_accessibility_name("Empty blocklist slot"),
+                            View::from(ButtonView::new("").ghost().disabled(true))
+                                .with_accessibility_name("Empty blocklist slot"),
                         ])
                         .frame(None, Some(PLUGIN_MANAGER_ROW_HEIGHT)),
                     );
@@ -2710,8 +2687,7 @@ impl HirariAmeApp {
                 blocklisted_rows.len()
             )
         };
-        let previous_target =
-            blocklist_previous_page_start(page_start, blocklisted_rows.len());
+        let previous_target = blocklist_previous_page_start(page_start, blocklisted_rows.len());
         let previous_button = ButtonView::new("PREVIOUS BLOCKLIST")
             .small()
             .secondary()
@@ -3059,8 +3035,7 @@ mod tests {
             scan_cache_reason: None,
             scan_cache_fingerprint: None,
         };
-        let (overflow_start, overflow_end) =
-            blocklist_page_range(0, BLOCKLIST_VISIBLE_ROWS + 1);
+        let (overflow_start, overflow_end) = blocklist_page_range(0, BLOCKLIST_VISIBLE_ROWS + 1);
         let overflow = blocklist_footer(
             &Some(vec![row; BLOCKLIST_VISIBLE_ROWS + 1]),
             overflow_start,
@@ -3357,9 +3332,8 @@ mod tests {
                 }
             }
         }
-        let mut document = document.unwrap_or_else(|| {
-            panic!("project document snapshot must succeed: {last_error:?}")
-        });
+        let mut document = document
+            .unwrap_or_else(|| panic!("project document snapshot must succeed: {last_error:?}"));
         let schema = hirari_core_bridge::project::PLUGIN_STATE_SCHEMA_VERSION;
         let track = document
             .tracks
@@ -3897,7 +3871,11 @@ mod tests {
                     },
                 )
                 .unwrap();
-                assert_eq!(quarantined_plugin_page_start(), 0, "paging starts on the first page");
+                assert_eq!(
+                    quarantined_plugin_page_start(),
+                    0,
+                    "paging starts on the first page"
+                );
 
                 let next = harness
                     .find_button_by_action("plugin_manager.quarantined_plugins_next")
@@ -4417,8 +4395,7 @@ mod tests {
                 );
                 let target = missing[MISSING_VISIBLE_ROWS].clone();
                 assert_eq!(
-                    target.slot,
-                    MISSING_VISIBLE_ROWS as u32,
+                    target.slot, MISSING_VISIBLE_ROWS as u32,
                     "the overflow row must be the seeded overflow slot: {target:?}"
                 );
                 assert_eq!(target.binary_hash, moved_hash);
@@ -4427,10 +4404,8 @@ mod tests {
                     "plugin_manager.relink.{}.{}",
                     missing[0].track_id, missing[0].slot
                 );
-                let target_action = format!(
-                    "plugin_manager.relink.{}.{}",
-                    target.track_id, target.slot
-                );
+                let target_action =
+                    format!("plugin_manager.relink.{}.{}", target.track_id, target.slot);
                 set_missing_plugin_page_start(0);
 
                 app.workspace_screen.set("PLUGINS".to_owned());
@@ -4445,7 +4420,11 @@ mod tests {
                     },
                 )
                 .unwrap();
-                assert_eq!(missing_plugin_page_start(), 0, "paging starts on the first page");
+                assert_eq!(
+                    missing_plugin_page_start(),
+                    0,
+                    "paging starts on the first page"
+                );
 
                 let next = harness
                     .find_button_by_action("plugin_manager.missing_plugins_next")
@@ -4636,12 +4615,9 @@ mod tests {
         );
 
         assert!(scan_paths_footer(&[], 0, 0).starts_with("No extra scan folders"));
-        assert!(
-            scan_paths_footer(&["/a".to_owned()], 0, 1).contains("1 extra scan folder")
-        );
+        assert!(scan_paths_footer(&["/a".to_owned()], 0, 1).contains("1 extra scan folder"));
         let overflow_paths = vec!["/a".to_owned(); SCAN_PATH_VISIBLE_ROWS + 1];
-        let (overflow_start, overflow_end) =
-            scan_paths_page_range(0, overflow_paths.len());
+        let (overflow_start, overflow_end) = scan_paths_page_range(0, overflow_paths.len());
         let overflow = scan_paths_footer(&overflow_paths, overflow_start, overflow_end);
         assert!(
             overflow.contains(&format!(
@@ -4723,12 +4699,12 @@ mod tests {
         let overflow_rows: Vec<EffectiveScanRootRow> = roots
             .clone()
             .into_iter()
-            .chain((0..EFFECTIVE_SCAN_ROOT_VISIBLE_ROWS + 1).map(|index| {
-                EffectiveScanRootRow {
+            .chain(
+                (0..EFFECTIVE_SCAN_ROOT_VISIBLE_ROWS + 1).map(|index| EffectiveScanRootRow {
                     path: format!("/extra-{index}"),
                     source: "env".to_owned(),
-                }
-            }))
+                }),
+            )
             .collect();
         let overflow_total = overflow_rows.len();
         let (page_start, page_end) = effective_roots_page_range(0, overflow_total);
@@ -4756,8 +4732,7 @@ mod tests {
             SCAN_FAILURE_VISIBLE_ROWS + 1
         ];
         let failure_total = failure_rows.len();
-        let (failure_page_start, failure_page_end) =
-            scan_failures_page_range(0, failure_total);
+        let (failure_page_start, failure_page_end) = scan_failures_page_range(0, failure_total);
         let failure_overflow =
             scan_failures_footer(&Some(failure_rows), failure_page_start, failure_page_end);
         assert!(
@@ -4850,10 +4825,7 @@ mod tests {
         // An unaligned stored start aligns down to its page.
         assert_eq!(
             scan_failures_page_range(SCAN_FAILURE_VISIBLE_ROWS + 2, total),
-            (
-                SCAN_FAILURE_VISIBLE_ROWS,
-                2 * SCAN_FAILURE_VISIBLE_ROWS
-            )
+            (SCAN_FAILURE_VISIBLE_ROWS, 2 * SCAN_FAILURE_VISIBLE_ROWS)
         );
         // The last page clamps its end to the total and PREVIOUS
         // re-enables back to the previous page start.
@@ -5104,7 +5076,10 @@ mod tests {
         );
         // A stale start past the end falls back to the last page
         // instead of paging into the void.
-        assert_eq!(quarantined_plugins_page_range(usize::MAX, total), (last, total));
+        assert_eq!(
+            quarantined_plugins_page_range(usize::MAX, total),
+            (last, total)
+        );
         assert_eq!(quarantined_plugins_page_range(total, total), (last, total));
         // A stale start one page past a listing shrunk to a single
         // page (the painted page's last row was CLEARed while it was
@@ -5165,10 +5140,7 @@ mod tests {
         let total = 2 * BLOCKLIST_VISIBLE_ROWS + 3;
         // First page by default: NEXT reaches page two, PREVIOUS stays
         // disabled.
-        assert_eq!(
-            blocklist_page_range(0, total),
-            (0, BLOCKLIST_VISIBLE_ROWS)
-        );
+        assert_eq!(blocklist_page_range(0, total), (0, BLOCKLIST_VISIBLE_ROWS));
         assert_eq!(
             blocklist_next_page_start(0, total),
             Some(BLOCKLIST_VISIBLE_ROWS)
@@ -5259,10 +5231,7 @@ mod tests {
         let total = 2 * SCAN_PATH_VISIBLE_ROWS + 3;
         // First page by default: NEXT reaches page two, PREVIOUS stays
         // disabled.
-        assert_eq!(
-            scan_paths_page_range(0, total),
-            (0, SCAN_PATH_VISIBLE_ROWS)
-        );
+        assert_eq!(scan_paths_page_range(0, total), (0, SCAN_PATH_VISIBLE_ROWS));
         assert_eq!(
             scan_paths_next_page_start(0, total),
             Some(SCAN_PATH_VISIBLE_ROWS)
@@ -5309,11 +5278,7 @@ mod tests {
         assert_eq!(rows[page_start], format!("/scan-{SCAN_PATH_VISIBLE_ROWS}"));
         // The overflow footer names the painted page, not the first
         // page alone, on later pages too.
-        let last_footer = scan_paths_footer(
-            &vec!["/a".to_owned(); total],
-            last,
-            total,
-        );
+        let last_footer = scan_paths_footer(&vec!["/a".to_owned(); total], last, total);
         assert!(
             last_footer.contains(&format!(
                 "Showing scan paths {}–{total} of {total}",
@@ -5740,11 +5705,8 @@ mod tests {
                 let _env_guard = plugin_manager_env_lock();
                 let directory = unique_temp_dir("scan-failure-paging");
                 for index in 0..SCAN_FAILURE_VISIBLE_ROWS + 1 {
-                    std::fs::write(
-                        directory.join(format!("PagingEmpty{index}.vst3")),
-                        b"",
-                    )
-                    .expect("empty fixture must write");
+                    std::fs::write(directory.join(format!("PagingEmpty{index}.vst3")), b"")
+                        .expect("empty fixture must write");
                 }
                 let config_dir = unique_temp_dir("scan-failure-paging-config");
                 let previous_paths = std::env::var_os("HIRARI_PLUGIN_PATHS");
@@ -5778,7 +5740,11 @@ mod tests {
                     failures.len() > SCAN_FAILURE_VISIBLE_ROWS,
                     "empty fixtures must overflow one page: {failures:?}"
                 );
-                assert_eq!(scan_failure_page_start(), 0, "paging starts on the first page");
+                assert_eq!(
+                    scan_failure_page_start(),
+                    0,
+                    "paging starts on the first page"
+                );
 
                 let next = harness
                     .find_button_by_action("plugin_manager.scan_failures_next")

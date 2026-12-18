@@ -519,14 +519,14 @@ mod tests {
                 !app.on_tempo_graph_pointer(pointer(phase, 10.0, 10.0)),
                 "a non-gesture phase without a core must not be handled"
             );
-            assert_eq!(app.status.get(), "KEEP", "a non-gesture phase must stay quiet");
+            assert_eq!(
+                app.status.get(),
+                "KEEP",
+                "a non-gesture phase must stay quiet"
+            );
         }
 
-        assert!(!app.on_tempo_graph_pointer(pointer(
-            CanvasPointerPhase::Down,
-            10.0,
-            10.0
-        )));
+        assert!(!app.on_tempo_graph_pointer(pointer(CanvasPointerPhase::Down, 10.0, 10.0)));
         assert_eq!(app.status.get(), "Tempo event edit FAILED");
         assert!(
             app.tempo_drag.is_none(),

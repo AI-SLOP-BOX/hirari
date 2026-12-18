@@ -78,10 +78,7 @@ pub(in crate::ameui) const STEP_SEQ_SCALES: &[(&str, &[u8])] = &[
 /// downward only past the top of the range) so the pattern's
 /// uniqueness invariant survives. Already-in-scale pitches are
 /// unchanged. Pure so tests pin the musical outcomes directly.
-pub(in crate::ameui) fn snap_lane_pitches_to_scale(
-    pitches: &[u8; 6],
-    scale_pcs: &[u8],
-) -> [u8; 6] {
+pub(in crate::ameui) fn snap_lane_pitches_to_scale(pitches: &[u8; 6], scale_pcs: &[u8]) -> [u8; 6] {
     let in_scale = |pitch: u8| scale_pcs.contains(&(pitch % 12));
     let nearest = |pitch: u8| -> u8 {
         for distance in 0..=6u8 {
@@ -218,9 +215,7 @@ pub(in crate::ameui) fn reverse_step_pattern_notes(
         else {
             continue;
         };
-        if step >= window
-            || (note.start_beat - step as f32 * step_beats as f32).abs() > 0.01
-        {
+        if step >= window || (note.start_beat - step as f32 * step_beats as f32).abs() > 0.01 {
             continue;
         }
         note.start_beat = (window - 1 - step) as f32 * step_beats as f32;
@@ -446,58 +441,59 @@ impl HirariAmeApp {
                     .and_then(step_seq_preset_match)
                     .map(|index| STEP_SEQ_PRESETS[index].name)
                     .unwrap_or("custom");
-                let preset_button = ButtonView::new(format!(
-                    "PRESET {}",
-                    current_preset_name.to_uppercase()
-                ))
-                .action_id("step_seq.preset_cycle")
-                .secondary()
-                .tooltip("Apply the next step-sequencer preset (lane pitches + lengths)")
-                .on_press(move |_| {
-                    let mut patterns = preset_state.get();
-                    // Materialize the card's fallback default first
-                    // so an unstored pattern advances from the
-                    // preset it displays (the default kit).
-                    let existing = match patterns
-                        .iter()
-                        .position(|p| p.track_id == track_id && p.region_id == 0)
-                    {
-                        Some(index) => index,
-                        None => {
-                            patterns.push(
-                                hirari_core_bridge::project::StepSequencerPatternContract {
-                                    track_id,
-                                    region_id: 0,
-                                    lane_pitches: STEP_SEQ_PRESETS[0].lane_pitches,
-                                    resolution: 16,
-                                    feel: 0,
-                                    lane_steps: STEP_SEQ_PRESETS[0].lane_steps,
-                                },
+                let preset_button =
+                    ButtonView::new(format!("PRESET {}", current_preset_name.to_uppercase()))
+                        .action_id("step_seq.preset_cycle")
+                        .secondary()
+                        .tooltip("Apply the next step-sequencer preset (lane pitches + lengths)")
+                        .on_press(move |_| {
+                            let mut patterns = preset_state.get();
+                            // Materialize the card's fallback default first
+                            // so an unstored pattern advances from the
+                            // preset it displays (the default kit).
+                            let existing = match patterns
+                                .iter()
+                                .position(|p| p.track_id == track_id && p.region_id == 0)
+                            {
+                                Some(index) => index,
+                                None => {
+                                    patterns.push(
+                                        hirari_core_bridge::project::StepSequencerPatternContract {
+                                            track_id,
+                                            region_id: 0,
+                                            lane_pitches: STEP_SEQ_PRESETS[0].lane_pitches,
+                                            resolution: 16,
+                                            feel: 0,
+                                            lane_steps: STEP_SEQ_PRESETS[0].lane_steps,
+                                        },
+                                    );
+                                    patterns.len() - 1
+                                }
+                            };
+                            let index = match step_seq_preset_match(&patterns[existing]) {
+                                Some(current) => (current + 1) % STEP_SEQ_PRESETS.len(),
+                                None => 0,
+                            };
+                            apply_step_seq_preset(
+                                &mut patterns[existing],
+                                &STEP_SEQ_PRESETS[index],
                             );
-                            patterns.len() - 1
-                        }
-                    };
-                    let index = match step_seq_preset_match(&patterns[existing]) {
-                        Some(current) => (current + 1) % STEP_SEQ_PRESETS.len(),
-                        None => 0,
-                    };
-                    apply_step_seq_preset(&mut patterns[existing], &STEP_SEQ_PRESETS[index]);
-                    let name = STEP_SEQ_PRESETS[index].name;
-                    if let Some(core) = &preset_core {
-                        let report = preset_feedback.clone();
-                        if engine_checked(
-                            core.set_step_sequencer_patterns_json(
-                                &serde_json::to_string(&patterns).unwrap_or_default(),
-                            ),
-                            "Set step sequencer preset",
-                            move |msg| report.set(Some(msg)),
-                        ) {
-                            preset_state.set(patterns);
-                            preset_status
-                                .set(format!("STEP SEQ PRESET {}", name.to_uppercase()));
-                        }
-                    }
-                });
+                            let name = STEP_SEQ_PRESETS[index].name;
+                            if let Some(core) = &preset_core {
+                                let report = preset_feedback.clone();
+                                if engine_checked(
+                                    core.set_step_sequencer_patterns_json(
+                                        &serde_json::to_string(&patterns).unwrap_or_default(),
+                                    ),
+                                    "Set step sequencer preset",
+                                    move |msg| report.set(Some(msg)),
+                                ) {
+                                    preset_state.set(patterns);
+                                    preset_status
+                                        .set(format!("STEP SEQ PRESET {}", name.to_uppercase()));
+                                }
+                            }
+                        });
                 // Scale generator (batch 474): cycles OFF -> each
                 // scale; choosing a scale snaps the lane pitches
                 // into it through the checked commit (OFF only
@@ -811,6 +807,7 @@ impl HirariAmeApp {
                                         slash_head: false,
                                         string_number: 0,
                                         parenthesized: false,
+                                        note_expression: Vec::new(),
                                     });
                                     changed = true;
                                 }
@@ -939,6 +936,7 @@ mod tests {
             slash_head: false,
             string_number: 0,
             parenthesized: false,
+            note_expression: Vec::new(),
         }
     }
 
@@ -952,14 +950,14 @@ mod tests {
             step_note(1, 36, 0.0),
             step_note(1, 38, 5.0 * 0.25),
             step_note(1, 36, 127.0 * 0.25),
-            step_note(1, 36, 0.13),              // off-grid: untouched
-            step_note(1, 60, 0.0),               // non-lane pitch
-            step_note(1, 40, 128.0 * 0.25),      // past the 128 window
-            step_note(2, 36, 0.0),               // other track
+            step_note(1, 36, 0.13),         // off-grid: untouched
+            step_note(1, 60, 0.0),          // non-lane pitch
+            step_note(1, 40, 128.0 * 0.25), // past the 128 window
+            step_note(2, 36, 0.0),          // other track
         ];
         let full = [128u8; 6];
-        let (reversed, count) =
-            reverse_step_pattern_notes(&notes, 1, &lanes, &full, 0.25).expect("three notes reverse");
+        let (reversed, count) = reverse_step_pattern_notes(&notes, 1, &lanes, &full, 0.25)
+            .expect("three notes reverse");
         assert_eq!(count, 3);
         assert_eq!(reversed[0].start_beat, 127.0 * 0.25);
         assert_eq!(reversed[1].start_beat, 122.0 * 0.25);
@@ -978,9 +976,8 @@ mod tests {
         assert_eq!(next_lane_length(5), 8);
         let mut windowed = [128u8; 6];
         windowed[0] = 16;
-        let (reversed, count) =
-            reverse_step_pattern_notes(&notes, 1, &lanes, &windowed, 0.25)
-                .expect("windowed reverse");
+        let (reversed, count) = reverse_step_pattern_notes(&notes, 1, &lanes, &windowed, 0.25)
+            .expect("windowed reverse");
         assert_eq!(count, 2);
         assert_eq!(reversed[0].start_beat, 15.0 * 0.25);
         assert_eq!(reversed[1].start_beat, 122.0 * 0.25);
@@ -988,16 +985,25 @@ mod tests {
         // Unset lane entries (0) mirror across the full 128-step
         // window, exactly like an explicit full entry.
         let unset = [0u8; 6];
-        let (reversed, count) =
-            reverse_step_pattern_notes(&notes, 1, &lanes, &unset, 0.25).expect("unset lanes reverse");
+        let (reversed, count) = reverse_step_pattern_notes(&notes, 1, &lanes, &unset, 0.25)
+            .expect("unset lanes reverse");
         assert_eq!(count, 3);
         assert_eq!(reversed[0].start_beat, 127.0 * 0.25);
         assert_eq!(reversed[1].start_beat, 122.0 * 0.25);
         assert_eq!(reversed[2].start_beat, 0.0);
         // Nothing to reverse refuses: empty list, track 0, bad grid.
-        assert_eq!(reverse_step_pattern_notes(&[], 1, &lanes, &full, 0.25), None);
-        assert_eq!(reverse_step_pattern_notes(&notes, 0, &lanes, &full, 0.25), None);
-        assert_eq!(reverse_step_pattern_notes(&notes, 1, &lanes, &full, 0.0), None);
+        assert_eq!(
+            reverse_step_pattern_notes(&[], 1, &lanes, &full, 0.25),
+            None
+        );
+        assert_eq!(
+            reverse_step_pattern_notes(&notes, 0, &lanes, &full, 0.25),
+            None
+        );
+        assert_eq!(
+            reverse_step_pattern_notes(&notes, 1, &lanes, &full, 0.0),
+            None
+        );
         assert_eq!(
             reverse_step_pattern_notes(&[step_note(1, 60, 0.0)], 1, &lanes, &full, 0.25),
             None
@@ -1014,7 +1020,11 @@ mod tests {
             feel: 2,
             lane_steps: [128; 6],
         };
-        assert_eq!(step_seq_preset_match(&pattern), Some(0), "defaults match preset 0");
+        assert_eq!(
+            step_seq_preset_match(&pattern),
+            Some(0),
+            "defaults match preset 0"
+        );
         // Applying the matched preset changes nothing; resolution
         // and feel always survive a preset apply.
         assert!(!apply_step_seq_preset(&mut pattern, &STEP_SEQ_PRESETS[0]));
@@ -1024,7 +1034,11 @@ mod tests {
         assert_eq!((pattern.resolution, pattern.feel), (32, 2));
         assert_eq!(step_seq_preset_match(&pattern), Some(1));
         pattern.lane_pitches[0] = 35;
-        assert_eq!(step_seq_preset_match(&pattern), None, "customized is custom");
+        assert_eq!(
+            step_seq_preset_match(&pattern),
+            None,
+            "customized is custom"
+        );
     }
 
     #[test]
@@ -1057,10 +1071,7 @@ mod tests {
                     .find_button_by_action("step_seq.preset_cycle")
                     .expect("preset button must paint");
                 assert!(harness.click_button(preset).unwrap());
-                assert_eq!(
-                    harness.app().status.get(),
-                    "STEP SEQ PRESET BREAKBEAT"
-                );
+                assert_eq!(harness.app().status.get(), "STEP SEQ PRESET BREAKBEAT");
                 let stored: Vec<hirari_core_bridge::project::StepSequencerPatternContract> =
                     serde_json::from_str(&core.step_sequencer_patterns_json()).unwrap();
                 assert_eq!(stored.len(), 1);
@@ -1105,7 +1116,8 @@ mod tests {
         // tie -> down 125; craft explicit: pitches [127,127]-style
         // inputs are invalid patterns, so just pin range safety:
         // every output stays <= 127 and unique.
-        let high = snap_lane_pitches_to_scale(&[120, 122, 124, 125, 126, 127], STEP_SEQ_SCALES[0].1);
+        let high =
+            snap_lane_pitches_to_scale(&[120, 122, 124, 125, 126, 127], STEP_SEQ_SCALES[0].1);
         let mut deduped = high.to_vec();
         deduped.sort();
         deduped.dedup();
@@ -1160,8 +1172,14 @@ mod tests {
         // 4/4 at 1/16 straight (0.25 beats/step): bars land every
         // 16 steps, exactly on page edges — no mid-page breaks.
         let bars4 = [0.0f32, 4.0, 8.0, 12.0];
-        assert_eq!(step_bar_boundaries(&bars4, 0.25, 0, 16), Vec::<usize>::new());
-        assert_eq!(step_bar_boundaries(&bars4, 0.25, 16, 16), Vec::<usize>::new());
+        assert_eq!(
+            step_bar_boundaries(&bars4, 0.25, 0, 16),
+            Vec::<usize>::new()
+        );
+        assert_eq!(
+            step_bar_boundaries(&bars4, 0.25, 16, 16),
+            Vec::<usize>::new()
+        );
         // 3/4: bars every 12 steps; page 2 (steps 16..32) breaks
         // at absolute step 24 -> relative 8.
         let bars3 = [0.0f32, 3.0, 6.0, 9.0, 12.0];
@@ -1169,10 +1187,16 @@ mod tests {
         assert_eq!(step_bar_boundaries(&bars3, 0.25, 16, 16), vec![8]);
         // Triplet feel at 4/4: step = 0.25 * 2/3 beats; bars land
         // on step 24 — page 2 breaks at relative 8.
-        assert_eq!(step_bar_boundaries(&bars4, 0.25 * 2.0 / 3.0, 16, 16), vec![8]);
+        assert_eq!(
+            step_bar_boundaries(&bars4, 0.25 * 2.0 / 3.0, 16, 16),
+            vec![8]
+        );
         // Degenerate guards: bad step grid, empty page.
         assert_eq!(step_bar_boundaries(&bars4, 0.0, 0, 16), Vec::<usize>::new());
-        assert_eq!(step_bar_boundaries(&bars4, f64::NAN, 0, 16), Vec::<usize>::new());
+        assert_eq!(
+            step_bar_boundaries(&bars4, f64::NAN, 0, 16),
+            Vec::<usize>::new()
+        );
         assert_eq!(step_bar_boundaries(&bars4, 0.25, 0, 0), Vec::<usize>::new());
         assert_eq!(step_bar_boundaries(&[], 0.25, 0, 16), Vec::<usize>::new());
     }
@@ -1326,10 +1350,7 @@ mod tests {
                     .find_button_by_action("step_seq.reverse_pattern")
                     .expect("reverse button must paint");
                 assert!(harness.click_button(reverse).unwrap());
-                assert_eq!(
-                    harness.app().status.get(),
-                    "STEP SEQ REVERSED: 3 NOTES"
-                );
+                assert_eq!(harness.app().status.get(), "STEP SEQ REVERSED: 3 NOTES");
                 assert_eq!(
                     starts_of(harness.app()),
                     vec![(36, 0), (36, 3175), (38, 3050)],

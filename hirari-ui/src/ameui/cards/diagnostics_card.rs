@@ -49,11 +49,7 @@ fn ara_editor_close_status(result: &str) -> String {
             // restart killed the worker — the editor is offline, not
             // "kept open". Absent editor_live (older core JSON) keeps
             // the historical wording.
-            if value
-                .get("editor_live")
-                .and_then(|value| value.as_bool())
-                == Some(false)
-            {
+            if value.get("editor_live").and_then(|value| value.as_bool()) == Some(false) {
                 return format!(
                     "ARA EDITOR CLOSE FAILED · CLOSE PREVENTED · EDITOR OFFLINE \
                      (open intent kept; re-attaches on worker restart) · {result}"

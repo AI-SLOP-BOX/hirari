@@ -375,7 +375,11 @@ fn versions_newer_page_start(page_start: usize, total: usize) -> Option<usize> {
 /// The footer's listing segment for the page being painted.
 fn versions_page_caption(page_start: usize, page_end: usize, total: usize) -> String {
     if total > VERSION_VISIBLE_ROWS {
-        format!("Showing versions {}–{} of {total} · ", page_start + 1, page_end)
+        format!(
+            "Showing versions {}–{} of {total} · ",
+            page_start + 1,
+            page_end
+        )
     } else {
         format!("{total} version(s) · ")
     }
@@ -691,10 +695,7 @@ impl HirariAmeApp {
                     set_versions_page_start(&newer_path, target);
                 }
             });
-        rows.push(View::HStack(vec![
-            older_button.into(),
-            newer_button.into(),
-        ]));
+        rows.push(View::HStack(vec![older_button.into(), newer_button.into()]));
         View::Card(vec![View::VStack(rows)])
     }
 }
@@ -1081,7 +1082,8 @@ mod tests {
                 )
                 .unwrap();
                 assert_eq!(
-                    versions_ui_state(&path_text).page_start, 0,
+                    versions_ui_state(&path_text).page_start,
+                    0,
                     "paging starts on the newest page"
                 );
 
@@ -1115,7 +1117,8 @@ mod tests {
                     .expect("newer paging button must paint");
                 assert!(harness.click_button(newer).unwrap());
                 assert_eq!(
-                    versions_ui_state(&path_text).page_start, 0,
+                    versions_ui_state(&path_text).page_start,
+                    0,
                     "NEWER must move the slot window back to the first page"
                 );
                 assert_eq!(

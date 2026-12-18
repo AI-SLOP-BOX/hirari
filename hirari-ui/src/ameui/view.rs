@@ -1837,13 +1837,10 @@ impl HirariAmeApp {
                         &self.measure_starts.get(),
                     );
                     let key_events_now = self.key_signature_events.get();
-                    let key_fallback = self
-                        .core
-                        .as_ref()
-                        .map_or_else(
-                            hirari_core_bridge::project_contracts::KeySignatureContract::default,
-                            |core| core.key_signature(),
-                        );
+                    let key_fallback = self.core.as_ref().map_or_else(
+                        hirari_core_bridge::project_contracts::KeySignatureContract::default,
+                        |core| core.key_signature(),
+                    );
                     let active_key = hirari_core_bridge::project_contracts::key_signature_at(
                         &key_events_now,
                         key_bar,
@@ -1854,8 +1851,8 @@ impl HirariAmeApp {
                     for (label, down) in [("-", true), ("+", false)] {
                         let key_core = self.core.clone();
                         let key_status = self.status.clone();
-                        let active_minor =
-                            active_key.mode == hirari_core_bridge::project_contracts::KeySignatureMode::Minor;
+                        let active_minor = active_key.mode
+                            == hirari_core_bridge::project_contracts::KeySignatureMode::Minor;
                         let active_fifths = active_key.fifths;
                         key_buttons.push(
                             ButtonView::new(label)
@@ -2176,9 +2173,7 @@ impl HirariAmeApp {
                                         ));
                                         return;
                                     }
-                                    clear_status.set(format!(
-                                        "REPEAT SECTIONS CLEARED ({count})"
-                                    ));
+                                    clear_status.set(format!("REPEAT SECTIONS CLEARED ({count})"));
                                 })
                                 .into(),
                         );
@@ -2230,7 +2225,11 @@ impl HirariAmeApp {
                         let hairpin_locked = self.arrange_locked.clone();
                         let hairpin_feedback = self.transport_feedback.clone();
                         let hairpin_status = self.status.clone();
-                        let direction = if crescendo { "crescendo" } else { "decrescendo" };
+                        let direction = if crescendo {
+                            "crescendo"
+                        } else {
+                            "decrescendo"
+                        };
                         notation_voice_views.push(
                             ButtonView::new(label)
                                 .small()
@@ -2701,35 +2700,30 @@ impl HirariAmeApp {
                     let score_export_png_pdf = self.score_export_pdf.clone();
                     let score_export_png_all = self.score_export_all_pages.clone();
                     let score_export_png_vec = self.score_export_vector.clone();
-                    let score_export_button =
-                        ButtonView::new("PNG")
-                            .small()
-                            .secondary()
-                            .tooltip("Export the current notation window as a PNG image")
-                            .action_id("notation.export_png")
-                            .on_press(move |_| {
-                                if score_export_open.get() || score_export_project_open.get() {
-                                    score_export_status.set(
-                                        "SCORE EXPORT: ANOTHER FILE DIALOG IS OPEN"
-                                            .to_owned(),
-                                    );
-                                    return;
-                                }
-                                score_export_open.set(true);
-                                score_export_png_pdf.set(false);
-                                score_export_png_all.set(false);
-                                score_export_png_vec.set(false);
-                                let dialog =
-                                    ame_ui::platform::NativeFileDialog::new()
-                                        .set_file_name("score.png")
-                                        .add_filter("PNG image", &["png"]);
-                                crate::ameui::store_dialog_handle(
-                                    &score_export_slot,
-                                    dialog.save_file_handle(),
-                                );
+                    let score_export_button = ButtonView::new("PNG")
+                        .small()
+                        .secondary()
+                        .tooltip("Export the current notation window as a PNG image")
+                        .action_id("notation.export_png")
+                        .on_press(move |_| {
+                            if score_export_open.get() || score_export_project_open.get() {
                                 score_export_status
-                                    .set("CHOOSE SCORE PNG DESTINATION".to_owned());
-                            });
+                                    .set("SCORE EXPORT: ANOTHER FILE DIALOG IS OPEN".to_owned());
+                                return;
+                            }
+                            score_export_open.set(true);
+                            score_export_png_pdf.set(false);
+                            score_export_png_all.set(false);
+                            score_export_png_vec.set(false);
+                            let dialog = ame_ui::platform::NativeFileDialog::new()
+                                .set_file_name("score.png")
+                                .add_filter("PNG image", &["png"]);
+                            crate::ameui::store_dialog_handle(
+                                &score_export_slot,
+                                dialog.save_file_handle(),
+                            );
+                            score_export_status.set("CHOOSE SCORE PNG DESTINATION".to_owned());
+                        });
                     let score_pdf_export_status = self.status.clone();
                     let score_pdf_export_slot = self.pending_score_export.clone();
                     let score_pdf_export_open = self.score_export_dialog_open.clone();
@@ -8449,10 +8443,7 @@ mod menu_table_tests {
             .find_button_by_action("notation.key_up")
             .expect("key-up button must paint in the notation header");
         assert!(harness.click_button(key_up).unwrap());
-        assert_eq!(
-            harness.app().status.get(),
-            "KEY SIGNATURE G major AT BAR 0"
-        );
+        assert_eq!(harness.app().status.get(), "KEY SIGNATURE G major AT BAR 0");
         let events: serde_json::Value =
             serde_json::from_str(&core.key_signature_events_json()).unwrap();
         assert_eq!(events.as_array().unwrap().len(), 1);
@@ -8493,10 +8484,7 @@ mod menu_table_tests {
             .find_button_by_action("notation.add_repeat_section")
             .expect("add-repeat button must paint in the notation header");
         assert!(harness.click_button(add_button).unwrap());
-        assert_eq!(
-            harness.app().status.get(),
-            "REPEAT SECTION ADDED 4-12"
-        );
+        assert_eq!(harness.app().status.get(), "REPEAT SECTION ADDED 4-12");
         assert_eq!(section_count(&core), 1);
         let stored: Vec<serde_json::Value> =
             serde_json::from_str(&core.repeat_sections_json()).unwrap();
@@ -8509,24 +8497,29 @@ mod menu_table_tests {
             .find_button_by_action("notation.add_repeat_section")
             .expect("add-repeat button must repaint");
         assert!(harness.click_button(add_again).unwrap());
-        assert_eq!(section_count(&core), 1, "overlap refusal leaves the table intact");
+        assert_eq!(
+            section_count(&core),
+            1,
+            "overlap refusal leaves the table intact"
+        );
 
         harness.refresh().unwrap();
         let clear_button = harness
             .find_button_by_action("notation.clear_repeat_sections")
             .expect("clear-repeat button must paint in the notation header");
         assert!(harness.click_button(clear_button).unwrap());
-        assert_eq!(
-            harness.app().status.get(),
-            "REPEAT SECTIONS CLEARED (1)"
-        );
+        assert_eq!(harness.app().status.get(), "REPEAT SECTIONS CLEARED (1)");
         assert_eq!(section_count(&core), 0);
 
         // One undo restores the clear; the next undoes the add.
         core.undo();
         assert_eq!(section_count(&core), 1, "undo restores the cleared section");
         core.undo();
-        assert_eq!(section_count(&core), 0, "second undo removes the added section");
+        assert_eq!(
+            section_count(&core),
+            0,
+            "second undo removes the added section"
+        );
     }
 
     #[test]

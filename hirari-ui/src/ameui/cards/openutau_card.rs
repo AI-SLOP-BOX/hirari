@@ -206,10 +206,7 @@ mod tests {
         // one. One fresh harness per button: a click rebuilds the
         // retained layout.
         for (action_id, expected_caption) in [
-            (
-                "openutau.open",
-                "OPEN USTX: ANOTHER FILE DIALOG IS OPEN",
-            ),
+            ("openutau.open", "OPEN USTX: ANOTHER FILE DIALOG IS OPEN"),
             (
                 "openutau.pick_render",
                 "PICK RENDER: ANOTHER FILE DIALOG IS OPEN",

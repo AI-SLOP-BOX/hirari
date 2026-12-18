@@ -44,8 +44,7 @@ fn note_expression_test_note(track: u32) -> crate::project_contracts::MidiNoteCo
 }
 
 fn note_expression_parameters(json: &str) -> Vec<String> {
-    let curves: serde_json::Value =
-        serde_json::from_str(json).expect("expression JSON must parse");
+    let curves: serde_json::Value = serde_json::from_str(json).expect("expression JSON must parse");
     curves
         .as_array()
         .expect("curves must be an array")
@@ -193,7 +192,10 @@ fn note_expression_curves_edit_read_remove_and_round_trip() {
     let notes: serde_json::Value =
         serde_json::from_str(&core.midi_notes_json()).expect("notes JSON must parse");
     assert_eq!(
-        notes[0]["note_expression"].as_array().expect("curves").len(),
+        notes[0]["note_expression"]
+            .as_array()
+            .expect("curves")
+            .len(),
         2
     );
     assert!(core.clear_midi_note_expression(track, 480, 60));
@@ -329,10 +331,7 @@ fn controller_lanes_convert_to_note_expression_curves_and_keep_unmatched() {
 
     // One undo step reverts the whole conversion.
     core.undo();
-    assert_eq!(
-        core.midi_note_expression_json(track, 1_000, 60),
-        "[]"
-    );
+    assert_eq!(core.midi_note_expression_json(track, 1_000, 60), "[]");
     assert_eq!(
         note_expression_parameters(&core.midi_note_expression_json(track, 5_000, 67)),
         vec!["pressure"]
@@ -360,11 +359,10 @@ fn controller_lanes_convert_to_note_expression_curves_and_keep_unmatched() {
     let mut setup = NoteExpressionMidiSetup::cubase_default();
     setup.enabled_controllers.clear();
     let setup_json = serde_json::to_string(&setup).expect("setup JSON");
-    let summary: serde_json::Value =
-        serde_json::from_str(&core.convert_midi_controllers_to_note_expression_json(
-            other, &setup_json,
-        ))
-        .expect("summary JSON must parse");
+    let summary: serde_json::Value = serde_json::from_str(
+        &core.convert_midi_controllers_to_note_expression_json(other, &setup_json),
+    )
+    .expect("summary JSON must parse");
     assert_eq!(summary["ok"], serde_json::json!(true));
     assert_eq!(summary["converted_points"], serde_json::json!(0));
     assert_eq!(summary["remaining_events"], serde_json::json!(1));
@@ -372,10 +370,9 @@ fn controller_lanes_convert_to_note_expression_curves_and_keep_unmatched() {
     assert_eq!(core.midi_note_expression_json(other, 100, 60), "[]");
 
     // Invalid requests refuse without touching the notes.
-    let invalid: serde_json::Value = serde_json::from_str(
-        &core.convert_midi_controllers_to_note_expression_json(0, ""),
-    )
-    .expect("error JSON must parse");
+    let invalid: serde_json::Value =
+        serde_json::from_str(&core.convert_midi_controllers_to_note_expression_json(0, ""))
+            .expect("error JSON must parse");
     assert_eq!(invalid["ok"], serde_json::json!(false));
     assert_eq!(invalid["code"], serde_json::json!("invalid_track"));
     let invalid: serde_json::Value = serde_json::from_str(
@@ -451,10 +448,9 @@ fn note_expression_curves_render_back_into_controller_lanes() {
         }],
     ));
 
-    let summary: serde_json::Value = serde_json::from_str(
-        &core.render_midi_note_expression_to_controller_lanes_json(track),
-    )
-    .expect("summary JSON must parse");
+    let summary: serde_json::Value =
+        serde_json::from_str(&core.render_midi_note_expression_to_controller_lanes_json(track))
+            .expect("summary JSON must parse");
     assert_eq!(summary["ok"], serde_json::json!(true));
     assert_eq!(summary["converted_points"], serde_json::json!(4));
     assert_eq!(summary["lanes_written"], serde_json::json!(2));
@@ -481,30 +477,28 @@ fn note_expression_curves_render_back_into_controller_lanes() {
         vec!["pitch", "pressure", "timbre", "controller:74"]
     );
     assert!(core.clear_midi_note_expression(track, 1_000, 60));
-    let summary: serde_json::Value = serde_json::from_str(
-        &core.render_midi_note_expression_to_controller_lanes_json(track),
-    )
-    .expect("summary JSON must parse");
+    let summary: serde_json::Value =
+        serde_json::from_str(&core.render_midi_note_expression_to_controller_lanes_json(track))
+            .expect("summary JSON must parse");
     assert_eq!(summary["converted_points"], serde_json::json!(0));
     assert_eq!(summary["lanes_written"], serde_json::json!(0));
     assert_eq!(summary["unmapped_curves"], serde_json::json!(0));
     assert_eq!(
-        core.clip_controller_events_lane(track, 0, ClipControllerKind::PitchBend).len(),
+        core.clip_controller_events_lane(track, 0, ClipControllerKind::PitchBend)
+            .len(),
         3
     );
 
     let empty = core.add_midi_track();
     assert_ne!(empty, 0);
-    let summary: serde_json::Value = serde_json::from_str(
-        &core.render_midi_note_expression_to_controller_lanes_json(empty),
-    )
-    .expect("summary JSON must parse");
+    let summary: serde_json::Value =
+        serde_json::from_str(&core.render_midi_note_expression_to_controller_lanes_json(empty))
+            .expect("summary JSON must parse");
     assert_eq!(summary["ok"], serde_json::json!(true));
     assert_eq!(summary["converted_points"], serde_json::json!(0));
-    let invalid: serde_json::Value = serde_json::from_str(
-        &core.render_midi_note_expression_to_controller_lanes_json(0),
-    )
-    .expect("error JSON must parse");
+    let invalid: serde_json::Value =
+        serde_json::from_str(&core.render_midi_note_expression_to_controller_lanes_json(0))
+            .expect("error JSON must parse");
     assert_eq!(invalid["ok"], serde_json::json!(false));
     assert_eq!(invalid["code"], serde_json::json!("invalid_track"));
 }
@@ -581,21 +575,22 @@ fn note_expression_copies_to_selected_notes_with_length_truncation() {
         ),
         2
     );
-    let copied: serde_json::Value = serde_json::from_str(
-        &core.midi_note_expression_json(track, 2_000, 60),
-    )
-    .expect("expression JSON");
+    let copied: serde_json::Value =
+        serde_json::from_str(&core.midi_note_expression_json(track, 2_000, 60))
+            .expect("expression JSON");
     assert_eq!(copied.as_array().expect("curves").len(), 2);
     assert_eq!(copied[0]["parameter"], serde_json::json!("pitch"));
     assert_eq!(copied[0]["points"].as_array().expect("points").len(), 1);
     assert_eq!(copied[0]["points"][0]["offset_samples"], 0);
     assert_eq!(copied[0]["points"][0]["value"].as_f64(), Some(-1.0));
     assert_eq!(copied[1]["parameter"], serde_json::json!("pressure"));
-    let copied_long: serde_json::Value = serde_json::from_str(
-        &core.midi_note_expression_json(track, 4_000, 60),
-    )
-    .expect("expression JSON");
-    assert_eq!(copied_long[0]["points"].as_array().expect("points").len(), 2);
+    let copied_long: serde_json::Value =
+        serde_json::from_str(&core.midi_note_expression_json(track, 4_000, 60))
+            .expect("expression JSON");
+    assert_eq!(
+        copied_long[0]["points"].as_array().expect("points").len(),
+        2
+    );
     assert_eq!(copied_long[0]["points"][1]["value"].as_f64(), Some(1.0));
 
     // Copying every curve replaces all of the target's curves; the source
@@ -605,10 +600,9 @@ fn note_expression_copies_to_selected_notes_with_length_truncation() {
         core.copy_midi_note_expression(track, 0, 60, vec![(2_000, 60)], None),
         1
     );
-    let all: serde_json::Value = serde_json::from_str(
-        &core.midi_note_expression_json(track, 2_000, 60),
-    )
-    .expect("expression JSON");
+    let all: serde_json::Value =
+        serde_json::from_str(&core.midi_note_expression_json(track, 2_000, 60))
+            .expect("expression JSON");
     assert_eq!(all.as_array().expect("curves").len(), 1);
     assert_eq!(all[0]["parameter"], serde_json::json!("pitch"));
     assert_eq!(all[0]["points"].as_array().expect("points").len(), 1);
@@ -623,10 +617,9 @@ fn note_expression_copies_to_selected_notes_with_length_truncation() {
 
     // One undo step reverts the last copy; refusals write nothing.
     core.undo();
-    let undone: serde_json::Value = serde_json::from_str(
-        &core.midi_note_expression_json(track, 2_000, 60),
-    )
-    .expect("expression JSON");
+    let undone: serde_json::Value =
+        serde_json::from_str(&core.midi_note_expression_json(track, 2_000, 60))
+            .expect("expression JSON");
     assert_eq!(undone.as_array().expect("curves").len(), 2);
     assert_eq!(
         core.copy_midi_note_expression(0, 0, 60, vec![(2_000, 60)], None),
@@ -636,4 +629,132 @@ fn note_expression_copies_to_selected_notes_with_length_truncation() {
         core.copy_midi_note_expression(track, 0, 60, Vec::new(), None),
         0
     );
+}
+
+#[test]
+fn note_expression_points_upsert_in_offset_order() {
+    use crate::mpe::{NoteExpressionParameter, NoteExpressionPoint};
+
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core");
+    assert!(core.apply_audio_config(48_000, 1_024));
+    let track = core.add_midi_track();
+    assert_ne!(track, 0);
+    let mut note = note_expression_test_note(track);
+    note.start_sample = 0;
+    note.length_samples = 1_000;
+    assert!(core.replace_midi_note_contracts(vec![note], true));
+    assert!(!core.set_midi_note_expression_point(
+        track,
+        0,
+        60,
+        NoteExpressionParameter::Pitch,
+        1_001,
+        0.5,
+    ));
+    assert!(!core.set_midi_note_expression_point(
+        track,
+        0,
+        60,
+        NoteExpressionParameter::Pitch,
+        0,
+        1.5,
+    ));
+    assert!(!core.set_midi_note_expression_point(
+        track,
+        0,
+        61,
+        NoteExpressionParameter::Pitch,
+        0,
+        0.5,
+    ));
+    assert!(!core.set_midi_note_expression_point(
+        track,
+        0,
+        60,
+        NoteExpressionParameter::Controller(128),
+        0,
+        0.5,
+    ));
+    assert_eq!(core.midi_note_expression_json(track, 0, 60), "[]");
+
+    // The first point creates the curve; a later point inserts before it
+    // in offset order and an existing offset is replaced.
+    assert!(core.set_midi_note_expression_point(
+        track,
+        0,
+        60,
+        NoteExpressionParameter::Pitch,
+        500,
+        0.5,
+    ));
+    assert!(core.set_midi_note_expression_point(
+        track,
+        0,
+        60,
+        NoteExpressionParameter::Pitch,
+        0,
+        -1.0,
+    ));
+    assert!(core.set_midi_note_expression_point(
+        track,
+        0,
+        60,
+        NoteExpressionParameter::Pitch,
+        1_000,
+        1.0,
+    ));
+    assert!(!core.set_midi_note_expression_point(
+        track,
+        0,
+        60,
+        NoteExpressionParameter::Pitch,
+        500,
+        0.5,
+    ));
+    assert!(core.set_midi_note_expression_point(
+        track,
+        0,
+        60,
+        NoteExpressionParameter::Pitch,
+        500,
+        0.75,
+    ));
+    assert!(core.set_midi_note_expression_point(
+        track,
+        0,
+        60,
+        NoteExpressionParameter::Pressure,
+        250,
+        0.25,
+    ));
+    assert_eq!(
+        note_expression_parameters(&core.midi_note_expression_json(track, 0, 60)),
+        vec!["pitch", "pressure"]
+    );
+    let curves: serde_json::Value =
+        serde_json::from_str(&core.midi_note_expression_json(track, 0, 60))
+            .expect("expression JSON");
+    let pitch: Vec<(u64, f64)> = curves[0]["points"]
+        .as_array()
+        .expect("points")
+        .iter()
+        .map(|point| {
+            (
+                point["offset_samples"].as_u64().expect("offset"),
+                point["value"].as_f64().expect("value"),
+            )
+        })
+        .collect();
+    assert_eq!(pitch, vec![(0, -1.0), (500, 0.75), (1_000, 1.0)]);
+    assert_eq!(curves[1]["points"][0]["offset_samples"], 250);
+
+    // Each point edit is its own undo step.
+    core.undo();
+    let curves: serde_json::Value =
+        serde_json::from_str(&core.midi_note_expression_json(track, 0, 60))
+            .expect("expression JSON");
+    assert_eq!(curves.as_array().expect("curves").len(), 1);
+    assert_eq!(curves[0]["points"].as_array().expect("points").len(), 3);
+    assert_eq!(curves[0]["points"][1]["value"].as_f64(), Some(0.75));
 }

@@ -301,9 +301,8 @@ mod tests {
         let raw_entity = "EvilApp · evil\nname\u{202e} · moufu://e1".to_owned();
         let raw_link = "moufu://a\nb\u{2066} → moufu://c · Active".to_owned();
         app.moufu_remote_source.set(raw_source.clone());
-        app.moufu_preview.set(
-            "Live preview snapshot · v1 · 1 tracks\nTrackA · 0 regions".to_owned(),
-        );
+        app.moufu_preview
+            .set("Live preview snapshot · v1 · 1 tracks\nTrackA · 0 regions".to_owned());
         app.moufu_entity_labels.set(vec![raw_entity.clone()]);
         app.moufu_link_labels.set(vec![raw_link.clone()]);
 
@@ -346,16 +345,18 @@ mod tests {
         // Ordinary peer strings paint unchanged.
         app.moufu_remote_source
             .set("moufu://source/companion".to_owned());
-        app.moufu_entity_labels
-            .set(vec!["Hirari · My Song · moufu://source/companion".to_owned()]);
+        app.moufu_entity_labels.set(vec![
+            "Hirari · My Song · moufu://source/companion".to_owned()
+        ]);
         app.moufu_link_labels.set(vec![
-            "moufu://source/companion → hirari://project · Active".to_owned(),
+            "moufu://source/companion → hirari://project · Active".to_owned()
         ]);
         let mut captions = Vec::new();
         collect_captions(&app.moufu_card_view(), &mut captions);
         assert!(
-            captions.iter().any(|caption| caption
-                == "ENT: Hirari · My Song · moufu://source/companion"),
+            captions
+                .iter()
+                .any(|caption| caption == "ENT: Hirari · My Song · moufu://source/companion"),
             "{captions:?}"
         );
         assert!(

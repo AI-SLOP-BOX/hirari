@@ -4,8 +4,8 @@ use crate::ui_shared::arrange_model::{
     attach_comp_takes, attach_region_hitpoints, attach_track_visuals, group_midi_spans,
     parse_comping_takes, try_parse_arrange_tracks, try_parse_arranger_sections,
     try_parse_drum_lane_names, try_parse_grooves, try_parse_markers,
-    try_parse_repeat_sections, try_parse_track_visuals,
-    try_parse_midi_notes_with_onsets, ArrangeClip,
+    try_parse_midi_notes_with_onsets, try_parse_repeat_sections, try_parse_track_visuals,
+    ArrangeClip,
 };
 
 /// Whether a freshly read arrangement may replace the mirrored one.
@@ -341,10 +341,7 @@ impl HirariAmeApp {
         // before) but is reported here, gated like the markers and
         // groove mirrors below instead of dropping silently.
         if visuals_failed {
-            self.note_poll_mirror_error(
-                "track visuals",
-                "track visuals parse failed".to_owned(),
-            );
+            self.note_poll_mirror_error("track visuals", "track visuals parse failed".to_owned());
         } else {
             self.clear_poll_mirror_error("track visuals");
         }

@@ -381,7 +381,11 @@ fn pool_previous_page_start(page_start: usize, total: usize, page_size: usize) -
 /// non-overflow footer exactly.
 fn pool_files_caption(page_start: usize, page_end: usize, total: usize) -> String {
     if total > POOL_VISIBLE_ROWS {
-        format!("Showing files {}–{} of {total} · ", page_start + 1, page_end)
+        format!(
+            "Showing files {}–{} of {total} · ",
+            page_start + 1,
+            page_end
+        )
     } else {
         String::new()
     }
@@ -390,7 +394,11 @@ fn pool_files_caption(page_start: usize, page_end: usize, total: usize) -> Strin
 /// The footer's orphan-listing segment for the page being painted.
 fn pool_orphans_caption(page_start: usize, page_end: usize, total: usize) -> String {
     if total > ORPHAN_VISIBLE_ROWS {
-        format!("Showing orphans {}–{} of {total} · ", page_start + 1, page_end)
+        format!(
+            "Showing orphans {}–{} of {total} · ",
+            page_start + 1,
+            page_end
+        )
     } else {
         String::new()
     }
@@ -597,8 +605,7 @@ impl HirariAmeApp {
                     set_pool_file_page_start(target);
                 }
             });
-        let next_file_target =
-            pool_next_page_start(file_page_start, rows.len(), POOL_VISIBLE_ROWS);
+        let next_file_target = pool_next_page_start(file_page_start, rows.len(), POOL_VISIBLE_ROWS);
         let next_file_button = ButtonView::new("NEXT FILES")
             .small()
             .secondary()
@@ -617,11 +624,8 @@ impl HirariAmeApp {
 
         views.push(View::Text(format!("ORPHANS · {}", orphans.len())));
         let feedback = self.transport_feedback.clone();
-        let (orphan_page_start, orphan_page_end) = pool_page_range(
-            pool_orphan_page_start(),
-            orphans.len(),
-            ORPHAN_VISIBLE_ROWS,
-        );
+        let (orphan_page_start, orphan_page_end) =
+            pool_page_range(pool_orphan_page_start(), orphans.len(), ORPHAN_VISIBLE_ROWS);
         for slot in 0..ORPHAN_VISIBLE_ROWS {
             match orphans.get(orphan_page_start + slot) {
                 Some(path) => {
@@ -1051,10 +1055,7 @@ mod tests {
             pool_next_page_start(0, total, POOL_VISIBLE_ROWS),
             Some(POOL_VISIBLE_ROWS)
         );
-        assert_eq!(
-            pool_previous_page_start(0, total, POOL_VISIBLE_ROWS),
-            None
-        );
+        assert_eq!(pool_previous_page_start(0, total, POOL_VISIBLE_ROWS), None);
         // An unaligned stored start aligns down to its page.
         assert_eq!(
             pool_page_range(POOL_VISIBLE_ROWS + 2, total, POOL_VISIBLE_ROWS),
@@ -1063,7 +1064,10 @@ mod tests {
         // The last page clamps its end to the total and PREVIOUS
         // re-enables back to the previous page start.
         let last = 2 * POOL_VISIBLE_ROWS;
-        assert_eq!(pool_page_range(last, total, POOL_VISIBLE_ROWS), (last, total));
+        assert_eq!(
+            pool_page_range(last, total, POOL_VISIBLE_ROWS),
+            (last, total)
+        );
         assert_eq!(pool_next_page_start(last, total, POOL_VISIBLE_ROWS), None);
         assert_eq!(
             pool_previous_page_start(last, total, POOL_VISIBLE_ROWS),
@@ -1075,7 +1079,10 @@ mod tests {
             pool_page_range(usize::MAX, total, POOL_VISIBLE_ROWS),
             (last, total)
         );
-        assert_eq!(pool_page_range(total, total, POOL_VISIBLE_ROWS), (last, total));
+        assert_eq!(
+            pool_page_range(total, total, POOL_VISIBLE_ROWS),
+            (last, total)
+        );
         // Empty listing: empty range and no navigation either way.
         assert_eq!(pool_page_range(0, 0, POOL_VISIBLE_ROWS), (0, 0));
         assert_eq!(pool_next_page_start(0, 0, POOL_VISIBLE_ROWS), None);
@@ -1130,12 +1137,13 @@ mod tests {
         let (file_start, file_end) = pool_page_range(0, file_total, POOL_VISIBLE_ROWS);
         let footer = pool_footer_text(true, true, file_total, file_start, file_end, 1, 0, 1);
         assert!(
-            footer.contains(&format!(
-                "Showing files 1–{file_end} of {file_total} · "
-            )),
+            footer.contains(&format!("Showing files 1–{file_end} of {file_total} · ")),
             "{footer}"
         );
-        assert!(footer.ends_with("Click a file to select its first clip."), "{footer}");
+        assert!(
+            footer.ends_with("Click a file to select its first clip."),
+            "{footer}"
+        );
         // Orphans overflow onto a later page: both segments name
         // their own ranges.
         let orphan_total = 2 * ORPHAN_VISIBLE_ROWS + 1;

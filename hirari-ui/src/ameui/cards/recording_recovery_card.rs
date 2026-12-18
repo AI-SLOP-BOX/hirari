@@ -184,12 +184,10 @@ impl HirariAmeApp {
         // global indexes so a selection survives page changes. OLDER and
         // NEWER move the selection into the neighbouring page.
         let (page_start, page_end) = recovery_page_range(source_index, candidates.len());
-        let take_options = std::iter::once(SelectOption::new("none", "Choose a recording"))
-            .chain(
-                candidates[page_start..page_end]
-                    .iter()
-                    .enumerate()
-                    .map(|(offset, source)| {
+        let take_options =
+            std::iter::once(SelectOption::new("none", "Choose a recording"))
+                .chain(candidates[page_start..page_end].iter().enumerate().map(
+                    |(offset, source)| {
                         let label = source
                             .file_name()
                             .unwrap_or(source.as_os_str())
@@ -206,9 +204,9 @@ impl HirariAmeApp {
                             (page_start + offset).to_string(),
                             format!("{status} · {label}"),
                         )
-                    }),
-            )
-            .collect::<Vec<_>>();
+                    },
+                ))
+                .collect::<Vec<_>>();
         let selection = self.recovery_source.clone();
         let source_selector = SelectView::new(
             source_index.map_or_else(|| "none".to_owned(), |index| index.to_string()),
@@ -351,10 +349,7 @@ impl HirariAmeApp {
                 recover.into(),
             ]));
             if candidates.len() > RECOVERY_PAGE_SIZE {
-                rows.push(View::HStack(vec![
-                    older_button.into(),
-                    newer_button.into(),
-                ]));
+                rows.push(View::HStack(vec![older_button.into(), newer_button.into()]));
             }
             rows.push(View::Caption(self.recovery_caption.get()).frame(Some(460), None));
         }
@@ -662,9 +657,7 @@ mod tests {
         harness.app().recovery_candidates.set(
             (0..total)
                 .map(|index| {
-                    std::path::PathBuf::from(format!(
-                        "/tmp/hirari-recovery-page-{index}.wav.part"
-                    ))
+                    std::path::PathBuf::from(format!("/tmp/hirari-recovery-page-{index}.wav.part"))
                 })
                 .collect(),
         );

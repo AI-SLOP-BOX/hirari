@@ -1,36 +1,34 @@
 //! View card for editing the selected note's expression curves (MIDI page).
 use crate::ameui::*;
+use hirari_core_bridge::mpe::{NoteExpressionParameter, NoteExpressionPoint};
 
-/// One-line summaries of a note's expression curves read from the core JSON.
-fn note_expression_curve_lines(json: &str) -> Vec<String> {
-    let curves: serde_json::Value = serde_json::from_str(json).unwrap_or(serde_json::Value::Null);
+/// The curve tag for a parameter (`PITCH`, `PRESSURE`, `TIMBRE` or
+/// `CONTROLLER:N`).
+fn note_expression_parameter_tag(parameter: NoteExpressionParameter) -> String {
+    match parameter {
+        NoteExpressionParameter::Pitch => "PITCH".to_owned(),
+        NoteExpressionParameter::Pressure => "PRESSURE".to_owned(),
+        NoteExpressionParameter::Timbre => "TIMBRE".to_owned(),
+        NoteExpressionParameter::Controller(controller) => format!("CONTROLLER:{controller}"),
+    }
+}
+
+/// One-line summaries of the mirrored expression curves on the note.
+fn note_expression_curve_lines(
+    curves: &[(NoteExpressionParameter, Vec<NoteExpressionPoint>)],
+) -> Vec<String> {
     curves
-        .as_array()
-        .map(|curves| {
-            curves
-                .iter()
-                .map(|curve| {
-                    let parameter = curve["parameter"]
-                        .as_str()
-                        .unwrap_or("?")
-                        .to_ascii_uppercase();
-                    let points = curve["points"].as_array().map_or(&[][..], Vec::as_slice);
-                    let first = points
-                        .first()
-                        .and_then(|point| point["value"].as_f64())
-                        .unwrap_or(0.0);
-                    let last = points
-                        .last()
-                        .and_then(|point| point["value"].as_f64())
-                        .unwrap_or(0.0);
-                    format!(
-                        "{parameter}: {} POINTS, {first:.2} -> {last:.2}",
-                        points.len()
-                    )
-                })
-                .collect()
+        .iter()
+        .map(|(parameter, points)| {
+            let parameter = note_expression_parameter_tag(*parameter);
+            let first = points.first().map_or(0.0, |point| point.value);
+            let last = points.last().map_or(0.0, |point| point.value);
+            format!(
+                "{parameter}: {} POINTS, {first:.2} -> {last:.2}",
+                points.len()
+            )
         })
-        .unwrap_or_default()
+        .collect()
 }
 
 /// Builds one NOTE EXPRESSION card button: a parameter button sets the
@@ -76,6 +74,7 @@ fn note_expression_button(
                 None => {
                     if core.clear_midi_note_expression(note.track_id, start, note.pitch) {
                         status.set("NOTE EXPRESSION CLEARED".to_owned());
+                        crate::ameui::republish_notes_from_engine(core, &notes_state);
                     } else {
                         status.set("NOTE EXPRESSION CLEAR FAILED".to_owned());
                     }
@@ -99,6 +98,7 @@ fn note_expression_button(
                         points,
                     ) {
                         status.set(format!("NOTE EXPRESSION {label_owned} SET"));
+                        crate::ameui::republish_notes_from_engine(core, &notes_state);
                     } else {
                         status.set("NOTE EXPRESSION FAILED".to_owned());
                     }
@@ -112,8 +112,7 @@ impl HirariAmeApp {
     pub(crate) fn note_expression_card_view(&self) -> View {
         // NOTE EXPRESSION card (MIDI page): edits the selected piano-roll
         // note's expression curves through the core (undo-recorded). The
-        // curves are read live from the core on every paint.
-        use hirari_core_bridge::mpe::NoteExpressionParameter;
+        // curves are mirrored from the core on every paint.
         let notes = self.piano_notes.get();
         let selected = self
             .selected_note
@@ -131,17 +130,7 @@ impl HirariAmeApp {
             "NOTE {} / PITCH {} / {:.2} BEATS",
             note.track_id, note.pitch, note.length_beats
         )));
-        let start = self
-            .core
-            .as_ref()
-            .map(|core| core.beats_to_samples(f64::from(note.start_beat.max(0.0))))
-            .unwrap_or(0);
-        let curves_json = self
-            .core
-            .as_ref()
-            .map(|core| core.midi_note_expression_json(note.track_id, start, note.pitch))
-            .unwrap_or_else(|| "[]".to_owned());
-        let lines = note_expression_curve_lines(&curves_json);
+        let lines = note_expression_curve_lines(&note.note_expression);
         if lines.is_empty() {
             views.push(View::Caption(
                 "No expression curves on this note.".to_owned(),
@@ -242,6 +231,7 @@ impl HirariAmeApp {
                 );
                 if copied > 0 {
                     copy_status.set(format!("NOTE EXPRESSION COPIED TO {copied} NOTES"));
+                    crate::ameui::republish_notes_from_engine(core, &copy_notes);
                 } else {
                     copy_status.set("NOTE EXPRESSION COPY FAILED".to_owned());
                 }
@@ -320,7 +310,9 @@ mod tests {
                     "NOTE EXPRESSION CC74 CURVE SET"
                 );
                 assert_eq!(
-                    note_expression_curve_lines(&core.midi_note_expression_json(track, start, 60)),
+                    note_expression_curve_lines(
+                        &harness.app().piano_notes.get()[index].note_expression
+                    ),
                     vec![
                         "PITCH: 2 POINTS, 0.00 -> 1.00",
                         "CONTROLLER:74: 2 POINTS, 0.00 -> 1.00",
@@ -399,6 +391,74 @@ mod tests {
     }
 
     #[test]
+    fn ui_note_edit_keeps_mirrored_note_expression_and_truncates_to_length() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let track = core.add_midi_track();
+                assert_ne!(track, 0);
+                let start = core.beats_to_samples(0.0);
+                core.set_midi_note(track, 60, 100, start, 1_000);
+                assert!(core.set_midi_note_expression(
+                    track,
+                    start,
+                    60,
+                    NoteExpressionParameter::Pitch,
+                    vec![
+                        NoteExpressionPoint {
+                            offset_samples: 0,
+                            value: 0.0,
+                        },
+                        NoteExpressionPoint {
+                            offset_samples: 500,
+                            value: 0.5,
+                        },
+                        NoteExpressionPoint {
+                            offset_samples: 1_000,
+                            value: 1.0,
+                        },
+                    ],
+                ));
+                app.show_genesis.set(false);
+                app.workspace_screen.set("MIDI".to_owned());
+                app.piano_track.set(track);
+                app.refresh_arrange_state(&core);
+                let notes = app.piano_notes.get();
+                assert_eq!(notes.len(), 1);
+                assert_eq!(notes[0].note_expression.len(), 1);
+                assert_eq!(
+                    note_expression_curve_lines(&notes[0].note_expression),
+                    vec!["PITCH: 3 POINTS, 0.00 -> 1.00"]
+                );
+
+                // A full-list UI replace rebuilds the contracts from the
+                // mirror and keeps the curve while the note spans its points.
+                let contracts = crate::ameui::notes_to_contracts(&core, &notes);
+                assert_eq!(contracts.len(), 1);
+                assert_eq!(contracts[0].note_expression.len(), 1);
+                assert_eq!(
+                    contracts[0].note_expression[0].0,
+                    NoteExpressionParameter::Pitch
+                );
+                assert_eq!(contracts[0].note_expression[0].1.len(), 3);
+
+                // Shortening the note in the roll drops points past its end.
+                let mut shortened = notes.clone();
+                shortened[0].length_beats /= 3.0;
+                let contracts = crate::ameui::notes_to_contracts(&core, &shortened);
+                assert_eq!(contracts[0].note_expression.len(), 1);
+                assert_eq!(contracts[0].note_expression[0].1.len(), 1);
+                assert_eq!(contracts[0].note_expression[0].1[0].value, 0.0);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
     fn note_expression_copies_to_the_other_selected_notes() {
         std::thread::Builder::new()
             .stack_size(8 * 1024 * 1024)
@@ -464,6 +524,16 @@ mod tests {
                 assert_eq!(copied.as_array().expect("curves").len(), 1);
                 assert_eq!(copied[0]["parameter"], serde_json::json!("pitch"));
                 assert_eq!(copied[0]["points"][0]["value"].as_f64(), Some(0.75));
+
+                // The clicked curve is mirrored into the UI note, so the
+                // card paints from its own state and UI note edits keep it.
+                let mirrored = harness.app().piano_notes.get()[first]
+                    .note_expression
+                    .clone();
+                assert_eq!(
+                    note_expression_curve_lines(&mirrored),
+                    vec!["PITCH: 1 POINTS, 0.75 -> 0.75"]
+                );
 
                 // Without another selected note the copy reports and writes
                 // nothing; the source note stays untouched by its own copy.

@@ -1281,7 +1281,11 @@ impl HirariAmeApp {
             let hairpin_locked = self.arrange_locked.clone();
             let hairpin_feedback = self.transport_feedback.clone();
             let hairpin_status = self.status.clone();
-            let direction = if crescendo { "crescendo" } else { "decrescendo" };
+            let direction = if crescendo {
+                "crescendo"
+            } else {
+                "decrescendo"
+            };
             let hairpin_button = ButtonView::new(label)
                 .action_id(action)
                 .secondary()
@@ -1844,6 +1848,7 @@ impl HirariAmeApp {
                         slash_head: false,
                         string_number: 0,
                         parenthesized: false,
+                        note_expression: Vec::new(),
                     });
                 }
                 // Also record a chord-track event so progression-aware
@@ -2131,6 +2136,7 @@ impl HirariAmeApp {
                             slash_head: false,
                             string_number: 0,
                             parenthesized: false,
+                            note_expression: Vec::new(),
                         });
                     }
                     if (0..=127).contains(&chord_root) {
@@ -2396,8 +2402,7 @@ impl HirariAmeApp {
                         .find(|lane| lane.pitch == pitch)
                         .map(|lane| lane.name.clone())
                         .unwrap_or_else(|| {
-                            hirari_core_bridge::piano_roll_editor::drum_lane_label(pitch)
-                                .to_owned()
+                            hirari_core_bridge::piano_roll_editor::drum_lane_label(pitch).to_owned()
                         })
                 })
                 .unwrap_or_default();
@@ -3367,13 +3372,7 @@ mod tests {
                 let track = core.add_midi_track();
                 assert_ne!(track, 0);
                 let start = core.beats_to_samples(0.0);
-                core.set_midi_note(
-                    track,
-                    60,
-                    90,
-                    start,
-                    core.beats_to_samples(1.0) - start,
-                );
+                core.set_midi_note(track, 60, 90, start, core.beats_to_samples(1.0) - start);
                 app.show_genesis.set(false);
                 app.workspace_screen.set("MIDI".to_owned());
                 app.piano_track.set(track);
@@ -3440,13 +3439,7 @@ mod tests {
                 let track = core.add_midi_track();
                 assert_ne!(track, 0);
                 let start = core.beats_to_samples(0.0);
-                core.set_midi_note(
-                    track,
-                    60,
-                    90,
-                    start,
-                    core.beats_to_samples(1.0) - start,
-                );
+                core.set_midi_note(track, 60, 90, start, core.beats_to_samples(1.0) - start);
                 app.show_genesis.set(false);
                 app.workspace_screen.set("MIDI".to_owned());
                 app.piano_track.set(track);
@@ -3466,12 +3459,11 @@ mod tests {
                         .find(|note| note.track_id == track)
                         .map(|note| note.fermata)
                 };
-                let fermata_button =
-                    |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| {
-                        harness
-                            .find_button_by_action("piano.toggle_fermata")
-                            .expect("fermata button must paint")
-                    };
+                let fermata_button = |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| {
+                    harness
+                        .find_button_by_action("piano.toggle_fermata")
+                        .expect("fermata button must paint")
+                };
                 assert_eq!(fermata_of(harness.app()), Some(false));
                 let first = harness
                     .app()
@@ -3512,13 +3504,7 @@ mod tests {
                 let track = core.add_midi_track();
                 assert_ne!(track, 0);
                 let start = core.beats_to_samples(0.0);
-                core.set_midi_note(
-                    track,
-                    36,
-                    90,
-                    start,
-                    core.beats_to_samples(1.0) - start,
-                );
+                core.set_midi_note(track, 36, 90, start, core.beats_to_samples(1.0) - start);
                 app.show_genesis.set(false);
                 app.workspace_screen.set("MIDI".to_owned());
                 app.drum_mode.set(true);
@@ -3552,7 +3538,10 @@ mod tests {
                             && value == "Bass Drum 1"
                     )
                 });
-                assert!(found, "drum lane name field must paint in drum mode with the GM label");
+                assert!(
+                    found,
+                    "drum lane name field must paint in drum mode with the GM label"
+                );
             })
             .unwrap()
             .join()
@@ -3570,13 +3559,7 @@ mod tests {
                 let track = core.add_midi_track();
                 assert_ne!(track, 0);
                 let start = core.beats_to_samples(0.0);
-                core.set_midi_note(
-                    track,
-                    60,
-                    90,
-                    start,
-                    core.beats_to_samples(1.0) - start,
-                );
+                core.set_midi_note(track, 60, 90, start, core.beats_to_samples(1.0) - start);
                 app.show_genesis.set(false);
                 app.workspace_screen.set("MIDI".to_owned());
                 app.piano_track.set(track);
@@ -3596,12 +3579,11 @@ mod tests {
                         .find(|note| note.track_id == track)
                         .map(|note| note.volta)
                 };
-                let volta_button =
-                    |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| {
-                        harness
-                            .find_button_by_action("piano.toggle_volta1")
-                            .expect("volta button must paint")
-                    };
+                let volta_button = |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| {
+                    harness
+                        .find_button_by_action("piano.toggle_volta1")
+                        .expect("volta button must paint")
+                };
                 assert_eq!(volta_of(harness.app()), Some(0));
                 let first = harness
                     .app()
@@ -3617,7 +3599,10 @@ mod tests {
                 assert_eq!(volta_of(harness.app()), Some(1));
                 harness.refresh().unwrap();
                 assert!(harness.click_button(volta_button(&harness)).unwrap());
-                assert_eq!(harness.app().status.get(), "1ST ENDING CLEARED FROM 1 NOTES");
+                assert_eq!(
+                    harness.app().status.get(),
+                    "1ST ENDING CLEARED FROM 1 NOTES"
+                );
                 assert_eq!(volta_of(harness.app()), Some(0));
 
                 core.undo();
@@ -3790,10 +3775,7 @@ mod tests {
                 assert!(harness
                     .click_button(button(&harness, "piano.toggle_cresc"))
                     .unwrap());
-                assert_eq!(
-                    harness.app().status.get(),
-                    "Crescendo CLEARED FROM 2 NOTES"
-                );
+                assert_eq!(harness.app().status.get(), "Crescendo CLEARED FROM 2 NOTES");
                 assert_eq!(roles_of(harness.app()), vec![(60, 0), (64, 0), (67, 0)]);
                 harness.refresh().unwrap();
                 assert!(harness
@@ -3822,13 +3804,7 @@ mod tests {
                 let track = core.add_midi_track();
                 assert_ne!(track, 0);
                 let start = core.beats_to_samples(0.0);
-                core.set_midi_note(
-                    track,
-                    60,
-                    90,
-                    start,
-                    core.beats_to_samples(1.0) - start,
-                );
+                core.set_midi_note(track, 60, 90, start, core.beats_to_samples(1.0) - start);
                 app.show_genesis.set(false);
                 app.workspace_screen.set("MIDI".to_owned());
                 app.piano_track.set(track);
@@ -3848,12 +3824,11 @@ mod tests {
                         .find(|note| note.track_id == track)
                         .map(|note| note.breath)
                 };
-                let breath_button =
-                    |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| {
-                        harness
-                            .find_button_by_action("piano.toggle_breath")
-                            .expect("breath button must paint")
-                    };
+                let breath_button = |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| {
+                    harness
+                        .find_button_by_action("piano.toggle_breath")
+                        .expect("breath button must paint")
+                };
                 assert_eq!(breath_of(harness.app()), Some(false));
                 let first = harness
                     .app()
@@ -3924,12 +3899,11 @@ mod tests {
                     roles.sort();
                     roles
                 };
-                let ottava_button =
-                    |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| {
-                        harness
-                            .find_button_by_action("piano.toggle_8va")
-                            .expect("8va button must paint")
-                    };
+                let ottava_button = |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| {
+                    harness
+                        .find_button_by_action("piano.toggle_8va")
+                        .expect("8va button must paint")
+                };
                 assert_eq!(roles_of(harness.app()), vec![(72, 0), (76, 0), (79, 0)]);
                 let indexes: Vec<usize> = harness
                     .app()
@@ -4003,12 +3977,11 @@ mod tests {
                     marks.sort();
                     marks
                 };
-                let ornament_button =
-                    |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| {
-                        harness
-                            .find_button_by_action("piano.cycle_ornament")
-                            .expect("ornament button must paint")
-                    };
+                let ornament_button = |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| {
+                    harness
+                        .find_button_by_action("piano.cycle_ornament")
+                        .expect("ornament button must paint")
+                };
                 assert_eq!(ornaments_of(harness.app()), vec![(60, 0), (64, 0), (67, 0)]);
                 let indexes: Vec<usize> = harness
                     .app()
@@ -4050,13 +4023,7 @@ mod tests {
                 let track = core.add_midi_track();
                 assert_ne!(track, 0);
                 let start = core.beats_to_samples(0.0);
-                core.set_midi_note(
-                    track,
-                    60,
-                    90,
-                    start,
-                    core.beats_to_samples(1.0) - start,
-                );
+                core.set_midi_note(track, 60, 90, start, core.beats_to_samples(1.0) - start);
                 app.show_genesis.set(false);
                 app.workspace_screen.set("MIDI".to_owned());
                 app.piano_track.set(track);
@@ -4076,12 +4043,11 @@ mod tests {
                         .find(|note| note.track_id == track)
                         .map(|note| note.arpeggio)
                 };
-                let arpeggio_button =
-                    |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| {
-                        harness
-                            .find_button_by_action("piano.toggle_arpeggio")
-                            .expect("arpeggio button must paint")
-                    };
+                let arpeggio_button = |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| {
+                    harness
+                        .find_button_by_action("piano.toggle_arpeggio")
+                        .expect("arpeggio button must paint")
+                };
                 assert_eq!(arpeggio_of(harness.app()), Some(false));
                 let first = harness
                     .app()
@@ -4152,12 +4118,11 @@ mod tests {
                     counts.sort();
                     counts
                 };
-                let tremolo_button =
-                    |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| {
-                        harness
-                            .find_button_by_action("piano.cycle_tremolo")
-                            .expect("tremolo button must paint")
-                    };
+                let tremolo_button = |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| {
+                    harness
+                        .find_button_by_action("piano.cycle_tremolo")
+                        .expect("tremolo button must paint")
+                };
                 assert_eq!(counts_of(harness.app()), vec![(60, 0), (64, 0), (67, 0)]);
                 let indexes: Vec<usize> = harness
                     .app()
@@ -4231,12 +4196,11 @@ mod tests {
                     flags.sort();
                     flags
                 };
-                let gliss_button =
-                    |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| {
-                        harness
-                            .find_button_by_action("piano.toggle_gliss")
-                            .expect("gliss button must paint")
-                    };
+                let gliss_button = |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| {
+                    harness
+                        .find_button_by_action("piano.toggle_gliss")
+                        .expect("gliss button must paint")
+                };
                 assert_eq!(
                     flags_of(harness.app()),
                     vec![(60, false, false), (64, false, false), (67, false, false)]
@@ -4290,13 +4254,7 @@ mod tests {
                 let track = core.add_midi_track();
                 assert_ne!(track, 0);
                 let start = core.beats_to_samples(0.0);
-                core.set_midi_note(
-                    track,
-                    60,
-                    90,
-                    start,
-                    core.beats_to_samples(1.0) - start,
-                );
+                core.set_midi_note(track, 60, 90, start, core.beats_to_samples(1.0) - start);
                 app.show_genesis.set(false);
                 app.workspace_screen.set("MIDI".to_owned());
                 app.piano_track.set(track);
@@ -4359,13 +4317,7 @@ mod tests {
                 let track = core.add_midi_track();
                 assert_ne!(track, 0);
                 let start = core.beats_to_samples(0.0);
-                core.set_midi_note(
-                    track,
-                    60,
-                    90,
-                    start,
-                    core.beats_to_samples(1.0) - start,
-                );
+                core.set_midi_note(track, 60, 90, start, core.beats_to_samples(1.0) - start);
                 app.show_genesis.set(false);
                 app.workspace_screen.set("MIDI".to_owned());
                 app.piano_track.set(track);
@@ -4385,12 +4337,11 @@ mod tests {
                         .find(|note| note.track_id == track)
                         .map(|note| note.harmonic)
                 };
-                let harmonic_button =
-                    |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| {
-                        harness
-                            .find_button_by_action("piano.toggle_harmonic")
-                            .expect("harmonic button must paint")
-                    };
+                let harmonic_button = |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| {
+                    harness
+                        .find_button_by_action("piano.toggle_harmonic")
+                        .expect("harmonic button must paint")
+                };
                 assert_eq!(harmonic_of(harness.app()), Some(false));
                 let first = harness
                     .app()
@@ -4461,12 +4412,11 @@ mod tests {
                     digits.sort();
                     digits
                 };
-                let fingering_button =
-                    |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| {
-                        harness
-                            .find_button_by_action("piano.cycle_fingering")
-                            .expect("fingering button must paint")
-                    };
+                let fingering_button = |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| {
+                    harness
+                        .find_button_by_action("piano.cycle_fingering")
+                        .expect("fingering button must paint")
+                };
                 assert_eq!(digits_of(harness.app()), vec![(60, 0), (64, 0), (67, 0)]);
                 let indexes: Vec<usize> = harness
                     .app()
@@ -4508,13 +4458,7 @@ mod tests {
                 let track = core.add_midi_track();
                 assert_ne!(track, 0);
                 let start = core.beats_to_samples(0.0);
-                core.set_midi_note(
-                    track,
-                    60,
-                    90,
-                    start,
-                    core.beats_to_samples(1.0) - start,
-                );
+                core.set_midi_note(track, 60, 90, start, core.beats_to_samples(1.0) - start);
                 app.show_genesis.set(false);
                 app.workspace_screen.set("MIDI".to_owned());
                 app.piano_track.set(track);
@@ -4534,12 +4478,11 @@ mod tests {
                         .find(|note| note.track_id == track)
                         .map(|note| note.let_ring)
                 };
-                let let_ring_button =
-                    |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| {
-                        harness
-                            .find_button_by_action("piano.toggle_let_ring")
-                            .expect("let-ring button must paint")
-                    };
+                let let_ring_button = |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| {
+                    harness
+                        .find_button_by_action("piano.toggle_let_ring")
+                        .expect("let-ring button must paint")
+                };
                 assert_eq!(let_ring_of(harness.app()), Some(false));
                 let first = harness
                     .app()
@@ -4578,13 +4521,7 @@ mod tests {
                 let track = core.add_midi_track();
                 assert_ne!(track, 0);
                 let start = core.beats_to_samples(0.0);
-                core.set_midi_note(
-                    track,
-                    60,
-                    90,
-                    start,
-                    core.beats_to_samples(1.0) - start,
-                );
+                core.set_midi_note(track, 60, 90, start, core.beats_to_samples(1.0) - start);
                 app.show_genesis.set(false);
                 app.workspace_screen.set("MIDI".to_owned());
                 app.piano_track.set(track);
@@ -4604,12 +4541,11 @@ mod tests {
                         .find(|note| note.track_id == track)
                         .map(|note| note.slash_head)
                 };
-                let slash_button =
-                    |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| {
-                        harness
-                            .find_button_by_action("piano.toggle_slash_head")
-                            .expect("slash-head button must paint")
-                    };
+                let slash_button = |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| {
+                    harness
+                        .find_button_by_action("piano.toggle_slash_head")
+                        .expect("slash-head button must paint")
+                };
                 assert_eq!(slash_of(harness.app()), Some(false));
                 let first = harness
                     .app()
@@ -4625,7 +4561,10 @@ mod tests {
                 assert_eq!(slash_of(harness.app()), Some(true));
                 harness.refresh().unwrap();
                 assert!(harness.click_button(slash_button(&harness)).unwrap());
-                assert_eq!(harness.app().status.get(), "SLASH HEAD CLEARED FROM 1 NOTES");
+                assert_eq!(
+                    harness.app().status.get(),
+                    "SLASH HEAD CLEARED FROM 1 NOTES"
+                );
                 assert_eq!(slash_of(harness.app()), Some(false));
 
                 core.undo();
@@ -4680,12 +4619,11 @@ mod tests {
                     strings.sort();
                     strings
                 };
-                let string_button =
-                    |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| {
-                        harness
-                            .find_button_by_action("piano.cycle_string_number")
-                            .expect("string button must paint")
-                    };
+                let string_button = |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| {
+                    harness
+                        .find_button_by_action("piano.cycle_string_number")
+                        .expect("string button must paint")
+                };
                 assert_eq!(strings_of(harness.app()), vec![(60, 0), (64, 0), (67, 0)]);
                 let indexes: Vec<usize> = harness
                     .app()
@@ -4727,13 +4665,7 @@ mod tests {
                 let track = core.add_midi_track();
                 assert_ne!(track, 0);
                 let start = core.beats_to_samples(0.0);
-                core.set_midi_note(
-                    track,
-                    60,
-                    90,
-                    start,
-                    core.beats_to_samples(1.0) - start,
-                );
+                core.set_midi_note(track, 60, 90, start, core.beats_to_samples(1.0) - start);
                 app.show_genesis.set(false);
                 app.workspace_screen.set("MIDI".to_owned());
                 app.piano_track.set(track);
@@ -4753,12 +4685,11 @@ mod tests {
                         .find(|note| note.track_id == track)
                         .map(|note| note.parenthesized)
                 };
-                let paren_button =
-                    |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| {
-                        harness
-                            .find_button_by_action("piano.toggle_parenthesized")
-                            .expect("paren button must paint")
-                    };
+                let paren_button = |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| {
+                    harness
+                        .find_button_by_action("piano.toggle_parenthesized")
+                        .expect("paren button must paint")
+                };
                 assert_eq!(paren_of(harness.app()), Some(false));
                 let first = harness
                     .app()
@@ -4770,11 +4701,17 @@ mod tests {
                 harness.app().selected_note.set(Some(first));
 
                 assert!(harness.click_button(paren_button(&harness)).unwrap());
-                assert_eq!(harness.app().status.get(), "PARENTHESIZED MARKED ON 1 NOTES");
+                assert_eq!(
+                    harness.app().status.get(),
+                    "PARENTHESIZED MARKED ON 1 NOTES"
+                );
                 assert_eq!(paren_of(harness.app()), Some(true));
                 harness.refresh().unwrap();
                 assert!(harness.click_button(paren_button(&harness)).unwrap());
-                assert_eq!(harness.app().status.get(), "PARENTHESIZED CLEARED FROM 1 NOTES");
+                assert_eq!(
+                    harness.app().status.get(),
+                    "PARENTHESIZED CLEARED FROM 1 NOTES"
+                );
                 assert_eq!(paren_of(harness.app()), Some(false));
 
                 core.undo();

@@ -86,8 +86,7 @@ impl HirariAmeApp {
                     icon("synth_filter"),
                     View::Caption(format!("M{}", index + 1)),
                 ]),
-                View::from(slider)
-                    .with_accessibility_name(format!("Synth macro {}", index + 1)),
+                View::from(slider).with_accessibility_name(format!("Synth macro {}", index + 1)),
             ]));
         }
         let synth_card = View::Card(vec![View::VStack(vec![

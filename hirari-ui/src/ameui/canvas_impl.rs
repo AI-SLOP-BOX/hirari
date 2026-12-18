@@ -206,9 +206,8 @@ impl HirariAmeApp {
         let Some(core) = self.core.clone() else {
             return false;
         };
-        let press = core.beats_to_samples(f64::from(
-            self.arrange_geometry.beat_for_x(event.x as f32),
-        ));
+        let press =
+            core.beats_to_samples(f64::from(self.arrange_geometry.beat_for_x(event.x as f32)));
         if !(hit.take_end_sample > hit.take_start_sample
             && press >= hit.take_start_sample
             && press < hit.take_end_sample)
