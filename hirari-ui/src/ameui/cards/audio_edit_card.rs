@@ -2015,6 +2015,209 @@ impl HirariAmeApp {
                         delete_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
                     }
                 });
+            // Direct Offline Processing chain: the clip's persisted
+            // processing history read from the core on every paint.
+            let dop_json = self
+                .core
+                .as_ref()
+                .map(|core| core.region_processing_history_json(track_id, clip_id as u32))
+                .unwrap_or_default();
+            let dop_steps: Vec<(u32, String, f64, bool)> =
+                serde_json::from_str::<serde_json::Value>(&dop_json)
+                    .ok()
+                    .and_then(|value| value.get("steps").cloned())
+                    .and_then(|steps| steps.as_array().cloned())
+                    .map(|steps| {
+                        steps
+                            .iter()
+                            .filter_map(|step| {
+                                Some((
+                                    step["id"].as_u64()? as u32,
+                                    step["operation"].as_str()?.to_owned(),
+                                    step["parameter"].as_f64()?,
+                                    step["enabled"].as_bool()?,
+                                ))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+            let dop_next_id = dop_steps.iter().map(|(id, ..)| *id).max().unwrap_or(0) + 1;
+            let add_dop_step = |label: &'static str,
+                                action: &'static str,
+                                operation: &'static str,
+                                parameter: f32|
+             -> View {
+                let add_core = self.core.clone();
+                let add_feedback = self.transport_feedback.clone();
+                ButtonView::new(label)
+                    .action_id(action)
+                    .secondary()
+                    .tooltip("Append a Direct Offline Processing step to this clip's chain")
+                    .on_press(move |_| {
+                        let Some(core) = &add_core else {
+                            add_feedback.set(Some("DOP UNAVAILABLE".to_owned()));
+                            return;
+                        };
+                        if core.upsert_region_processing_step(
+                            track_id,
+                            clip_id as u32,
+                            dop_next_id,
+                            operation,
+                            parameter,
+                            true,
+                        ) {
+                            add_feedback
+                                .set(Some(format!("DOP {} ADDED", operation.to_uppercase())));
+                        } else {
+                            add_feedback.set(Some("DOP ADD FAILED".to_owned()));
+                        }
+                    })
+                    .into()
+            };
+            let dop_add_gain = add_dop_step("DOP +GAIN -6", "audioedit.dop.add_gain", "gain", -6.0);
+            let dop_add_normalize =
+                add_dop_step("DOP +NORM", "audioedit.dop.add_normalize", "normalize", 0.0);
+            let dop_add_dc = add_dop_step("DOP +DC", "audioedit.dop.add_dc", "remove_dc", 0.0);
+            let dop_add_reverse =
+                add_dop_step("DOP +REV", "audioedit.dop.add_reverse", "reverse", 0.0);
+            let dop_apply_core = self.core.clone();
+            let dop_apply_feedback = self.transport_feedback.clone();
+            let dop_apply_refresh = self.tracks.clone();
+            let dop_apply = ButtonView::new("APPLY DOP CHAIN")
+                .action_id("audioedit.dop.apply")
+                .secondary()
+                .tooltip("Apply the enabled DOP steps to this clip's audio in one undo step")
+                .on_press(move |_| {
+                    let Some(core) = &dop_apply_core else {
+                        dop_apply_feedback.set(Some("DOP UNAVAILABLE".to_owned()));
+                        return;
+                    };
+                    if core.apply_region_processing_chain(track_id, clip_id as u32) {
+                        dop_apply_feedback.set(Some("DOP CHAIN APPLIED".to_owned()));
+                        dop_apply_refresh.set(HirariAmeApp::read_arrange_tracks(core));
+                    } else {
+                        dop_apply_feedback.set(Some("DOP CHAIN FAILED".to_owned()));
+                    }
+                });
+            let dop_clear_core = self.core.clone();
+            let dop_clear_feedback = self.transport_feedback.clone();
+            let dop_clear = ButtonView::new("DOP CLEAR")
+                .action_id("audioedit.dop.clear")
+                .secondary()
+                .tooltip("Remove every processing step from this clip's chain")
+                .on_press(move |_| {
+                    let Some(core) = &dop_clear_core else {
+                        dop_clear_feedback.set(Some("DOP UNAVAILABLE".to_owned()));
+                        return;
+                    };
+                    dop_clear_feedback.set(Some(
+                        if core.clear_region_processing(track_id, clip_id as u32) {
+                            "DOP CLEARED".to_owned()
+                        } else {
+                            "DOP CLEAR FAILED".to_owned()
+                        },
+                    ));
+                });
+            let mut dop_rows: Vec<View> = vec![View::HStack(vec![
+                View::Caption(format!("DOP · {} STEP(S)", dop_steps.len())),
+                dop_add_gain,
+                dop_add_normalize,
+                dop_add_dc,
+                dop_add_reverse,
+                dop_apply.into(),
+                dop_clear.into(),
+            ])];
+            for (id, operation, parameter, enabled) in &dop_steps {
+                let step_id = *id;
+                let toggle_core = self.core.clone();
+                let toggle_feedback = self.transport_feedback.clone();
+                let toggle = ButtonView::new(if *enabled { "ON" } else { "OFF" })
+                    .action_id(format!("audioedit.dop.toggle.{step_id}"))
+                    .secondary()
+                    .tooltip("Bypass or re-enable this DOP step")
+                    .on_press(move |_| {
+                        let Some(core) = &toggle_core else { return };
+                        toggle_feedback.set(Some(
+                            if core.toggle_region_processing_step(track_id, clip_id as u32, step_id)
+                            {
+                                "DOP STEP TOGGLED".to_owned()
+                            } else {
+                                "DOP TOGGLE FAILED".to_owned()
+                            },
+                        ));
+                    });
+                let up_core = self.core.clone();
+                let up_feedback = self.transport_feedback.clone();
+                let up = ButtonView::new("UP")
+                    .action_id(format!("audioedit.dop.up.{step_id}"))
+                    .secondary()
+                    .tooltip("Move this DOP step earlier in the chain")
+                    .on_press(move |_| {
+                        let Some(core) = &up_core else { return };
+                        up_feedback.set(Some(
+                            if core.move_region_processing_step(
+                                track_id,
+                                clip_id as u32,
+                                step_id,
+                                -1,
+                            ) {
+                                "DOP STEP MOVED".to_owned()
+                            } else {
+                                "DOP MOVE FAILED".to_owned()
+                            },
+                        ));
+                    });
+                let down_core = self.core.clone();
+                let down_feedback = self.transport_feedback.clone();
+                let down = ButtonView::new("DOWN")
+                    .action_id(format!("audioedit.dop.down.{step_id}"))
+                    .secondary()
+                    .tooltip("Move this DOP step later in the chain")
+                    .on_press(move |_| {
+                        let Some(core) = &down_core else { return };
+                        down_feedback.set(Some(
+                            if core.move_region_processing_step(
+                                track_id,
+                                clip_id as u32,
+                                step_id,
+                                1,
+                            ) {
+                                "DOP STEP MOVED".to_owned()
+                            } else {
+                                "DOP MOVE FAILED".to_owned()
+                            },
+                        ));
+                    });
+                let remove_core = self.core.clone();
+                let remove_feedback = self.transport_feedback.clone();
+                let remove = ButtonView::new("REMOVE")
+                    .action_id(format!("audioedit.dop.remove.{step_id}"))
+                    .secondary()
+                    .tooltip("Remove this DOP step from the chain")
+                    .on_press(move |_| {
+                        let Some(core) = &remove_core else { return };
+                        remove_feedback.set(Some(
+                            if core.remove_region_processing_step(track_id, clip_id as u32, step_id)
+                            {
+                                "DOP STEP REMOVED".to_owned()
+                            } else {
+                                "DOP REMOVE FAILED".to_owned()
+                            },
+                        ));
+                    });
+                dop_rows.push(View::HStack(vec![
+                    View::Caption(format!(
+                        "#{step_id} {} {:.2}{}",
+                        operation.to_uppercase(),
+                        parameter,
+                        if *enabled { "" } else { " (BYPASS)" }
+                    )),
+                    toggle.into(),
+                    up.into(),
+                    down.into(),
+                    remove.into(),
+                ]));
+            }
             // Below ~1315px the single top row crushes the fade
             // sliders to 0px (measured at 900x600); wrap the fade
             // cluster onto its own row there, keep one row wide.
@@ -2074,6 +2277,7 @@ impl HirariAmeApp {
                 va_extract_row,
                 va_target_row,
                 va_more_row,
+                View::VStack(dop_rows),
             ])])
         } else {
             View::Card(vec![View::HStack(vec![View::Caption(
@@ -2592,6 +2796,175 @@ mod tests {
             core_hitpoints(&core),
             "detect must republish the tracks mirror to the detected set"
         );
+
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    #[test]
+    fn dop_chain_card_builds_reorders_and_applies_the_processing_chain() {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        // Constant +8192 PCM16 mono (peak +0.25) at 48 kHz.
+        let wav = std::env::temp_dir().join(format!(
+            "hirari-dop-card-test-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let frames: u32 = 4_800;
+        let mut bytes = Vec::new();
+        bytes.extend(b"RIFF");
+        bytes.extend((36 + frames * 2).to_le_bytes());
+        bytes.extend(b"WAVEfmt ");
+        bytes.extend(16u32.to_le_bytes());
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(48_000u32.to_le_bytes());
+        bytes.extend(96_000u32.to_le_bytes());
+        bytes.extend(2u16.to_le_bytes());
+        bytes.extend(16u16.to_le_bytes());
+        bytes.extend(b"data");
+        bytes.extend((frames * 2).to_le_bytes());
+        for _ in 0..frames {
+            bytes.extend(8192i16.to_le_bytes());
+        }
+        std::fs::write(&wav, &bytes).unwrap();
+        assert!(core.add_region(track, &wav.to_string_lossy(), 0.0));
+        app.show_genesis.set(false);
+        app.workspace_screen.set("AUDIO".to_owned());
+        for _ in 0..12 {
+            app.poll_engine();
+        }
+        let clip_id = {
+            let tracks = app.tracks.get();
+            tracks
+                .iter()
+                .find(|item| item.id == track)
+                .and_then(|item| item.clips.first())
+                .map(|clip| clip.id)
+                .expect("audio clip must exist")
+        };
+        assert!(clip_id > 0);
+        app.selected_clip.set(Some((track, clip_id)));
+        let read_samples = |core: &HirariCore| -> Vec<f32> {
+            let response = core.ara2_read_region_audio_json(track, clip_id as u32, 0, frames, 1);
+            let value: serde_json::Value =
+                serde_json::from_str(&response).expect("ara2 read response");
+            value["samples"]
+                .as_array()
+                .expect("ara2 samples must be an array")
+                .iter()
+                .map(|sample| sample.as_f64().unwrap_or(f64::NAN) as f32)
+                .collect()
+        };
+        let peak_of = |samples: &[f32]| {
+            samples
+                .iter()
+                .fold(0.0f32, |peak, sample| peak.max(sample.abs()))
+        };
+        let history_step_count = |core: &HirariCore| -> usize {
+            let value: serde_json::Value =
+                serde_json::from_str(&core.region_processing_history_json(track, clip_id as u32))
+                    .expect("history JSON");
+            value["steps"].as_array().map_or(0, Vec::len)
+        };
+
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1400,
+                height: 2400,
+            },
+        )
+        .unwrap();
+
+        // Add a -6 dB gain step through the card.
+        let add_gain = harness
+            .find_button_by_action("audioedit.dop.add_gain")
+            .expect("DOP gain button must paint");
+        assert!(harness.click_button(add_gain).unwrap());
+        assert_eq!(
+            harness.app().transport_feedback.get().as_deref(),
+            Some("DOP GAIN ADDED")
+        );
+        harness.refresh().unwrap();
+        assert_eq!(history_step_count(&core), 1);
+
+        // Add reverse, then move reverse up ahead of the gain.
+        let add_reverse = harness
+            .find_button_by_action("audioedit.dop.add_reverse")
+            .expect("DOP reverse button must paint");
+        assert!(harness.click_button(add_reverse).unwrap());
+        harness.refresh().unwrap();
+        assert_eq!(history_step_count(&core), 2);
+        let move_up = harness
+            .find_button_by_action("audioedit.dop.up.2")
+            .expect("DOP up button must paint");
+        assert!(harness.click_button(move_up).unwrap());
+        assert_eq!(
+            harness.app().transport_feedback.get().as_deref(),
+            Some("DOP STEP MOVED")
+        );
+        harness.refresh().unwrap();
+        let history: serde_json::Value =
+            serde_json::from_str(&core.region_processing_history_json(track, clip_id as u32))
+                .expect("history JSON");
+        let ids: Vec<u64> = history["steps"]
+            .as_array()
+            .expect("steps")
+            .iter()
+            .map(|step| step["id"].as_u64().expect("id"))
+            .collect();
+        assert_eq!(ids, vec![2, 1]);
+
+        // Bypass the reverse, then apply the chain: only the -6 dB gain
+        // runs (constant signal makes reverse invisible, so check the peak).
+        let toggle = harness
+            .find_button_by_action("audioedit.dop.toggle.2")
+            .expect("DOP toggle button must paint");
+        assert!(harness.click_button(toggle).unwrap());
+        harness.refresh().unwrap();
+        let apply = harness
+            .find_button_by_action("audioedit.dop.apply")
+            .expect("DOP apply button must paint");
+        assert!(harness.click_button(apply).unwrap());
+        assert_eq!(
+            harness.app().transport_feedback.get().as_deref(),
+            Some("DOP CHAIN APPLIED")
+        );
+        let expected = 0.25 * 10f32.powf(-6.0 / 20.0);
+        assert!(
+            (peak_of(&read_samples(&core)) - expected).abs() < 0.01,
+            "applied chain must scale the clip, got peak {}",
+            peak_of(&read_samples(&core))
+        );
+        // The applied gain left the chain; the bypassed reverse remains.
+        harness.refresh().unwrap();
+        assert_eq!(history_step_count(&core), 1);
+        let history: serde_json::Value =
+            serde_json::from_str(&core.region_processing_history_json(track, clip_id as u32))
+                .expect("history JSON");
+        assert_eq!(history["steps"][0]["enabled"], false);
+
+        // Undo restores the audio; DOP CLEAR removes the remaining step.
+        core.undo();
+        assert!((peak_of(&read_samples(&core)) - 0.25).abs() < 0.01);
+        harness.refresh().unwrap();
+        let clear = harness
+            .find_button_by_action("audioedit.dop.clear")
+            .expect("DOP clear button must paint");
+        assert!(harness.click_button(clear).unwrap());
+        assert_eq!(
+            harness.app().transport_feedback.get().as_deref(),
+            Some("DOP CLEARED")
+        );
+        harness.refresh().unwrap();
+        assert_eq!(history_step_count(&core), 0);
 
         let _ = std::fs::remove_file(&wav);
     }

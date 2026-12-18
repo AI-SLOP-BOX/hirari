@@ -35,8 +35,9 @@ impl HirariCore {
         {
             return false;
         }
-        self.engine_opt()
-            .is_some_and(|e| e.set_region_warp_markers(tid, rid, source_samples, timeline_samples, transient_flags))
+        self.engine_opt().is_some_and(|e| {
+            e.set_region_warp_markers(tid, rid, source_samples, timeline_samples, transient_flags)
+        })
     }
 
     pub fn set_region_warp_ratio(&self, tid: u32, rid: u32, ratio: f64) -> bool {
@@ -200,15 +201,23 @@ impl HirariCore {
         position_seconds: f64,
         formant_cents: f64,
     ) -> bool {
-        if !segment_start_seconds.is_finite() || segment_start_seconds < 0.0
-            || !position_seconds.is_finite() || position_seconds < 0.0
-            || !formant_cents.is_finite() || formant_cents.abs() > crate::dsp_limits::MAX_FORMANT_CENTS
+        if !segment_start_seconds.is_finite()
+            || segment_start_seconds < 0.0
+            || !position_seconds.is_finite()
+            || position_seconds < 0.0
+            || !formant_cents.is_finite()
+            || formant_cents.abs() > crate::dsp_limits::MAX_FORMANT_CENTS
         {
             return false;
         }
         self.engine_opt().is_some_and(|engine| {
             engine.set_region_audio_note_formant_anchor(
-                tid, rid, segment_start_seconds, position_seconds, formant_cents)
+                tid,
+                rid,
+                segment_start_seconds,
+                position_seconds,
+                formant_cents,
+            )
         })
     }
 
@@ -220,15 +229,23 @@ impl HirariCore {
         position_seconds: f64,
         pitch_cents: f64,
     ) -> bool {
-        if !segment_start_seconds.is_finite() || segment_start_seconds < 0.0
-            || !position_seconds.is_finite() || position_seconds < 0.0
-            || !pitch_cents.is_finite() || pitch_cents.abs() > crate::dsp_limits::MAX_PITCH_CENTS
+        if !segment_start_seconds.is_finite()
+            || segment_start_seconds < 0.0
+            || !position_seconds.is_finite()
+            || position_seconds < 0.0
+            || !pitch_cents.is_finite()
+            || pitch_cents.abs() > crate::dsp_limits::MAX_PITCH_CENTS
         {
             return false;
         }
         self.engine_opt().is_some_and(|engine| {
             engine.set_region_audio_note_pitch_anchor(
-                tid, rid, segment_start_seconds, position_seconds, pitch_cents)
+                tid,
+                rid,
+                segment_start_seconds,
+                position_seconds,
+                pitch_cents,
+            )
         })
     }
 
@@ -247,17 +264,27 @@ impl HirariCore {
         } else {
             crate::dsp_limits::MAX_PITCH_CENTS
         };
-        if !segment_start_seconds.is_finite() || segment_start_seconds < 0.0
-            || !old_position_seconds.is_finite() || old_position_seconds < 0.0
-            || !new_position_seconds.is_finite() || new_position_seconds < 0.0
-            || !value_cents.is_finite() || value_cents.abs() > limit
+        if !segment_start_seconds.is_finite()
+            || segment_start_seconds < 0.0
+            || !old_position_seconds.is_finite()
+            || old_position_seconds < 0.0
+            || !new_position_seconds.is_finite()
+            || new_position_seconds < 0.0
+            || !value_cents.is_finite()
+            || value_cents.abs() > limit
         {
             return false;
         }
         self.engine_opt().is_some_and(|engine| {
             engine.move_region_audio_note_anchor(
-                tid, rid, segment_start_seconds, old_position_seconds,
-                new_position_seconds, value_cents, edit_formant)
+                tid,
+                rid,
+                segment_start_seconds,
+                old_position_seconds,
+                new_position_seconds,
+                value_cents,
+                edit_formant,
+            )
         })
     }
 
@@ -278,18 +305,15 @@ impl HirariCore {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             (tonal.root_note, tonal.scale_type.scale_mask())
         };
-        self.engine_opt()
-            .and_then(|engine| engine.quantize_region_audio_note_pitch(tid, rid, root_note, scale_mask))
+        self.engine_opt().and_then(|engine| {
+            engine.quantize_region_audio_note_pitch(tid, rid, root_note, scale_mask)
+        })
     }
 
     /// Like [`Self::quantize_region_audio_note_pitch`] but snaps to the
     /// chromatic semitone grid regardless of the project scale — for
     /// material outside the current key, or when the key is unset.
-    pub fn quantize_region_audio_note_pitch_chromatic(
-        &self,
-        tid: u32,
-        rid: u32,
-    ) -> Option<usize> {
+    pub fn quantize_region_audio_note_pitch_chromatic(&self, tid: u32, rid: u32) -> Option<usize> {
         if tid == 0 || rid == 0 {
             return None;
         }
@@ -311,8 +335,9 @@ impl HirariCore {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             (tonal.root_note, tonal.scale_type.scale_mask())
         };
-        self.engine_opt()
-            .and_then(|engine| engine.quantize_region_audio_note_anchors(tid, rid, root_note, scale_mask))
+        self.engine_opt().and_then(|engine| {
+            engine.quantize_region_audio_note_anchors(tid, rid, root_note, scale_mask)
+        })
     }
 
     /// Chromatic-grid variant of [`Self::quantize_region_audio_note_anchors`].
@@ -328,11 +353,7 @@ impl HirariCore {
             .and_then(|engine| engine.quantize_region_audio_note_anchors(tid, rid, 0, 0xFFF))
     }
 
-    pub fn quantize_region_audio_note_anchors_diagnostic_json(
-        &self,
-        tid: u32,
-        rid: u32,
-    ) -> String {
+    pub fn quantize_region_audio_note_anchors_diagnostic_json(&self, tid: u32, rid: u32) -> String {
         match self.quantize_region_audio_note_anchors(tid, rid) {
             Some(changed) => format!(
                 "{{\"ok\":true,\"operation\":\"quantize_region_audio_note_anchors\",\"track_id\":{},\"region_id\":{},\"quantized\":{}}}",
@@ -365,7 +386,13 @@ impl HirariCore {
             (tonal.root_note, tonal.scale_type.scale_mask())
         };
         self.engine_opt().and_then(|engine| {
-            engine.quantize_region_audio_note_segment_anchors(tid, rid, segment_start, root_note, scale_mask)
+            engine.quantize_region_audio_note_segment_anchors(
+                tid,
+                rid,
+                segment_start,
+                root_note,
+                scale_mask,
+            )
         })
     }
 
@@ -408,7 +435,13 @@ impl HirariCore {
             (tonal.root_note, tonal.scale_type.scale_mask())
         };
         self.engine_opt().and_then(|engine| {
-            engine.quantize_region_audio_note_segment_pitch(tid, rid, segment_start, root_note, scale_mask)
+            engine.quantize_region_audio_note_segment_pitch(
+                tid,
+                rid,
+                segment_start,
+                root_note,
+                scale_mask,
+            )
         })
     }
 
@@ -459,7 +492,13 @@ impl HirariCore {
             (tonal.root_note, tonal.scale_type.scale_mask())
         };
         self.engine_opt().and_then(|engine| {
-            engine.quantize_region_audio_note_selected_pitch(tid, rid, segment_starts, root_note, scale_mask)
+            engine.quantize_region_audio_note_selected_pitch(
+                tid,
+                rid,
+                segment_starts,
+                root_note,
+                scale_mask,
+            )
         })
     }
 
@@ -519,7 +558,13 @@ impl HirariCore {
             (tonal.root_note, tonal.scale_type.scale_mask())
         };
         self.engine_opt().and_then(|engine| {
-            engine.quantize_region_audio_note_selected_anchors(tid, rid, segment_starts, root_note, scale_mask)
+            engine.quantize_region_audio_note_selected_anchors(
+                tid,
+                rid,
+                segment_starts,
+                root_note,
+                scale_mask,
+            )
         })
     }
 
@@ -701,11 +746,7 @@ impl HirariCore {
         }
     }
 
-    pub fn quantize_region_audio_note_pitch_diagnostic_json(
-        &self,
-        tid: u32,
-        rid: u32,
-    ) -> String {
+    pub fn quantize_region_audio_note_pitch_diagnostic_json(&self, tid: u32, rid: u32) -> String {
         match self.quantize_region_audio_note_pitch(tid, rid) {
             Some(changed) => format!(
                 "{{\"ok\":true,\"operation\":\"quantize_region_audio_note_pitch\",\"track_id\":{},\"region_id\":{},\"quantized\":{}}}",
@@ -762,11 +803,15 @@ impl HirariCore {
         let region = layout
             .as_array()?
             .iter()
-            .find(|track| track.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(tid)))?
+            .find(|track| {
+                track.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(tid))
+            })?
             .get("regions")?
             .as_array()?
             .iter()
-            .find(|region| region.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(rid)))?;
+            .find(|region| {
+                region.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(rid))
+            })?;
         let segments = region.get("audio_note_segments")?.as_array()?;
         if let Some(target) = segment_start {
             let matched = segments.iter().any(|segment| {
@@ -857,9 +902,7 @@ impl HirariCore {
                                 anchor.get("pitch_cents")?.as_f64()?,
                             ))
                         })
-                        .filter(|(position, cents)| {
-                            position.is_finite() && cents.is_finite()
-                        })
+                        .filter(|(position, cents)| position.is_finite() && cents.is_finite())
                         .collect()
                 })
                 .unwrap_or_default();
@@ -957,11 +1000,7 @@ impl HirariCore {
         published.then_some(count)
     }
 
-    pub fn extract_region_audio_note_midi_diagnostic_json(
-        &self,
-        tid: u32,
-        rid: u32,
-    ) -> String {
+    pub fn extract_region_audio_note_midi_diagnostic_json(&self, tid: u32, rid: u32) -> String {
         match self.extract_region_audio_note_midi(tid, rid) {
             Some(extracted) => format!(
                 "{{\"ok\":true,\"operation\":\"extract_region_audio_note_midi\",\"track_id\":{},\"region_id\":{},\"extracted\":{}}}",
@@ -1003,11 +1042,7 @@ impl HirariCore {
             .and_then(|engine| engine.smooth_region_audio_note_pitch(tid, rid))
     }
 
-    pub fn smooth_region_audio_note_pitch_diagnostic_json(
-        &self,
-        tid: u32,
-        rid: u32,
-    ) -> String {
+    pub fn smooth_region_audio_note_pitch_diagnostic_json(&self, tid: u32, rid: u32) -> String {
         match self.smooth_region_audio_note_pitch(tid, rid) {
             Some(smoothed) => format!(
                 "{{\"ok\":true,\"operation\":\"smooth_region_audio_note_pitch\",\"track_id\":{},\"region_id\":{},\"smoothed\":{}}}",
@@ -1033,8 +1068,9 @@ impl HirariCore {
         if tid == 0 || rid == 0 || !segment_start.is_finite() || segment_start < 0.0 {
             return None;
         }
-        self.engine_opt()
-            .and_then(|engine| engine.smooth_region_audio_note_segment_pitch(tid, rid, segment_start))
+        self.engine_opt().and_then(|engine| {
+            engine.smooth_region_audio_note_segment_pitch(tid, rid, segment_start)
+        })
     }
 
     pub fn smooth_region_audio_note_segment_pitch_diagnostic_json(
@@ -1114,8 +1150,9 @@ impl HirariCore {
         if tid == 0 || rid == 0 || !segment_start.is_finite() || segment_start < 0.0 {
             return None;
         }
-        self.engine_opt()
-            .and_then(|engine| engine.smooth_region_audio_note_segment_formant(tid, rid, segment_start))
+        self.engine_opt().and_then(|engine| {
+            engine.smooth_region_audio_note_segment_formant(tid, rid, segment_start)
+        })
     }
 
     pub fn smooth_region_audio_note_segment_formant_diagnostic_json(
@@ -1195,8 +1232,9 @@ impl HirariCore {
         if tid == 0 || rid == 0 || !segment_start.is_finite() || segment_start < 0.0 {
             return None;
         }
-        self.engine_opt()
-            .and_then(|engine| engine.flatten_region_audio_note_segment_pitch(tid, rid, segment_start))
+        self.engine_opt().and_then(|engine| {
+            engine.flatten_region_audio_note_segment_pitch(tid, rid, segment_start)
+        })
     }
 
     pub fn flatten_region_audio_note_segment_pitch_diagnostic_json(
@@ -1274,11 +1312,7 @@ impl HirariCore {
             .and_then(|engine| engine.flatten_region_audio_note_pitch(tid, rid))
     }
 
-    pub fn flatten_region_audio_note_pitch_diagnostic_json(
-        &self,
-        tid: u32,
-        rid: u32,
-    ) -> String {
+    pub fn flatten_region_audio_note_pitch_diagnostic_json(&self, tid: u32, rid: u32) -> String {
         match self.flatten_region_audio_note_pitch(tid, rid) {
             Some(flattened) => format!(
                 "{{\"ok\":true,\"operation\":\"flatten_region_audio_note_pitch\",\"track_id\":{},\"region_id\":{},\"flattened\":{}}}",
@@ -1382,8 +1416,9 @@ impl HirariCore {
         if tid == 0 || rid == 0 || !segment_start.is_finite() || segment_start < 0.0 {
             return None;
         }
-        self.engine_opt()
-            .and_then(|engine| engine.flatten_region_audio_note_segment_formant(tid, rid, segment_start))
+        self.engine_opt().and_then(|engine| {
+            engine.flatten_region_audio_note_segment_formant(tid, rid, segment_start)
+        })
     }
 
     pub fn flatten_region_audio_note_segment_formant_diagnostic_json(
@@ -1461,11 +1496,7 @@ impl HirariCore {
             .and_then(|engine| engine.flatten_region_audio_note_formant(tid, rid))
     }
 
-    pub fn flatten_region_audio_note_formant_diagnostic_json(
-        &self,
-        tid: u32,
-        rid: u32,
-    ) -> String {
+    pub fn flatten_region_audio_note_formant_diagnostic_json(&self, tid: u32, rid: u32) -> String {
         match self.flatten_region_audio_note_formant(tid, rid) {
             Some(flattened) => format!(
                 "{{\"ok\":true,\"operation\":\"flatten_region_audio_note_formant\",\"track_id\":{},\"region_id\":{},\"flattened\":{}}}",
@@ -1489,11 +1520,7 @@ impl HirariCore {
             .and_then(|engine| engine.smooth_region_audio_note_formant(tid, rid))
     }
 
-    pub fn smooth_region_audio_note_formant_diagnostic_json(
-        &self,
-        tid: u32,
-        rid: u32,
-    ) -> String {
+    pub fn smooth_region_audio_note_formant_diagnostic_json(&self, tid: u32, rid: u32) -> String {
         match self.smooth_region_audio_note_formant(tid, rid) {
             Some(smoothed) => format!(
                 "{{\"ok\":true,\"operation\":\"smooth_region_audio_note_formant\",\"track_id\":{},\"region_id\":{},\"smoothed\":{}}}",
@@ -1515,11 +1542,7 @@ impl HirariCore {
         rid: u32,
         factor: f64,
     ) -> Option<usize> {
-        if tid == 0
-            || rid == 0
-            || !factor.is_finite()
-            || !(0.0..=4.0).contains(&factor)
-        {
+        if tid == 0 || rid == 0 || !factor.is_finite() || !(0.0..=4.0).contains(&factor) {
             return None;
         }
         self.engine_opt()
@@ -1564,10 +1587,9 @@ impl HirariCore {
         {
             return None;
         }
-        self.engine_opt()
-            .and_then(|engine| {
-                engine.scale_region_audio_note_segment_pitch_deviations(tid, rid, segment_start, factor)
-            })
+        self.engine_opt().and_then(|engine| {
+            engine.scale_region_audio_note_segment_pitch_deviations(tid, rid, segment_start, factor)
+        })
     }
 
     pub fn scale_region_audio_note_segment_pitch_deviations_diagnostic_json(
@@ -1614,7 +1636,12 @@ impl HirariCore {
             return None;
         }
         self.engine_opt().and_then(|engine| {
-            engine.scale_region_audio_note_selected_pitch_deviations(tid, rid, segment_starts, factor)
+            engine.scale_region_audio_note_selected_pitch_deviations(
+                tid,
+                rid,
+                segment_starts,
+                factor,
+            )
         })
     }
 
@@ -1658,10 +1685,14 @@ impl HirariCore {
         {
             return None;
         }
-        self.engine_opt()
-            .and_then(|engine| {
-                engine.scale_region_audio_note_segment_formant_deviations(tid, rid, segment_start, factor)
-            })
+        self.engine_opt().and_then(|engine| {
+            engine.scale_region_audio_note_segment_formant_deviations(
+                tid,
+                rid,
+                segment_start,
+                factor,
+            )
+        })
     }
 
     pub fn scale_region_audio_note_segment_formant_deviations_diagnostic_json(
@@ -1708,7 +1739,12 @@ impl HirariCore {
             return None;
         }
         self.engine_opt().and_then(|engine| {
-            engine.scale_region_audio_note_selected_formant_deviations(tid, rid, segment_starts, factor)
+            engine.scale_region_audio_note_selected_formant_deviations(
+                tid,
+                rid,
+                segment_starts,
+                factor,
+            )
         })
     }
 
@@ -1742,11 +1778,7 @@ impl HirariCore {
         rid: u32,
         factor: f64,
     ) -> Option<usize> {
-        if tid == 0
-            || rid == 0
-            || !factor.is_finite()
-            || !(0.0..=4.0).contains(&factor)
-        {
+        if tid == 0 || rid == 0 || !factor.is_finite() || !(0.0..=4.0).contains(&factor) {
             return None;
         }
         self.engine_opt()
@@ -1790,8 +1822,9 @@ impl HirariCore {
         {
             return false;
         }
-        self.engine_opt()
-            .is_some_and(|engine| engine.set_region_audio_note_segment_pitch_target(tid, rid, segment_start, target_pitch))
+        self.engine_opt().is_some_and(|engine| {
+            engine.set_region_audio_note_segment_pitch_target(tid, rid, segment_start, target_pitch)
+        })
     }
 
     pub fn set_region_audio_note_segment_pitch_target_diagnostic_json(
@@ -1840,7 +1873,12 @@ impl HirariCore {
             return None;
         }
         self.engine_opt().and_then(|engine| {
-            engine.set_region_audio_note_selected_pitch_target(tid, rid, segment_starts, target_pitch)
+            engine.set_region_audio_note_selected_pitch_target(
+                tid,
+                rid,
+                segment_starts,
+                target_pitch,
+            )
         })
     }
 
@@ -1882,8 +1920,14 @@ impl HirariCore {
         {
             return false;
         }
-        self.engine_opt()
-            .is_some_and(|engine| engine.set_region_audio_note_segment_formant_target(tid, rid, segment_start, target_cents))
+        self.engine_opt().is_some_and(|engine| {
+            engine.set_region_audio_note_segment_formant_target(
+                tid,
+                rid,
+                segment_start,
+                target_cents,
+            )
+        })
     }
 
     pub fn set_region_audio_note_segment_formant_target_diagnostic_json(
@@ -1893,10 +1937,12 @@ impl HirariCore {
         segment_start: f64,
         target_cents: f64,
     ) -> String {
-        if self.set_region_audio_note_segment_formant_target(tid, rid, segment_start, target_cents) {
+        if self.set_region_audio_note_segment_formant_target(tid, rid, segment_start, target_cents)
+        {
             format!("{{\"ok\":true,\"operation\":\"set_region_audio_note_segment_formant_target\",\"track_id\":{},\"region_id\":{}}}", tid, rid)
         } else {
-            "{\"code\":\"audio_note_segment_formant_target_rejected\",\"retryable\":false}".to_owned()
+            "{\"code\":\"audio_note_segment_formant_target_rejected\",\"retryable\":false}"
+                .to_owned()
         }
     }
 
@@ -1930,7 +1976,12 @@ impl HirariCore {
             return None;
         }
         self.engine_opt().and_then(|engine| {
-            engine.set_region_audio_note_selected_formant_target(tid, rid, segment_starts, target_cents)
+            engine.set_region_audio_note_selected_formant_target(
+                tid,
+                rid,
+                segment_starts,
+                target_cents,
+            )
         })
     }
 
@@ -1971,8 +2022,9 @@ impl HirariCore {
         {
             return false;
         }
-        self.engine_opt()
-            .is_some_and(|engine| engine.remove_region_audio_note_anchor(tid, rid, segment_start, position_seconds))
+        self.engine_opt().is_some_and(|engine| {
+            engine.remove_region_audio_note_anchor(tid, rid, segment_start, position_seconds)
+        })
     }
 
     pub fn remove_region_audio_note_anchor_diagnostic_json(
@@ -2028,12 +2080,7 @@ impl HirariCore {
         {
             return None;
         }
-        self.quantize_region_audio_note_timing_inner(
-            tid,
-            rid,
-            grid_beats,
-            Some(segment_starts),
-        )
+        self.quantize_region_audio_note_timing_inner(tid, rid, grid_beats, Some(segment_starts))
     }
 
     fn quantize_region_audio_note_timing_inner(
@@ -2043,11 +2090,7 @@ impl HirariCore {
         grid_beats: f64,
         selected: Option<&[f64]>,
     ) -> Option<usize> {
-        if tid == 0
-            || rid == 0
-            || !grid_beats.is_finite()
-            || grid_beats <= 0.0
-            || grid_beats > 64.0
+        if tid == 0 || rid == 0 || !grid_beats.is_finite() || grid_beats <= 0.0 || grid_beats > 64.0
         {
             return None;
         }
@@ -2061,11 +2104,15 @@ impl HirariCore {
         let region = layout
             .as_array()?
             .iter()
-            .find(|track| track.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(tid)))?
+            .find(|track| {
+                track.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(tid))
+            })?
             .get("regions")?
             .as_array()?
             .iter()
-            .find(|region| region.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(rid)))?;
+            .find(|region| {
+                region.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(rid))
+            })?;
         let warp_ratio = region
             .get("warp_ratio")
             .and_then(serde_json::Value::as_f64)
@@ -2125,9 +2172,7 @@ impl HirariCore {
                     previous_end.is_some_and(|previous| snapped_start < previous);
                 let overlaps_next = next_start.is_some_and(|next| snapped_end > next);
                 if snapped_start < snapped_end && !overlaps_previous && !overlaps_next {
-                    if (snapped_start - start).abs() > 1e-12
-                        || (snapped_end - end).abs() > 1e-12
-                    {
+                    if (snapped_start - start).abs() > 1e-12 || (snapped_end - end).abs() > 1e-12 {
                         plan.push((start, snapped_start, snapped_end));
                     }
                     result_end = snapped_end;
@@ -2185,24 +2230,24 @@ impl HirariCore {
         let Some(engine) = self.engine_opt() else {
             return false;
         };
-        let layout: serde_json::Value =
-            match serde_json::from_str(&self.get_project_layout_json()) {
-                Ok(value) => value,
-                Err(_) => return false,
-            };
+        let layout: serde_json::Value = match serde_json::from_str(&self.get_project_layout_json())
+        {
+            Ok(value) => value,
+            Err(_) => return false,
+        };
         let Some(region) = layout
             .as_array()
             .and_then(|tracks| {
-                tracks
-                    .iter()
-                    .find(|track| track.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(tid)))
+                tracks.iter().find(|track| {
+                    track.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(tid))
+                })
             })
             .and_then(|track| track.get("regions"))
             .and_then(serde_json::Value::as_array)
             .and_then(|regions| {
-                regions
-                    .iter()
-                    .find(|region| region.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(rid)))
+                regions.iter().find(|region| {
+                    region.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(rid))
+                })
             })
         else {
             return false;
@@ -2268,24 +2313,24 @@ impl HirariCore {
         let Some(engine) = self.engine_opt() else {
             return false;
         };
-        let layout: serde_json::Value =
-            match serde_json::from_str(&self.get_project_layout_json()) {
-                Ok(value) => value,
-                Err(_) => return false,
-            };
+        let layout: serde_json::Value = match serde_json::from_str(&self.get_project_layout_json())
+        {
+            Ok(value) => value,
+            Err(_) => return false,
+        };
         let Some(region) = layout
             .as_array()
             .and_then(|tracks| {
-                tracks
-                    .iter()
-                    .find(|track| track.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(tid)))
+                tracks.iter().find(|track| {
+                    track.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(tid))
+                })
             })
             .and_then(|track| track.get("regions"))
             .and_then(serde_json::Value::as_array)
             .and_then(|regions| {
-                regions
-                    .iter()
-                    .find(|region| region.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(rid)))
+                regions.iter().find(|region| {
+                    region.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(rid))
+                })
             })
         else {
             return false;
@@ -2377,7 +2422,12 @@ impl HirariCore {
             return Some(0);
         }
         if specs.iter().any(|(orig, new_start, new_end)| {
-            !orig.is_finite() || *orig < 0.0 || !new_start.is_finite() || *new_start < 0.0 || !new_end.is_finite() || *new_end <= *new_start
+            !orig.is_finite()
+                || *orig < 0.0
+                || !new_start.is_finite()
+                || *new_start < 0.0
+                || !new_end.is_finite()
+                || *new_end <= *new_start
         }) {
             return None;
         }
@@ -2394,11 +2444,15 @@ impl HirariCore {
         let region = layout
             .as_array()?
             .iter()
-            .find(|track| track.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(tid)))?
+            .find(|track| {
+                track.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(tid))
+            })?
             .get("regions")?
             .as_array()?
             .iter()
-            .find(|region| region.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(rid)))?;
+            .find(|region| {
+                region.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(rid))
+            })?;
         let mut bounds: Vec<(f64, f64)> = Vec::new();
         if let Some(segments) = region.get("audio_note_segments").and_then(|v| v.as_array()) {
             for segment in segments {
@@ -2413,7 +2467,8 @@ impl HirariCore {
             }
         }
         // Resolve specs to segment indices; unknown starts skip.
-        let mut proposed: std::collections::HashMap<usize, (f64, f64)> = std::collections::HashMap::new();
+        let mut proposed: std::collections::HashMap<usize, (f64, f64)> =
+            std::collections::HashMap::new();
         for &(orig_start, new_start, new_end) in &deduped {
             if let Some(index) = bounds
                 .iter()
@@ -2442,8 +2497,7 @@ impl HirariCore {
                     previous_end.is_some_and(|previous| new_start < previous - 1e-9);
                 let overlaps_next = next_bound.is_some_and(|next| new_end > next + 1e-9);
                 if !disjoint && !overlaps_previous && !overlaps_next {
-                    if (new_start - orig_start).abs() > 1e-12
-                        || (new_end - orig_end).abs() > 1e-12
+                    if (new_start - orig_start).abs() > 1e-12 || (new_end - orig_end).abs() > 1e-12
                     {
                         plan.push((orig_start, new_start, new_end));
                     }
@@ -2500,9 +2554,10 @@ impl HirariCore {
         if specs.is_empty() {
             return Some(0);
         }
-        if specs.iter().any(|(orig, delta)| {
-            !orig.is_finite() || *orig < 0.0 || !delta.is_finite()
-        }) {
+        if specs
+            .iter()
+            .any(|(orig, delta)| !orig.is_finite() || *orig < 0.0 || !delta.is_finite())
+        {
             return None;
         }
         // Dedupe specs by original start within the store lookup tolerance.
@@ -2518,11 +2573,15 @@ impl HirariCore {
         let region = layout
             .as_array()?
             .iter()
-            .find(|track| track.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(tid)))?
+            .find(|track| {
+                track.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(tid))
+            })?
             .get("regions")?
             .as_array()?
             .iter()
-            .find(|region| region.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(rid)))?;
+            .find(|region| {
+                region.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(rid))
+            })?;
         let mut bounds: Vec<(f64, f64)> = Vec::new();
         if let Some(segments) = region.get("audio_note_segments").and_then(|v| v.as_array()) {
             for segment in segments {
@@ -2538,14 +2597,17 @@ impl HirariCore {
         }
         // Resolve deltas to proposed final bounds by segment index;
         // unknown starts skip, first spec per segment wins.
-        let mut proposed: std::collections::HashMap<usize, (f64, f64)> = std::collections::HashMap::new();
+        let mut proposed: std::collections::HashMap<usize, (f64, f64)> =
+            std::collections::HashMap::new();
         for &(orig_start, delta) in &deduped {
             if let Some(index) = bounds
                 .iter()
                 .position(|(start, _)| (start - orig_start).abs() < 1e-9)
             {
                 let (start, end) = bounds[index];
-                proposed.entry(index).or_insert((start + delta, end + delta));
+                proposed
+                    .entry(index)
+                    .or_insert((start + delta, end + delta));
             }
         }
         // Greedy final-layout acceptance in segment order: a spec is
@@ -2572,8 +2634,7 @@ impl HirariCore {
                     previous_end.is_some_and(|previous| new_start < previous - 1e-9);
                 let overlaps_next = next_bound.is_some_and(|next| new_end > next + 1e-9);
                 if valid && !overlaps_previous && !overlaps_next {
-                    if (new_start - orig_start).abs() > 1e-12
-                        || (new_end - orig_end).abs() > 1e-12
+                    if (new_start - orig_start).abs() > 1e-12 || (new_end - orig_end).abs() > 1e-12
                     {
                         plan.push((orig_start, new_start, new_end));
                     }
@@ -2617,11 +2678,7 @@ impl HirariCore {
         rid: u32,
         grid_beats: f64,
     ) -> Option<usize> {
-        if tid == 0
-            || rid == 0
-            || !grid_beats.is_finite()
-            || grid_beats <= 0.0
-            || grid_beats > 64.0
+        if tid == 0 || rid == 0 || !grid_beats.is_finite() || grid_beats <= 0.0 || grid_beats > 64.0
         {
             return None;
         }
@@ -2635,11 +2692,15 @@ impl HirariCore {
         let region = layout
             .as_array()?
             .iter()
-            .find(|track| track.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(tid)))?
+            .find(|track| {
+                track.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(tid))
+            })?
             .get("regions")?
             .as_array()?
             .iter()
-            .find(|region| region.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(rid)))?;
+            .find(|region| {
+                region.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(rid))
+            })?;
         let warp_ratio = region
             .get("warp_ratio")
             .and_then(serde_json::Value::as_f64)
@@ -2759,11 +2820,15 @@ impl HirariCore {
         let region = layout
             .as_array()?
             .iter()
-            .find(|track| track.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(tid)))?
+            .find(|track| {
+                track.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(tid))
+            })?
             .get("regions")?
             .as_array()?
             .iter()
-            .find(|region| region.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(rid)))?;
+            .find(|region| {
+                region.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(rid))
+            })?;
         let warp_ratio = region
             .get("warp_ratio")
             .and_then(serde_json::Value::as_f64)
@@ -2819,12 +2884,14 @@ impl HirariCore {
                 return Some(0);
             }
         }
-        if (snapped_start - orig_start).abs() <= 1e-12
-            && (snapped_end - orig_end).abs() <= 1e-12
-        {
+        if (snapped_start - orig_start).abs() <= 1e-12 && (snapped_end - orig_end).abs() <= 1e-12 {
             return Some(0);
         }
-        engine.quantize_region_audio_note_timing(tid, rid, &[(orig_start, snapped_start, snapped_end)])
+        engine.quantize_region_audio_note_timing(
+            tid,
+            rid,
+            &[(orig_start, snapped_start, snapped_end)],
+        )
     }
 
     pub fn quantize_region_audio_note_segment_timing_diagnostic_json(
@@ -2864,8 +2931,9 @@ impl HirariCore {
         {
             return false;
         }
-        self.engine_opt()
-            .is_some_and(|engine| engine.duplicate_region_audio_note_segment(tid, rid, segment_start, new_start))
+        self.engine_opt().is_some_and(|engine| {
+            engine.duplicate_region_audio_note_segment(tid, rid, segment_start, new_start)
+        })
     }
 
     pub fn duplicate_region_audio_note_segment_diagnostic_json(
@@ -2900,12 +2968,9 @@ impl HirariCore {
         if specs.is_empty() {
             return Some(0);
         }
-        if specs
-            .iter()
-            .any(|&(orig, new_start)| {
-                !orig.is_finite() || orig < 0.0 || !new_start.is_finite() || new_start < 0.0
-            })
-        {
+        if specs.iter().any(|&(orig, new_start)| {
+            !orig.is_finite() || orig < 0.0 || !new_start.is_finite() || new_start < 0.0
+        }) {
             return None;
         }
         self.engine_opt().and_then(|engine| {
@@ -2962,11 +3027,15 @@ impl HirariCore {
         let region = layout
             .as_array()?
             .iter()
-            .find(|track| track.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(tid)))?
+            .find(|track| {
+                track.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(tid))
+            })?
             .get("regions")?
             .as_array()?
             .iter()
-            .find(|region| region.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(rid)))?;
+            .find(|region| {
+                region.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(rid))
+            })?;
         let warp_ratio = region
             .get("warp_ratio")
             .and_then(serde_json::Value::as_f64)
@@ -2974,14 +3043,12 @@ impl HirariCore {
             .unwrap_or(1.0);
         let region_start = region.get("start")?.as_u64()? as f64;
         let segments = region.get("audio_note_segments")?.as_array()?;
-        let segment = segments
-            .iter()
-            .find(|segment| {
-                segment
-                    .get("start")
-                    .and_then(serde_json::Value::as_f64)
-                    .is_some_and(|start| (start - segment_start).abs() < 1e-9)
-            })?;
+        let segment = segments.iter().find(|segment| {
+            segment
+                .get("start")
+                .and_then(serde_json::Value::as_f64)
+                .is_some_and(|start| (start - segment_start).abs() < 1e-9)
+        })?;
         let seg_start = segment.get("start")?.as_f64()?;
         let seg_end = segment.get("end")?.as_f64()?;
         if !seg_start.is_finite() || !seg_end.is_finite() || seg_end <= seg_start {
@@ -3077,8 +3144,9 @@ impl HirariCore {
         {
             return None;
         }
-        self.engine_opt()
-            .and_then(|engine| engine.shift_region_audio_note_segment_formant(tid, rid, segment_start, delta_cents))
+        self.engine_opt().and_then(|engine| {
+            engine.shift_region_audio_note_segment_formant(tid, rid, segment_start, delta_cents)
+        })
     }
 
     pub fn shift_region_audio_note_segment_formant_diagnostic_json(
@@ -3171,8 +3239,9 @@ impl HirariCore {
         {
             return None;
         }
-        self.engine_opt()
-            .and_then(|engine| engine.shift_region_audio_note_segment_pitch(tid, rid, segment_start, delta_cents))
+        self.engine_opt().and_then(|engine| {
+            engine.shift_region_audio_note_segment_pitch(tid, rid, segment_start, delta_cents)
+        })
     }
 
     pub fn shift_region_audio_note_segment_pitch_diagnostic_json(
@@ -3340,11 +3409,7 @@ impl HirariCore {
             .and_then(|engine| engine.reset_region_audio_note_segments(tid, rid))
     }
 
-    pub fn reset_region_audio_note_segments_diagnostic_json(
-        &self,
-        tid: u32,
-        rid: u32,
-    ) -> String {
+    pub fn reset_region_audio_note_segments_diagnostic_json(&self, tid: u32, rid: u32) -> String {
         match self.reset_region_audio_note_segments(tid, rid) {
             Some(reset) => format!(
                 "{{\"ok\":true,\"operation\":\"reset_region_audio_note_segments\",\"track_id\":{},\"region_id\":{},\"reset\":{}}}",
@@ -3370,8 +3435,9 @@ impl HirariCore {
         if tid == 0 || rid == 0 || !segment_start.is_finite() || segment_start < 0.0 {
             return None;
         }
-        self.engine_opt()
-            .and_then(|engine| engine.reset_region_audio_note_segment_pitch(tid, rid, segment_start))
+        self.engine_opt().and_then(|engine| {
+            engine.reset_region_audio_note_segment_pitch(tid, rid, segment_start)
+        })
     }
 
     pub fn reset_region_audio_note_segment_pitch_diagnostic_json(
@@ -3453,8 +3519,9 @@ impl HirariCore {
         if tid == 0 || rid == 0 || !segment_start.is_finite() || segment_start < 0.0 {
             return None;
         }
-        self.engine_opt()
-            .and_then(|engine| engine.reset_region_audio_note_segment_formant(tid, rid, segment_start))
+        self.engine_opt().and_then(|engine| {
+            engine.reset_region_audio_note_segment_formant(tid, rid, segment_start)
+        })
     }
 
     pub fn reset_region_audio_note_segment_formant_diagnostic_json(
@@ -3602,8 +3669,9 @@ impl HirariCore {
         {
             return false;
         }
-        self.engine_opt()
-            .is_some_and(|engine| engine.split_region_audio_note_segment(tid, rid, segment_start, at_seconds))
+        self.engine_opt().is_some_and(|engine| {
+            engine.split_region_audio_note_segment(tid, rid, segment_start, at_seconds)
+        })
     }
 
     /// Splits each named segment at its spec's cut point, as one
@@ -3631,9 +3699,8 @@ impl HirariCore {
         {
             return None;
         }
-        self.engine_opt().and_then(|engine| {
-            engine.split_region_audio_note_selected_segments(tid, rid, specs)
-        })
+        self.engine_opt()
+            .and_then(|engine| engine.split_region_audio_note_selected_segments(tid, rid, specs))
     }
 
     pub fn split_region_audio_note_selected_segments_diagnostic_json(
@@ -3657,12 +3724,7 @@ impl HirariCore {
     /// Joins the segment at `segment_start` with its immediate successor
     /// when the two are contiguous, as one undo step. Detected pitch
     /// and offsets become duration-weighted averages; anchors merge.
-    pub fn join_region_audio_note_segment(
-        &self,
-        tid: u32,
-        rid: u32,
-        segment_start: f64,
-    ) -> bool {
+    pub fn join_region_audio_note_segment(&self, tid: u32, rid: u32, segment_start: f64) -> bool {
         if tid == 0 || rid == 0 || !segment_start.is_finite() || segment_start < 0.0 {
             return false;
         }
@@ -3825,9 +3887,8 @@ impl HirariCore {
         }) {
             return None;
         }
-        self.engine_opt().and_then(|engine| {
-            engine.warp_region_audio_note_selected_segments(tid, rid, specs)
-        })
+        self.engine_opt()
+            .and_then(|engine| engine.warp_region_audio_note_selected_segments(tid, rid, specs))
     }
 
     pub fn warp_region_audio_note_selected_segments_diagnostic_json(
@@ -3932,8 +3993,9 @@ impl HirariCore {
         if tid == 0 || rid == 0 {
             return Vec::new();
         }
-        self.engine_opt()
-            .map_or_else(Vec::new, |engine| engine.region_audio_note_segments(tid, rid))
+        self.engine_opt().map_or_else(Vec::new, |engine| {
+            engine.region_audio_note_segments(tid, rid)
+        })
     }
 
     pub fn finalize_region_audio_note_analysis(&self, tid: u32, rid: u32) -> bool {
@@ -4267,8 +4329,7 @@ impl HirariCore {
                 // duplicate_region has its own transaction guard; nesting
                 // keeps everything in one undo entry.
                 let target_beat = self.samples_to_beats(target);
-                if self.duplicate_region(region.track_id, region.region_id, target_beat) == 0
-                {
+                if self.duplicate_region(region.track_id, region.region_id, target_beat) == 0 {
                     let _ = self.abort_undo_transaction();
                     return 0;
                 }
@@ -4501,7 +4562,8 @@ impl HirariCore {
     }
 
     pub fn remove_region_dc(&self, tid: u32, rid: u32) -> bool {
-        self.process_region_audio_impl(tid, rid, RegionProcessOp::RemoveDc).is_ok()
+        self.process_region_audio_impl(tid, rid, RegionProcessOp::RemoveDc)
+            .is_ok()
     }
 
     pub fn remove_region_dc_diagnostic_json(&self, tid: u32, rid: u32) -> String {
@@ -4534,12 +4596,7 @@ impl HirariCore {
             .is_ok()
     }
 
-    pub fn apply_region_gain_db_diagnostic_json(
-        &self,
-        tid: u32,
-        rid: u32,
-        gain_db: f64,
-    ) -> String {
+    pub fn apply_region_gain_db_diagnostic_json(&self, tid: u32, rid: u32, gain_db: f64) -> String {
         match self.process_region_audio_impl(tid, rid, RegionProcessOp::Gain { db: gain_db }) {
             Ok(outcome) => serde_json::json!({
                 "ok": true,
@@ -4565,7 +4622,8 @@ impl HirariCore {
 
     /// Zeroes the region's whole audible span in place (one undo step).
     pub fn silence_region(&self, tid: u32, rid: u32) -> bool {
-        self.process_region_audio_impl(tid, rid, RegionProcessOp::Silence).is_ok()
+        self.process_region_audio_impl(tid, rid, RegionProcessOp::Silence)
+            .is_ok()
     }
 
     pub fn silence_region_diagnostic_json(&self, tid: u32, rid: u32) -> String {
@@ -4593,12 +4651,8 @@ impl HirariCore {
     /// Peak-normalizes the region's audible span to `target_dbfs`
     /// (must be finite and <= 0, else `invalid_target_dbfs` refuses).
     pub fn normalize_region_peak_to(&self, tid: u32, rid: u32, target_dbfs: f64) -> bool {
-        self.process_region_audio_impl(
-            tid,
-            rid,
-            RegionProcessOp::Normalize { target_dbfs },
-        )
-        .is_ok()
+        self.process_region_audio_impl(tid, rid, RegionProcessOp::Normalize { target_dbfs })
+            .is_ok()
     }
 
     pub fn normalize_region_peak_to_diagnostic_json(
@@ -4607,11 +4661,7 @@ impl HirariCore {
         rid: u32,
         target_dbfs: f64,
     ) -> String {
-        match self.process_region_audio_impl(
-            tid,
-            rid,
-            RegionProcessOp::Normalize { target_dbfs },
-        ) {
+        match self.process_region_audio_impl(tid, rid, RegionProcessOp::Normalize { target_dbfs }) {
             Ok(outcome) => serde_json::json!({
                 "ok": true,
                 "operation": "normalize_region_peak_to",
@@ -4640,14 +4690,66 @@ impl HirariCore {
         rid: u32,
         op: RegionProcessOp,
     ) -> Result<RegionProcessOutcome, &'static str> {
+        op.validate()?;
+        let plan = RegionProcessPlan::Fixed {
+            ops: vec![op],
+            undo_label: op.undo_label(),
+            file_name: op.file_name(),
+        };
+        self.run_region_process(tid, rid, plan)
+    }
+
+    /// Applies the region's enabled processing-history steps in order to
+    /// its audio in one undo step, then removes the applied steps from the
+    /// chain (disabled/bypassed steps stay). The history edit itself is
+    /// not rolled back by undo; undo restores the audio only.
+    pub fn apply_region_processing_chain(&self, tid: u32, rid: u32) -> bool {
+        self.run_region_process(tid, rid, RegionProcessPlan::FromHistory)
+            .is_ok()
+    }
+
+    pub fn apply_region_processing_chain_diagnostic_json(&self, tid: u32, rid: u32) -> String {
+        match self.run_region_process(tid, rid, RegionProcessPlan::FromHistory) {
+            Ok(outcome) => serde_json::json!({
+                "ok": true,
+                "operation": "apply_region_processing_chain",
+                "track_id": tid,
+                "region_id": rid,
+                "applied": outcome.applied,
+                "changed": outcome.changed,
+                "peak_before": outcome.peak_before,
+                "gain_applied": outcome.gain_applied,
+            })
+            .to_string(),
+            Err(code) => serde_json::json!({
+                "ok": false,
+                "code": code,
+                "retryable": false,
+                "track_id": tid,
+                "region_id": rid,
+            })
+            .to_string(),
+        }
+    }
+
+    fn run_region_process(
+        &self,
+        tid: u32,
+        rid: u32,
+        plan: RegionProcessPlan,
+    ) -> Result<RegionProcessOutcome, &'static str> {
         use crate::region_jobs::PreparedRegionAudio;
 
         if tid == 0 || rid == 0 {
             return Err("no_region");
         }
-        // Param refusals come before any engine/project access: an
-        // invalid op must not touch (or even read) the region.
-        op.validate()?;
+        // Param refusals for fixed ops come before any engine/project
+        // access: an invalid op must not touch (or even read) the region.
+        if let RegionProcessPlan::Fixed { ops, .. } = &plan {
+            for op in ops {
+                op.validate()?;
+            }
+        }
         let _project = self
             .project_transaction
             .lock()
@@ -4720,7 +4822,11 @@ impl HirariCore {
             .get("source_length")
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(0);
-        let span_frames = if source_length > 0 { source_length } else { len };
+        let span_frames = if source_length > 0 {
+            source_length
+        } else {
+            len
+        };
         if span_frames == 0 {
             return Err("region_silent");
         }
@@ -4735,9 +4841,10 @@ impl HirariCore {
         // Bound the in-memory span (flatten's 64M-frame take cap, counted
         // in samples here so multi-channel spans stay bounded too).
         const MAX_PROCESS_SAMPLES: u64 = 64 * 1024 * 1024;
-        if span_frames.checked_mul(u64::from(channels)).map_or(true, |samples| {
-            samples > MAX_PROCESS_SAMPLES
-        }) {
+        if span_frames
+            .checked_mul(u64::from(channels))
+            .map_or(true, |samples| samples > MAX_PROCESS_SAMPLES)
+        {
             return Err("region_span_too_large");
         }
         let source_rate = engine.get_region_sample_rate(tid, rid);
@@ -4752,6 +4859,55 @@ impl HirariCore {
         if rate_u32 == 0 {
             return Err("unsupported_region");
         }
+
+        // Resolve the ops and the persisted history before reading audio:
+        // an unknown operation or empty chain must leave the region alone.
+        let (ops, undo_label, file_name, kept_steps) = match plan {
+            RegionProcessPlan::Fixed {
+                ops,
+                undo_label,
+                file_name,
+            } => (ops, undo_label, file_name, None),
+            RegionProcessPlan::FromHistory => {
+                let history = region
+                    .get("processing_history")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut ops = Vec::new();
+                let mut kept = Vec::new();
+                for step in &history {
+                    let id = step
+                        .get("id")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0) as u32;
+                    let operation = step
+                        .get("operation")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    let parameter = step
+                        .get("parameter")
+                        .and_then(serde_json::Value::as_f64)
+                        .unwrap_or(0.0) as f32;
+                    let enabled = step
+                        .get("enabled")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    if !enabled {
+                        kept.push((id, operation.to_owned(), parameter, false));
+                        continue;
+                    }
+                    let op = RegionProcessOp::from_processing_step(operation, parameter)
+                        .ok_or("unsupported_processing_operation")?;
+                    op.validate()?;
+                    ops.push(op);
+                }
+                if ops.is_empty() {
+                    return Err("no_enabled_processing_steps");
+                }
+                (ops, "Apply Processing Chain", "chain", Some(kept))
+            }
+        };
 
         // Read the audible span per channel at the native source rate,
         // in bounded chunks (the flatten-comp pattern).
@@ -4785,81 +4941,111 @@ impl HirariCore {
             gain_applied: 0.0,
             dc_removed: Vec::new(),
             changed: false,
+            applied: 0,
         };
-        match op {
-            RegionProcessOp::Normalize { target_dbfs } => {
-                let peak = interleaved
-                    .iter()
-                    .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
-                if peak == 0.0 || !peak.is_finite() {
-                    return Err("region_silent");
-                }
-                let target_linear = 10f64.powf(target_dbfs / 20.0) as f32;
-                let gain = target_linear / peak;
-                for sample in &mut interleaved {
-                    *sample = (*sample * gain).clamp(-1.0, 1.0);
-                }
-                outcome.peak_before = peak;
-                outcome.gain_applied = gain;
-                outcome.changed = true;
-            }
-            RegionProcessOp::Gain { db } => {
-                // Exact linear factor, no clamping/limiting: samples
-                // above 0 dBFS stay above it in the float span.
-                let factor = 10f64.powf(db / 20.0) as f32;
-                let peak = interleaved
-                    .iter()
-                    .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
-                outcome.peak_before = peak;
-                outcome.gain_applied = factor;
-                if factor == 1.0 || peak == 0.0 {
-                    // No-op success (0 dB, or silence stays silence):
-                    // no file, no transaction, nothing to undo.
-                    return Ok(outcome);
-                }
-                for sample in &mut interleaved {
-                    *sample *= factor;
-                }
-                outcome.changed = true;
-            }
-            RegionProcessOp::Silence => {
-                let peak = interleaved
-                    .iter()
-                    .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
-                outcome.peak_before = peak;
-                if peak == 0.0 {
-                    // Already silent: no-op success, like remove-DC.
-                    return Ok(outcome);
-                }
-                for sample in &mut interleaved {
-                    *sample = 0.0;
-                }
-                outcome.changed = true;
-            }
-            RegionProcessOp::RemoveDc => {
-                let mut means = vec![0.0f64; channels_usize];
-                for frame in 0..span_usize {
-                    for channel in 0..channels_usize {
-                        means[channel] +=
-                            f64::from(interleaved[frame * channels_usize + channel]);
+        for op in ops {
+            match op {
+                RegionProcessOp::Normalize { target_dbfs } => {
+                    let peak = interleaved
+                        .iter()
+                        .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+                    if peak == 0.0 || !peak.is_finite() {
+                        return Err("region_silent");
                     }
-                }
-                for mean in &mut means {
-                    *mean /= span_frames as f64;
-                }
-                outcome.dc_removed = means.clone();
-                if means.iter().all(|mean| mean.abs() < 1.0e-6) {
-                    // No-op success (this also covers all-zero silence):
-                    // no file, no transaction, nothing to undo.
-                    return Ok(outcome);
-                }
-                for frame in 0..span_usize {
-                    for channel in 0..channels_usize {
-                        interleaved[frame * channels_usize + channel] -= means[channel] as f32;
+                    let target_linear = 10f64.powf(target_dbfs / 20.0) as f32;
+                    let gain = target_linear / peak;
+                    for sample in &mut interleaved {
+                        *sample = (*sample * gain).clamp(-1.0, 1.0);
                     }
+                    if outcome.applied == 0 {
+                        outcome.peak_before = peak;
+                    }
+                    outcome.gain_applied = gain;
+                    outcome.applied += 1;
+                    outcome.changed = true;
                 }
-                outcome.changed = true;
+                RegionProcessOp::Gain { db } => {
+                    // Exact linear factor, no clamping/limiting: samples
+                    // above 0 dBFS stay above it in the float span.
+                    let factor = 10f64.powf(db / 20.0) as f32;
+                    let peak = interleaved
+                        .iter()
+                        .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+                    if outcome.applied == 0 {
+                        outcome.peak_before = peak;
+                    }
+                    outcome.gain_applied = factor;
+                    if factor == 1.0 || peak == 0.0 {
+                        // No-op step (0 dB, or silence stays silence):
+                        // it applies nothing and changes nothing.
+                        continue;
+                    }
+                    for sample in &mut interleaved {
+                        *sample *= factor;
+                    }
+                    outcome.applied += 1;
+                    outcome.changed = true;
+                }
+                RegionProcessOp::Silence => {
+                    let peak = interleaved
+                        .iter()
+                        .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+                    if outcome.applied == 0 {
+                        outcome.peak_before = peak;
+                    }
+                    if peak == 0.0 {
+                        continue;
+                    }
+                    for sample in &mut interleaved {
+                        *sample = 0.0;
+                    }
+                    outcome.applied += 1;
+                    outcome.changed = true;
+                }
+                RegionProcessOp::RemoveDc => {
+                    let mut means = vec![0.0f64; channels_usize];
+                    for frame in 0..span_usize {
+                        for channel in 0..channels_usize {
+                            means[channel] +=
+                                f64::from(interleaved[frame * channels_usize + channel]);
+                        }
+                    }
+                    for mean in &mut means {
+                        *mean /= span_frames as f64;
+                    }
+                    outcome.dc_removed = means.clone();
+                    if means.iter().all(|mean| mean.abs() < 1.0e-6) {
+                        // No-op success (this also covers all-zero silence).
+                        continue;
+                    }
+                    for frame in 0..span_usize {
+                        for channel in 0..channels_usize {
+                            interleaved[frame * channels_usize + channel] -= means[channel] as f32;
+                        }
+                    }
+                    outcome.applied += 1;
+                    outcome.changed = true;
+                }
+                RegionProcessOp::Reverse => {
+                    if span_usize <= 1 {
+                        continue;
+                    }
+                    for frame in 0..span_usize / 2 {
+                        let other = span_usize - 1 - frame;
+                        for channel in 0..channels_usize {
+                            interleaved.swap(
+                                frame * channels_usize + channel,
+                                other * channels_usize + channel,
+                            );
+                        }
+                    }
+                    outcome.applied += 1;
+                    outcome.changed = true;
+                }
             }
+        }
+        if !outcome.changed {
+            return Ok(outcome);
         }
 
         // Write the processed span where rendered audio lives, prove it
@@ -4876,9 +5062,8 @@ impl HirariCore {
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|_| "region_process_storage_failed")?
             .as_nanos();
-        let op_name = op.file_name();
         let path = directory.join(format!(
-            "region-process-{op_name}-{}-{stamp}.wav",
+            "region-process-{file_name}-{}-{stamp}.wav",
             std::process::id()
         ));
         let cleanup = |path: &std::path::Path, directory: &std::path::Path| {
@@ -4915,7 +5100,7 @@ impl HirariCore {
             cleanup(&path, &directory);
             return Err("region_replace_failed");
         }
-        self.begin_undo_transaction(op.undo_label());
+        self.begin_undo_transaction(undo_label);
         if !engine.is_undo_transaction_active() {
             cleanup(&path, &directory);
             return Err("region_replace_failed");
@@ -4925,6 +5110,19 @@ impl HirariCore {
             cleanup(&path, &directory);
             return Err("region_replace_failed");
         }
+        if let Some(kept) = kept_steps {
+            let borrowed: Vec<(u32, &str, f32, bool)> = kept
+                .iter()
+                .map(|(id, operation, parameter, enabled)| {
+                    (*id, operation.as_str(), *parameter, *enabled)
+                })
+                .collect();
+            if !engine.set_region_processing_history(tid, rid, &borrowed) {
+                let _ = self.abort_undo_transaction();
+                cleanup(&path, &directory);
+                return Err("processing_history_update_failed");
+            }
+        }
         if self.end_undo_transaction() {
             Ok(outcome)
         } else {
@@ -4933,6 +5131,200 @@ impl HirariCore {
             Err("region_replace_failed")
         }
     }
+
+    // ---- Direct Offline Processing chain editing ----
+
+    fn read_region_processing_steps(
+        &self,
+        tid: u32,
+        rid: u32,
+    ) -> Option<Vec<(u32, String, f32, bool)>> {
+        if tid == 0 || rid == 0 {
+            return None;
+        }
+        let layout: serde_json::Value =
+            serde_json::from_str(&self.get_project_layout_json()).ok()?;
+        let region = layout
+            .as_array()?
+            .iter()
+            .find(|track| {
+                track.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(tid))
+            })?
+            .get("regions")?
+            .as_array()?
+            .iter()
+            .find(|region| {
+                region.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(rid))
+            })?
+            .clone();
+        let mut steps = Vec::new();
+        if let Some(history) = region
+            .get("processing_history")
+            .and_then(serde_json::Value::as_array)
+        {
+            for step in history {
+                let id = step.get("id").and_then(serde_json::Value::as_u64)? as u32;
+                let operation = step
+                    .get("operation")
+                    .and_then(serde_json::Value::as_str)?
+                    .to_owned();
+                let parameter = step.get("parameter").and_then(serde_json::Value::as_f64)? as f32;
+                let enabled = step.get("enabled").and_then(serde_json::Value::as_bool)?;
+                steps.push((id, operation, parameter, enabled));
+            }
+        }
+        Some(steps)
+    }
+
+    fn write_region_processing_steps(
+        &self,
+        tid: u32,
+        rid: u32,
+        steps: &[(u32, String, f32, bool)],
+    ) -> bool {
+        if steps.len() > crate::region_processing_history::STEP_CAP {
+            return false;
+        }
+        let Some(engine) = self.engine_opt() else {
+            return false;
+        };
+        let borrowed: Vec<(u32, &str, f32, bool)> = steps
+            .iter()
+            .map(|(id, operation, parameter, enabled)| {
+                (*id, operation.as_str(), *parameter, *enabled)
+            })
+            .collect();
+        engine.set_region_processing_history(tid, rid, &borrowed)
+    }
+
+    /// The persisted processing chain of one region for panels and
+    /// diagnostics: `{ "ok": bool, "track_id", "region_id", "steps": [
+    /// { "id", "operation", "parameter", "enabled" } ] }`.
+    pub fn region_processing_history_json(&self, tid: u32, rid: u32) -> String {
+        match self.read_region_processing_steps(tid, rid) {
+            Some(steps) => {
+                let steps: Vec<serde_json::Value> = steps
+                    .iter()
+                    .map(|(id, operation, parameter, enabled)| {
+                        serde_json::json!({
+                            "id": id,
+                            "operation": operation,
+                            "parameter": parameter,
+                            "enabled": enabled,
+                        })
+                    })
+                    .collect();
+                serde_json::json!({
+                    "ok": true,
+                    "track_id": tid,
+                    "region_id": rid,
+                    "steps": steps,
+                })
+                .to_string()
+            }
+            None => serde_json::json!({
+                "ok": false,
+                "code": "no_region",
+                "track_id": tid,
+                "region_id": rid,
+            })
+            .to_string(),
+        }
+    }
+
+    /// Inserts a processing step, or replaces the step with the same id.
+    /// The chain edit is a direct store publication, not an undo entry.
+    pub fn upsert_region_processing_step(
+        &self,
+        tid: u32,
+        rid: u32,
+        step_id: u32,
+        operation: &str,
+        parameter: f32,
+        enabled: bool,
+    ) -> bool {
+        if tid == 0
+            || rid == 0
+            || step_id == 0
+            || operation.is_empty()
+            || operation.len() > crate::region_processing_history::OPERATION_MAX
+            || !parameter.is_finite()
+        {
+            return false;
+        }
+        let Some(mut steps) = self.read_region_processing_steps(tid, rid) else {
+            return false;
+        };
+        if let Some(step) = steps.iter_mut().find(|(id, ..)| *id == step_id) {
+            *step = (step_id, operation.to_owned(), parameter, enabled);
+        } else {
+            if steps.len() >= crate::region_processing_history::STEP_CAP {
+                return false;
+            }
+            steps.push((step_id, operation.to_owned(), parameter, enabled));
+        }
+        self.write_region_processing_steps(tid, rid, &steps)
+    }
+
+    /// Flips one processing step between enabled and bypassed.
+    pub fn toggle_region_processing_step(&self, tid: u32, rid: u32, step_id: u32) -> bool {
+        let Some(mut steps) = self.read_region_processing_steps(tid, rid) else {
+            return false;
+        };
+        let Some(step) = steps.iter_mut().find(|(id, ..)| *id == step_id) else {
+            return false;
+        };
+        step.3 = !step.3;
+        self.write_region_processing_steps(tid, rid, &steps)
+    }
+
+    /// Moves one processing step by `offset` positions in the chain.
+    pub fn move_region_processing_step(
+        &self,
+        tid: u32,
+        rid: u32,
+        step_id: u32,
+        offset: i32,
+    ) -> bool {
+        if offset == 0 {
+            return false;
+        }
+        let Some(mut steps) = self.read_region_processing_steps(tid, rid) else {
+            return false;
+        };
+        let Some(index) = steps.iter().position(|(id, ..)| *id == step_id) else {
+            return false;
+        };
+        let target = index as i64 + i64::from(offset);
+        if target < 0 || target >= steps.len() as i64 {
+            return false;
+        }
+        steps.swap(index, target as usize);
+        self.write_region_processing_steps(tid, rid, &steps)
+    }
+
+    /// Removes one processing step from the chain.
+    pub fn remove_region_processing_step(&self, tid: u32, rid: u32, step_id: u32) -> bool {
+        let Some(mut steps) = self.read_region_processing_steps(tid, rid) else {
+            return false;
+        };
+        let Some(index) = steps.iter().position(|(id, ..)| *id == step_id) else {
+            return false;
+        };
+        steps.remove(index);
+        self.write_region_processing_steps(tid, rid, &steps)
+    }
+}
+
+/// What one process run should apply: a single fixed op (the sample-editor
+/// buttons) or the region's persisted enabled processing-history chain.
+enum RegionProcessPlan {
+    Fixed {
+        ops: Vec<RegionProcessOp>,
+        undo_label: &'static str,
+        file_name: &'static str,
+    },
+    FromHistory,
 }
 
 /// One destructive sample-editor process op; see
@@ -4945,9 +5337,29 @@ enum RegionProcessOp {
     RemoveDc,
     Gain { db: f64 },
     Silence,
+    Reverse,
 }
 
 impl RegionProcessOp {
+    /// Maps one persisted processing-history step (`operation` name and
+    /// `parameter`) to its audio op; unknown names return `None`.
+    fn from_processing_step(operation: &str, parameter: f32) -> Option<RegionProcessOp> {
+        let name = operation.trim().to_ascii_lowercase();
+        let op = match name.as_str() {
+            "gain" | "gain_db" | "region_gain" => RegionProcessOp::Gain {
+                db: f64::from(parameter),
+            },
+            "normalize" | "normalize_peak" | "normalize_peak_to" => RegionProcessOp::Normalize {
+                target_dbfs: f64::from(parameter),
+            },
+            "remove_dc" | "dc" | "dc_offset" => RegionProcessOp::RemoveDc,
+            "silence" => RegionProcessOp::Silence,
+            "reverse" => RegionProcessOp::Reverse,
+            _ => return None,
+        };
+        Some(op)
+    }
+
     /// Param bounds, refused before any region access: gain must be
     /// finite with |dB| <= 48 (reject, not clamp — house style is to
     /// refuse absurd values with feedback); normalize targets must be
@@ -4973,6 +5385,7 @@ impl RegionProcessOp {
             RegionProcessOp::RemoveDc => "remove-dc",
             RegionProcessOp::Gain { .. } => "gain",
             RegionProcessOp::Silence => "silence",
+            RegionProcessOp::Reverse => "reverse",
         }
     }
 
@@ -4985,6 +5398,7 @@ impl RegionProcessOp {
             RegionProcessOp::RemoveDc => "Remove Region DC",
             RegionProcessOp::Gain { .. } => "Apply Region Gain",
             RegionProcessOp::Silence => "Silence Region",
+            RegionProcessOp::Reverse => "Reverse Region",
         }
     }
 }
@@ -4995,6 +5409,7 @@ struct RegionProcessOutcome {
     gain_applied: f32,
     dc_removed: Vec<f64>,
     changed: bool,
+    applied: usize,
 }
 
 #[cfg(test)]
@@ -5002,11 +5417,7 @@ mod region_process_tests {
     use super::*;
 
     /// Writes a mono PCM16 WAV whose samples come from `sample`.
-    fn write_process_fixture_wav(
-        path: &std::path::Path,
-        frames: u32,
-        sample: impl Fn(u32) -> i16,
-    ) {
+    fn write_process_fixture_wav(path: &std::path::Path, frames: u32, sample: impl Fn(u32) -> i16) {
         let mut wav = Vec::with_capacity(44 + frames as usize * 2);
         wav.extend_from_slice(b"RIFF");
         wav.extend_from_slice(&(36 + frames * 2).to_le_bytes());
@@ -5073,8 +5484,7 @@ mod region_process_tests {
 
     fn read_region_samples(core: &HirariCore, track: u32, region: u32, frames: u32) -> Vec<f32> {
         let response = core.ara2_read_region_audio_json(track, region, 0, frames, 1);
-        let value: serde_json::Value =
-            serde_json::from_str(&response).expect("ara2 read response");
+        let value: serde_json::Value = serde_json::from_str(&response).expect("ara2 read response");
         value["samples"]
             .as_array()
             .expect("ara2 samples must be an array")
@@ -5084,7 +5494,9 @@ mod region_process_tests {
     }
 
     fn peak(samples: &[f32]) -> f32 {
-        samples.iter().fold(0.0f32, |peak, sample| peak.max(sample.abs()))
+        samples
+            .iter()
+            .fold(0.0f32, |peak, sample| peak.max(sample.abs()))
     }
 
     fn mean(samples: &[f32]) -> f64 {
@@ -5101,7 +5513,11 @@ mod region_process_tests {
         let directory = fixture_directory("normalize");
         // Alternating +0.25 / -0.25 (8192/32768), peak 0.25.
         let (track, region) = seed_region(&core, &directory, 4_800, |frame| {
-            if frame % 2 == 0 { 8192 } else { -8192 }
+            if frame % 2 == 0 {
+                8192
+            } else {
+                -8192
+            }
         });
         let before = read_region_samples(&core, track, region, 4_800);
         assert_eq!(before.len(), 4_800);
@@ -5137,7 +5553,10 @@ mod region_process_tests {
         assert_eq!(diagnostic["region_id"], region as u64);
         let peak_before = diagnostic["peak_before"].as_f64().expect("peak_before");
         let gain = diagnostic["gain_applied"].as_f64().expect("gain_applied");
-        assert!((peak_before - 0.25).abs() < 0.01, "peak_before {peak_before}");
+        assert!(
+            (peak_before - 0.25).abs() < 0.01,
+            "peak_before {peak_before}"
+        );
         assert!((gain - 4.0).abs() < 0.1, "gain_applied {gain}");
         assert_eq!(diagnostic["changed"], true);
         let renormalized = read_region_samples(&core, track, region, 4_800);
@@ -5196,7 +5615,11 @@ mod region_process_tests {
         let directory = fixture_directory("dc-noop");
         // Alternating ±0.25 has exactly zero mean.
         let (track, region) = seed_region(&core, &directory, 4_800, |frame| {
-            if frame % 2 == 0 { 8192 } else { -8192 }
+            if frame % 2 == 0 {
+                8192
+            } else {
+                -8192
+            }
         });
         let before = read_region_samples(&core, track, region, 4_800);
 
@@ -5276,7 +5699,11 @@ mod region_process_tests {
         let directory = fixture_directory("gain");
         // Alternating +0.25 / -0.25 (8192/32768), peak 0.25.
         let (track, region) = seed_region(&core, &directory, 4_800, |frame| {
-            if frame % 2 == 0 { 8192 } else { -8192 }
+            if frame % 2 == 0 {
+                8192
+            } else {
+                -8192
+            }
         });
         assert!((peak(&read_region_samples(&core, track, region, 4_800)) - 0.25).abs() < 0.01);
 
@@ -5343,7 +5770,11 @@ mod region_process_tests {
         let core = HirariCore::new_offline().expect("offline core must initialize");
         let directory = fixture_directory("silence-op");
         let (track, region) = seed_region(&core, &directory, 4_800, |frame| {
-            if frame % 2 == 0 { 8192 } else { -8192 }
+            if frame % 2 == 0 {
+                8192
+            } else {
+                -8192
+            }
         });
         assert!((peak(&read_region_samples(&core, track, region, 4_800)) - 0.25).abs() < 0.01);
 
@@ -5390,7 +5821,11 @@ mod region_process_tests {
         let core = HirariCore::new_offline().expect("offline core must initialize");
         let directory = fixture_directory("normalize-to");
         let (track, region) = seed_region(&core, &directory, 4_800, |frame| {
-            if frame % 2 == 0 { 8192 } else { -8192 }
+            if frame % 2 == 0 {
+                8192
+            } else {
+                -8192
+            }
         });
         assert!((peak(&read_region_samples(&core, track, region, 4_800)) - 0.25).abs() < 0.01);
 
@@ -5410,13 +5845,10 @@ mod region_process_tests {
             "undo must restore the original peak"
         );
 
-        let diagnostic: serde_json::Value =
-            serde_json::from_str(&core.normalize_region_peak_to_diagnostic_json(
-                track,
-                region,
-                -6.0206,
-            ))
-            .expect("diagnostic JSON");
+        let diagnostic: serde_json::Value = serde_json::from_str(
+            &core.normalize_region_peak_to_diagnostic_json(track, region, -6.0206),
+        )
+        .expect("diagnostic JSON");
         assert_eq!(diagnostic["ok"], true);
         assert_eq!(diagnostic["operation"], "normalize_region_peak_to");
         assert!(
@@ -5442,7 +5874,11 @@ mod region_process_tests {
         let core = HirariCore::new_offline().expect("offline core must initialize");
         let directory = fixture_directory("invalid-params");
         let (track, region) = seed_region(&core, &directory, 4_800, |frame| {
-            if frame % 2 == 0 { 8192 } else { -8192 }
+            if frame % 2 == 0 {
+                8192
+            } else {
+                -8192
+            }
         });
         let before = read_region_samples(&core, track, region, 4_800);
 
@@ -5489,13 +5925,10 @@ mod region_process_tests {
 
         // Same refusal as 0 dBFS normalize: there is no peak to scale.
         assert!(!core.normalize_region_peak_to(track, region, -1.0));
-        let diagnostic: serde_json::Value =
-            serde_json::from_str(&core.normalize_region_peak_to_diagnostic_json(
-                track,
-                region,
-                -1.0,
-            ))
-            .expect("diagnostic JSON");
+        let diagnostic: serde_json::Value = serde_json::from_str(
+            &core.normalize_region_peak_to_diagnostic_json(track, region, -1.0),
+        )
+        .expect("diagnostic JSON");
         assert_eq!(diagnostic["ok"], false);
         assert_eq!(diagnostic["code"], "region_silent");
 
@@ -5533,17 +5966,203 @@ mod region_process_tests {
         assert_eq!(diagnostic["code"], "region_locked");
 
         assert!(!core.normalize_region_peak_to(track, region, -1.0));
-        let diagnostic: serde_json::Value =
-            serde_json::from_str(&core.normalize_region_peak_to_diagnostic_json(
-                track,
-                region,
-                -1.0,
-            ))
-            .expect("diagnostic JSON");
+        let diagnostic: serde_json::Value = serde_json::from_str(
+            &core.normalize_region_peak_to_diagnostic_json(track, region, -1.0),
+        )
+        .expect("diagnostic JSON");
         assert_eq!(diagnostic["code"], "region_locked");
 
         let after = read_region_samples(&core, track, region, 4_800);
         assert_eq!(before, after, "locked refusal must not touch samples");
+
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn processing_chain_applies_enabled_steps_in_order_and_keeps_bypassed_steps() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let directory = fixture_directory("dop-chain");
+        // Asymmetric signal: +0.5 on the first frame, +0.125 on the last,
+        // +0.25 in between, so reverse is visible.
+        let (track, region) = seed_region(&core, &directory, 4_800, |frame| {
+            if frame == 0 {
+                16_384
+            } else if frame == 4_799 {
+                4_096
+            } else {
+                8_192
+            }
+        });
+        let before = read_region_samples(&core, track, region, 4_800);
+        assert_eq!(before.len(), 4_800);
+
+        assert!(core.append_region_processing(track, region, 1, "gain", -6.0, true));
+        assert!(core.append_region_processing(track, region, 2, "reverse", 0.0, true));
+        assert!(core.append_region_processing(track, region, 3, "normalize", 0.0, false));
+
+        let diagnostic: serde_json::Value = serde_json::from_str(
+            &core.apply_region_processing_chain_diagnostic_json(track, region),
+        )
+        .expect("diagnostic JSON");
+        assert_eq!(diagnostic["ok"], true);
+        assert_eq!(diagnostic["operation"], "apply_region_processing_chain");
+        assert_eq!(diagnostic["applied"], 2);
+        assert_eq!(diagnostic["changed"], true);
+
+        // Gain then reverse: the last frame (0.125) is scaled by the
+        // -6 dB factor and lands first; the first frame (0.5) lands last.
+        // The bypassed normalize must not run, so the peak stays ~0.25.
+        let after = read_region_samples(&core, track, region, 4_800);
+        assert_eq!(after.len(), 4_800);
+        let factor = 10f32.powf(-6.0 / 20.0);
+        assert!(
+            (after[0] - 0.125 * factor).abs() < 0.01,
+            "first {}",
+            after[0]
+        );
+        assert!(
+            (after[4_799] - 0.5 * factor).abs() < 0.01,
+            "last {}",
+            after[4_799]
+        );
+        assert!(
+            (after[2_400] - 0.25 * factor).abs() < 0.01,
+            "middle {}",
+            after[2_400]
+        );
+        assert!(
+            (peak(&after) - 0.5 * factor).abs() < 0.01,
+            "peak {}",
+            peak(&after)
+        );
+
+        // The applied steps left the chain; the bypassed step remains.
+        let history: serde_json::Value =
+            serde_json::from_str(&core.region_processing_history_json(track, region))
+                .expect("history JSON");
+        let steps = history["steps"].as_array().expect("steps array");
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0]["id"], 3);
+        assert_eq!(steps[0]["operation"], "normalize");
+        assert_eq!(steps[0]["enabled"], false);
+
+        // A second apply has no enabled step and refuses before writing.
+        assert!(!core.apply_region_processing_chain(track, region));
+        let diagnostic: serde_json::Value = serde_json::from_str(
+            &core.apply_region_processing_chain_diagnostic_json(track, region),
+        )
+        .expect("diagnostic JSON");
+        assert_eq!(diagnostic["ok"], false);
+        assert_eq!(diagnostic["code"], "no_enabled_processing_steps");
+        let after_refusal = read_region_samples(&core, track, region, 4_800);
+        assert_eq!(after, after_refusal);
+
+        // Undo restores the original audio in place (the history edit
+        // itself is a direct publication and is not rolled back).
+        core.undo();
+        let undone = read_region_samples(&core, track, region, 4_800);
+        assert_eq!(undone, before, "undo must restore the original samples");
+
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn processing_chain_rejects_unknown_operation_before_writing() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let directory = fixture_directory("dop-unknown");
+        let (track, region) = seed_region(&core, &directory, 4_800, |_| 8_192);
+        let before = read_region_samples(&core, track, region, 4_800);
+        let depth_before = core.undo_depth();
+
+        assert!(core.append_region_processing(track, region, 1, "gain", 3.0, true));
+        assert!(core.append_region_processing(track, region, 2, "explode", 0.0, true));
+        assert!(!core.apply_region_processing_chain(track, region));
+        let diagnostic: serde_json::Value = serde_json::from_str(
+            &core.apply_region_processing_chain_diagnostic_json(track, region),
+        )
+        .expect("diagnostic JSON");
+        assert_eq!(diagnostic["ok"], false);
+        assert_eq!(diagnostic["code"], "unsupported_processing_operation");
+
+        // Nothing was written: samples and the whole history are intact.
+        let after = read_region_samples(&core, track, region, 4_800);
+        assert_eq!(after, before);
+        let history: serde_json::Value =
+            serde_json::from_str(&core.region_processing_history_json(track, region))
+                .expect("history JSON");
+        assert_eq!(history["steps"].as_array().expect("steps").len(), 2);
+        assert_eq!(core.undo_depth(), depth_before);
+
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn processing_chain_step_editing_upserts_toggles_moves_and_removes() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let directory = fixture_directory("dop-edit");
+        let (track, region) = seed_region(&core, &directory, 4_800, |_| 8_192);
+
+        assert!(!core.upsert_region_processing_step(track, region, 0, "gain", 0.0, true));
+        assert!(!core.upsert_region_processing_step(track, region, 1, "", 0.0, true));
+        assert!(!core.upsert_region_processing_step(track, region, 1, "gain", f32::NAN, true));
+        assert!(core.upsert_region_processing_step(track, region, 1, "gain", -6.0, true));
+        assert!(core.upsert_region_processing_step(track, region, 2, "normalize", -3.0, true));
+        assert!(core.upsert_region_processing_step(track, region, 3, "reverse", 0.0, true));
+        // Replacing an existing id updates it in place.
+        assert!(core.upsert_region_processing_step(track, region, 2, "normalize", -1.0, true));
+
+        let history: serde_json::Value =
+            serde_json::from_str(&core.region_processing_history_json(track, region))
+                .expect("history JSON");
+        let ops: Vec<&str> = history["steps"]
+            .as_array()
+            .expect("steps")
+            .iter()
+            .map(|step| step["operation"].as_str().expect("operation"))
+            .collect();
+        assert_eq!(ops, vec!["gain", "normalize", "reverse"]);
+        assert_eq!(history["steps"][1]["parameter"], -1.0);
+
+        // Toggle bypasses one step; moving reorders; removing deletes.
+        assert!(core.toggle_region_processing_step(track, region, 2));
+        let history: serde_json::Value =
+            serde_json::from_str(&core.region_processing_history_json(track, region))
+                .expect("history JSON");
+        assert_eq!(history["steps"][1]["enabled"], false);
+        assert!(!core.toggle_region_processing_step(track, region, 99));
+
+        assert!(core.move_region_processing_step(track, region, 3, -1));
+        assert!(!core.move_region_processing_step(track, region, 1, -1));
+        assert!(!core.move_region_processing_step(track, region, 3, 2));
+        assert!(!core.move_region_processing_step(track, region, 3, 0));
+        let history: serde_json::Value =
+            serde_json::from_str(&core.region_processing_history_json(track, region))
+                .expect("history JSON");
+        let ids: Vec<u64> = history["steps"]
+            .as_array()
+            .expect("steps")
+            .iter()
+            .map(|step| step["id"].as_u64().expect("id"))
+            .collect();
+        assert_eq!(ids, vec![1, 3, 2]);
+
+        assert!(core.remove_region_processing_step(track, region, 1));
+        assert!(!core.remove_region_processing_step(track, region, 1));
+        assert!(core.remove_region_processing_step(track, region, 3));
+        assert!(core.remove_region_processing_step(track, region, 2));
+        let history: serde_json::Value =
+            serde_json::from_str(&core.region_processing_history_json(track, region))
+                .expect("history JSON");
+        assert!(history["steps"].as_array().expect("steps").is_empty());
+
+        // Unknown regions answer with the refusal shape.
+        let missing: serde_json::Value =
+            serde_json::from_str(&core.region_processing_history_json(0, 0)).expect("history JSON");
+        assert_eq!(missing["ok"], false);
+        assert_eq!(missing["code"], "no_region");
 
         let _ = std::fs::remove_dir_all(&directory);
     }
