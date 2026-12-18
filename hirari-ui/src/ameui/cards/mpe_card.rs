@@ -78,10 +78,42 @@ impl HirariAmeApp {
                     range_status.set("MPE MASTER RANGE FAILED".to_owned());
                 }
             });
+        let note_range_core = self.core.clone();
+        let note_range_status = self.mpe_status.clone();
+        let note_range = core.map_or(0.0, |core| core.mpe_pitch_bend_range(2));
+        let note_range_button = ButtonView::new(format!("NOTE +/-{note_range:.0} ST"))
+            .action_id("mpe.note_range")
+            .secondary()
+            .tooltip(
+                "Cycle member channel 2's pitch-bend sensitivity (48 / 24 / 12 / 48 semitones)",
+            )
+            .on_press(move |_| {
+                let Some(core) = &note_range_core else {
+                    note_range_status.set("MPE UNAVAILABLE".to_owned());
+                    return;
+                };
+                let current = core.mpe_pitch_bend_range(2);
+                let next = if current > 24.0 {
+                    24.0
+                } else if current > 12.0 {
+                    12.0
+                } else {
+                    48.0
+                };
+                if core.set_mpe_pitch_bend_range(2, next) {
+                    note_range_status.set(format!("MPE NOTE CH 2 RANGE +/-{next:.0} ST"));
+                } else {
+                    note_range_status.set("MPE NOTE RANGE FAILED".to_owned());
+                }
+            });
         let mut views: Vec<View> = vec![
             icon("midi"),
             View::Text("MPE".to_owned()),
-            View::HStack(vec![toggle_button.into(), range_button.into()]),
+            View::HStack(vec![
+                toggle_button.into(),
+                range_button.into(),
+                note_range_button.into(),
+            ]),
             View::Caption(format!("{voices} SOUNDING MPE VOICE(S)")),
             View::Caption(format!(
                 "MASTER BEND RANGE: +/-{master_range:.1} ST / NOTE CH 2: +/-{:.1} ST",
@@ -259,6 +291,12 @@ mod tests {
                     .expect("master range button must paint without a core");
                 let _ = harness.click_button(range);
                 assert_eq!(harness.app().mpe_status.get(), "MPE UNAVAILABLE");
+                harness.app().mpe_status.set(String::new());
+                let note_range = harness
+                    .find_button_by_action("mpe.note_range")
+                    .expect("note range button must paint without a core");
+                let _ = harness.click_button(note_range);
+                assert_eq!(harness.app().mpe_status.get(), "MPE UNAVAILABLE");
             })
             .unwrap()
             .join()
@@ -281,5 +319,54 @@ mod tests {
             ),
             vec!["CH 16 / NOTE 127 / P 1.00 / T 1.00 / B +1.00 (+/-96 ST)"]
         );
+    }
+
+    #[test]
+    fn mpe_note_range_button_cycles_member_channel_2() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                assert_eq!(core.mpe_pitch_bend_range(2), 48.0);
+                app.workspace_screen.set("MIDI".to_owned());
+                app.show_genesis.set(false);
+                app.show_mpe.set(true);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1600,
+                    },
+                )
+                .unwrap();
+                let note_range = harness
+                    .find_button_by_action("mpe.note_range")
+                    .expect("note range button must paint");
+                let _ = harness.click_button(note_range);
+                assert_eq!(core.mpe_pitch_bend_range(2), 24.0);
+                assert_eq!(
+                    harness.app().mpe_status.get(),
+                    "MPE NOTE CH 2 RANGE +/-24 ST"
+                );
+                let _ = harness.click_button(note_range);
+                assert_eq!(core.mpe_pitch_bend_range(2), 12.0);
+                assert_eq!(
+                    harness.app().mpe_status.get(),
+                    "MPE NOTE CH 2 RANGE +/-12 ST"
+                );
+                let _ = harness.click_button(note_range);
+                assert_eq!(core.mpe_pitch_bend_range(2), 48.0);
+                assert_eq!(
+                    harness.app().mpe_status.get(),
+                    "MPE NOTE CH 2 RANGE +/-48 ST"
+                );
+                // Other member channels keep their own 48-semitone range.
+                assert_eq!(core.mpe_pitch_bend_range(3), 48.0);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

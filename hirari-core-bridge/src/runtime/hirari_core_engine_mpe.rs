@@ -2,8 +2,8 @@ use crate::mpe_manager::{
     hirari_mpe_manager_copy_voices, hirari_mpe_manager_enabled,
     hirari_mpe_manager_frequency_multiplier, hirari_mpe_manager_master_pitch_bend_range,
     hirari_mpe_manager_pitch_bend_range, hirari_mpe_manager_set_enabled,
-    hirari_mpe_manager_set_master_pitch_bend_range, hirari_mpe_manager_voice_count,
-    MpeVoiceSnapshot, MPE_MEMBER_VOICES,
+    hirari_mpe_manager_set_master_pitch_bend_range, hirari_mpe_manager_set_note_pitch_bend_range,
+    hirari_mpe_manager_voice_count, MpeVoiceSnapshot, MPE_MEMBER_VOICES,
 };
 use std::ffi::c_void;
 
@@ -51,6 +51,14 @@ impl HirariCore {
     pub fn set_mpe_master_pitch_bend_range(&self, semitones: f32) -> bool {
         self.mpe_manager_ptr().is_some_and(|manager| unsafe {
             hirari_mpe_manager_set_master_pitch_bend_range(manager, semitones)
+        })
+    }
+
+    /// Sets the member channel's pitch-bend sensitivity (0.0..=96
+    /// semitones for channels 2..=16).
+    pub fn set_mpe_pitch_bend_range(&self, channel: u32, semitones: f32) -> bool {
+        self.mpe_manager_ptr().is_some_and(|manager| unsafe {
+            hirari_mpe_manager_set_note_pitch_bend_range(manager, channel, semitones)
         })
     }
 

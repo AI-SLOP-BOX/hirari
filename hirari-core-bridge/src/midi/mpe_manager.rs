@@ -94,6 +94,9 @@ pub struct MpeManager {
     master_bend: f32,
     master_range: f32,
     master_range_cents: u8,
+    /// Zone-wide timbre set by CC 74 on the master channel: added to
+    /// every member note's own timbre (clamped to 0..=1).
+    master_timbre: f32,
     voices: [MemberVoice; MPE_MEMBER_VOICES],
     rpn: [RpnState; 16],
 }
@@ -111,6 +114,7 @@ impl MpeManager {
             master_bend: 0.0,
             master_range: MPE_DEFAULT_MASTER_PITCH_BEND_RANGE,
             master_range_cents: 0,
+            master_timbre: 0.0,
             voices: [MemberVoice::default(); MPE_MEMBER_VOICES],
             rpn: [RpnState { msb: 127, lsb: 127 }; 16],
         }
@@ -137,6 +141,7 @@ impl MpeManager {
                 };
             }
             self.master_bend = 0.0;
+            self.master_timbre = 0.0;
         }
     }
 
@@ -252,6 +257,7 @@ impl MpeManager {
             self.master_bend = 0.0;
             self.master_range = MPE_DEFAULT_MASTER_PITCH_BEND_RANGE;
             self.master_range_cents = 0;
+            self.master_timbre = 0.0;
             self.rpn = [RpnState { msb: 127, lsb: 127 }; 16];
             for voice in &mut self.voices {
                 let active = voice.active;
@@ -301,6 +307,11 @@ impl MpeManager {
         }
         if controller != CC_TIMBRE {
             return false;
+        }
+        if channel == 0 {
+            // CC 74 on the master channel sets the zone-wide timbre.
+            self.master_timbre = f32::from(value) / 127.0;
+            return true;
         }
         let Some(index) = Self::member_index(channel) else {
             return false;
@@ -371,6 +382,26 @@ impl MpeManager {
         self.voices[usize::from(channel - MPE_FIRST_MEMBER_CHANNEL)].effective_range()
     }
 
+    /// Sets the pitch-bend sensitivity of member channel `channel`
+    /// (2..=16) in semitones (RPN 0 on that channel), clearing its fine
+    /// cents; values must be finite in 0.0..=96 and a refusal leaves every
+    /// voice alone.
+    pub fn set_note_pitch_bend_range(&mut self, channel: u32, semitones: f32) -> bool {
+        let Ok(channel) = u8::try_from(channel) else {
+            return false;
+        };
+        if !(MPE_FIRST_MEMBER_CHANNEL..=MPE_LAST_MEMBER_CHANNEL).contains(&channel)
+            || !semitones.is_finite()
+            || !(0.0..=MPE_MAX_PITCH_BEND_RANGE).contains(&semitones)
+        {
+            return false;
+        }
+        let voice = &mut self.voices[usize::from(channel - MPE_FIRST_MEMBER_CHANNEL)];
+        voice.note_range = semitones;
+        voice.note_range_cents = 0;
+        true
+    }
+
     /// Sets the zone-wide master-channel pitch-bend sensitivity in
     /// semitones (RPN 0 on channel 1), clearing its fine cents; values
     /// must be finite in 0.0..=96 and a refusal leaves the range alone.
@@ -428,6 +459,7 @@ impl MpeManager {
             && self.master_range.is_finite()
             && (0.0..=MPE_MAX_PITCH_BEND_RANGE).contains(&self.master_range)
             && self.master_range_cents <= 99
+            && (0.0..=1.0).contains(&self.master_timbre)
             && self.voices.iter().all(|voice| {
                 voice.note <= 127
                     && voice.pressure.is_finite()
@@ -575,7 +607,7 @@ pub unsafe extern "C" fn hirari_mpe_manager_copy_voices(
             note: u32::from(voice.note),
             active: 1,
             pressure: voice.pressure,
-            timbre: voice.timbre,
+            timbre: (voice.timbre + manager.master_timbre).min(1.0),
             pitch_bend: voice.pitch_bend,
             pitch_bend_range_semitones: voice.effective_range(),
         };
@@ -612,6 +644,18 @@ pub unsafe extern "C" fn hirari_mpe_manager_set_master_pitch_bend_range(
         return false;
     };
     manager.set_master_pitch_bend_range(semitones)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hirari_mpe_manager_set_note_pitch_bend_range(
+    state: *mut c_void,
+    channel: u32,
+    semitones: f32,
+) -> bool {
+    let Some(manager) = (unsafe { state.cast::<MpeManager>().as_mut() }) else {
+        return false;
+    };
+    manager.set_note_pitch_bend_range(channel, semitones)
 }
 
 #[cfg(test)]

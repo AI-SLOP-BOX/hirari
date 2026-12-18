@@ -238,6 +238,83 @@ fn rpn_zero_sets_per_note_and_master_sensitivities() {
 }
 
 #[test]
+fn note_pitch_bend_range_setter_gates_the_member_channel() {
+    let manager = hirari_mpe_manager_create();
+    assert!(unsafe { hirari_mpe_manager_set_enabled(manager, true) });
+    assert_eq!(send(manager, &[&[0x91, 60, 100]]), 1);
+    assert_eq!(
+        unsafe { hirari_mpe_manager_pitch_bend_range(manager, 2) },
+        48.0
+    );
+    assert_eq!(
+        unsafe { hirari_mpe_manager_pitch_bend_range(manager, 3) },
+        48.0
+    );
+    for rejected in [f32::NAN, -1.0, 96.5] {
+        assert!(!unsafe { hirari_mpe_manager_set_note_pitch_bend_range(manager, 2, rejected) });
+        assert_eq!(
+            unsafe { hirari_mpe_manager_pitch_bend_range(manager, 2) },
+            48.0
+        );
+    }
+    assert!(!unsafe { hirari_mpe_manager_set_note_pitch_bend_range(manager, 1, 12.0) });
+    assert!(!unsafe { hirari_mpe_manager_set_note_pitch_bend_range(manager, 17, 12.0) });
+    assert!(unsafe { hirari_mpe_manager_set_note_pitch_bend_range(manager, 2, 12.0) });
+    assert_eq!(
+        unsafe { hirari_mpe_manager_pitch_bend_range(manager, 2) },
+        12.0
+    );
+    assert_eq!(
+        unsafe { hirari_mpe_manager_pitch_bend_range(manager, 3) },
+        48.0
+    );
+    // The shorter range changes the note bend multiplier: -0.5 * 12 = -6.
+    assert_eq!(send(manager, &[&[0xe1, 0x00, 0x20]]), 1);
+    let multiplier = unsafe { hirari_mpe_manager_frequency_multiplier(manager, 2) };
+    assert!((multiplier - 2.0f64.powf(-6.0 / 12.0)).abs() < 1.0e-12);
+    assert!(unsafe { hirari_mpe_manager_audit(manager) });
+    unsafe { hirari_mpe_manager_destroy(manager) };
+}
+
+#[test]
+fn master_channel_timbre_adds_to_the_member_timbre() {
+    let manager = hirari_mpe_manager_create();
+    assert!(unsafe { hirari_mpe_manager_set_enabled(manager, true) });
+    assert_eq!(send(manager, &[&[0x91, 60, 100], &[0xb1, 74, 32]]), 2);
+    let voice = snapshot(manager, 2).expect("voice must sound");
+    assert!((voice.timbre - 32.0 / 127.0).abs() < 1.0e-6);
+    // CC 74 on the master sets the zone-wide timbre added to every
+    // member note's own timbre.
+    assert_eq!(send(manager, &[&[0xb0, 74, 64]]), 1);
+    let voice = snapshot(manager, 2).expect("voice must sound");
+    assert!(
+        (voice.timbre - (32.0 + 64.0) / 127.0).abs() < 1.0e-6,
+        "timbre {}",
+        voice.timbre
+    );
+    assert!(unsafe { hirari_mpe_manager_audit(manager) });
+    // Reset all controllers on the master clears both timbres and restores
+    // the default ranges.
+    assert_eq!(send(manager, &[&[0xb0, 121, 0]]), 1);
+    let voice = snapshot(manager, 2).expect("voice must sound");
+    assert_eq!(voice.timbre, 0.0);
+    assert_eq!(voice.pitch_bend_range_semitones, 48.0);
+    assert!(unsafe { hirari_mpe_manager_audit(manager) });
+    // The summed timbre saturates at 1.0.
+    assert_eq!(send(manager, &[&[0xb0, 74, 127], &[0xb1, 74, 64]]), 2);
+    let voice = snapshot(manager, 2).expect("voice must sound");
+    assert_eq!(voice.timbre, 1.0);
+    // Disabling clears the zone timbre with the voices.
+    assert!(unsafe { hirari_mpe_manager_set_enabled(manager, false) });
+    assert!(unsafe { hirari_mpe_manager_set_enabled(manager, true) });
+    assert_eq!(send(manager, &[&[0x91, 60, 100]]), 1);
+    let voice = snapshot(manager, 2).expect("voice must sound");
+    assert_eq!(voice.timbre, 0.0);
+    assert!(unsafe { hirari_mpe_manager_audit(manager) });
+    unsafe { hirari_mpe_manager_destroy(manager) };
+}
+
+#[test]
 fn master_range_setter_and_readouts_feed_the_voice_bend() {
     let manager = hirari_mpe_manager_create();
     assert!(unsafe { hirari_mpe_manager_set_enabled(manager, true) });
