@@ -1,12 +1,12 @@
 //! Engine-bound shell methods for the AmeUI app, split out of ameui/mod.rs.
 use super::draw_piano::{
     apply_controller_stroke, begin_piano_controller_drag, begin_piano_note_expression_drag,
-    controller_stroke_events, controller_value_at_lane_y, note_expression_at_lane_y,
-    piano_controller_lane, piano_controller_lane_region, piano_lane_rect,
-    piano_note_expression_parameter, set_piano_controller_lane, take_piano_controller_drag,
-    take_piano_note_expression_drag, velocity_at_lane_y, velocity_bar_x, velocity_note_at,
-    with_piano_controller_drag, with_piano_note_expression_drag, PianoControllerDrag,
-    PianoControllerLane, PianoControllerStrokePoint, PianoNoteExpressionDrag,
+    controller_stroke_events, controller_value_at_lane_y, lane_y_for_note_expression,
+    note_expression_at_lane_y, piano_controller_lane, piano_controller_lane_region,
+    piano_lane_rect, piano_note_expression_parameter, set_piano_controller_lane,
+    take_piano_controller_drag, take_piano_note_expression_drag, velocity_at_lane_y,
+    velocity_bar_x, velocity_note_at, with_piano_controller_drag, with_piano_note_expression_drag,
+    PianoControllerDrag, PianoControllerLane, PianoControllerStrokePoint, PianoNoteExpressionDrag,
     PianoNoteExpressionStrokePoint,
 };
 use crate::ameui::*;
@@ -204,6 +204,78 @@ impl HirariAmeApp {
                         };
                         let start_sample =
                             core.beats_to_samples(f64::from(note.start_beat.max(0.0)));
+                        if event.button == Some(ame_ui::event::PointerButton::Secondary) {
+                            // Right-click erases the nearest point within
+                            // 6px in x and 8px in y (one undo step).
+                            let parameter = piano_note_expression_parameter();
+                            let existing_tag = match parameter {
+                                hirari_core_bridge::mpe::NoteExpressionParameter::Pitch => {
+                                    "pitch".to_owned()
+                                }
+                                hirari_core_bridge::mpe::NoteExpressionParameter::Pressure => {
+                                    "pressure".to_owned()
+                                }
+                                hirari_core_bridge::mpe::NoteExpressionParameter::Timbre => {
+                                    "timbre".to_owned()
+                                }
+                                hirari_core_bridge::mpe::NoteExpressionParameter::Controller(
+                                    controller,
+                                ) => format!("controller:{controller}"),
+                            };
+                            let existing: serde_json::Value = serde_json::from_str(
+                                &core.midi_note_expression_json(track_id, start_sample, note.pitch),
+                            )
+                            .unwrap_or(serde_json::Value::Null);
+                            let mut nearest: Option<(f64, u64)> = None;
+                            for curve in existing.as_array().into_iter().flatten() {
+                                if curve["parameter"].as_str() != Some(existing_tag.as_str()) {
+                                    continue;
+                                }
+                                for point in curve["points"].as_array().into_iter().flatten() {
+                                    let Some(offset_samples) = point["offset_samples"].as_u64()
+                                    else {
+                                        continue;
+                                    };
+                                    let Some(value) = point["value"].as_f64() else {
+                                        continue;
+                                    };
+                                    let beat = core.samples_to_beats(
+                                        start_sample.saturating_add(offset_samples),
+                                    ) as f32;
+                                    let x = f64::from(geometry.x_for_beat(beat));
+                                    let y = f64::from(lane_y_for_note_expression(
+                                        canvas_height,
+                                        value as f32,
+                                    ));
+                                    let (dx, dy) = (x - event.x, y - event.y);
+                                    if dx.abs() <= 6.0 && dy.abs() <= 8.0 {
+                                        let distance = dx * dx + dy * dy;
+                                        if nearest.is_none_or(|(best, _)| distance < best) {
+                                            nearest = Some((distance, offset_samples));
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some((_, offset_samples)) = nearest {
+                                if core.remove_midi_note_expression_point(
+                                    track_id,
+                                    start_sample,
+                                    note.pitch,
+                                    parameter,
+                                    offset_samples,
+                                ) {
+                                    republish_notes_from_engine(core, &self.piano_notes);
+                                    self.status.set("NOTE EXPRESSION POINT REMOVED".to_owned());
+                                } else {
+                                    self.status
+                                        .set("NOTE EXPRESSION POINT REMOVE FAILED".to_owned());
+                                }
+                            } else {
+                                self.status
+                                    .set("NOTE EXPRESSION POINT NOT FOUND".to_owned());
+                            }
+                            return true;
+                        }
                         let end_sample = core.beats_to_samples(f64::from(
                             note.start_beat.max(0.0) + note.length_beats.max(0.015625),
                         ));
@@ -1173,6 +1245,34 @@ mod tests {
         assert!((merged[3].1 + 1.0).abs() < 1.0e-5);
         assert_eq!(app.status.get(), "NOTE EXPRESSION 4 POINTS");
 
+        // Right-click near a point erases it; a right-click with no point
+        // nearby reports and leaves the curve alone.
+        let mut erase = pointer(CanvasPointerPhase::Down, 30.0, center);
+        erase.button = Some(ame_ui::event::PointerButton::Secondary);
+        assert!(app.on_piano_pointer(erase));
+        assert_eq!(app.status.get(), "NOTE EXPRESSION POINT REMOVED");
+        let curves: serde_json::Value =
+            serde_json::from_str(&core.midi_note_expression_json(track, start, 60))
+                .expect("expression JSON must parse");
+        let remaining: Vec<u64> = curves[0]["points"]
+            .as_array()
+            .expect("points")
+            .iter()
+            .map(|point| point["offset_samples"].as_u64().expect("offset"))
+            .collect();
+        assert_eq!(
+            remaining,
+            vec![0, core.beats_to_samples(1.0), core.beats_to_samples(4.0)]
+        );
+        let mut erase = pointer(CanvasPointerPhase::Down, 60.0, top);
+        erase.button = Some(ame_ui::event::PointerButton::Secondary);
+        assert!(app.on_piano_pointer(erase));
+        assert_eq!(app.status.get(), "NOTE EXPRESSION POINT NOT FOUND");
+        let curves: serde_json::Value =
+            serde_json::from_str(&core.midi_note_expression_json(track, start, 60))
+                .expect("expression JSON must parse");
+        assert_eq!(curves[0]["points"].as_array().expect("points").len(), 3);
+
         // A cancelled stroke leaves the committed curve untouched.
         assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Down, 0.0, center)));
         assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Moved, 10.0, top)));
@@ -1180,7 +1280,7 @@ mod tests {
         let curves: serde_json::Value =
             serde_json::from_str(&core.midi_note_expression_json(track, start, 60))
                 .expect("expression JSON must parse");
-        assert_eq!(curves[0]["points"].as_array().expect("points").len(), 4);
+        assert_eq!(curves[0]["points"].as_array().expect("points").len(), 3);
         assert!(piano_note_expression_drag_snapshot().is_none());
         set_piano_controller_lane(PianoControllerLane::Velocity);
         set_piano_note_expression_parameter(NoteExpressionParameter::Timbre);

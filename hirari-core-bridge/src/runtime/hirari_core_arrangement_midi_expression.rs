@@ -607,3 +607,51 @@ impl HirariCore {
         events
     }
 }
+
+impl HirariCore {
+    /// Removes one point at `offset_samples` from the note's curve for
+    /// `parameter` (the point erase a right-click makes in the lane).
+    /// Removing the last point removes the curve; other parameters and
+    /// other notes stay. One undo step; a refusal (no note, no curve, no
+    /// point at exactly that offset, invalid parameter) writes nothing.
+    pub fn remove_midi_note_expression_point(
+        &self,
+        track_id: u32,
+        start_sample: u64,
+        pitch: u8,
+        parameter: NoteExpressionParameter,
+        offset_samples: u64,
+    ) -> bool {
+        if track_id == 0 || pitch > 127 || !note_expression_parameter_valid(parameter) {
+            return false;
+        }
+        self.mutate_midi_note_contracts(true, |notes| {
+            let Some(note) = notes.iter_mut().find(|note| {
+                note.track_id == track_id
+                    && note.start_sample == start_sample
+                    && note.pitch == pitch
+            }) else {
+                return false;
+            };
+            let Some(index) = note
+                .note_expression
+                .iter()
+                .position(|(existing, _)| *existing == parameter)
+            else {
+                return false;
+            };
+            let Some(point) = note.note_expression[index]
+                .1
+                .iter()
+                .position(|point| point.offset_samples == offset_samples)
+            else {
+                return false;
+            };
+            note.note_expression[index].1.remove(point);
+            if note.note_expression[index].1.is_empty() {
+                note.note_expression.remove(index);
+            }
+            true
+        })
+    }
+}
