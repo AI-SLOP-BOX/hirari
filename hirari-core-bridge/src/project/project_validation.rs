@@ -12,8 +12,7 @@ fn packed_automation_points(points: &[AutomationPointContract]) -> usize {
 }
 
 fn routing_graph_has_cycle(edges: impl IntoIterator<Item = (u32, u32)>) -> bool {
-    let mut adjacency: std::collections::HashMap<u32, Vec<u32>> =
-        std::collections::HashMap::new();
+    let mut adjacency: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
     for (source, destination) in edges {
         adjacency.entry(source).or_default().push(destination);
     }
@@ -67,9 +66,7 @@ pub(crate) fn validate_audio_input_assignments(
                 uid.is_empty() || uid.len() > 512 || uid.chars().any(char::is_control)
             })
             || assignment.device_name.as_ref().is_some_and(|name| {
-                name.trim().is_empty()
-                    || name.len() > 512
-                    || name.chars().any(char::is_control)
+                name.trim().is_empty() || name.len() > 512 || name.chars().any(char::is_control)
             })
             || !(1..=32).contains(&assignment.channels.len())
             || assignment.channels.iter().any(|channel| *channel >= 32)
@@ -156,9 +153,7 @@ impl ProjectDocument {
         // user's last selection survives reopening. Only the canonical empty
         // disabled state may have equal bounds.
         if self.cycle_start_sample >= self.cycle_end_sample
-            && (self.cycle_enabled
-                || self.cycle_start_sample != 0
-                || self.cycle_end_sample != 0)
+            && (self.cycle_enabled || self.cycle_start_sample != 0 || self.cycle_end_sample != 0)
         {
             bail!("project cycle range is invalid");
         }
@@ -190,7 +185,10 @@ impl ProjectDocument {
                 vocal.tuning.dynamics,
                 vocal.tuning.consonants,
             ];
-            if tuning.iter().any(|value| !value.is_finite() || !(0.0..=1.0).contains(value)) {
+            if tuning
+                .iter()
+                .any(|value| !value.is_finite() || !(0.0..=1.0).contains(value))
+            {
                 bail!("OpenUtau vocal tuning values are invalid");
             }
         }
@@ -253,10 +251,7 @@ impl ProjectDocument {
                     .bus_track_id
                     .is_some_and(|bus_id| !bus_track_ids.contains(&bus_id))
                 {
-                    bail!(
-                        "Control Room Cue {} bus references a non-bus track",
-                        cue.id
-                    );
+                    bail!("Control Room Cue {} bus references a non-bus track", cue.id);
                 }
             }
         }
@@ -403,7 +398,10 @@ impl ProjectDocument {
                 || artifact.path.contains('\0')
                 || artifact.content_checksum == 0
             {
-                bail!("invalid freeze artifact metadata for track {}", artifact.track_id);
+                bail!(
+                    "invalid freeze artifact metadata for track {}",
+                    artifact.track_id
+                );
             }
             total_freeze_bytes = total_freeze_bytes
                 .checked_add(artifact.total_samples.saturating_mul(8))
@@ -466,7 +464,9 @@ impl ProjectDocument {
         let mut sorted_segments = self.comp_segments.clone();
         sorted_segments.sort_by_key(|segment| segment.start_sample);
         if sorted_segments.windows(2).any(|pair| {
-            pair[0].start_sample.checked_add(pair[0].length_samples)
+            pair[0]
+                .start_sample
+                .checked_add(pair[0].length_samples)
                 .is_none_or(|end| end > pair[1].start_sample)
         }) {
             bail!("comp segments overlap");
@@ -484,7 +484,11 @@ impl ProjectDocument {
                         .try_fold(value, |sum, path| sum.checked_add(path.len()))
                 })
                 .ok_or_else(|| anyhow::anyhow!("project string data size overflow"))?;
-            for state in track.plugin_states.iter().chain(track.sandbox_plugin_states.iter()) {
+            for state in track
+                .plugin_states
+                .iter()
+                .chain(track.sandbox_plugin_states.iter())
+            {
                 total_state_bytes = total_state_bytes
                     .checked_add(state.len())
                     .ok_or_else(|| anyhow::anyhow!("project plugin state size overflow"))?;
@@ -506,9 +510,10 @@ impl ProjectDocument {
                 .and_then(|value| value.checked_add(plugin.plugin_version.len()))
                 .and_then(|value| value.checked_add(plugin.architecture.len()))
                 .and_then(|value| {
-                    plugin.component_ids.iter().try_fold(value, |total, component| {
-                        total.checked_add(component.len())
-                    })
+                    plugin
+                        .component_ids
+                        .iter()
+                        .try_fold(value, |total, component| total.checked_add(component.len()))
                 })
                 .ok_or_else(|| anyhow::anyhow!("project string data size overflow"))?;
             total_state_bytes = total_state_bytes
@@ -563,24 +568,40 @@ impl ProjectDocument {
                 bail!("duplicate track id {}", track.id);
             }
             if track.expression_map.len() > 255 {
-                bail!("track {} expression map exceeds 255 articulation IDs", track.id);
+                bail!(
+                    "track {} expression map exceeds 255 articulation IDs",
+                    track.id
+                );
             }
-            if track.expression_map_pro.as_ref().is_some_and(|map| !map.validate()) {
+            if track
+                .expression_map_pro
+                .as_ref()
+                .is_some_and(|map| !map.validate())
+            {
                 bail!("track {} contains an invalid rich expression map", track.id);
             }
             let mut articulation_ids = HashSet::with_capacity(track.expression_map.len());
             let mut articulation_names = HashSet::with_capacity(track.expression_map.len());
             for mapping in &track.expression_map {
                 let normalized_name = mapping.name.trim().to_ascii_lowercase();
-                if mapping.articulation_id == 0 ||
-                    mapping.name.len() > 128 || mapping.name.contains('\0') ||
-                    (!normalized_name.is_empty() && !articulation_names.insert(normalized_name)) ||
-                    mapping.keyswitch_pitch.is_some_and(|pitch| pitch > 127) ||
-                    mapping.channel > 15 ||
-                    mapping.outputs.len() + mapping.off_outputs.len() > 16 ||
-                    mapping.outputs.iter().chain(&mapping.off_outputs).any(|output| !output.validate()) ||
-                    !articulation_ids.insert(mapping.articulation_id) {
-                    bail!("track {} contains an invalid or duplicate expression map entry", track.id);
+                if mapping.articulation_id == 0
+                    || mapping.name.len() > 128
+                    || mapping.name.contains('\0')
+                    || (!normalized_name.is_empty() && !articulation_names.insert(normalized_name))
+                    || mapping.keyswitch_pitch.is_some_and(|pitch| pitch > 127)
+                    || mapping.channel > 15
+                    || mapping.outputs.len() + mapping.off_outputs.len() > 16
+                    || mapping
+                        .outputs
+                        .iter()
+                        .chain(&mapping.off_outputs)
+                        .any(|output| !output.validate())
+                    || !articulation_ids.insert(mapping.articulation_id)
+                {
+                    bail!(
+                        "track {} contains an invalid or duplicate expression map entry",
+                        track.id
+                    );
                 }
             }
             if track.plugin_types.iter().any(|plugin_type| {
@@ -601,7 +622,11 @@ impl ProjectDocument {
             if track.plugin_gui_states.len() != track.plugin_types.len() {
                 bail!("track {} plugin GUI state/type counts differ", track.id);
             }
-            if track.plugin_gui_states.iter().any(|state| state.len() > 1024 * 1024) {
+            if track
+                .plugin_gui_states
+                .iter()
+                .any(|state| state.len() > 1024 * 1024)
+            {
                 bail!("track {} contains oversized plugin GUI state", track.id);
             }
             if track
@@ -609,12 +634,21 @@ impl ProjectDocument {
                 .iter()
                 .any(|values| values.len() > MAX_PLUGIN_PARAMETERS)
             {
-                bail!("track {} contains too many plugin parameter values", track.id);
+                bail!(
+                    "track {} contains too many plugin parameter values",
+                    track.id
+                );
             }
-            if track.plugin_parameter_values.iter().flatten().any(|value| {
-                !value.is_finite() || !(0.0..=1.0).contains(value)
-            }) {
-                bail!("track {} contains invalid plugin parameter values", track.id);
+            if track
+                .plugin_parameter_values
+                .iter()
+                .flatten()
+                .any(|value| !value.is_finite() || !(0.0..=1.0).contains(value))
+            {
+                bail!(
+                    "track {} contains invalid plugin parameter values",
+                    track.id
+                );
             }
             if track.plugin_state_versions.len() != track.plugin_states.len() {
                 bail!("track {} plugin state version counts differ", track.id);
@@ -716,6 +750,24 @@ impl ProjectDocument {
             {
                 bail!("track {} contains an invalid spatial position", track.id);
             }
+            if track.midi_transpose.is_some_and(|value| {
+                !value.is_finite()
+                    || !(-crate::track_runtime::MIDI_MODIFIER_MAX_TRANSPOSE
+                        ..=crate::track_runtime::MIDI_MODIFIER_MAX_TRANSPOSE)
+                        .contains(&value)
+            }) || track.midi_velocity_shift.is_some_and(|value| {
+                !value.is_finite()
+                    || !(-crate::track_runtime::MIDI_MODIFIER_MAX_VELOCITY_SHIFT
+                        ..=crate::track_runtime::MIDI_MODIFIER_MAX_VELOCITY_SHIFT)
+                        .contains(&value)
+            }) || track.midi_velocity_scale.is_some_and(|value| {
+                !value.is_finite()
+                    || !(crate::track_runtime::MIDI_MODIFIER_MIN_SCALE
+                        ..=crate::track_runtime::MIDI_MODIFIER_MAX_SCALE)
+                        .contains(&value)
+            }) {
+                bail!("track {} contains invalid MIDI modifiers", track.id);
+            }
             // Packed `0x00RRGGBB` colors only: the setter and the mirror
             // restore refuse anything above the bound, so admission must
             // too or the document would save and then fail to reload.
@@ -759,15 +811,18 @@ impl ProjectDocument {
             }
             let mut members = HashSet::with_capacity(stack.member_track_ids.len());
             if stack.member_track_ids.iter().any(|track_id| {
-                *track_id == 0
-                    || !track_ids.contains(track_id)
-                    || !members.insert(*track_id)
+                *track_id == 0 || !track_ids.contains(track_id) || !members.insert(*track_id)
             }) {
-                bail!("track stack {} contains invalid or duplicate members", stack.id);
+                bail!(
+                    "track stack {} contains invalid or duplicate members",
+                    stack.id
+                );
             }
-            if stack.member_track_ids.windows(2).any(|pair| {
-                track_document_order[&pair[0]] >= track_document_order[&pair[1]]
-            }) {
+            if stack
+                .member_track_ids
+                .windows(2)
+                .any(|pair| track_document_order[&pair[0]] >= track_document_order[&pair[1]])
+            {
                 bail!(
                     "track stack {} members are not in canonical document order",
                     stack.id
@@ -792,7 +847,10 @@ impl ProjectDocument {
                 || !base.base_volume.is_finite()
                 || !(0.0..=2.0).contains(&base.base_volume)
             {
-                bail!("invalid Track Stack base volume for track {}", base.track_id);
+                bail!(
+                    "invalid Track Stack base volume for track {}",
+                    base.track_id
+                );
             }
             let position = track_document_order[&base.track_id];
             if previous_base_position.is_some_and(|previous| position <= previous) {
@@ -837,8 +895,7 @@ impl ProjectDocument {
                 bail!("duplicate arrangement marker id {}", marker.id);
             }
             if let Some(previous) = previous_marker {
-                let descending = marker.beat.total_cmp(&previous.beat)
-                    == std::cmp::Ordering::Less
+                let descending = marker.beat.total_cmp(&previous.beat) == std::cmp::Ordering::Less
                     || (marker.beat.total_cmp(&previous.beat) == std::cmp::Ordering::Equal
                         && marker.id <= previous.id);
                 if descending {
@@ -923,8 +980,7 @@ impl ProjectDocument {
         // Restore now stores the timeline-sorted table (as upserts do), so
         // an out-of-order document would be rewritten on reload.
         if self.arranger_sections.windows(2).any(|pair| {
-            (pair[1].start_sample, pair[1].end_sample)
-                < (pair[0].start_sample, pair[0].end_sample)
+            (pair[1].start_sample, pair[1].end_sample) < (pair[0].start_sample, pair[0].end_sample)
         }) {
             bail!("arranger sections are not in canonical timeline order");
         }
@@ -978,8 +1034,12 @@ impl ProjectDocument {
         let mut previous_vca_id = None;
         for group in &self.vca_groups {
             group.validate()?;
-            if !vca_ids.insert(group.id) || group.track_ids.iter().any(|id| !track_ids.contains(id)) {
-                bail!("VCA group {} contains an invalid or duplicate track", group.id);
+            if !vca_ids.insert(group.id) || group.track_ids.iter().any(|id| !track_ids.contains(id))
+            {
+                bail!(
+                    "VCA group {} contains an invalid or duplicate track",
+                    group.id
+                );
             }
             // The native VCA snapshot sorts groups by id, and the save
             // snapshot drops groups with no member tracks. A table in any
@@ -1078,7 +1138,9 @@ impl ProjectDocument {
                 bail!("region {} contains invalid envelope data", region.id);
             }
             if region.base_length > 0 {
-                let source_trim = region.source_offset.saturating_sub(region.base_source_offset);
+                let source_trim = region
+                    .source_offset
+                    .saturating_sub(region.base_source_offset);
                 let source_rate = if region.source_sample_rate == 0 {
                     self.sample_rate
                 } else {
@@ -1086,9 +1148,14 @@ impl ProjectDocument {
                 };
                 let source_per_timeline = region.warp_ratio * source_rate / self.sample_rate;
                 let timeline_trim = (source_trim as f64 / source_per_timeline).ceil();
-                if !timeline_trim.is_finite() || timeline_trim < 0.0 ||
-                    timeline_trim > region.start as f64 {
-                    bail!("region {} trim offset exceeds its timeline position", region.id);
+                if !timeline_trim.is_finite()
+                    || timeline_trim < 0.0
+                    || timeline_trim > region.start as f64
+                {
+                    bail!(
+                        "region {} trim offset exceeds its timeline position",
+                        region.id
+                    );
                 }
             }
             if !region_ids.insert(region.id) {
@@ -1128,8 +1195,7 @@ impl ProjectDocument {
                 if edit.start >= edit.end
                     || edit.end > region.length
                     || !edit.gain.is_finite()
-                    || !(0.0..=crate::region_processing::MAX_RANGE_EDIT_GAIN)
-                        .contains(&edit.gain)
+                    || !(0.0..=crate::region_processing::MAX_RANGE_EDIT_GAIN).contains(&edit.gain)
                     || edit.fade_in > edit.end - edit.start
                     || edit.fade_out > edit.end - edit.start
                     || !range_bounds.insert((edit.start, edit.end))
@@ -1189,21 +1255,43 @@ impl ProjectDocument {
         if self.warp_markers.len() > MAX_PROJECT_WARP_MARKERS {
             bail!("project contains too many region warp markers");
         }
-        let regions_by_id = self.regions.iter().map(|region| (region.id, region))
+        let regions_by_id = self
+            .regions
+            .iter()
+            .map(|region| (region.id, region))
             .collect::<std::collections::HashMap<_, _>>();
         let mut warp_markers_by_region = std::collections::HashMap::<u32, usize>::new();
         let mut last_warp_marker = std::collections::HashMap::<u32, (u64, u64)>::new();
         for marker in &self.warp_markers {
-            let region = regions_by_id.get(&marker.region_id).copied()
-                .ok_or_else(|| anyhow::anyhow!("warp marker references unknown region {}", marker.region_id))?;
-            let source_length = if region.source_length > 0 { region.source_length } else { region.length };
-            let source_end = region.source_offset.checked_add(source_length)
+            let region = regions_by_id
+                .get(&marker.region_id)
+                .copied()
+                .ok_or_else(|| {
+                    anyhow::anyhow!("warp marker references unknown region {}", marker.region_id)
+                })?;
+            let source_length = if region.source_length > 0 {
+                region.source_length
+            } else {
+                region.length
+            };
+            let source_end = region
+                .source_offset
+                .checked_add(source_length)
                 .ok_or_else(|| anyhow::anyhow!("region {} source range overflows", region.id))?;
-            let timeline_end = region.start.checked_add(region.length)
+            let timeline_end = region
+                .start
+                .checked_add(region.length)
                 .ok_or_else(|| anyhow::anyhow!("region {} timeline range overflows", region.id))?;
-            if marker.source_sample < region.source_offset || marker.source_sample > source_end ||
-                marker.timeline_sample < region.start || marker.timeline_sample > timeline_end {
-                bail!("warp marker {} falls outside region {}", marker.marker_id, region.id);
+            if marker.source_sample < region.source_offset
+                || marker.source_sample > source_end
+                || marker.timeline_sample < region.start
+                || marker.timeline_sample > timeline_end
+            {
+                bail!(
+                    "warp marker {} falls outside region {}",
+                    marker.marker_id,
+                    region.id
+                );
             }
             // The native setter sorts each region's markers by timeline and
             // drops any that do not advance in both timelines. Checking a
@@ -1256,12 +1344,12 @@ impl ProjectDocument {
         let mut hitpoints_by_region = std::collections::HashMap::<u32, usize>::new();
         let mut previous_hitpoint: Option<(u32, u64)> = None;
         for hitpoint in &self.hitpoints {
-            let region = regions_by_id.get(&hitpoint.region_id).copied().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "hitpoint references unknown region {}",
-                    hitpoint.region_id
-                )
-            })?;
+            let region = regions_by_id
+                .get(&hitpoint.region_id)
+                .copied()
+                .ok_or_else(|| {
+                    anyhow::anyhow!("hitpoint references unknown region {}", hitpoint.region_id)
+                })?;
             if !hitpoint.strength.is_finite() {
                 bail!(
                     "hitpoint in region {} has a non-finite strength",
@@ -1276,9 +1364,7 @@ impl ProjectDocument {
             let source_end = region
                 .source_offset
                 .checked_add(source_length)
-                .ok_or_else(|| {
-                    anyhow::anyhow!("region {} source range overflows", region.id)
-                })?;
+                .ok_or_else(|| anyhow::anyhow!("region {} source range overflows", region.id))?;
             // Hitpoints are interior slice points: a point on either edge
             // would produce an empty slice on one side.
             if hitpoint.source_sample <= region.source_offset
@@ -1292,29 +1378,29 @@ impl ProjectDocument {
             }
             if let Some(previous) = previous_hitpoint {
                 if (hitpoint.region_id, hitpoint.source_sample) <= previous {
-                    bail!(
-                        "hitpoints are not strictly increasing in (region, source sample) order"
-                    );
+                    bail!("hitpoints are not strictly increasing in (region, source sample) order");
                 }
             }
             previous_hitpoint = Some((hitpoint.region_id, hitpoint.source_sample));
-            let count = hitpoints_by_region
-                .entry(hitpoint.region_id)
-                .or_default();
+            let count = hitpoints_by_region.entry(hitpoint.region_id).or_default();
             *count += 1;
             if *count > MAX_PROJECT_HITPOINTS_PER_REGION {
-                bail!(
-                    "region {} contains too many hitpoints",
-                    hitpoint.region_id
-                );
+                bail!("region {} contains too many hitpoints", hitpoint.region_id);
             }
         }
         if self.clip_controller_events.len() > MAX_PROJECT_CLIP_CONTROLLER_EVENTS {
             bail!("project contains too many clip controller events");
         }
-        let mut controllers_by_lane =
-            std::collections::HashMap::<(u32, u32, crate::project_contracts::ClipControllerKind), usize>::new();
-        let mut previous_controller: Option<(u32, u32, crate::project_contracts::ClipControllerKind, u64)> = None;
+        let mut controllers_by_lane = std::collections::HashMap::<
+            (u32, u32, crate::project_contracts::ClipControllerKind),
+            usize,
+        >::new();
+        let mut previous_controller: Option<(
+            u32,
+            u32,
+            crate::project_contracts::ClipControllerKind,
+            u64,
+        )> = None;
         for event in &self.clip_controller_events {
             event.validate()?;
             if !track_ids.contains(&event.track_id) {
@@ -1355,14 +1441,14 @@ impl ProjectDocument {
         }
         let mut pattern_regions = HashSet::with_capacity(self.step_sequencer_patterns.len()); // set of (track_id, region_id)
         for pattern in &self.step_sequencer_patterns {
-            let Some(track) = self.tracks.iter().find(|track| track.id == pattern.track_id) else {
+            let Some(track) = self
+                .tracks
+                .iter()
+                .find(|track| track.id == pattern.track_id)
+            else {
                 bail!("step-sequencer pattern references an unknown track");
             };
-            let unique_pitches = pattern
-                .lane_pitches
-                .iter()
-                .copied()
-                .collect::<HashSet<_>>();
+            let unique_pitches = pattern.lane_pitches.iter().copied().collect::<HashSet<_>>();
             if !matches!(track.track_type.as_str(), "Midi" | "MIDI" | "Instrument")
                 || pattern.lane_pitches.iter().any(|pitch| *pitch > 127)
                 || unique_pitches.len() != pattern.lane_pitches.len()
@@ -1434,10 +1520,8 @@ impl ProjectDocument {
                     .take(slot_index)
                     .filter(|plugin_type| **plugin_type == u32::MAX)
                     .count();
-                if track.sandbox_plugin_paths.get(sandbox_ordinal)
-                    != Some(&plugin.bundle_path)
-                    || track.sandbox_plugin_states.get(sandbox_ordinal)
-                        != Some(&plugin.state_blob)
+                if track.sandbox_plugin_paths.get(sandbox_ordinal) != Some(&plugin.bundle_path)
+                    || track.sandbox_plugin_states.get(sandbox_ordinal) != Some(&plugin.state_blob)
                 {
                     bail!(
                         "plugin instance {} disagrees with its sandbox slot state",
@@ -1452,8 +1536,7 @@ impl ProjectDocument {
                     plugin.instance_id
                 );
             }
-            if track.plugin_parameter_values.get(slot_index)
-                != Some(&plugin.parameter_values)
+            if track.plugin_parameter_values.get(slot_index) != Some(&plugin.parameter_values)
                 || track.plugin_bypasses.get(slot_index) != Some(&plugin.bypassed)
                 || track.plugin_gui_states.get(slot_index) != Some(&plugin.gui_state)
             {
@@ -1482,16 +1565,25 @@ impl ProjectDocument {
             bail!("plugin instances are not in canonical track/slot order");
         }
         let automation_points = self.tracks.iter().try_fold(0usize, |total, track| {
-            let count = track.volume_automation.len()
+            let count = track
+                .volume_automation
+                .len()
                 .checked_add(track.pan_automation.len())
                 .and_then(|count| count.checked_add(track.track_delay_automation.len()))
-                .and_then(|count| count.checked_add(
-                    track.plugin_automation.iter().try_fold(0usize, |subtotal, lane| {
-                        subtotal.checked_add(lane.points.len())
-                    })?,
-                ))
+                .and_then(|count| {
+                    count.checked_add(
+                        track
+                            .plugin_automation
+                            .iter()
+                            .try_fold(0usize, |subtotal, lane| {
+                                subtotal.checked_add(lane.points.len())
+                            })?,
+                    )
+                })
                 .ok_or_else(|| anyhow::anyhow!("automation point count overflow"))?;
-            total.checked_add(count).ok_or_else(|| anyhow::anyhow!("automation point count overflow"))
+            total
+                .checked_add(count)
+                .ok_or_else(|| anyhow::anyhow!("automation point count overflow"))
         })?;
         if automation_points > MAX_PROJECT_REGIONS {
             bail!("project contains too many automation points");
@@ -1534,10 +1626,16 @@ impl ProjectDocument {
                 for point in points {
                     point.validate()?;
                     if !(min_value..=max_value).contains(&point.value) {
-                        bail!("track {} automation value is outside its parameter range", track.id);
+                        bail!(
+                            "track {} automation value is outside its parameter range",
+                            track.id
+                        );
                     }
                     if previous.is_some_and(|time| point.time <= time) {
-                        bail!("track {} automation points are not strictly ordered", track.id);
+                        bail!(
+                            "track {} automation points are not strictly ordered",
+                            track.id
+                        );
                     }
                     previous = Some(point.time);
                 }
@@ -1565,8 +1663,7 @@ impl ProjectDocument {
             if !track_ids.contains(&note.track_id) {
                 bail!("MIDI note references unknown track {}", note.track_id);
             }
-            if note.region_id != 0
-                && region_track_ids.get(&note.region_id) != Some(&note.track_id)
+            if note.region_id != 0 && region_track_ids.get(&note.region_id) != Some(&note.track_id)
             {
                 bail!(
                     "MIDI note on track {} references unknown or mismatched region {}",
@@ -1878,7 +1975,8 @@ impl ProjectDocument {
                     error
                 )
             })?;
-            if !asset_path.is_absolute() && !canonical_asset.starts_with(&canonical_project_parent) {
+            if !asset_path.is_absolute() && !canonical_asset.starts_with(&canonical_project_parent)
+            {
                 bail!(
                     "region {} asset escapes the project directory: {}",
                     region.id,
@@ -1903,7 +2001,6 @@ impl ProjectDocument {
         }
         Ok(())
     }
-
 }
 
 #[cfg(test)]
@@ -1969,4 +2066,3 @@ mod mixer_snapshot_parameter_range_tests {
         }
     }
 }
-

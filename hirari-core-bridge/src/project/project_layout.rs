@@ -184,6 +184,9 @@ pub struct HirariLayoutTrack {
     pub spatial_x: f32,
     pub spatial_y: f32,
     pub spatial_z: f32,
+    pub midi_transpose: f32,
+    pub midi_velocity_shift: f32,
+    pub midi_velocity_scale: f32,
     pub plugin_gui_states: *const HirariLayoutByteBlock,
     pub plugin_gui_state_count: usize,
 }

@@ -211,6 +211,15 @@ pub(crate) unsafe fn gather_track(
         spatial_x: unsafe { crate::track_runtime::hirari_track_runtime_spatial(runtime, 0) },
         spatial_y: unsafe { crate::track_runtime::hirari_track_runtime_spatial(runtime, 1) },
         spatial_z: unsafe { crate::track_runtime::hirari_track_runtime_spatial(runtime, 2) },
+        midi_transpose: unsafe {
+            crate::track_runtime::hirari_track_runtime_midi_modifier(runtime.cast_const(), 0)
+        },
+        midi_velocity_shift: unsafe {
+            crate::track_runtime::hirari_track_runtime_midi_modifier(runtime.cast_const(), 1)
+        },
+        midi_velocity_scale: unsafe {
+            crate::track_runtime::hirari_track_runtime_midi_modifier(runtime.cast_const(), 2)
+        },
     };
     let frozen_length =
         unsafe { crate::track_frozen_store::hirari_track_frozen_store_path_len(frozen) };

@@ -363,6 +363,37 @@ pub unsafe extern "C" fn hirari_track_set_spatial(track: *mut c_void, x: f32, y:
     track.mark_layout();
 }
 
+/// Sets the per-track MIDI modifiers (transpose semitones -48..=48,
+/// velocity shift -100..=100, velocity scale 0.25..=4.0); an invalid
+/// value refuses before the edit begins.
+///
+/// # Safety
+/// `track` is null or a live track object.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_track_set_midi_modifiers(
+    track: *mut c_void,
+    transpose: f32,
+    velocity_shift: f32,
+    velocity_scale: f32,
+) -> bool {
+    let Some(track) = track_ref(track) else {
+        return false;
+    };
+    if !unsafe {
+        crate::track_runtime::hirari_track_runtime_set_midi_modifiers(
+            track.runtime,
+            transpose,
+            velocity_shift,
+            velocity_scale,
+        )
+    } {
+        return false;
+    }
+    track.begin_edit();
+    track.mark_layout();
+    true
+}
+
 /// # Safety
 /// `track` is null or a live track object and `left`/`right` each hold `taps`
 /// samples when they are not null.

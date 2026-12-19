@@ -14,6 +14,7 @@ mod history_card;
 mod markers_card;
 mod master_card;
 mod midi_learn_card;
+mod midi_modifiers_card;
 mod mixer_snapshots;
 pub(crate) mod mixer_strips;
 mod moufu_card;

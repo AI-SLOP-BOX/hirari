@@ -118,6 +118,9 @@ pub struct TrackRuntime {
     spatial_x: AtomicU32,
     spatial_y: AtomicU32,
     spatial_z: AtomicU32,
+    midi_transpose: AtomicU32,
+    midi_velocity_shift: AtomicU32,
+    midi_velocity_scale: AtomicU32,
     low_gain: AtomicU32,
     high_gain: AtomicU32,
     low_state_left: AtomicU32,
@@ -148,6 +151,26 @@ fn stored(value: f32) -> AtomicU32 {
 
 fn read(state: &AtomicU32) -> f32 {
     f32::from_bits(state.load(Ordering::Relaxed))
+}
+
+/// Bounds for the per-track MIDI modifiers (Cubase-style transpose,
+/// velocity shift and velocity scale).
+pub const MIDI_MODIFIER_MAX_TRANSPOSE: f32 = 48.0;
+pub const MIDI_MODIFIER_MAX_VELOCITY_SHIFT: f32 = 100.0;
+pub const MIDI_MODIFIER_MIN_SCALE: f32 = 0.25;
+pub const MIDI_MODIFIER_MAX_SCALE: f32 = 4.0;
+
+impl TrackRuntime {
+    /// The published MIDI modifiers as `(transpose_semitones,
+    /// velocity_shift, velocity_scale)`; the realtime note callback
+    /// reads this on every note-on/note-off.
+    pub(crate) fn midi_modifiers(&self) -> (f32, f32, f32) {
+        (
+            read(&self.midi_transpose),
+            read(&self.midi_velocity_shift),
+            read(&self.midi_velocity_scale),
+        )
+    }
 }
 
 pub(crate) fn channels_of(handle: *mut c_void) -> (*const *mut f32, u32, u32) {
@@ -240,6 +263,9 @@ pub unsafe extern "C" fn hirari_track_runtime_create(
         spatial_x: stored(0.0),
         spatial_y: stored(0.0),
         spatial_z: stored(0.0),
+        midi_transpose: stored(0.0),
+        midi_velocity_shift: stored(0.0),
+        midi_velocity_scale: stored(1.0),
         low_gain: stored(1.0),
         high_gain: stored(1.0),
         low_state_left: stored(0.0),
@@ -431,6 +457,58 @@ pub unsafe extern "C" fn hirari_track_runtime_pdc_requested(state: *mut c_void) 
 pub unsafe extern "C" fn hirari_track_runtime_track_delay_samples(state: *mut c_void) -> u32 {
     runtime(state).map_or(0, |runtime| {
         runtime.track_delay_samples.load(Ordering::Acquire)
+    })
+}
+
+/// Publishes the track MIDI modifiers. Refuses non-finite or
+/// out-of-range values (transpose -48..=48, velocity shift
+/// -100..=100, velocity scale 0.25..=4.0) and leaves the state alone.
+///
+/// # Safety
+/// `state` is a live runtime.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_track_runtime_set_midi_modifiers(
+    state: *mut c_void,
+    transpose: f32,
+    velocity_shift: f32,
+    velocity_scale: f32,
+) -> bool {
+    if !transpose.is_finite()
+        || !velocity_shift.is_finite()
+        || !velocity_scale.is_finite()
+        || !(-MIDI_MODIFIER_MAX_TRANSPOSE..=MIDI_MODIFIER_MAX_TRANSPOSE).contains(&transpose)
+        || !(-MIDI_MODIFIER_MAX_VELOCITY_SHIFT..=MIDI_MODIFIER_MAX_VELOCITY_SHIFT)
+            .contains(&velocity_shift)
+        || !(MIDI_MODIFIER_MIN_SCALE..=MIDI_MODIFIER_MAX_SCALE).contains(&velocity_scale)
+    {
+        return false;
+    }
+    let Some(runtime) = runtime(state) else {
+        return false;
+    };
+    runtime
+        .midi_transpose
+        .store(transpose.to_bits(), Ordering::Relaxed);
+    runtime
+        .midi_velocity_shift
+        .store(velocity_shift.to_bits(), Ordering::Relaxed);
+    runtime
+        .midi_velocity_scale
+        .store(velocity_scale.to_bits(), Ordering::Relaxed);
+    true
+}
+
+/// # Safety
+/// `state` is a live runtime.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_track_runtime_midi_modifier(
+    state: *const c_void,
+    kind: u32,
+) -> f32 {
+    runtime(state.cast_mut()).map_or(if kind == 2 { 1.0 } else { 0.0 }, |runtime| match kind {
+        0 => read(&runtime.midi_transpose),
+        1 => read(&runtime.midi_velocity_shift),
+        _ => read(&runtime.midi_velocity_scale),
     })
 }
 

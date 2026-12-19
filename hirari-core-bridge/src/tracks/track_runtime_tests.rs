@@ -157,7 +157,16 @@ fn prepare_refuses_rates_outside_the_shared_range_without_resizing() {
         assert!(!strip.is_null());
         let strip_rate = hirari_channel_strip_sample_rate(strip);
         assert_eq!(hirari_audio_buffer_storage_samples(work), 0);
-        for rejected in [0.0, -1.0, 100.0, 7_999.9, 384_000.1, 1.0e9, f64::NAN, f64::INFINITY] {
+        for rejected in [
+            0.0,
+            -1.0,
+            100.0,
+            7_999.9,
+            384_000.1,
+            1.0e9,
+            f64::NAN,
+            f64::INFINITY,
+        ] {
             assert_eq!(
                 hirari_track_runtime_prepare(runtime, ptr::null_mut(), rejected, 512),
                 TrackPrepare::Ready.status(),

@@ -371,9 +371,7 @@ impl TrackRuntime {
             }
             if live_output {
                 if unsafe {
-                    crate::track_frozen_store::hirari_track_frozen_store_is_wet(
-                        self.frozen_store,
-                    )
+                    crate::track_frozen_store::hirari_track_frozen_store_is_wet(self.frozen_store)
                 } {
                     // Wet freeze: the snapshot was captured post-strip
                     // (finalize applied during capture), so re-running
@@ -393,11 +391,7 @@ impl TrackRuntime {
                         ] {
                             if let Some(tap) = tap {
                                 unsafe {
-                                    ptr::copy_nonoverlapping(
-                                        work.left,
-                                        tap.left,
-                                        frames as usize,
-                                    );
+                                    ptr::copy_nonoverlapping(work.left, tap.left, frames as usize);
                                     ptr::copy_nonoverlapping(
                                         work.right,
                                         tap.right,

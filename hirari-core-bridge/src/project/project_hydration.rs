@@ -35,11 +35,7 @@ const MAX_FREEZE_FILE_HEADER_ALLOWANCE: u64 = 1024 * 1024;
 /// `O_NONBLOCK` open flag, so the decision still rests on the
 /// followed metadata plus the opened file's own metadata, with the
 /// running byte budget as the hard bound.
-fn stream_frozen_cache_checksum(
-    path: &str,
-    track_id: u32,
-    byte_budget: u64,
-) -> Result<u64> {
+fn stream_frozen_cache_checksum(path: &str, track_id: u32, byte_budget: u64) -> Result<u64> {
     use std::io::Read;
 
     // Early refuse on followed metadata (a symlink to a regular file
@@ -50,14 +46,10 @@ fn stream_frozen_cache_checksum(
     let metadata = std::fs::metadata(path)
         .with_context(|| format!("frozen audio cache is unreadable: {path}"))?;
     if !metadata.is_file() {
-        bail!(
-            "frozen audio cache is not a regular file for track {track_id}: {path}"
-        );
+        bail!("frozen audio cache is not a regular file for track {track_id}: {path}");
     }
     if metadata.len() > byte_budget {
-        bail!(
-            "frozen audio cache exceeds its size budget for track {track_id}: {path}"
-        );
+        bail!("frozen audio cache exceeds its size budget for track {track_id}: {path}");
     }
     #[cfg(unix)]
     let mut file = {
@@ -81,23 +73,17 @@ fn stream_frozen_cache_checksum(
         // `S_ISREG` in mask form: not every `libc` target exports the
         // `S_ISREG` predicate function.
         if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
-            bail!(
-                "frozen audio cache is not a regular file for track {track_id}: {path}"
-            );
+            bail!("frozen audio cache is not a regular file for track {track_id}: {path}");
         }
         if stat.st_size < 0 || stat.st_size as u64 > byte_budget {
-            bail!(
-                "frozen audio cache exceeds its size budget for track {track_id}: {path}"
-            );
+            bail!("frozen audio cache exceeds its size budget for track {track_id}: {path}");
         }
         // Restore blocking semantics for the streaming loop; the fd is
         // a validated regular file, so reads would not block either
         // way, but the flag must not leak into later descriptor reuse.
         let fd = file.as_raw_fd();
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-        if flags < 0
-            || unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0
-        {
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0 {
             bail!("frozen audio cache is unreadable: {path}");
         }
         file
@@ -110,14 +96,10 @@ fn stream_frozen_cache_checksum(
             .metadata()
             .with_context(|| format!("frozen audio cache is unreadable: {path}"))?;
         if !opened.is_file() {
-            bail!(
-                "frozen audio cache is not a regular file for track {track_id}: {path}"
-            );
+            bail!("frozen audio cache is not a regular file for track {track_id}: {path}");
         }
         if opened.len() > byte_budget {
-            bail!(
-                "frozen audio cache exceeds its size budget for track {track_id}: {path}"
-            );
+            bail!("frozen audio cache exceeds its size budget for track {track_id}: {path}");
         }
         file
     };
@@ -135,9 +117,7 @@ fn stream_frozen_cache_checksum(
             .checked_add(read as u64)
             .ok_or_else(|| anyhow::anyhow!("frozen audio cache size overflows"))?;
         if read_total > byte_budget {
-            bail!(
-                "frozen audio cache exceeds its size budget for track {track_id}: {path}"
-            );
+            bail!("frozen audio cache exceeds its size budget for track {track_id}: {path}");
         }
         digest.update(&buffer[..read]);
     }
@@ -252,11 +232,8 @@ impl ProjectDocument {
                 let byte_budget = claimed_bytes
                     .checked_add(MAX_FREEZE_FILE_HEADER_ALLOWANCE)
                     .ok_or_else(|| anyhow::anyhow!("freeze artifact size overflows"))?;
-                let content_checksum = stream_frozen_cache_checksum(
-                    &track.frozen_path,
-                    track_id,
-                    byte_budget,
-                )?;
+                let content_checksum =
+                    stream_frozen_cache_checksum(&track.frozen_path, track_id, byte_budget)?;
                 freeze_artifacts.push(FreezeArtifactContract {
                     track_id,
                     project_generation: 1,
@@ -276,6 +253,9 @@ impl ProjectDocument {
                 spatial_x: track.spatial_x,
                 spatial_y: track.spatial_y,
                 spatial_z: track.spatial_z,
+                midi_transpose: track.midi_transpose,
+                midi_velocity_shift: track.midi_velocity_shift,
+                midi_velocity_scale: track.midi_velocity_scale,
                 muted: track.muted,
                 solo: track.solo,
                 record_armed: track.record_armed,
@@ -302,11 +282,16 @@ impl ProjectDocument {
                     .map(|encoded| decode_hex(encoded))
                     .collect::<Result<Vec<_>>>()?,
                 plugin_gui_states: {
-                    let decoded = track.plugin_gui_state_hex
+                    let decoded = track
+                        .plugin_gui_state_hex
                         .iter()
                         .map(|encoded| decode_hex(encoded))
                         .collect::<Result<Vec<_>>>()?;
-                    if decoded.is_empty() { vec![Vec::new(); track.plugin_types.len()] } else { decoded }
+                    if decoded.is_empty() {
+                        vec![Vec::new(); track.plugin_types.len()]
+                    } else {
+                        decoded
+                    }
                 },
                 plugin_state_versions: state_versions(
                     &track.plugin_state_versions,
@@ -322,19 +307,28 @@ impl ProjectDocument {
                     &track.sandbox_plugin_state_versions,
                     track.sandbox_plugin_state_hex.len(),
                 )?,
-                expression_map: track.expression_map.iter().cloned().map(|mut entry| {
-                    if entry.name.trim().is_empty() {
-                        entry.name = format!("Articulation {}", entry.articulation_id);
-                    }
-                    if entry.outputs.is_empty() {
-                        if let Some(note) = entry.keyswitch_pitch {
-                            entry.outputs.push(crate::project_contracts::ExpressionMapOutput::KeySwitch {
-                                note, velocity: 127, length_ticks: 0,
-                            });
+                expression_map: track
+                    .expression_map
+                    .iter()
+                    .cloned()
+                    .map(|mut entry| {
+                        if entry.name.trim().is_empty() {
+                            entry.name = format!("Articulation {}", entry.articulation_id);
                         }
-                    }
-                    entry
-                }).collect(),
+                        if entry.outputs.is_empty() {
+                            if let Some(note) = entry.keyswitch_pitch {
+                                entry.outputs.push(
+                                    crate::project_contracts::ExpressionMapOutput::KeySwitch {
+                                        note,
+                                        velocity: 127,
+                                        length_ticks: 0,
+                                    },
+                                );
+                            }
+                        }
+                        entry
+                    })
+                    .collect(),
                 expression_map_pro: track.expression_map_pro.clone(),
             });
             for region in track.regions {
@@ -433,63 +427,71 @@ impl ProjectDocument {
             for (slot_index, plugin_type) in track.plugin_types.iter().copied().enumerate() {
                 let mut vendor: Option<String> = None;
                 let mut plugin_version = String::new();
-                let (mut format, mut bundle_path, mut plugin_id, state_blob, capability, mut binary_hash) =
-                    if plugin_type == u32::MAX {
-                        let path = track
-                            .sandbox_plugin_paths
-                            .get(sandbox_index)
+                let (
+                    mut format,
+                    mut bundle_path,
+                    mut plugin_id,
+                    state_blob,
+                    capability,
+                    mut binary_hash,
+                ) = if plugin_type == u32::MAX {
+                    let path = track
+                        .sandbox_plugin_paths
+                        .get(sandbox_index)
+                        .cloned()
+                        .unwrap_or_default();
+                    let id = std::path::Path::new(&path)
+                        .file_stem()
+                        .and_then(|value| value.to_str())
+                        .filter(|value| !value.is_empty())
+                        .unwrap_or("external-plugin")
+                        .to_owned();
+                    let state = track
+                        .sandbox_plugin_states
+                        .get(sandbox_index)
+                        .cloned()
+                        .unwrap_or_default();
+                    let binary_hash =
+                        crate::plugin_catalog::binary_hash_for_path(&path).unwrap_or_default();
+                    sandbox_index += 1;
+                    (
+                        plugin_format_for_path(&path),
+                        path,
+                        id,
+                        state,
+                        "sandbox".to_owned(),
+                        binary_hash,
+                    )
+                } else {
+                    (
+                        PluginFormat::BuiltIn,
+                        format!("builtin://{plugin_type}"),
+                        format!("builtin:{plugin_type}"),
+                        track
+                            .plugin_states
+                            .get(slot_index)
                             .cloned()
-                            .unwrap_or_default();
-                        let id = std::path::Path::new(&path)
-                            .file_stem()
-                            .and_then(|value| value.to_str())
-                            .filter(|value| !value.is_empty())
-                            .unwrap_or("external-plugin")
-                            .to_owned();
-                        let state = track
-                            .sandbox_plugin_states
-                            .get(sandbox_index)
-                            .cloned()
-                            .unwrap_or_default();
-                        let binary_hash = crate::plugin_catalog::binary_hash_for_path(&path)
-                            .unwrap_or_default();
-                        sandbox_index += 1;
-                        (
-                            plugin_format_for_path(&path),
-                            path,
-                            id,
-                            state,
-                            "sandbox".to_owned(),
-                            binary_hash,
-                        )
-                    } else {
-                        (
-                            PluginFormat::BuiltIn,
-                            format!("builtin://{plugin_type}"),
-                            format!("builtin:{plugin_type}"),
-                            track
-                                .plugin_states
-                                .get(slot_index)
-                                .cloned()
-                                .unwrap_or_default(),
-                            "builtin".to_owned(),
-                            String::new(),
-                        )
-                    };
+                            .unwrap_or_default(),
+                        "builtin".to_owned(),
+                        String::new(),
+                    )
+                };
                 // A placeholder slot re-emits its stored identity verbatim:
                 // the file-stem plugin id and the freshly computed hash of a
                 // path that does not exist on this machine would both be
                 // wrong (empty hash, derived id) and would break relink.
-                if let Some(entry) = missing_plugin_placeholder_for_path(&bundle_path).or_else(|| {
-                    // The track overlay above already replaced the marker
-                    // path with the stored one, so match the record by its
-                    // (native track, slot, stored path) identity instead.
-                    missing_plugin_placeholder_for_stored_slot(
-                        track.id,
-                        slot_index as u32,
-                        &bundle_path,
-                    )
-                }) {
+                if let Some(entry) =
+                    missing_plugin_placeholder_for_path(&bundle_path).or_else(|| {
+                        // The track overlay above already replaced the marker
+                        // path with the stored one, so match the record by its
+                        // (native track, slot, stored path) identity instead.
+                        missing_plugin_placeholder_for_stored_slot(
+                            track.id,
+                            slot_index as u32,
+                            &bundle_path,
+                        )
+                    })
+                {
                     format = plugin_format_for_path(&entry.stored_path);
                     bundle_path = entry.stored_path.clone();
                     plugin_id = entry.plugin_id.clone();
@@ -526,12 +528,20 @@ impl ProjectDocument {
                         .unwrap_or_default(),
                     latency_samples: 0,
                     state_blob,
-                    gui_state: track.plugin_gui_states.get(slot_index).cloned().unwrap_or_default(),
+                    gui_state: track
+                        .plugin_gui_states
+                        .get(slot_index)
+                        .cloned()
+                        .unwrap_or_default(),
                     // Derived instances start closed; the save path
                     // stamps the load-stashed/live attached set via
                     // `stamp_plugin_editor_open`.
                     editor_open: false,
-                    bypassed: track.plugin_bypasses.get(slot_index).copied().unwrap_or(false),
+                    bypassed: track
+                        .plugin_bypasses
+                        .get(slot_index)
+                        .copied()
+                        .unwrap_or(false),
                     offline: false,
                     quarantined: false,
                     binary_hash,
@@ -646,10 +656,7 @@ pub(crate) fn resolve_media_path(
 /// component is returned literally so document validation keeps
 /// refusing escaping paths instead of this helper laundering them into
 /// absolute ones.
-pub(crate) fn canonical_media_path(
-    path: &str,
-    project_dir: Option<&std::path::Path>,
-) -> String {
+pub(crate) fn canonical_media_path(path: &str, project_dir: Option<&std::path::Path>) -> String {
     if path.is_empty() || path.contains('\0') {
         return path.to_owned();
     }
@@ -778,8 +785,12 @@ static PLACEHOLDER_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 /// diagnostics of the project it failed to replace.
 pub(crate) fn begin_plugin_load_diagnostics(engine_host: usize) {
     let mut pending = lock_diagnostics(pending_plugin_load_diagnostics());
-    pending.missing.retain(|entry| entry.engine_host != engine_host);
-    pending.changed.retain(|entry| entry.engine_host != engine_host);
+    pending
+        .missing
+        .retain(|entry| entry.engine_host != engine_host);
+    pending
+        .changed
+        .retain(|entry| entry.engine_host != engine_host);
 }
 
 /// Promotes the pending diagnostics of a successful load to the active set
@@ -787,8 +798,12 @@ pub(crate) fn begin_plugin_load_diagnostics(engine_host: usize) {
 pub(crate) fn commit_plugin_load_diagnostics(engine_host: usize) {
     let pending = lock_diagnostics(pending_plugin_load_diagnostics());
     let mut active = lock_diagnostics(active_plugin_load_diagnostics());
-    active.missing.retain(|entry| entry.engine_host != engine_host);
-    active.changed.retain(|entry| entry.engine_host != engine_host);
+    active
+        .missing
+        .retain(|entry| entry.engine_host != engine_host);
+    active
+        .changed
+        .retain(|entry| entry.engine_host != engine_host);
     let moved_missing: Vec<MissingPluginPlaceholder> = pending
         .missing
         .iter()
@@ -807,9 +822,7 @@ pub(crate) fn commit_plugin_load_diagnostics(engine_host: usize) {
 
 /// Records one missing slot in the pending set and returns the synthetic
 /// placeholder path to insert into the chain.
-pub(crate) fn register_missing_plugin_placeholder(
-    mut entry: MissingPluginPlaceholder,
-) -> String {
+pub(crate) fn register_missing_plugin_placeholder(mut entry: MissingPluginPlaceholder) -> String {
     let sequence = PLACEHOLDER_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     entry.placeholder_path = format!("{MISSING_PLUGIN_PLACEHOLDER_PREFIX}{sequence}");
     let placeholder_path = entry.placeholder_path.clone();
@@ -845,7 +858,9 @@ pub(crate) fn register_changed_plugin(entry: ChangedPlugin) {
 }
 
 /// Active missing slots for one engine, in registration (slot) order.
-pub(crate) fn active_missing_plugin_placeholders(engine_host: usize) -> Vec<MissingPluginPlaceholder> {
+pub(crate) fn active_missing_plugin_placeholders(
+    engine_host: usize,
+) -> Vec<MissingPluginPlaceholder> {
     lock_diagnostics(active_plugin_load_diagnostics())
         .missing
         .iter()
@@ -942,7 +957,10 @@ mod canonical_media_path_tests {
 
         // Under the project dir: stored relative, with `/` separators.
         let stored = canonical_media_path(&inside.to_string_lossy(), Some(&project_dir));
-        assert_eq!(stored, "audio/take.wav", "under-project media must relativize");
+        assert_eq!(
+            stored, "audio/take.wav",
+            "under-project media must relativize"
+        );
 
         // Already-relative input under the project dir stays the same
         // relative form (idempotent second save).
@@ -950,8 +968,7 @@ mod canonical_media_path_tests {
         assert_eq!(stored_again, stored, "relativizing must be idempotent");
 
         // Outside the project dir: canonical absolute, never relative.
-        let stored_outside =
-            canonical_media_path(&outside.to_string_lossy(), Some(&project_dir));
+        let stored_outside = canonical_media_path(&outside.to_string_lossy(), Some(&project_dir));
         assert!(
             std::path::Path::new(&stored_outside).is_absolute(),
             "outside-project media must stay absolute: {stored_outside}"
@@ -997,8 +1014,7 @@ mod canonical_media_path_tests {
         let root = fixture_dir("layout-for-project");
         let project_dir = root.join("proj");
         let inside = project_dir.join("audio").join("take.wav");
-        std::fs::create_dir_all(inside.parent().expect("audio parent"))
-            .expect("audio fixture dir");
+        std::fs::create_dir_all(inside.parent().expect("audio parent")).expect("audio fixture dir");
         std::fs::write(&inside, b"inside").expect("inside fixture");
         let layout = format!(
             r#"[{{"id":7,"name":"Keys","regions":[{{"id":3,"name":"Take","start":0,"len":2048,"path":{}}}]}}]"#,
@@ -1020,9 +1036,8 @@ mod canonical_media_path_tests {
         );
 
         // The project-less derivation keeps the layout's path verbatim.
-        let plain =
-            ProjectDocument::from_layout_json("Demo", 120.0, 48_000.0, &layout)
-                .expect("plain layout must build");
+        let plain = ProjectDocument::from_layout_json("Demo", 120.0, 48_000.0, &layout)
+            .expect("plain layout must build");
         assert_eq!(plain.regions[0].path, inside.to_string_lossy().into_owned());
 
         let _ = std::fs::remove_dir_all(&root);
@@ -1097,8 +1112,8 @@ mod canonical_media_path_tests {
             .expect("mkfifo must run");
         assert!(status.success(), "mkfifo fixture must be created");
         let layout = frozen_layout_json(&fifo.to_string_lossy(), 48_000);
-        let error = hydrate_with_timeout(layout)
-            .expect_err("a FIFO must not hydrate as a frozen cache");
+        let error =
+            hydrate_with_timeout(layout).expect_err("a FIFO must not hydrate as a frozen cache");
         assert!(
             error.to_string().contains("not a regular file"),
             "FIFO refusal must come from the regular-file gate: {error}"
@@ -1117,8 +1132,8 @@ mod canonical_media_path_tests {
         file.set_len(2 * 1024 * 1024).expect("sparse cache fixture");
         drop(file);
         let layout = frozen_layout_json(&cache.to_string_lossy(), 8);
-        let error = hydrate_with_timeout(layout)
-            .expect_err("an oversized frozen cache must be refused");
+        let error =
+            hydrate_with_timeout(layout).expect_err("an oversized frozen cache must be refused");
         assert!(
             error.to_string().contains("size budget"),
             "oversized refusal must come from the byte budget: {error}"
@@ -1131,12 +1146,13 @@ mod canonical_media_path_tests {
         let root = fixture_dir("frozen-claim");
         let cache = root.join("frozen.wav");
         std::fs::write(&cache, b"tiny").expect("cache fixture");
-        let layout =
-            frozen_layout_json(&cache.to_string_lossy(), MAX_FREEZE_SAMPLES + 1);
-        let error = hydrate_with_timeout(layout)
-            .expect_err("an over-cap frozen claim must be refused");
+        let layout = frozen_layout_json(&cache.to_string_lossy(), MAX_FREEZE_SAMPLES + 1);
+        let error =
+            hydrate_with_timeout(layout).expect_err("an over-cap frozen claim must be refused");
         assert!(
-            error.to_string().contains("frozen audio metadata is invalid"),
+            error
+                .to_string()
+                .contains("frozen audio metadata is invalid"),
             "over-cap refusal must name the metadata: {error}"
         );
         let _ = std::fs::remove_dir_all(&root);
@@ -1156,8 +1172,8 @@ mod canonical_media_path_tests {
         let link = root.join("frozen.wav");
         std::os::unix::fs::symlink(&target, &link).expect("symlink fixture");
         let layout = frozen_layout_json(&link.to_string_lossy(), 8);
-        let document = hydrate_with_timeout(layout)
-            .expect("a symlink to a regular frozen cache must hydrate");
+        let document =
+            hydrate_with_timeout(layout).expect("a symlink to a regular frozen cache must hydrate");
         assert_eq!(document.freeze_artifacts.len(), 1);
         assert_eq!(
             document.freeze_artifacts[0].content_checksum,

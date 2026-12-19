@@ -40,6 +40,9 @@ pub struct HirariLayoutTrackScalars {
     pub spatial_x: f32,
     pub spatial_y: f32,
     pub spatial_z: f32,
+    pub midi_transpose: f32,
+    pub midi_velocity_shift: f32,
+    pub midi_velocity_scale: f32,
 }
 
 /// The track's own Rust storages, read here through the `track_storage` op.
@@ -361,6 +364,9 @@ impl TrackScratch {
             spatial_x: scalars.spatial_x,
             spatial_y: scalars.spatial_y,
             spatial_z: scalars.spatial_z,
+            midi_transpose: scalars.midi_transpose,
+            midi_velocity_shift: scalars.midi_velocity_shift,
+            midi_velocity_scale: scalars.midi_velocity_scale,
             plugin_gui_states: if save_only {
                 self.plugin_gui_state_blocks.as_ptr()
             } else {

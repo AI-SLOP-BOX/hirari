@@ -83,8 +83,7 @@ pub(in crate::dawproject) fn build_tracks(
                     .and_then(|id| id.strip_prefix("builtin:"))
                     .and_then(|value| value.parse::<u32>().ok())
                     .filter(|plugin_type| {
-                        *plugin_type
-                            <= crate::internal_plugin_catalog::MAX_INTERNAL_PLUGIN_TYPE
+                        *plugin_type <= crate::internal_plugin_catalog::MAX_INTERNAL_PLUGIN_TYPE
                     });
                 let Some(plugin_type) = plugin_type else {
                     continue;
@@ -143,6 +142,9 @@ pub(in crate::dawproject) fn build_tracks(
             spatial_x: 0.0,
             spatial_y: 0.0,
             spatial_z: 0.0,
+            midi_transpose: None,
+            midi_velocity_shift: None,
+            midi_velocity_scale: None,
             muted,
             solo: channel
                 .and_then(|node| node.attribute("solo"))

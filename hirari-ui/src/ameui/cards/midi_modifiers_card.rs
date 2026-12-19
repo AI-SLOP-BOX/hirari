@@ -1,0 +1,197 @@
+//! Per-track MIDI modifiers card (MIDI page): transpose, velocity
+//! shift and velocity scale applied to note playback and live audition.
+use crate::ameui::*;
+
+impl HirariAmeApp {
+    pub(crate) fn midi_modifiers_card_view(&self) -> View {
+        let track_id = self
+            .selected_clip
+            .get()
+            .map(|(track, _)| track)
+            .unwrap_or_else(|| self.piano_track.get());
+        let state_json = self
+            .core
+            .as_ref()
+            .map(|core| core.track_midi_modifiers_json(track_id))
+            .unwrap_or_default();
+        let parsed: serde_json::Value =
+            serde_json::from_str(&state_json).unwrap_or(serde_json::Value::Null);
+        let ok = parsed["ok"].as_bool().unwrap_or(false);
+        let transpose = parsed["transpose"].as_f64().unwrap_or(0.0) as f32;
+        let velocity_shift = parsed["velocity_shift"].as_f64().unwrap_or(0.0) as f32;
+        let velocity_scale = parsed["velocity_scale"].as_f64().unwrap_or(1.0) as f32;
+
+        let modifier_button = |label: &'static str,
+                               action: &'static str,
+                               delta_transpose: f32,
+                               delta_shift: f32,
+                               delta_scale: f32|
+         -> View {
+            let core = self.core.clone();
+            let status = self.midi_modifier_status.clone();
+            ButtonView::new(label)
+                .action_id(action)
+                .secondary()
+                .disabled(self.core.is_none() || !ok)
+                .on_press(move |_| {
+                    let Some(core) = &core else {
+                        status.set("MIDI MODIFIERS UNAVAILABLE".to_owned());
+                        return;
+                    };
+                    let next_transpose = (transpose + delta_transpose).clamp(-48.0, 48.0);
+                    let next_shift = (velocity_shift + delta_shift).clamp(-100.0, 100.0);
+                    let next_scale = (velocity_scale + delta_scale).clamp(0.25, 4.0);
+                    if core.set_track_midi_modifiers(
+                        track_id,
+                        next_transpose,
+                        next_shift,
+                        next_scale,
+                    ) {
+                        status.set(format!(
+                            "MIDI MODIFIERS TRANSPOSE {next_transpose:+.0} VEL {next_shift:+.0} SCALE {next_scale:.2}"
+                        ));
+                    } else {
+                        status.set("MIDI MODIFIERS FAILED".to_owned());
+                    }
+                })
+                .into()
+        };
+        let transpose_down = modifier_button("TRANS -1", "midi_mod.transpose_down", -1.0, 0.0, 0.0);
+        let transpose_up = modifier_button("TRANS +1", "midi_mod.transpose_up", 1.0, 0.0, 0.0);
+        let velocity_down = modifier_button("VEL -10", "midi_mod.velocity_down", 0.0, -10.0, 0.0);
+        let velocity_up = modifier_button("VEL +10", "midi_mod.velocity_up", 0.0, 10.0, 0.0);
+        let scale_down = modifier_button("SCALE -0.10", "midi_mod.scale_down", 0.0, 0.0, -0.10);
+        let scale_up = modifier_button("SCALE +0.10", "midi_mod.scale_up", 0.0, 0.0, 0.10);
+
+        let reset_core = self.core.clone();
+        let reset_status = self.midi_modifier_status.clone();
+        let reset_button = ButtonView::new("RESET MODIFIERS")
+            .action_id("midi_mod.reset")
+            .secondary()
+            .disabled(self.core.is_none())
+            .tooltip("Clear transpose, velocity shift and velocity scale")
+            .on_press(move |_| {
+                let Some(core) = &reset_core else {
+                    reset_status.set("MIDI MODIFIERS UNAVAILABLE".to_owned());
+                    return;
+                };
+                reset_status.set(if core.reset_track_midi_modifiers(track_id) {
+                    "MIDI MODIFIERS RESET".to_owned()
+                } else {
+                    "MIDI MODIFIERS RESET FAILED".to_owned()
+                });
+            });
+
+        let mut rows = vec![View::HStack(vec![
+            icon("midi"),
+            View::Text("MIDI MODIFIERS".to_owned()),
+        ])];
+        if ok {
+            rows.push(View::Caption(format!(
+                "TRANSPOSE {transpose:+.0} st · VELOCITY {velocity_shift:+.0} · SCALE {velocity_scale:.2}×"
+            )));
+            rows.push(View::HStack(vec![
+                transpose_down,
+                transpose_up,
+                velocity_down,
+                velocity_up,
+            ]));
+            rows.push(View::HStack(vec![scale_down, scale_up]));
+            rows.push(View::HStack(vec![reset_button.into()]));
+        } else {
+            rows.push(View::Caption(
+                "SELECT A MIDI OR INSTRUMENT TRACK TO EDIT MIDI MODIFIERS".to_owned(),
+            ));
+        }
+        rows.push(View::Caption(self.midi_modifier_status.get()));
+        View::Card(vec![View::VStack(rows)])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn midi_modifiers_card_adjusts_and_resets_the_track_modifiers() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let track = core.add_midi_track();
+                assert_ne!(track, 0);
+                app.workspace_screen.set("MIDI".to_owned());
+                app.show_genesis.set(false);
+                app.show_midi_modifiers.set(true);
+                app.piano_track.set(track);
+                app.viewport_height.set(12000);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 12000,
+                    },
+                )
+                .unwrap();
+
+                let transpose_up = harness
+                    .find_button_by_action("midi_mod.transpose_up")
+                    .expect("transpose up button must paint");
+                assert!(harness.click_button(transpose_up).unwrap());
+                assert_eq!(
+                    harness.app().midi_modifier_status.get(),
+                    "MIDI MODIFIERS TRANSPOSE +1 VEL +0 SCALE 1.00"
+                );
+                let state: serde_json::Value =
+                    serde_json::from_str(&core.track_midi_modifiers_json(track))
+                        .expect("modifier JSON");
+                assert_eq!(state["transpose"], 1.0);
+                harness.refresh().unwrap();
+
+                let velocity_down = harness
+                    .find_button_by_action("midi_mod.velocity_down")
+                    .expect("velocity down button must paint");
+                assert!(harness.click_button(velocity_down).unwrap());
+                assert_eq!(
+                    harness.app().midi_modifier_status.get(),
+                    "MIDI MODIFIERS TRANSPOSE +1 VEL -10 SCALE 1.00"
+                );
+                harness.refresh().unwrap();
+
+                let scale_up = harness
+                    .find_button_by_action("midi_mod.scale_up")
+                    .expect("scale up button must paint");
+                assert!(harness.click_button(scale_up).unwrap());
+                assert_eq!(
+                    harness.app().midi_modifier_status.get(),
+                    "MIDI MODIFIERS TRANSPOSE +1 VEL -10 SCALE 1.10"
+                );
+                let state: serde_json::Value =
+                    serde_json::from_str(&core.track_midi_modifiers_json(track))
+                        .expect("modifier JSON");
+                assert_eq!(state["velocity_shift"], -10.0);
+                assert!((state["velocity_scale"].as_f64().unwrap() - 1.1).abs() < 1.0e-4);
+                harness.refresh().unwrap();
+
+                let reset = harness
+                    .find_button_by_action("midi_mod.reset")
+                    .expect("modifier reset button must paint");
+                assert!(harness.click_button(reset).unwrap());
+                assert_eq!(
+                    harness.app().midi_modifier_status.get(),
+                    "MIDI MODIFIERS RESET"
+                );
+                let state: serde_json::Value =
+                    serde_json::from_str(&core.track_midi_modifiers_json(track))
+                        .expect("modifier JSON");
+                assert_eq!(state["transpose"], 0.0);
+                assert_eq!(state["velocity_shift"], 0.0);
+                assert_eq!(state["velocity_scale"], 1.0);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+}

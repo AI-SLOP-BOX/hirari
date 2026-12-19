@@ -243,6 +243,15 @@ pub struct ProjectTrack {
     pub spatial_y: f32,
     #[serde(default)]
     pub spatial_z: f32,
+    /// Per-track MIDI modifiers (Cubase-style): transpose semitones,
+    /// velocity shift and velocity scale. Omitted when neutral so legacy
+    /// documents stay byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub midi_transpose: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub midi_velocity_shift: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub midi_velocity_scale: Option<f32>,
     pub muted: bool,
     pub solo: bool,
     #[serde(default)]
@@ -543,6 +552,12 @@ struct LayoutTrack {
     spatial_y: f32,
     #[serde(default)]
     spatial_z: f32,
+    #[serde(default)]
+    midi_transpose: Option<f32>,
+    #[serde(default)]
+    midi_velocity_shift: Option<f32>,
+    #[serde(default)]
+    midi_velocity_scale: Option<f32>,
     #[serde(default, alias = "mute")]
     muted: bool,
     #[serde(default)]

@@ -62,38 +62,48 @@ mod tests {
             ProjectDocument::from_layout_json("Stacks", 120.0, 48_000.0, "[]").expect("layout");
         let first = project.add_track("First", "Audio").unwrap();
         let second = project.add_track("Second", "Audio").unwrap();
-        project.track_stacks.push(crate::project_contracts::TrackStackContract {
-            id: 1,
-            name: "Stack".into(),
-            member_track_ids: vec![first, second],
-            master_gain: 0.0,
-            collapsed: false,
-        });
-        assert!(project.validate().is_ok(), "legacy documents may omit baselines");
         project
-            .track_stack_base_volumes
-            .push(crate::project_contracts::TrackStackBaseVolumeContract {
+            .track_stacks
+            .push(crate::project_contracts::TrackStackContract {
+                id: 1,
+                name: "Stack".into(),
+                member_track_ids: vec![first, second],
+                master_gain: 0.0,
+                collapsed: false,
+            });
+        assert!(
+            project.validate().is_ok(),
+            "legacy documents may omit baselines"
+        );
+        project.track_stack_base_volumes.push(
+            crate::project_contracts::TrackStackBaseVolumeContract {
                 track_id: first,
                 base_volume: 1.5,
-            });
-        assert!(project.validate().is_err(), "partial baselines must be rejected");
-        project
-            .track_stack_base_volumes
-            .push(crate::project_contracts::TrackStackBaseVolumeContract {
+            },
+        );
+        assert!(
+            project.validate().is_err(),
+            "partial baselines must be rejected"
+        );
+        project.track_stack_base_volumes.push(
+            crate::project_contracts::TrackStackBaseVolumeContract {
                 track_id: second,
                 base_volume: 1.25,
-            });
+            },
+        );
         assert!(project.validate().is_ok());
         project.track_stack_base_volumes[1].base_volume = f32::NAN;
         assert!(project.validate().is_err());
         project.track_stack_base_volumes[1].base_volume = 1.25;
-        project.track_stacks.push(crate::project_contracts::TrackStackContract {
-            id: 2,
-            name: "Overlapping Stack".into(),
-            member_track_ids: vec![first, second],
-            master_gain: 0.75,
-            collapsed: false,
-        });
+        project
+            .track_stacks
+            .push(crate::project_contracts::TrackStackContract {
+                id: 2,
+                name: "Overlapping Stack".into(),
+                member_track_ids: vec![first, second],
+                master_gain: 0.75,
+                collapsed: false,
+            });
         assert!(
             project.validate().is_ok(),
             "a track may be a member of multiple Stacks"
@@ -114,8 +124,7 @@ mod tests {
         std::fs::write(&wav, b"media-present-for-save-admission").unwrap();
         let layout = r#"[{"id":7,"name":"Keys","type":"Instrument","volume":0.8,"pan":-0.2,"mute":false,"solo":true,"record_armed":true,"phase_invert":true,"volume_automation":[{"time":0.0,"value":0.5,"curve":0.0},{"time":1.0,"value":0.8,"curve":0.1}],"pan_automation":[{"time":0.0,"value":0.5,"curve":0.0}],"plugin_types":[0],"plugin_bypass":[true],"plugin_parameter_values":[[0.25]],"plugin_state_hex":["00ff10"],"regions":[{"id":3,"name":"Take","start":256,"len":2048,"source_offset":256,"base_source_offset":0,"base_length":4096,"muted":false,"path":"audio/take.wav","clip_gain":0.75,"fade_in_samples":8,"fade_out_samples":16,"reverse":true,"warp_ratio":1.25,"pitch_semitones":-3.0,"loop_count":3}]}]"#
             .replace("audio/take.wav", &wav.to_string_lossy());
-        let document =
-            ProjectDocument::from_layout_json("Demo", 128.0, 48_000.0, &layout).unwrap();
+        let document = ProjectDocument::from_layout_json("Demo", 128.0, 48_000.0, &layout).unwrap();
         assert_eq!(document.tracks[0].plugin_types, vec![0]);
         assert_eq!(
             document.tracks[0].plugin_states,
@@ -152,8 +161,7 @@ mod tests {
         // No shape keys: legacy documents read back as Linear (0).
         let legacy = r#"[{"id":7,"name":"Keys","type":"Instrument","volume":0.8,"pan":-0.2,"mute":false,"solo":true,"record_armed":true,"phase_invert":true,"regions":[{"id":3,"name":"Take","start":256,"len":2048,"source_offset":256,"base_source_offset":0,"base_length":4096,"muted":false,"path":"audio/take.wav","clip_gain":0.75,"fade_in_samples":8,"fade_out_samples":16,"reverse":true,"warp_ratio":1.25,"pitch_semitones":-3.0,"loop_count":3}]}]"#
             .replace("audio/take.wav", &wav.to_string_lossy());
-        let document =
-            ProjectDocument::from_layout_json("Demo", 128.0, 48_000.0, &legacy).unwrap();
+        let document = ProjectDocument::from_layout_json("Demo", 128.0, 48_000.0, &legacy).unwrap();
         assert_eq!(document.regions[0].fade_in_shape, 0);
         assert_eq!(document.regions[0].fade_out_shape, 0);
         let saved = serde_json::to_string(&document).unwrap();
@@ -166,8 +174,7 @@ mod tests {
             r#""fade_out_samples":16,"#,
             r#""fade_out_samples":16,"fade_in_shape":3,"fade_out_shape":1,"#,
         );
-        let document =
-            ProjectDocument::from_layout_json("Demo", 128.0, 48_000.0, &shaped).unwrap();
+        let document = ProjectDocument::from_layout_json("Demo", 128.0, 48_000.0, &shaped).unwrap();
         assert_eq!(document.regions[0].fade_in_shape, 3);
         assert_eq!(document.regions[0].fade_out_shape, 1);
         let path = temp_path("hirari");
@@ -282,7 +289,10 @@ mod tests {
             1
         );
 
-        assert!(core.load_project(&native_text), "legacy native project opens");
+        assert!(
+            core.load_project(&native_text),
+            "legacy native project opens"
+        );
         let after_open = core
             .project_document_snapshot_v2("After open", 120.0)
             .expect("snapshot works");
@@ -352,10 +362,9 @@ mod tests {
         // Unset flag: the ordinary legacy load is unchanged (the ARUA
         // container carries no notes, so they are dropped on commit).
         cancel.store(false, std::sync::atomic::Ordering::SeqCst);
-        assert!(
-            core.load_project_with_outcome_cancellable(&native_text, &cancel)
-                .is_ok()
-        );
+        assert!(core
+            .load_project_with_outcome_cancellable(&native_text, &cancel)
+            .is_ok());
         assert_eq!(
             core.project_document_snapshot_v2("After open", 120.0)
                 .expect("snapshot works")
@@ -677,6 +686,9 @@ mod tests {
                 spatial_x: 0.0,
                 spatial_y: 0.0,
                 spatial_z: 0.0,
+                midi_transpose: None,
+                midi_velocity_shift: None,
+                midi_velocity_scale: None,
                 muted: false,
                 solo: false,
                 record_armed: false,
@@ -846,6 +858,9 @@ mod tests {
                 spatial_x: 0.0,
                 spatial_y: 0.0,
                 spatial_z: 0.0,
+                midi_transpose: None,
+                midi_velocity_shift: None,
+                midi_velocity_scale: None,
                 muted: false,
                 solo: false,
                 record_armed: false,
@@ -996,6 +1011,9 @@ mod tests {
                 spatial_x: 0.0,
                 spatial_y: 0.0,
                 spatial_z: 0.0,
+                midi_transpose: None,
+                midi_velocity_shift: None,
+                midi_velocity_scale: None,
                 muted: false,
                 solo: false,
                 record_armed: false,
@@ -1163,7 +1181,10 @@ mod tests {
         let mut short = pattern;
         short.lane_steps = [16, 128, 8, 128, 128, 4];
         let json = serde_json::to_string(&short).unwrap();
-        assert!(json.contains("\"lane_steps\":[16,128,8,128,128,4]"), "{json}");
+        assert!(
+            json.contains("\"lane_steps\":[16,128,8,128,128,4]"),
+            "{json}"
+        );
         let back: StepSequencerPatternContract = serde_json::from_str(&json).unwrap();
         assert_eq!(back.lane_steps, short.lane_steps);
     }
@@ -1172,30 +1193,52 @@ mod tests {
     fn key_signature_events_validate_and_resolve_at_beat() {
         // Batch 477: canonical strictly-increasing beats are
         // required; resolution falls back before the first event.
-        let ev = |beat: f64, fifths: i8, minor: bool| crate::project_contracts::KeySignatureEventContract {
-            beat,
-            fifths,
-            minor,
+        let ev = |beat: f64, fifths: i8, minor: bool| {
+            crate::project_contracts::KeySignatureEventContract {
+                beat,
+                fifths,
+                minor,
+            }
         };
         assert!(ev(0.0, 0, false).validate().is_ok());
         assert!(ev(-1.0, 0, false).validate().is_err());
         assert!(ev(0.0, 8, false).validate().is_err());
         assert!(ev(f64::NAN, 0, false).validate().is_err());
 
-        let fallback =
-            crate::project_contracts::KeySignatureContract::from_fifths(0, crate::project_contracts::KeySignatureMode::Major).unwrap();
+        let fallback = crate::project_contracts::KeySignatureContract::from_fifths(
+            0,
+            crate::project_contracts::KeySignatureMode::Major,
+        )
+        .unwrap();
         let events = vec![ev(4.0, 1, false), ev(8.0, -2, true)];
-        assert_eq!(crate::project_contracts::key_signature_at(&events, 0.0, fallback), fallback);
-        assert_eq!(crate::project_contracts::key_signature_at(&events, 3.99, fallback), fallback);
+        assert_eq!(
+            crate::project_contracts::key_signature_at(&events, 0.0, fallback),
+            fallback
+        );
+        assert_eq!(
+            crate::project_contracts::key_signature_at(&events, 3.99, fallback),
+            fallback
+        );
         assert_eq!(
             crate::project_contracts::key_signature_at(&events, 4.0, fallback),
-            crate::project_contracts::KeySignatureContract::from_fifths(1, crate::project_contracts::KeySignatureMode::Major).unwrap()
+            crate::project_contracts::KeySignatureContract::from_fifths(
+                1,
+                crate::project_contracts::KeySignatureMode::Major
+            )
+            .unwrap()
         );
         assert_eq!(
             crate::project_contracts::key_signature_at(&events, 100.0, fallback),
-            crate::project_contracts::KeySignatureContract::from_fifths(-2, crate::project_contracts::KeySignatureMode::Minor).unwrap()
+            crate::project_contracts::KeySignatureContract::from_fifths(
+                -2,
+                crate::project_contracts::KeySignatureMode::Minor
+            )
+            .unwrap()
         );
-        assert_eq!(crate::project_contracts::key_signature_at(&events, f64::NAN, fallback), fallback);
+        assert_eq!(
+            crate::project_contracts::key_signature_at(&events, f64::NAN, fallback),
+            fallback
+        );
 
         // Document validation: canonical order or refusal.
         let mut document =
@@ -1216,5 +1259,4 @@ mod tests {
         let json = serde_json::to_string(&document).unwrap();
         assert!(!json.contains("key_signature_events"), "{json}");
     }
-
 }

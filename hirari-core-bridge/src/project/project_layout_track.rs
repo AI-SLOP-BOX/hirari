@@ -501,6 +501,25 @@ pub(crate) unsafe fn write_track(writer: &mut LayoutWriter, track: &HirariLayout
     writer.number32(track.spatial_y);
     writer.raw(b",\"spatial_z\":");
     writer.number32(track.spatial_z);
+    // A zeroed fixture (Default layout tracks predating the fields) is
+    // treated as the neutral scale 1.0, so default layouts keep the
+    // legacy byte-identical form.
+    let midi_velocity_scale = if (0.25..=4.0).contains(&track.midi_velocity_scale) {
+        track.midi_velocity_scale
+    } else {
+        1.0
+    };
+    if track.midi_transpose != 0.0
+        || track.midi_velocity_shift != 0.0
+        || (midi_velocity_scale - 1.0).abs() > 1.0e-9
+    {
+        writer.raw(b",\"midi_transpose\":");
+        writer.number32(track.midi_transpose);
+        writer.raw(b",\"midi_velocity_shift\":");
+        writer.number32(track.midi_velocity_shift);
+        writer.raw(b",\"midi_velocity_scale\":");
+        writer.number32(midi_velocity_scale);
+    }
     writer.raw(b",\"mute\":");
     writer.boolean(track.muted);
     writer.raw(b",\"solo\":");

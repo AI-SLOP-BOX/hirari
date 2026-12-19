@@ -40,6 +40,43 @@ pub unsafe extern "C" fn hirari_track_set_spatial_position(
     true
 }
 
+/// Sets per-track MIDI modifiers after validating their ranges and
+/// finiteness before the track is looked up.
+pub unsafe extern "C" fn hirari_track_set_midi_modifiers(
+    host: *mut c_void,
+    track_id: u32,
+    transpose: f32,
+    velocity_shift: f32,
+    velocity_scale: f32,
+) -> bool {
+    if !transpose.is_finite()
+        || !velocity_shift.is_finite()
+        || !velocity_scale.is_finite()
+        || !(-crate::track_runtime::MIDI_MODIFIER_MAX_TRANSPOSE
+            ..=crate::track_runtime::MIDI_MODIFIER_MAX_TRANSPOSE)
+            .contains(&transpose)
+        || !(-crate::track_runtime::MIDI_MODIFIER_MAX_VELOCITY_SHIFT
+            ..=crate::track_runtime::MIDI_MODIFIER_MAX_VELOCITY_SHIFT)
+            .contains(&velocity_shift)
+        || !(crate::track_runtime::MIDI_MODIFIER_MIN_SCALE
+            ..=crate::track_runtime::MIDI_MODIFIER_MAX_SCALE)
+            .contains(&velocity_scale)
+    {
+        return false;
+    }
+    let Some(session) = TrackSession::open(host, track_id) else {
+        return false;
+    };
+    unsafe {
+        crate::engine_track::hirari_track_set_midi_modifiers(
+            session.track(),
+            transpose,
+            velocity_shift,
+            velocity_scale,
+        )
+    }
+}
+
 /// Installs one stereo HRTF kernel. The two taps have to describe the same
 /// length and neither may be missing: a half kernel would steer the panner with
 /// one ear's data.

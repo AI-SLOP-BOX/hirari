@@ -1,6 +1,21 @@
 //! Engine block state edit ops, split out of engine_block_host.rs.
 use super::*;
 
+/// Applies a per-track MIDI transpose to a note pitch (both note-on
+/// and note-off use this so the held voice is released on the same
+/// transposed key).
+fn modified_note_pitch(pitch: u8, transpose: i32) -> u8 {
+    (i32::from(pitch) + transpose).clamp(0, 127) as u8
+}
+
+/// Applies the per-track velocity scale then shift, clamped to the
+/// MIDI note-on range 1..=127 (a zero velocity would mean note-off).
+fn modified_note_velocity(velocity: u8, shift: f32, scale: f32) -> u8 {
+    ((f32::from(velocity) * scale) + shift)
+        .round()
+        .clamp(1.0, 127.0) as u8
+}
+
 impl EngineBlockState {
     /// The device format the graph was last prepared for. The engine used to hold
     /// its own copy and pass it in as an argument on every block.
@@ -168,6 +183,29 @@ impl EngineBlockState {
         unsafe { hirari_midi_buffer_add(midi, offset, bytes.as_ptr(), size, 0) };
     }
 
+    fn midi_modifiers(&self, track: *mut c_void) -> (i32, f32, f32) {
+        let Some(runtime) = self.runtime(track) else {
+            return (0, 0.0, 1.0);
+        };
+        let (transpose, velocity_shift, velocity_scale) = runtime.midi_modifiers();
+        let transpose = if transpose.is_finite() && velocity_scale.is_finite() {
+            transpose.round() as i32
+        } else {
+            0
+        };
+        let velocity_shift = if velocity_shift.is_finite() {
+            velocity_shift
+        } else {
+            0.0
+        };
+        let velocity_scale = if velocity_scale.is_finite() && velocity_scale > 0.0 {
+            velocity_scale
+        } else {
+            1.0
+        };
+        (transpose, velocity_shift, velocity_scale)
+    }
+
     pub(super) fn note_on(
         &self,
         track: *mut c_void,
@@ -177,6 +215,9 @@ impl EngineBlockState {
         offset: u64,
         articulation: u8,
     ) {
+        let (transpose, velocity_shift, velocity_scale) = self.midi_modifiers(track);
+        let pitch = modified_note_pitch(pitch, transpose);
+        let velocity = modified_note_velocity(velocity, velocity_shift, velocity_scale);
         let state = self.articulation(track);
         if state.is_null() {
             return;
@@ -205,6 +246,8 @@ impl EngineBlockState {
         offset: u64,
         articulation: u8,
     ) {
+        let (transpose, ..) = self.midi_modifiers(track);
+        let pitch = modified_note_pitch(pitch, transpose);
         let state = self.articulation(track);
         if state.is_null() {
             return;
@@ -588,5 +631,24 @@ impl EngineBlockState {
         if !offline && self.test_tone.load(Ordering::Relaxed) {
             unsafe { hirari_audio_test_tone_render(left, right, frames, playhead, sample_rate) };
         }
+    }
+}
+
+#[cfg(test)]
+mod midi_modifier_math_tests {
+    use super::{modified_note_pitch, modified_note_velocity};
+
+    #[test]
+    fn midi_modifier_math_transposes_and_scales_within_midi_bounds() {
+        assert_eq!(modified_note_pitch(60, 12), 72);
+        assert_eq!(modified_note_pitch(60, -12), 48);
+        assert_eq!(modified_note_pitch(120, 12), 127);
+        assert_eq!(modified_note_pitch(5, -12), 0);
+        assert_eq!(modified_note_velocity(100, 0.0, 1.0), 100);
+        assert_eq!(modified_note_velocity(100, -20.0, 0.5), 30);
+        assert_eq!(modified_note_velocity(100, 0.0, 2.0), 127);
+        assert_eq!(modified_note_velocity(1, -100.0, 0.25), 1);
+        assert_eq!(modified_note_velocity(0, 0.0, 1.0), 1);
+        assert_eq!(modified_note_velocity(127, 100.0, 4.0), 127);
     }
 }

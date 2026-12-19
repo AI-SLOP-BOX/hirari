@@ -93,6 +93,13 @@ pub trait TrackEditExt {
     ) -> bool;
     fn clear_region_range_edits(&self, tid: u32, rid: u32) -> bool;
     fn set_spatial_position(&self, tid: u32, x: f32, y: f32, z: f32) -> bool;
+    fn set_track_midi_modifiers(
+        &self,
+        tid: u32,
+        transpose: f32,
+        velocity_shift: f32,
+        velocity_scale: f32,
+    ) -> bool;
     fn set_hrtf_kernel(&self, tid: u32, left: Vec<f32>, right: Vec<f32>) -> bool;
     fn clear_hrtf_kernel(&self, tid: u32) -> bool;
     fn set_automation_data(&self, tid: u32, param_id: u32, packed_points: Vec<f64>) -> bool;
@@ -346,6 +353,24 @@ impl TrackEditExt for crate::AudioEngine {
 
     fn set_spatial_position(&self, tid: u32, x: f32, y: f32, z: f32) -> bool {
         unsafe { track_control_host::hirari_track_set_spatial_position(host(self), tid, x, y, z) }
+    }
+
+    fn set_track_midi_modifiers(
+        &self,
+        tid: u32,
+        transpose: f32,
+        velocity_shift: f32,
+        velocity_scale: f32,
+    ) -> bool {
+        unsafe {
+            track_control_host::hirari_track_set_midi_modifiers(
+                host(self),
+                tid,
+                transpose,
+                velocity_shift,
+                velocity_scale,
+            )
+        }
     }
 
     fn set_hrtf_kernel(&self, tid: u32, left: Vec<f32>, right: Vec<f32>) -> bool {

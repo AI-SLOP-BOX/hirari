@@ -187,8 +187,8 @@ impl ProjectDocument {
     }
 
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self> {
-        let mut document: Self = serde_json::from_slice(bytes)
-            .context("project document JSON is malformed")?;
+        let mut document: Self =
+            serde_json::from_slice(bytes).context("project document JSON is malformed")?;
         match document.contract_version {
             1 => document.contract_version = crate::project_contracts::PROJECT_CONTRACT_VERSION,
             crate::project_contracts::PROJECT_CONTRACT_VERSION => {}
@@ -208,7 +208,7 @@ impl ProjectDocument {
             "Audio" => Ok(0),
             "Midi" => Ok(1),
             "Instrument" => Ok(2),
-                "Bus" | "Aux" => Ok(3),
+            "Bus" | "Aux" => Ok(3),
             "Vocal" => Ok(4),
             "Video" => Ok(5),
             _ => bail!("unsupported track type {track_type:?}"),
@@ -220,25 +220,53 @@ impl ProjectDocument {
     /// mutation is published.
     pub fn add_track(&mut self, name: impl Into<String>, track_type: &str) -> Result<u32> {
         let name = name.into();
-        if name.trim().is_empty() || name.len() > 1024 { bail!("track name is invalid"); }
+        if name.trim().is_empty() || name.len() > 1024 {
+            bail!("track name is invalid");
+        }
         Self::native_track_type_code(track_type)?;
-        let id = self.tracks.iter().map(|track| track.id).max().unwrap_or(0)
-            .checked_add(1).ok_or_else(|| anyhow::anyhow!("track id space exhausted"))?;
+        let id = self
+            .tracks
+            .iter()
+            .map(|track| track.id)
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("track id space exhausted"))?;
         self.tracks.push(ProjectTrack {
-            id, name, track_type: track_type.to_owned(), volume: 1.0, pan: 0.0,
-            spatial_x: 0.0, spatial_y: 0.0, spatial_z: 0.0,
-            muted: false, solo: false, record_armed: false, phase_invert: false,
+            id,
+            name,
+            track_type: track_type.to_owned(),
+            volume: 1.0,
+            pan: 0.0,
+            spatial_x: 0.0,
+            spatial_y: 0.0,
+            spatial_z: 0.0,
+            midi_transpose: None,
+            midi_velocity_shift: None,
+            midi_velocity_scale: None,
+            muted: false,
+            solo: false,
+            record_armed: false,
+            phase_invert: false,
             follow_chord_track: false,
             color: None,
             hidden: false,
             input_monitor_mode: 0,
             deactivated: false,
-            track_delay_samples: 0, volume_automation: Vec::new(), pan_automation: Vec::new(),
-            track_delay_automation: Vec::new(), plugin_automation: Vec::new(),
-            plugin_types: Vec::new(), plugin_bypasses: Vec::new(),
-            plugin_parameter_values: Vec::new(), plugin_states: Vec::new(), plugin_gui_states: Vec::new(),
-            plugin_state_versions: Vec::new(), sandbox_plugin_paths: Vec::new(),
-            sandbox_plugin_states: Vec::new(), sandbox_plugin_state_versions: Vec::new(),
+            track_delay_samples: 0,
+            volume_automation: Vec::new(),
+            pan_automation: Vec::new(),
+            track_delay_automation: Vec::new(),
+            plugin_automation: Vec::new(),
+            plugin_types: Vec::new(),
+            plugin_bypasses: Vec::new(),
+            plugin_parameter_values: Vec::new(),
+            plugin_states: Vec::new(),
+            plugin_gui_states: Vec::new(),
+            plugin_state_versions: Vec::new(),
+            sandbox_plugin_paths: Vec::new(),
+            sandbox_plugin_states: Vec::new(),
+            sandbox_plugin_state_versions: Vec::new(),
             expression_map: Vec::new(),
             expression_map_pro: None,
         });
@@ -273,16 +301,14 @@ impl ProjectDocument {
         self.aux_track_ids.retain(|id| *id != track_id);
         self.regions.retain(|region| region.track_id != track_id);
         self.midi_notes.retain(|note| note.track_id != track_id);
-        self.render_targets.retain(|target| target.source_id != track_id);
-        self.audio_routes.retain(|route| {
-            route.source_id != track_id && route.destination_id != track_id
-        });
-        self.sidechain_routes.retain(|route| {
-            route.source_id != track_id && route.destination_id != track_id
-        });
-        self.feedback_routes.retain(|route| {
-            route.source_id != track_id && route.destination_id != track_id
-        });
+        self.render_targets
+            .retain(|target| target.source_id != track_id);
+        self.audio_routes
+            .retain(|route| route.source_id != track_id && route.destination_id != track_id);
+        self.sidechain_routes
+            .retain(|route| route.source_id != track_id && route.destination_id != track_id);
+        self.feedback_routes
+            .retain(|route| route.source_id != track_id && route.destination_id != track_id);
         self.plugin_instances
             .retain(|plugin| plugin.track_id != track_id);
         self.freeze_artifacts
@@ -313,10 +339,15 @@ impl ProjectDocument {
         if plugin_type > crate::internal_plugin_catalog::MAX_INTERNAL_PLUGIN_TYPE {
             bail!("plugin type must be within 0..=11 (0=Limiter, 1=Compressor, 2=Gate, 3=Saturation, 4=Transient, 5=DeEsser, 6=Delay, 7=Reverb, 8=DynamicEQ, 9=MidSide, 10=Width, 11=EQ)");
         }
-        let track = self.tracks.iter_mut().find(|track| track.id == track_id)
+        let track = self
+            .tracks
+            .iter_mut()
+            .find(|track| track.id == track_id)
             .ok_or_else(|| anyhow::anyhow!("track was not found"))?;
         let slot = track.plugin_types.len() as u32;
-        if slot >= 1024 { bail!("plugin slot limit exceeded"); }
+        if slot >= 1024 {
+            bail!("plugin slot limit exceeded");
+        }
         track.plugin_types.push(plugin_type);
         track.plugin_bypasses.push(false);
         track.plugin_parameter_values.push(Vec::new());
