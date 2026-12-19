@@ -691,6 +691,74 @@ impl HirariAmeApp {
                 replace_notes(core, &qsel_notes, notes, None);
             });
         piano_tool_buttons.push(qsel_button.into());
+        // Scale Assistant snap: selected notes move to the nearest
+        // pitch in the project tonal scale through the UI note-contract
+        // replace (one undo entry per press). In-scale notes stay put,
+        // equidistant neighbours prefer the lower pitch.
+        let snap_core = self.core.clone();
+        let snap_notes = self.piano_notes.clone();
+        let snap_selected = self.selected_note.clone();
+        let snap_multi = self.selected_notes.clone();
+        let snap_track = self.piano_track.clone();
+        let snap_locked = self.arrange_locked.clone();
+        let snap_status = self.status.clone();
+        let snap_button = ButtonView::new("SNAP TO SCALE")
+            .action_id("piano.snap_to_scale")
+            .secondary()
+            .tooltip(
+                "Snap selected notes to the nearest pitch in the project scale (one undo entry)",
+            )
+            .on_press(move |_| {
+                if snap_locked.get() {
+                    snap_status.set("SCALE SNAP: ARRANGE LOCKED".to_owned());
+                    return;
+                }
+                let Some(core) = &snap_core else { return };
+                let track_id = snap_track.get();
+                if track_id == 0 {
+                    snap_status.set("SCALE SNAP: NO TRACK".to_owned());
+                    return;
+                }
+                let mut selection: Vec<usize> = snap_multi.get();
+                if let Some(primary) = snap_selected.get() {
+                    if !selection.contains(&primary) {
+                        selection.push(primary);
+                    }
+                }
+                let mut notes = snap_notes.get();
+                let mut changed = 0usize;
+                let mut selected_count = 0usize;
+                for index in selection {
+                    let Some(note) = notes.get_mut(index) else {
+                        continue;
+                    };
+                    if note.track_id != track_id {
+                        continue;
+                    }
+                    selected_count += 1;
+                    let snapped = core
+                        .nearest_tonal_scale_pitch(i32::from(note.pitch))
+                        .clamp(0, 127) as u8;
+                    if snapped != note.pitch {
+                        note.pitch = snapped;
+                        changed += 1;
+                    }
+                }
+                if selected_count == 0 {
+                    snap_status.set("SCALE SNAP: NO SELECTION".to_owned());
+                    return;
+                }
+                if changed == 0 {
+                    snap_status.set("SCALE SNAP: ALL IN SCALE".to_owned());
+                    return;
+                }
+                if replace_notes(core, &snap_notes, notes, None) {
+                    snap_status.set(format!("SCALE SNAP: {changed} NOTES"));
+                } else {
+                    snap_status.set("SCALE SNAP FAILED".to_owned());
+                }
+            });
+        piano_tool_buttons.push(snap_button.into());
         // LEGATO is the selection-scoped sibling of Q-SEL: it runs the
         // engine's sample-accurate editor transform on the effective
         // selection (primary plus Shift extras, as indexes into the
@@ -2571,31 +2639,31 @@ mod tests {
 
     #[test]
     fn tool_row_chunks_balance_at_compact_and_wide_counts() {
-        // 900px compact: 34 tool buttons (36 minus the two text fields
+        // 900px compact: 35 tool buttons (37 minus the two text fields
         // that move to their own row; the lane selector + CLEAR from
         // round-13 F5 are included) over three rows, ceil-sized.
         assert_eq!(piano_tool_row_count(900), 3);
-        let chunks = tool_row_chunks(text_buttons(34), piano_tool_row_count(900));
+        let chunks = tool_row_chunks(text_buttons(35), piano_tool_row_count(900));
         assert_eq!(
             chunks.iter().map(Vec::len).collect::<Vec<_>>(),
-            vec![12, 12, 10]
+            vec![12, 12, 11]
         );
         assert_eq!(
             chunk_labels(&chunks),
-            (0..34).map(|index| format!("B{index}")).collect::<Vec<_>>(),
+            (0..35).map(|index| format!("B{index}")).collect::<Vec<_>>(),
             "chunking must preserve button order"
         );
-        // 1600px wide: all 40 buttons (tools + groove + text fields)
+        // 1600px wide: all 41 buttons (tools + groove + text fields)
         // inline over two rows, as before.
         assert_eq!(piano_tool_row_count(1600), 2);
-        let chunks = tool_row_chunks(text_buttons(40), piano_tool_row_count(1600));
+        let chunks = tool_row_chunks(text_buttons(41), piano_tool_row_count(1600));
         assert_eq!(
             chunks.iter().map(Vec::len).collect::<Vec<_>>(),
-            vec![20, 20]
+            vec![21, 20]
         );
         assert_eq!(
             chunk_labels(&chunks),
-            (0..40).map(|index| format!("B{index}")).collect::<Vec<_>>()
+            (0..41).map(|index| format!("B{index}")).collect::<Vec<_>>()
         );
         // The compact/wide boundary is exactly 1315px.
         assert_eq!(piano_tool_row_count(1314), 3);
@@ -5015,6 +5083,98 @@ mod tests {
                 // One undo step takes the conversion back.
                 core.undo();
                 assert_eq!(core.midi_note_expression_json(track, start, 60), "[]");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn snap_to_scale_button_moves_selected_notes_and_undoes_in_one_step() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let track = core.add_midi_track();
+                assert_ne!(track, 0);
+                assert!(core.set_tonal_scale(0, 0));
+                for (pitch, beat) in [(61u8, 0.0f64), (66, 1.0), (63, 2.0)] {
+                    let start = core.beats_to_samples(beat);
+                    let end = core.beats_to_samples(beat + 0.5);
+                    core.set_midi_note(track, pitch, 100, start, end - start);
+                }
+                app.show_genesis.set(false);
+                app.workspace_screen.set("MIDI".to_owned());
+                app.piano_track.set(track);
+                app.refresh_arrange_state(&core);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1400,
+                    },
+                )
+                .unwrap();
+                let pitches = |app: &HirariAmeApp| -> Vec<(u8, f32)> {
+                    let mut pitches: Vec<(u8, f32)> = app
+                        .piano_notes
+                        .get()
+                        .iter()
+                        .filter(|note| note.track_id == track)
+                        .map(|note| (note.pitch, note.start_beat))
+                        .collect();
+                    pitches.sort_by(|a, b| a.1.total_cmp(&b.1));
+                    pitches
+                };
+                assert_eq!(
+                    pitches(harness.app()),
+                    vec![(61, 0.0), (66, 1.0), (63, 2.0)]
+                );
+                let button = harness
+                    .find_button_by_action("piano.snap_to_scale")
+                    .expect("snap to scale button must paint");
+
+                // No selection: reports and changes nothing.
+                assert!(harness.click_button(button).unwrap());
+                assert_eq!(harness.app().status.get(), "SCALE SNAP: NO SELECTION");
+                harness.refresh().unwrap();
+
+                let indexes: Vec<usize> = harness
+                    .app()
+                    .piano_notes
+                    .get()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, note)| note.track_id == track)
+                    .map(|(index, _)| index)
+                    .collect();
+                harness.app().selected_note.set(Some(indexes[0]));
+                harness
+                    .app()
+                    .selected_notes
+                    .set(vec![indexes[1], indexes[2]]);
+                assert!(harness.click_button(button).unwrap());
+                assert_eq!(harness.app().status.get(), "SCALE SNAP: 3 NOTES");
+                assert_eq!(
+                    pitches(harness.app()),
+                    vec![(60, 0.0), (65, 1.0), (62, 2.0)]
+                );
+                harness.refresh().unwrap();
+
+                // Already in scale: the second press reports all in scale.
+                assert!(harness.click_button(button).unwrap());
+                assert_eq!(harness.app().status.get(), "SCALE SNAP: ALL IN SCALE");
+                harness.refresh().unwrap();
+
+                // One engine undo restores all three pitches.
+                core.undo();
+                harness.app().refresh_arrange_state(&core);
+                assert_eq!(
+                    pitches(harness.app()),
+                    vec![(61, 0.0), (66, 1.0), (63, 2.0)]
+                );
             })
             .unwrap()
             .join()

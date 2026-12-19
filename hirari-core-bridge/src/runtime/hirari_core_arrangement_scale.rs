@@ -54,7 +54,8 @@ impl HirariCore {
 
     pub fn get_cpu_total(&self) -> f32 {
         self.engine_opt().map_or(0.0, |e| {
-            crate::engine_analysis_reads::runtime_telemetry(e, crate::get_unified_engine(e))[0] * 100.0
+            crate::engine_analysis_reads::runtime_telemetry(e, crate::get_unified_engine(e))[0]
+                * 100.0
         })
     }
     pub fn get_buffer_size(&self) -> u32 {
@@ -112,6 +113,30 @@ impl HirariCore {
         self.tonal
             .lock()
             .is_ok_and(|tonal| tonal.is_note_in_scale(midi_note))
+    }
+
+    /// Nearest pitch inside the current project tonal scale (Scale
+    /// Assistant snapping): in-scale pitches stay unchanged, and an
+    /// equidistant pair prefers the lower pitch. Values outside
+    /// 0..=127 clamp to that range first.
+    pub fn nearest_tonal_scale_pitch(&self, pitch: i32) -> i32 {
+        let clamped = pitch.clamp(0, 127);
+        let Ok(tonal) = self.tonal.lock() else {
+            return clamped;
+        };
+        for distance in 0..=12 {
+            let lower = clamped - distance;
+            if lower >= 0 && tonal.is_note_in_scale(lower) {
+                return lower;
+            }
+            if distance > 0 {
+                let upper = clamped + distance;
+                if upper <= 127 && tonal.is_note_in_scale(upper) {
+                    return upper;
+                }
+            }
+        }
+        clamped
     }
 
     /// Current project root, already normalized into `0..=11`.
@@ -355,7 +380,9 @@ impl HirariCore {
             return Vec::new();
         };
         let spectrum = crate::engine_analysis_reads::spectrum(crate::get_unified_engine(engine));
-        crate::analysis_synesthesia_colors(&spectrum).into_iter().collect()
+        crate::analysis_synesthesia_colors(&spectrum)
+            .into_iter()
+            .collect()
     }
     pub fn get_motion_energy(&self) -> f32 {
         let Some(engine) = self.engine_opt() else {
@@ -410,8 +437,7 @@ impl HirariCore {
             if track.get("type").and_then(serde_json::Value::as_str) != Some("Video") {
                 continue;
             }
-            let Some(regions) = track.get("regions").and_then(serde_json::Value::as_array)
-            else {
+            let Some(regions) = track.get("regions").and_then(serde_json::Value::as_array) else {
                 continue;
             };
             for region in regions {
@@ -452,8 +478,8 @@ impl HirariCore {
                 } else {
                     1.0
                 };
-                let clip_seconds = source_offset / source_rate
-                    + (position - start) / sample_rate * warp_factor;
+                let clip_seconds =
+                    source_offset / source_rate + (position - start) / sample_rate * warp_factor;
                 return serde_json::json!({
                     "ok": true,
                     "operation": "video_clip_at",
@@ -528,21 +554,18 @@ impl HirariCore {
             return serde_json::json!({"ok": false, "code": "invalid_video_request"}).to_string();
         }
         if !std::path::Path::new(path).is_file() {
-            return serde_json::json!({"ok": false, "code": "video_source_not_found"})
-                .to_string();
+            return serde_json::json!({"ok": false, "code": "video_source_not_found"}).to_string();
         }
         let Some(engine) = self.engine_opt() else {
             return serde_json::json!({"ok": false, "code": "engine_unavailable"}).to_string();
         };
         let layout: serde_json::Value =
             serde_json::from_str(&self.get_project_layout_json()).unwrap_or_default();
-        let track = layout
-            .as_array()
-            .and_then(|tracks| {
-                tracks.iter().find(|track| {
-                    track.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(tid))
-                })
-            });
+        let track = layout.as_array().and_then(|tracks| {
+            tracks.iter().find(|track| {
+                track.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(tid))
+            })
+        });
         let Some(track) = track else {
             return serde_json::json!({"ok": false, "code": "track_not_found"}).to_string();
         };
@@ -596,7 +619,8 @@ impl HirariCore {
         let Some(engine) = self.engine_opt() else {
             return results;
         };
-        let meter = crate::engine_analysis_reads::master_meter_data(crate::get_unified_engine(engine));
+        let meter =
+            crate::engine_analysis_reads::master_meter_data(crate::get_unified_engine(engine));
         results.push(crate::analysis_creative_advice(
             meter.true_peak_l,
             meter.true_peak_r,
@@ -654,7 +678,8 @@ impl HirariCore {
         let Some(engine) = self.engine_opt() else {
             return Vec::new();
         };
-        let meter = crate::engine_analysis_reads::master_meter_data(crate::get_unified_engine(engine));
+        let meter =
+            crate::engine_analysis_reads::master_meter_data(crate::get_unified_engine(engine));
         let encoded = crate::analysis_spectral_clashes(
             meter.true_peak_l,
             meter.true_peak_r,
@@ -674,6 +699,31 @@ impl HirariCore {
 }
 
 #[cfg(test)]
+mod tonal_scale_snap_tests {
+    use crate::HirariCore;
+
+    #[test]
+    fn nearest_tonal_scale_pitch_snaps_to_the_project_scale() {
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        assert!(core.set_tonal_scale(0, 0));
+        // C major: C#/F#/G# snap to the lower neighbour on ties.
+        assert_eq!(core.nearest_tonal_scale_pitch(60), 60);
+        assert_eq!(core.nearest_tonal_scale_pitch(61), 60);
+        assert_eq!(core.nearest_tonal_scale_pitch(63), 62);
+        assert_eq!(core.nearest_tonal_scale_pitch(66), 65);
+        assert_eq!(core.nearest_tonal_scale_pitch(70), 69);
+        assert_eq!(core.nearest_tonal_scale_pitch(-5), 0);
+        assert_eq!(core.nearest_tonal_scale_pitch(200), 127);
+
+        // C minor keeps D# (63) and snaps D#/E# neighbours to it.
+        assert!(core.set_tonal_scale(0, 1));
+        assert_eq!(core.nearest_tonal_scale_pitch(63), 63);
+        assert_eq!(core.nearest_tonal_scale_pitch(61), 60);
+        assert_eq!(core.nearest_tonal_scale_pitch(66), 65);
+    }
+}
+
+#[cfg(test)]
 mod project_scale_diagnostic_tests {
     /// The diagnostic engine mirror must refuse the same scale indices
     /// `set_tonal_scale` refuses (11 and above, plus negatives), instead of
@@ -684,20 +734,18 @@ mod project_scale_diagnostic_tests {
         let _guard = crate::tests::native_engine_test_guard();
         let core = crate::HirariCore::new_offline().expect("offline core must initialize");
         for rejected in [11, 32, -1] {
-            let diagnostic: serde_json::Value = serde_json::from_str(
-                &core.set_project_scale_diagnostic_json(0, rejected),
-            )
-            .expect("project scale diagnostic must be JSON");
+            let diagnostic: serde_json::Value =
+                serde_json::from_str(&core.set_project_scale_diagnostic_json(0, rejected))
+                    .expect("project scale diagnostic must be JSON");
             assert_eq!(
                 diagnostic["code"], "invalid_project_scale",
                 "scale_type {rejected} must be refused"
             );
         }
         for (root, accepted) in [(0, 0), (11, 10)] {
-            let diagnostic: serde_json::Value = serde_json::from_str(
-                &core.set_project_scale_diagnostic_json(root, accepted),
-            )
-            .expect("project scale diagnostic must be JSON");
+            let diagnostic: serde_json::Value =
+                serde_json::from_str(&core.set_project_scale_diagnostic_json(root, accepted))
+                    .expect("project scale diagnostic must be JSON");
             assert_eq!(
                 diagnostic["ok"], true,
                 "root {root} scale_type {accepted} must stay admitted: {diagnostic}"
