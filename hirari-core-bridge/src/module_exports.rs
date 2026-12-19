@@ -407,6 +407,8 @@ pub mod recording_session;
 pub mod recording_stream;
 #[path = "regions/region_alignment.rs"]
 pub mod region_alignment;
+#[path = "regions/region_phase_lock.rs"]
+pub mod region_phase_lock;
 #[path = "regions/region_audio.rs"]
 pub mod region_audio;
 #[path = "regions/region_clip_edits.rs"]

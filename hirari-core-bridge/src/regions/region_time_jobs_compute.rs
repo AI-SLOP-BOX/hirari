@@ -40,6 +40,7 @@ pub(in crate::region_time_jobs) fn compute_alignment(
 #[allow(clippy::too_many_arguments)]
 pub(in crate::region_time_jobs) fn compute_quantize(
     targets: &[CapturedRegion],
+    reference_index: usize,
     timeline_span: u64,
     timeline_start: u64,
     grid_beats: f64,
@@ -166,7 +167,49 @@ pub(in crate::region_time_jobs) fn compute_quantize(
         after.push(markers);
     }
     unsafe { hirari_audio_quantizer_group_warp_maps_destroy(projected) };
-    ok.then_some(after)
+    if !ok {
+        return None;
+    }
+    // Phase-coherent group warp: after the shared envelope sets the
+    // musical timing, every non-reference member's interior markers
+    // lock onto the reference member's waveform phase so the summed
+    // multitrack mix does not comb.
+    let Some(reference_view) = targets[reference_index].audio.view() else {
+        return None;
+    };
+    let reference_channels = reference_view.channels.clone();
+    let reference_state = &targets[reference_index].state;
+    let reference_offset = reference_state.source_offset as usize;
+    let reference_span = usize::try_from(region_span(reference_state)).ok()?;
+    let reference_rate = reference_state.source_frames_per_timeline_frame();
+    let reference_markers = after[reference_index].clone();
+    for (index, target) in targets.iter().enumerate() {
+        if index == reference_index {
+            continue;
+        }
+        let Some(view) = target.audio.view() else {
+            return None;
+        };
+        let channels = view.channels.clone();
+        let target_span = usize::try_from(region_span(&target.state)).ok()?;
+        let target_rate = target.state.source_frames_per_timeline_frame();
+        unsafe {
+            crate::region_phase_lock::refine_group_warp_markers(
+                &reference_channels,
+                reference_offset,
+                reference_span,
+                &reference_markers,
+                reference_rate,
+                &channels,
+                target.state.source_offset as usize,
+                target_span,
+                target_rate,
+                timeline_span,
+                &mut after[index],
+            );
+        }
+    }
+    Some(after)
 }
 
 pub(in crate::region_time_jobs) fn run_job(job: Arc<Job>) {
@@ -174,6 +217,7 @@ pub(in crate::region_time_jobs) fn run_job(job: Arc<Job>) {
         JobKind::Align { reference, targets } => compute_alignment(reference, targets),
         JobKind::Quantize {
             targets,
+            reference_index,
             timeline_span,
             timeline_start,
             grid_beats,
@@ -187,6 +231,7 @@ pub(in crate::region_time_jobs) fn run_job(job: Arc<Job>) {
             hitpoints,
         } => compute_quantize(
             targets,
+            *reference_index,
             *timeline_span,
             *timeline_start,
             *grid_beats,

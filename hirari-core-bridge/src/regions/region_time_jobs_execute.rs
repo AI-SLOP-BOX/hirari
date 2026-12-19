@@ -25,6 +25,7 @@ pub(in crate::region_time_jobs) enum JobKind {
     },
     Quantize {
         targets: Vec<CapturedRegion>,
+        reference_index: usize,
         timeline_span: u64,
         timeline_start: u64,
         grid_beats: f64,
@@ -611,6 +612,7 @@ fn quantize_with_mode(
         status: AtomicU8::new(STATUS_ANALYZING),
         kind: JobKind::Quantize {
             targets: capture.targets,
+            reference_index: capture.source_index,
             timeline_span,
             timeline_start,
             grid_beats,
