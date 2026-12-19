@@ -1395,6 +1395,9 @@ pub struct HirariAmeApp {
     /// Piano roll track (0 = unset; defaults to the first track with
     /// notes) and its parsed notes.
     piano_track: State<u32>,
+    /// MIDI-page Chord Pads panel toggle and status line.
+    show_chord_pads: State<bool>,
+    chord_pad_status: State<String>,
     /// MIDI-page MIDI modifiers panel toggle and status line.
     show_midi_modifiers: State<bool>,
     midi_modifier_status: State<String>,
@@ -2157,6 +2160,8 @@ pub fn create_app(
         selected_midi_onsets: Cell::new(None),
         clip_peaks: context.state(HashMap::new()),
         piano_track: context.state(0u32),
+        show_chord_pads: context.state(false),
+        chord_pad_status: context.state("CHORD PADS READY".to_owned()),
         show_midi_modifiers: context.state(false),
         midi_modifier_status: context.state("MIDI MODIFIERS READY".to_owned()),
         spatial_layout: context.state("7.1.4".to_owned()),

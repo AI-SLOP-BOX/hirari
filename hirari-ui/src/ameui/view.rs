@@ -1101,6 +1101,7 @@ impl HirariAmeApp {
         let chord_lane_card = self.chord_lane_card_view();
         let midi_learn_card = self.midi_learn_card_view();
         let mpe_card = self.mpe_card_view();
+        let chord_pads_card = self.chord_pads_card_view();
         let midi_modifiers_card = self.midi_modifiers_card_view();
         let note_expression_card = self.note_expression_card_view();
         let audio_edit_card = self.audio_edit_card_view();
@@ -1749,6 +1750,13 @@ impl HirariAmeApp {
                         self.show_midi_modifiers.get(),
                         self.show_midi_modifiers.clone(),
                     ),
+                    panel_toggle(
+                        "CHORD PADS",
+                        "chord",
+                        "chord_pads.toggle",
+                        self.show_chord_pads.get(),
+                        self.show_chord_pads.clone(),
+                    ),
                 ]));
                 page_views.push(piano_card);
                 if self.show_chords.get() {
@@ -1768,6 +1776,9 @@ impl HirariAmeApp {
                 }
                 if self.show_midi_modifiers.get() {
                     page_views.push(midi_modifiers_card);
+                }
+                if self.show_chord_pads.get() {
+                    page_views.push(chord_pads_card);
                 }
                 if self.show_notation.get() {
                     // Notation window controls (round-16 P2-8): manual

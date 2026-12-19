@@ -119,6 +119,80 @@ impl HirariCore {
     /// Assistant snapping): in-scale pitches stay unchanged, and an
     /// equidistant pair prefers the lower pitch. Values outside
     /// 0..=127 clamp to that range first.
+    /// Diatonic chord pads for the current project key: eight pads
+    /// built by stacking the scale's degrees into triads (root, third,
+    /// fifth; scale degrees wrap into the next octave for pads beyond
+    /// the scale length). Each pad carries its MIDI pitches, chord
+    /// name, root pitch class, and the quality index accepted by the
+    /// chord generator (0 major, 1 minor, 2 diminished).
+    pub fn chord_pads_json(&self) -> String {
+        let Ok(tonal) = self.tonal.lock() else {
+            return r#"{"ok":false,"code":"tonal_unavailable"}"#.to_owned();
+        };
+        let root = tonal.root_note.rem_euclid(12);
+        let mask = tonal.scale_type.scale_mask();
+        let scale_type_index = match tonal.scale_type {
+            crate::tonal_sync::ScaleTypeRust::Major => 0,
+            crate::tonal_sync::ScaleTypeRust::Minor => 1,
+            crate::tonal_sync::ScaleTypeRust::HarmonicMinor => 2,
+            crate::tonal_sync::ScaleTypeRust::MelodicMinor => 3,
+            crate::tonal_sync::ScaleTypeRust::Dorian => 4,
+            crate::tonal_sync::ScaleTypeRust::Phrygian => 5,
+            crate::tonal_sync::ScaleTypeRust::Lydian => 6,
+            crate::tonal_sync::ScaleTypeRust::Mixolydian => 7,
+            crate::tonal_sync::ScaleTypeRust::Aeolian => 8,
+            crate::tonal_sync::ScaleTypeRust::Locrian => 9,
+            crate::tonal_sync::ScaleTypeRust::PentatonicMajor => 10,
+            crate::tonal_sync::ScaleTypeRust::PentatonicMinor => 11,
+        };
+        let degrees: Vec<i32> = (0..12)
+            .filter(|degree| (mask & (1u16 << degree)) != 0)
+            .collect();
+        if degrees.len() < 3 {
+            return r#"{"ok":false,"code":"scale_too_sparse"}"#.to_owned();
+        }
+        const NOTE_NAMES: [&str; 12] = [
+            "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+        ];
+        let scale_length = degrees.len() as i32;
+        let mut pads = Vec::with_capacity(8);
+        for index in 0..8usize {
+            let degree = index as i32 % scale_length;
+            let octave_shift = (index as i32 / scale_length) * 12;
+            let root_pc = (root + degrees[degree as usize]) % 12;
+            let third_pc = (root + degrees[((degree + 2) % scale_length) as usize]) % 12;
+            let fifth_pc = (root + degrees[((degree + 4) % scale_length) as usize]) % 12;
+            let third = (third_pc - root_pc).rem_euclid(12);
+            let fifth = (fifth_pc - root_pc).rem_euclid(12);
+            let (quality, suffix) = match (third, fifth) {
+                (3, 7) => (1u32, "m"),
+                (3, 6) => (2u32, "dim"),
+                _ => (0u32, ""),
+            };
+            let root_midi = (60 + root_pc + octave_shift).clamp(0, 127);
+            let pitches: Vec<i32> = [root_midi, root_midi + third, root_midi + fifth]
+                .into_iter()
+                .filter(|pitch| (0..=127).contains(pitch))
+                .collect();
+            pads.push(serde_json::json!({
+                "index": index,
+                "degree": index + 1,
+                "root": root_midi,
+                "root_pc": root_pc,
+                "quality": quality,
+                "name": format!("{}{}", NOTE_NAMES[root_pc as usize], suffix),
+                "pitches": pitches,
+            }));
+        }
+        serde_json::json!({
+            "ok": true,
+            "root": root,
+            "scale_type": scale_type_index,
+            "pads": pads,
+        })
+        .to_string()
+    }
+
     pub fn nearest_tonal_scale_pitch(&self, pitch: i32) -> i32 {
         let clamped = pitch.clamp(0, 127);
         let Ok(tonal) = self.tonal.lock() else {
@@ -695,6 +769,55 @@ impl HirariCore {
             }
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod chord_pad_tests {
+    use crate::HirariCore;
+
+    #[test]
+    fn chord_pads_build_diatonic_triads_for_the_project_key() {
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let pads: serde_json::Value =
+            serde_json::from_str(&core.chord_pads_json()).expect("pads JSON");
+        assert_eq!(pads["ok"], true);
+        let entries = pads["pads"].as_array().expect("pads");
+        assert_eq!(entries.len(), 8);
+        let names: Vec<&str> = entries
+            .iter()
+            .map(|pad| pad["name"].as_str().expect("name"))
+            .collect();
+        assert_eq!(names, vec!["C", "Dm", "Em", "F", "G", "Am", "Bdim", "C"]);
+        assert_eq!(entries[0]["pitches"], serde_json::json!([60, 64, 67]));
+        assert_eq!(entries[1]["pitches"], serde_json::json!([62, 65, 69]));
+        assert_eq!(entries[4]["pitches"], serde_json::json!([67, 71, 74]));
+        assert_eq!(entries[6]["pitches"], serde_json::json!([71, 74, 77]));
+        assert_eq!(entries[7]["pitches"], serde_json::json!([72, 76, 79]));
+
+        // D major shifts every pad with the key.
+        assert!(core.set_tonal_scale(2, 0));
+        let pads: serde_json::Value =
+            serde_json::from_str(&core.chord_pads_json()).expect("pads JSON");
+        let entries = pads["pads"].as_array().expect("pads");
+        assert_eq!(entries[0]["name"], "D");
+        assert_eq!(entries[0]["pitches"], serde_json::json!([62, 66, 69]));
+        assert_eq!(entries[6]["name"], "C#dim");
+
+        // C minor: Cm, Ddim, Eb, Fm, Gm, Ab, Bb.
+        assert!(core.set_tonal_scale(0, 1));
+        let pads: serde_json::Value =
+            serde_json::from_str(&core.chord_pads_json()).expect("pads JSON");
+        let entries = pads["pads"].as_array().expect("pads");
+        let names: Vec<&str> = entries
+            .iter()
+            .map(|pad| pad["name"].as_str().expect("name"))
+            .collect();
+        assert_eq!(
+            names,
+            vec!["Cm", "Ddim", "D#", "Fm", "Gm", "G#", "A#", "Cm"]
+        );
+        assert_eq!(entries[0]["pitches"], serde_json::json!([60, 63, 67]));
     }
 }
 

@@ -2,6 +2,7 @@ mod arrange_toolbar;
 mod audio_edit_card;
 mod audio_settings;
 mod chord_lane_card;
+mod chord_pads_card;
 mod clip_inspector;
 mod comping_card;
 mod control_room_card;
