@@ -5065,6 +5065,45 @@ impl HirariCore {
                     outcome.applied += 1;
                     outcome.changed = true;
                 }
+                RegionProcessOp::FadeIn { seconds } => {
+                    let peak = interleaved
+                        .iter()
+                        .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+                    let frames = ((f64::from(seconds) * f64::from(rate_u32)).round() as usize)
+                        .clamp(2, span_usize);
+                    if seconds <= 0.0 || peak == 0.0 || span_usize <= 1 {
+                        continue;
+                    }
+                    for frame in 0..frames {
+                        let phase = std::f64::consts::PI * frame as f64 / frames as f64;
+                        let gain = (0.5 - 0.5 * phase.cos()) as f32;
+                        for channel in 0..channels_usize {
+                            interleaved[frame * channels_usize + channel] *= gain;
+                        }
+                    }
+                    outcome.applied += 1;
+                    outcome.changed = true;
+                }
+                RegionProcessOp::FadeOut { seconds } => {
+                    let peak = interleaved
+                        .iter()
+                        .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+                    let frames = ((f64::from(seconds) * f64::from(rate_u32)).round() as usize)
+                        .clamp(2, span_usize);
+                    if seconds <= 0.0 || peak == 0.0 || span_usize <= 1 {
+                        continue;
+                    }
+                    for frame in 0..frames {
+                        let phase = std::f64::consts::PI * frame as f64 / frames as f64;
+                        let gain = (0.5 - 0.5 * phase.cos()) as f32;
+                        let target = span_usize - 1 - frame;
+                        for channel in 0..channels_usize {
+                            interleaved[target * channels_usize + channel] *= gain;
+                        }
+                    }
+                    outcome.applied += 1;
+                    outcome.changed = true;
+                }
                 RegionProcessOp::Reverse => {
                     if span_usize <= 1 {
                         continue;
@@ -5388,6 +5427,12 @@ enum RegionProcessOp {
     FormantShift {
         semitones: f64,
     },
+    FadeIn {
+        seconds: f64,
+    },
+    FadeOut {
+        seconds: f64,
+    },
 }
 
 impl RegionProcessOp {
@@ -5421,6 +5466,12 @@ impl RegionProcessOp {
                     semitones: f64::from(parameter),
                 }
             }
+            "fade_in" | "fadein" | "fade-in" => RegionProcessOp::FadeIn {
+                seconds: f64::from(parameter),
+            },
+            "fade_out" | "fadeout" | "fade-out" => RegionProcessOp::FadeOut {
+                seconds: f64::from(parameter),
+            },
             _ => return None,
         };
         Some(op)
@@ -5450,6 +5501,11 @@ impl RegionProcessOp {
             {
                 Err("invalid_formant_semitones")
             }
+            RegionProcessOp::FadeIn { seconds } | RegionProcessOp::FadeOut { seconds }
+                if !seconds.is_finite() || !(0.0..=10.0).contains(&seconds) =>
+            {
+                Err("invalid_fade_seconds")
+            }
             _ => Ok(()),
         }
     }
@@ -5468,6 +5524,8 @@ impl RegionProcessOp {
             } => "pitch-shift-formant",
             RegionProcessOp::PitchShift { .. } => "pitch-shift",
             RegionProcessOp::FormantShift { .. } => "formant-shift",
+            RegionProcessOp::FadeIn { .. } => "fade-in",
+            RegionProcessOp::FadeOut { .. } => "fade-out",
         }
     }
 
@@ -5487,6 +5545,8 @@ impl RegionProcessOp {
             } => "Formant-Preserving Pitch Shift Region",
             RegionProcessOp::PitchShift { .. } => "Pitch Shift Region",
             RegionProcessOp::FormantShift { .. } => "Formant Shift Region",
+            RegionProcessOp::FadeIn { .. } => "Fade In Region",
+            RegionProcessOp::FadeOut { .. } => "Fade Out Region",
         }
     }
 }
@@ -6564,6 +6624,62 @@ mod region_process_tests {
         .expect("diagnostic JSON");
         assert_eq!(diagnostic["code"], "invalid_formant_semitones");
         assert_eq!(read_region_samples(&core, track, region, frames), kept);
+
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn processing_chain_fades_shape_the_edges_without_touching_the_body() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let directory = fixture_directory("dop-fades");
+        let frames = 24_000u32;
+        let (track, region) = seed_region(&core, &directory, frames, |_| 16_384);
+        let before = read_region_samples(&core, track, region, frames);
+
+        assert!(core.append_region_processing(track, region, 1, "fade_in", 0.01, true));
+        assert!(core.apply_region_processing_chain(track, region));
+        let faded_in = read_region_samples(&core, track, region, frames);
+        assert_eq!(faded_in.len(), frames as usize);
+        assert!(faded_in.iter().all(|sample| sample.is_finite()));
+        assert!(faded_in[0].abs() < 0.01, "first {}", faded_in[0]);
+        assert!((faded_in[240] - 0.25).abs() < 0.02, "mid {}", faded_in[240]);
+        assert!((faded_in[480] - 0.5).abs() < 0.01, "end {}", faded_in[480]);
+        assert!(
+            (faded_in[12_000] - 0.5).abs() < 0.01,
+            "body {}",
+            faded_in[12_000]
+        );
+        assert_eq!(
+            &faded_in[481..],
+            &before[481..],
+            "fade-in must keep the body"
+        );
+
+        // Undo restores the source; then fade-out mirrors over the tail.
+        core.undo();
+        assert_eq!(read_region_samples(&core, track, region, frames), before);
+        assert!(core.clear_region_processing(track, region));
+        assert!(core.append_region_processing(track, region, 2, "fade_out", 0.01, true));
+        assert!(core.apply_region_processing_chain(track, region));
+        let faded_out = read_region_samples(&core, track, region, frames);
+        assert!(faded_out[frames as usize - 1].abs() < 0.01);
+        assert!((faded_out[frames as usize - 241] - 0.25).abs() < 0.02);
+        assert!((faded_out[0] - 0.5).abs() < 0.01);
+        assert_eq!(
+            &faded_out[..frames as usize - 481],
+            &before[..frames as usize - 481]
+        );
+
+        // A fade longer than ten seconds is refused before the audio is touched.
+        assert!(core.append_region_processing(track, region, 3, "fade_in", 11.0, true));
+        assert!(!core.apply_region_processing_chain(track, region));
+        let diagnostic: serde_json::Value = serde_json::from_str(
+            &core.apply_region_processing_chain_diagnostic_json(track, region),
+        )
+        .expect("diagnostic JSON");
+        assert_eq!(diagnostic["code"], "invalid_fade_seconds");
+        assert_eq!(read_region_samples(&core, track, region, frames), faded_out);
 
         let _ = std::fs::remove_dir_all(&directory);
     }

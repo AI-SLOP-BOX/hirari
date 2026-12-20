@@ -2098,6 +2098,14 @@ impl HirariAmeApp {
                 "formant_shift",
                 12.0,
             );
+            let dop_add_fade_in =
+                add_dop_step("DOP +FADE IN", "audioedit.dop.add_fade_in", "fade_in", 0.01);
+            let dop_add_fade_out = add_dop_step(
+                "DOP +FADE OUT",
+                "audioedit.dop.add_fade_out",
+                "fade_out",
+                0.01,
+            );
             let dop_apply_core = self.core.clone();
             let dop_apply_feedback = self.transport_feedback.clone();
             let dop_apply_refresh = self.tracks.clone();
@@ -2145,6 +2153,8 @@ impl HirariAmeApp {
                 dop_add_pitch,
                 dop_add_pitch_formant,
                 dop_add_formant,
+                dop_add_fade_in,
+                dop_add_fade_out,
                 dop_apply.into(),
                 dop_clear.into(),
             ])];
@@ -2235,6 +2245,8 @@ impl HirariAmeApp {
                     "pitch_shift" => format!("PITCH {:+.2} st", parameter),
                     "pitch_shift_formant" => format!("PITCH(F) {:+.2} st", parameter),
                     "formant_shift" => format!("FORMANT {:+.2} st", parameter),
+                    "fade_in" => format!("FADE IN {:.2} s", parameter),
+                    "fade_out" => format!("FADE OUT {:.2} s", parameter),
                     other => format!("{} {:.2}", other.to_uppercase(), parameter),
                 };
                 dop_rows.push(View::HStack(vec![
@@ -3050,6 +3062,27 @@ mod tests {
         assert_eq!(steps.len(), 3);
         assert_eq!(steps[2]["operation"], "formant_shift");
         assert_eq!(steps[2]["parameter"], 12.0);
+
+        // Fade steps append with their seconds parameter.
+        let add_fade_in = harness
+            .find_button_by_action("audioedit.dop.add_fade_in")
+            .expect("DOP fade-in button must paint");
+        assert!(harness.click_button(add_fade_in).unwrap());
+        harness.refresh().unwrap();
+        let add_fade_out = harness
+            .find_button_by_action("audioedit.dop.add_fade_out")
+            .expect("DOP fade-out button must paint");
+        assert!(harness.click_button(add_fade_out).unwrap());
+        harness.refresh().unwrap();
+        let history: serde_json::Value =
+            serde_json::from_str(&core.region_processing_history_json(track, clip_id as u32))
+                .expect("history JSON");
+        let steps = history["steps"].as_array().expect("steps");
+        assert_eq!(steps.len(), 5);
+        assert_eq!(steps[3]["operation"], "fade_in");
+        assert!((steps[3]["parameter"].as_f64().expect("fade seconds") - 0.01).abs() < 1.0e-5);
+        assert_eq!(steps[4]["operation"], "fade_out");
+        assert!((steps[4]["parameter"].as_f64().expect("fade seconds") - 0.01).abs() < 1.0e-5);
 
         let _ = std::fs::remove_file(&wav);
     }
