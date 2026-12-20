@@ -777,6 +777,10 @@ mod tests {
                 harness.refresh().unwrap();
                 let no_notes = harness.app().piano_notes.clone();
                 assert!(replace_notes(&core, &no_notes, Vec::new(), None));
+                harness.refresh().unwrap();
+                let detect = harness
+                    .find_button_by_action("chord_pads.detect_chords")
+                    .expect("DETECT CHORDS button must repaint");
                 assert!(harness.click_button(detect).unwrap());
                 assert_eq!(
                     harness.app().chord_pad_status.get(),
