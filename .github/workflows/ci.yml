@@ -37,6 +37,8 @@ jobs:
           do
             sh -n "$script"
           done
+      - name: Install cargo-cyclonedx for release metadata contracts
+        run: cargo install --locked cargo-cyclonedx
       - name: Test release build script contracts
         run: ./scripts/test_release_build_scripts.sh
       # hirari-core-bridge and hirari-plugin-protocol now live against
