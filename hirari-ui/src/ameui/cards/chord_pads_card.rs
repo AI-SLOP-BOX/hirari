@@ -192,6 +192,29 @@ impl HirariAmeApp {
                     .collect()
             })
             .unwrap_or_default();
+        let next_json = core
+            .map(|core| core.chord_assistant_next_json(None))
+            .unwrap_or_default();
+        let next_parsed: serde_json::Value =
+            serde_json::from_str(&next_json).unwrap_or(serde_json::Value::Null);
+        let next_ok = next_parsed["ok"].as_bool().unwrap_or(false);
+        let next_current_name = next_parsed["current"]["name"]
+            .as_str()
+            .unwrap_or("?")
+            .to_owned();
+        let next_current_tick = next_parsed["current"]["tick"].as_u64().unwrap_or(0);
+        let next_suggestions: Vec<(String, ChordSpec)> = next_parsed["suggestions"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|item| {
+                        let name = item["name"].as_str().unwrap_or("?").to_owned();
+                        (name, parse_chord(item))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let detect_core = self.core.clone();
         let detect_notes = self.piano_notes.clone();
         let detect_track = self.piano_track.clone();
@@ -389,6 +412,70 @@ impl HirariAmeApp {
                 }
                 rows.push(View::HStack(progression_views));
             }
+            if next_ok && !next_suggestions.is_empty() {
+                rows.push(View::Caption(format!(
+                    "NEXT CHORDS AFTER {next_current_name}"
+                )));
+                let mut next_views: Vec<View> = Vec::with_capacity(next_suggestions.len());
+                for (index, (name, spec)) in next_suggestions.iter().enumerate() {
+                    let next_core = self.core.clone();
+                    let next_notes = self.piano_notes.clone();
+                    let next_track = self.piano_track.clone();
+                    let next_selected = self.selected_clip.clone();
+                    let next_locked = self.arrange_locked.clone();
+                    let next_length = self.chord_length.clone();
+                    let next_status = self.chord_pad_status.clone();
+                    let next_name = name.clone();
+                    let next_spec = spec.clone();
+                    let button = ButtonView::new(name.clone())
+                        .action_id(format!("chord_pads.next_chord.{index}"))
+                        .secondary()
+                        .tooltip(format!(
+                            "Insert the suggested next chord {} after {}",
+                            name, next_current_name
+                        ))
+                        .on_press(move |_| {
+                            if next_locked.get() {
+                                next_status.set("CHORD PADS: ARRANGE LOCKED".to_owned());
+                                return;
+                            }
+                            let Some(core) = &next_core else {
+                                next_status.set("CHORD PADS UNAVAILABLE".to_owned());
+                                return;
+                            };
+                            let track_id = next_selected
+                                .get()
+                                .map(|(track, _)| track)
+                                .unwrap_or_else(|| next_track.get());
+                            if track_id == 0 {
+                                next_status.set("CHORD PADS: NO TRACK".to_owned());
+                                return;
+                            }
+                            let length = next_length.get();
+                            if !(0.0625..=64.0).contains(&length) {
+                                next_status.set("CHORD PADS: INVALID LENGTH".to_owned());
+                                return;
+                            }
+                            let beat = next_current_tick as f32 / 960.0 + length;
+                            match insert_chords(
+                                core,
+                                &next_notes,
+                                track_id,
+                                &[(beat, next_spec.clone())],
+                                length,
+                            ) {
+                                Some(0) => next_status
+                                    .set(format!("NEXT CHORD {next_name} ALREADY AT {beat:.1}")),
+                                Some(_) => {
+                                    next_status.set(format!("NEXT CHORD {next_name} @ {beat:.1}"))
+                                }
+                                None => next_status.set("NEXT CHORD FAILED".to_owned()),
+                            }
+                        });
+                    next_views.push(button.into());
+                }
+                rows.push(View::HStack(next_views));
+            }
         } else {
             rows.push(View::Caption(
                 "CHORD PADS NEED A PROJECT SCALE WITH AT LEAST THREE DEGREES".to_owned(),
@@ -578,6 +665,61 @@ mod tests {
                 core.undo();
                 harness.app().refresh_arrange_state(&core);
                 assert!(notes(harness.app()).is_empty());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn next_chord_suggestions_follow_functional_harmony() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let track = core.add_midi_track();
+                assert_ne!(track, 0);
+                assert!(core.add_chord_event(0, 0, vec![0, 4, 7], "C"));
+                app.show_genesis.set(false);
+                app.workspace_screen.set("MIDI".to_owned());
+                app.show_chord_pads.set(true);
+                app.piano_track.set(track);
+                app.chord_length.set(1.0);
+                app.viewport_height.set(16000);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 16000,
+                    },
+                )
+                .unwrap();
+                assert!(harness.find_button("F").is_some());
+                assert!(harness.find_button("G").is_some());
+                assert!(harness.find_button("Am").is_some());
+                assert!(harness.find_button("Dm").is_some());
+                let suggestion = harness
+                    .find_button_by_action("chord_pads.next_chord.0")
+                    .expect("first next-chord suggestion must paint");
+                assert!(harness.click_button(suggestion).unwrap());
+                assert_eq!(harness.app().chord_pad_status.get(), "NEXT CHORD F @ 1.0");
+                let notes: Vec<(u8, f32)> = harness
+                    .app()
+                    .piano_notes
+                    .get()
+                    .iter()
+                    .filter(|note| note.track_id == track)
+                    .map(|note| (note.pitch, note.start_beat))
+                    .collect();
+                assert_eq!(notes, vec![(65, 1.0), (69, 1.0), (72, 1.0)]);
+                let chords: serde_json::Value =
+                    serde_json::from_str(&core.chord_track_json()).expect("chord JSON");
+                let chords = chords.as_array().expect("chord events");
+                assert_eq!(chords.len(), 2);
+                assert_eq!(chords[1]["name"], "F");
+                assert_eq!(chords[1]["tick"], 960);
             })
             .unwrap()
             .join()

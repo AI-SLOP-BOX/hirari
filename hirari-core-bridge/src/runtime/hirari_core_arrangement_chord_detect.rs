@@ -131,6 +131,121 @@ impl HirariCore {
     }
 }
 
+impl HirariCore {
+    /// Functional next-chord suggestions (Chord Assistant) after the
+    /// chord-track event at or before `after_tick`, or after the last
+    /// event when `None`.
+    ///
+    /// The current chord must be diatonic to the project key; its scale
+    /// degree selects a short functional cadence (I -> IV/V/vi/ii,
+    /// IV -> V/I/ii, V -> I/vi, vi -> IV/ii/V, other -> I/IV/V).
+    /// Each suggested chord is built as a diatonic triad from the same
+    /// scale degrees as the chord pads, so the names and pitches follow
+    /// the project key and mode.
+    pub fn chord_assistant_next_json(&self, after_tick: Option<u64>) -> String {
+        let Ok(tonal) = self.tonal.lock() else {
+            return chord_detect_error_json("tonal_unavailable");
+        };
+        let root = tonal.root_note.rem_euclid(12);
+        let mask = tonal.scale_type.scale_mask();
+        let scale_type_index = match tonal.scale_type {
+            crate::tonal_sync::ScaleTypeRust::Major => 0,
+            crate::tonal_sync::ScaleTypeRust::Minor => 1,
+            crate::tonal_sync::ScaleTypeRust::HarmonicMinor => 2,
+            crate::tonal_sync::ScaleTypeRust::MelodicMinor => 3,
+            crate::tonal_sync::ScaleTypeRust::Dorian => 4,
+            crate::tonal_sync::ScaleTypeRust::Phrygian => 5,
+            crate::tonal_sync::ScaleTypeRust::Lydian => 6,
+            crate::tonal_sync::ScaleTypeRust::Mixolydian => 7,
+            crate::tonal_sync::ScaleTypeRust::Aeolian => 8,
+            crate::tonal_sync::ScaleTypeRust::Locrian => 9,
+            crate::tonal_sync::ScaleTypeRust::PentatonicMajor => 10,
+            crate::tonal_sync::ScaleTypeRust::PentatonicMinor => 11,
+        };
+        let degrees: Vec<i32> = (0..12)
+            .filter(|degree| (mask & (1u16 << degree)) != 0)
+            .collect();
+        if degrees.len() < 3 {
+            return chord_detect_error_json("scale_too_sparse");
+        }
+        let current = {
+            let Ok(track) = self.chord_track.lock() else {
+                return chord_detect_error_json("state_unavailable");
+            };
+            match after_tick {
+                Some(tick) => track
+                    .iter()
+                    .filter(|event| event.tick <= tick)
+                    .max_by_key(|event| event.tick)
+                    .cloned(),
+                None => track.last().cloned(),
+            }
+        };
+        let Some(current) = current else {
+            return chord_detect_error_json("no_chord");
+        };
+        let Some(degree) = degrees
+            .iter()
+            .position(|&scale_degree| (root + scale_degree) % 12 == i32::from(current.root % 12))
+        else {
+            return chord_detect_error_json("not_diatonic");
+        };
+        let scale_length = degrees.len();
+        let next_degrees: Vec<usize> = match degree {
+            0 => vec![3, 4, 5, 1],
+            3 => vec![4, 0, 1],
+            4 => vec![0, 5],
+            5 => vec![3, 1, 4],
+            _ => vec![0, 3, 4],
+        };
+        let mut suggestions = Vec::with_capacity(next_degrees.len());
+        for (index, base_degree) in next_degrees.iter().enumerate() {
+            let chord_degree = base_degree % scale_length;
+            let degree_value = chord_degree as i32;
+            let root_pc = (root + degrees[chord_degree]) % 12;
+            let third_pc =
+                (root + degrees[((degree_value + 2) % scale_length as i32) as usize]) % 12;
+            let fifth_pc =
+                (root + degrees[((degree_value + 4) % scale_length as i32) as usize]) % 12;
+            let third = (third_pc - root_pc).rem_euclid(12);
+            let fifth = (fifth_pc - root_pc).rem_euclid(12);
+            let (quality, suffix) = match (third, fifth) {
+                (3, 7) => (1u32, "m"),
+                (3, 6) => (2u32, "dim"),
+                _ => (0u32, ""),
+            };
+            let root_midi = (60 + root_pc).clamp(0, 127);
+            let pitches: Vec<i32> = [root_midi, root_midi + third, root_midi + fifth]
+                .into_iter()
+                .filter(|pitch| (0..=127).contains(pitch))
+                .collect();
+            suggestions.push(serde_json::json!({
+                "index": index,
+                "degree": chord_degree + 1,
+                "root": root_midi,
+                "root_pc": root_pc,
+                "quality": quality,
+                "name": format!("{}{}", NOTE_NAMES[root_pc as usize], suffix),
+                "intervals": [0, third, fifth],
+                "pitches": pitches,
+            }));
+        }
+        serde_json::json!({
+            "ok": true,
+            "root": root,
+            "scale_type": scale_type_index,
+            "current": {
+                "tick": current.tick,
+                "name": current.name,
+                "root": current.root,
+                "degree": degree + 1,
+            },
+            "suggestions": suggestions,
+        })
+        .to_string()
+    }
+}
+
 const NOTE_NAMES: [&str; 12] = [
     "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
 ];
@@ -342,5 +457,53 @@ mod chord_detect_tests {
         )
         .expect("response JSON");
         assert_eq!(too_many["code"], "too_many_windows");
+    }
+
+    #[test]
+    fn chord_assistant_suggests_functional_next_chords_and_respects_after_tick() {
+        let core = HirariCore::new_offline().expect("offline core");
+        assert!(core.add_chord_event(0, 0, vec![0, 4, 7], "C"));
+        assert!(core.add_chord_event(3840, 7, vec![0, 4, 7], "G"));
+        let next: serde_json::Value =
+            serde_json::from_str(&core.chord_assistant_next_json(Some(0))).expect("response JSON");
+        assert_eq!(next["ok"], true, "{next}");
+        assert_eq!(next["current"]["name"], "C");
+        let names: Vec<&str> = next["suggestions"]
+            .as_array()
+            .expect("suggestions")
+            .iter()
+            .map(|item| item["name"].as_str().expect("name"))
+            .collect();
+        assert_eq!(names, vec!["F", "G", "Am", "Dm"]);
+        assert_eq!(
+            next["suggestions"][0]["pitches"],
+            serde_json::json!([65, 69, 72])
+        );
+        assert_eq!(
+            next["suggestions"][2]["intervals"],
+            serde_json::json!([0, 3, 7])
+        );
+        let after_g: serde_json::Value =
+            serde_json::from_str(&core.chord_assistant_next_json(Some(3840)))
+                .expect("response JSON");
+        let names: Vec<&str> = after_g["suggestions"]
+            .as_array()
+            .expect("suggestions")
+            .iter()
+            .map(|item| item["name"].as_str().expect("name"))
+            .collect();
+        assert_eq!(names, vec!["C", "Am"]);
+        let last: serde_json::Value =
+            serde_json::from_str(&core.chord_assistant_next_json(None)).expect("response JSON");
+        assert_eq!(last["current"]["name"], "G");
+
+        let empty = HirariCore::new_offline().expect("offline core");
+        let no_chord: serde_json::Value =
+            serde_json::from_str(&empty.chord_assistant_next_json(None)).expect("response JSON");
+        assert_eq!(no_chord["code"], "no_chord");
+        assert!(empty.add_chord_event(0, 1, vec![0, 4, 7], "C#"));
+        let not_diatonic: serde_json::Value =
+            serde_json::from_str(&empty.chord_assistant_next_json(None)).expect("response JSON");
+        assert_eq!(not_diatonic["code"], "not_diatonic");
     }
 }
