@@ -12,6 +12,7 @@ const SAMPLER_ENVELOPE_PRESETS: [(&str, f32, f32, f32, f32); 3] = [
     ("PLUCK", 5.0, 100.0, 0.7, 100.0),
     ("PAD", 50.0, 200.0, 0.5, 300.0),
 ];
+const SAMPLER_FILTER_MODES: [&str; 4] = ["OFF", "LP", "HP", "BP"];
 
 fn sampler_note_name(pitch: u8) -> String {
     format!(
@@ -19,6 +20,20 @@ fn sampler_note_name(pitch: u8) -> String {
         SAMPLER_NOTE_NAMES[(pitch % 12) as usize],
         i32::from(pitch) / 12 - 1
     )
+}
+
+/// Maps the cutoff slider's 0..1 position logarithmically onto
+/// 20 Hz..20 kHz so the low end stays usable across the whole travel.
+fn sampler_filter_cutoff_hz(normalized: f32) -> f32 {
+    20.0_f32 * 1_000.0_f32.powf(normalized.clamp(0.0, 1.0))
+}
+
+fn sampler_filter_cutoff_label(hz: f32) -> String {
+    if hz >= 1_000.0 {
+        format!("{:.1}k Hz", hz / 1_000.0)
+    } else {
+        format!("{:.0} Hz", hz)
+    }
 }
 
 impl HirariAmeApp {
@@ -36,6 +51,11 @@ impl HirariAmeApp {
         let sample_name = parsed["name"].as_str().unwrap_or("").to_owned();
         let frames = parsed["frames"].as_u64().unwrap_or(0);
         let loop_enabled = parsed["loop"].as_bool().unwrap_or(false);
+        let filter_mode = self.sampler_filter_mode.get().min(3);
+        let filter_label = SAMPLER_FILTER_MODES[filter_mode as usize];
+        let cutoff_norm = self.sampler_cutoff.get().clamp(0.0, 1.0);
+        let cutoff_hz = sampler_filter_cutoff_hz(cutoff_norm);
+        let resonance = self.sampler_resonance.get().clamp(0.0, 1.0);
 
         let load_core = self.core.clone();
         let load_clip = self.selected_clip.clone();
@@ -78,6 +98,9 @@ impl HirariAmeApp {
 
         let clear_core = self.core.clone();
         let clear_status = self.sampler_status.clone();
+        let clear_mode = self.sampler_filter_mode.clone();
+        let clear_cutoff = self.sampler_cutoff.clone();
+        let clear_resonance = self.sampler_resonance.clone();
         let clear_button = ButtonView::new("CLEAR")
             .action_id("sampler.clear")
             .secondary()
@@ -91,6 +114,9 @@ impl HirariAmeApp {
                 let parsed: serde_json::Value =
                     serde_json::from_str(&response).unwrap_or(serde_json::Value::Null);
                 if parsed["ok"].as_bool().unwrap_or(false) {
+                    clear_mode.set(0);
+                    clear_cutoff.set(1.0);
+                    clear_resonance.set(0.0);
                     clear_status.set("SAMPLER CLEARED".to_owned());
                 } else {
                     clear_status.set("SAMPLER CLEAR FAILED".to_owned());
@@ -207,6 +233,107 @@ impl HirariAmeApp {
                 }
             });
 
+        let filter_core = self.core.clone();
+        let filter_state = self.sampler_filter_mode.clone();
+        let filter_cutoff_state = self.sampler_cutoff.clone();
+        let filter_res_state = self.sampler_resonance.clone();
+        let filter_status = self.sampler_status.clone();
+        let filter_button = ButtonView::new(format!("FILTER {filter_label}"))
+            .action_id("sampler.filter_mode")
+            .secondary()
+            .tooltip("Cycle the sampler filter: OFF, LP, HP, BP")
+            .on_press(move |_| {
+                let next = (filter_state.get().min(3) + 1) % 4;
+                let Some(core) = &filter_core else {
+                    filter_status.set("SAMPLER UNAVAILABLE".to_owned());
+                    return;
+                };
+                let response = core.sampler_set_filter_json(
+                    next,
+                    sampler_filter_cutoff_hz(filter_cutoff_state.get()),
+                    filter_res_state.get().clamp(0.0, 1.0),
+                );
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&response).unwrap_or(serde_json::Value::Null);
+                if parsed["ok"].as_bool().unwrap_or(false) {
+                    filter_state.set(next);
+                    filter_status.set(format!(
+                        "SAMPLER FILTER {}",
+                        SAMPLER_FILTER_MODES[next as usize]
+                    ));
+                } else {
+                    let code = parsed["code"]
+                        .as_str()
+                        .unwrap_or("failed")
+                        .to_ascii_uppercase();
+                    filter_status.set(format!("SAMPLER: {code}"));
+                }
+            });
+        let cutoff_core = self.core.clone();
+        let cutoff_state = self.sampler_cutoff.clone();
+        let cutoff_mode = self.sampler_filter_mode.clone();
+        let cutoff_res = self.sampler_resonance.clone();
+        let cutoff_status = self.sampler_status.clone();
+        let cutoff_slider = SliderView::new(cutoff_norm, 0.0, 1.0)
+            .action_id("sampler.cutoff")
+            .on_change(move |value| {
+                let norm = value.clamp(0.0, 1.0);
+                let hz = sampler_filter_cutoff_hz(norm);
+                let Some(core) = &cutoff_core else {
+                    return;
+                };
+                let response = core.sampler_set_filter_json(
+                    cutoff_mode.get().min(3),
+                    hz,
+                    cutoff_res.get().clamp(0.0, 1.0),
+                );
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&response).unwrap_or(serde_json::Value::Null);
+                if parsed["ok"].as_bool().unwrap_or(false) {
+                    cutoff_state.set(norm);
+                    cutoff_status.set(format!(
+                        "SAMPLER CUTOFF {}",
+                        sampler_filter_cutoff_label(hz)
+                    ));
+                } else {
+                    let code = parsed["code"]
+                        .as_str()
+                        .unwrap_or("failed")
+                        .to_ascii_uppercase();
+                    cutoff_status.set(format!("SAMPLER: {code}"));
+                }
+            });
+        let resonance_core = self.core.clone();
+        let resonance_state = self.sampler_resonance.clone();
+        let resonance_mode = self.sampler_filter_mode.clone();
+        let resonance_cutoff = self.sampler_cutoff.clone();
+        let resonance_status = self.sampler_status.clone();
+        let resonance_slider = SliderView::new(resonance, 0.0, 1.0)
+            .action_id("sampler.resonance")
+            .on_change(move |value| {
+                let res = value.clamp(0.0, 1.0);
+                let Some(core) = &resonance_core else {
+                    return;
+                };
+                let response = core.sampler_set_filter_json(
+                    resonance_mode.get().min(3),
+                    sampler_filter_cutoff_hz(resonance_cutoff.get()),
+                    res,
+                );
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&response).unwrap_or(serde_json::Value::Null);
+                if parsed["ok"].as_bool().unwrap_or(false) {
+                    resonance_state.set(res);
+                    resonance_status.set(format!("SAMPLER RESONANCE {:.0}%", res * 100.0));
+                } else {
+                    let code = parsed["code"]
+                        .as_str()
+                        .unwrap_or("failed")
+                        .to_ascii_uppercase();
+                    resonance_status.set(format!("SAMPLER: {code}"));
+                }
+            });
+
         let mut rows = vec![View::HStack(vec![
             icon("synth"),
             View::Text("SAMPLER".to_owned()),
@@ -254,6 +381,21 @@ impl HirariAmeApp {
                 env_button.into(),
                 loop_button.into(),
             ]));
+            rows.push(View::HStack(vec![
+                filter_button.into(),
+                View::Text("CUT".to_owned()).font_size(10),
+                View::from(cutoff_slider)
+                    .frame(Some(150), Some(24))
+                    .with_accessibility_name("Sampler filter cutoff"),
+                View::Caption(sampler_filter_cutoff_label(cutoff_hz)),
+            ]));
+            rows.push(View::HStack(vec![
+                View::Text("RES".to_owned()).font_size(10),
+                View::from(resonance_slider)
+                    .frame(Some(150), Some(24))
+                    .with_accessibility_name("Sampler filter resonance"),
+                View::Caption(format!("{:.0}%", resonance * 100.0)),
+            ]));
         } else {
             rows.push(View::Caption(
                 "LOAD AN AUDIO REGION TO SAMPLE AND DETECT ITS ROOT PITCH".to_owned(),
@@ -268,6 +410,22 @@ impl HirariAmeApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn find_slider_by_action(
+        tree: &ame_ui::view::ViewTree,
+        action: &str,
+    ) -> Option<ame_ui::view::ViewId> {
+        let mut nodes = vec![&tree.root];
+        while let Some(node) = nodes.pop() {
+            if let ame_ui::view::ViewKind::Slider { action_id, .. } = &node.kind {
+                if action_id.as_deref() == Some(action) {
+                    return Some(node.id);
+                }
+            }
+            nodes.extend(&node.children);
+        }
+        None
+    }
 
     fn write_sine_wav(path: &std::path::Path, frequency: f64, frames: u32) {
         let sample_rate = 48_000.0_f64;
@@ -375,11 +533,56 @@ mod tests {
                 assert!(harness.click_button(loop_toggle).unwrap());
                 assert_eq!(harness.app().sampler_status.get(), "SAMPLER LOOP ON");
                 harness.refresh().unwrap();
+                let filter = harness
+                    .find_button_by_action("sampler.filter_mode")
+                    .expect("FILTER button must paint");
+                assert!(harness.click_button(filter).unwrap());
+                assert_eq!(harness.app().sampler_status.get(), "SAMPLER FILTER LP");
+                harness.refresh().unwrap();
+                let cutoff_slider = find_slider_by_action(harness.tree(), "sampler.cutoff")
+                    .expect("cutoff slider must paint");
+                assert!(harness.drag_slider_to(cutoff_slider, 0.25).unwrap());
+                assert_eq!(
+                    harness.app().sampler_status.get(),
+                    format!(
+                        "SAMPLER CUTOFF {}",
+                        sampler_filter_cutoff_label(sampler_filter_cutoff_hz(0.25))
+                    )
+                );
+                assert!((harness.app().sampler_cutoff.get() - 0.25).abs() < 0.01);
+                harness.refresh().unwrap();
+                let resonance_slider = find_slider_by_action(harness.tree(), "sampler.resonance")
+                    .expect("resonance slider must paint");
+                assert!(harness.drag_slider_to(resonance_slider, 0.75).unwrap());
+                assert_eq!(harness.app().sampler_status.get(), "SAMPLER RESONANCE 75%");
+                assert!((harness.app().sampler_resonance.get() - 0.75).abs() < 0.01);
+                let state: serde_json::Value =
+                    serde_json::from_str(&core.sampler_state_json()).expect("state JSON");
+                assert_eq!(state["filter_mode"], 1);
+                assert_eq!(
+                    state["filter_cutoff_hz"].as_f64().unwrap().round() as u32,
+                    sampler_filter_cutoff_hz(0.25).round() as u32
+                );
+                assert!((state["filter_resonance"].as_f64().unwrap() - 0.75).abs() < 0.01);
+                harness.refresh().unwrap();
+                let filter = harness
+                    .find_button_by_action("sampler.filter_mode")
+                    .expect("FILTER button must repaint");
+                assert!(harness.click_button(filter).unwrap());
+                assert_eq!(harness.app().sampler_status.get(), "SAMPLER FILTER HP");
+                harness.refresh().unwrap();
                 let clear = harness
                     .find_button_by_action("sampler.clear")
                     .expect("CLEAR button must paint");
                 assert!(harness.click_button(clear).unwrap());
                 assert_eq!(harness.app().sampler_status.get(), "SAMPLER CLEARED");
+                assert_eq!(harness.app().sampler_filter_mode.get(), 0);
+                assert_eq!(harness.app().sampler_cutoff.get(), 1.0);
+                assert_eq!(harness.app().sampler_resonance.get(), 0.0);
+                let state: serde_json::Value =
+                    serde_json::from_str(&core.sampler_state_json()).expect("state JSON");
+                assert_eq!(state["filter_name"], "OFF");
+                assert_eq!(state["filter_cutoff_hz"], 20_000.0);
                 let _ = std::fs::remove_file(&path);
             })
             .unwrap()

@@ -9,6 +9,9 @@ pub(crate) struct SamplerState {
     decay_ms: f32,
     sustain: f32,
     release_ms: f32,
+    filter_mode: u32,
+    filter_cutoff_hz: f32,
+    filter_resonance: f32,
     name: String,
 }
 
@@ -25,12 +28,105 @@ impl SamplerState {
             decay_ms: 0.0,
             sustain: 1.0,
             release_ms: 0.0,
+            filter_mode: 0,
+            filter_cutoff_hz: 20_000.0,
+            filter_resonance: 0.0,
             name: String::new(),
         }
     }
 
     fn effective_root(&self) -> u8 {
         self.root_override.unwrap_or(self.root_pitch)
+    }
+}
+
+const SAMPLER_FILTER_OFF: u32 = 0;
+const SAMPLER_FILTER_LP: u32 = 1;
+const SAMPLER_FILTER_HP: u32 = 2;
+const SAMPLER_FILTER_BP: u32 = 3;
+const SAMPLER_FILTER_MIN_HZ: f32 = 20.0;
+const SAMPLER_FILTER_MAX_HZ: f32 = 20_000.0;
+
+fn sampler_filter_mode_name(mode: u32) -> &'static str {
+    match mode {
+        SAMPLER_FILTER_LP => "LP",
+        SAMPLER_FILTER_HP => "HP",
+        SAMPLER_FILTER_BP => "BP",
+        _ => "OFF",
+    }
+}
+
+/// Two-pole trapezoidal state-variable filter (Zavalishin TPT SVF).
+/// The state stays bounded for any positive cutoff and Q, and each
+/// sample is guarded against non-finite input/output so one bad frame
+/// cannot poison the rest of the preview buffer.
+struct SamplerSvf {
+    ic1: f32,
+    ic2: f32,
+}
+
+impl SamplerSvf {
+    fn new() -> Self {
+        Self { ic1: 0.0, ic2: 0.0 }
+    }
+
+    fn process(&mut self, input: f32, g: f32, k: f32, mode: u32) -> f32 {
+        let v0 = if input.is_finite() { input } else { 0.0 };
+        let a1 = 1.0 / (1.0 + g * (g + k));
+        let a2 = g * a1;
+        let a3 = g * a2;
+        let v3 = v0 - self.ic2;
+        let v1 = a1 * self.ic1 + a2 * v3;
+        let v2 = self.ic2 + a2 * self.ic1 + a3 * v3;
+        self.ic1 = 2.0 * v1 - self.ic1;
+        self.ic2 = 2.0 * v2 - self.ic2;
+        if !self.ic1.is_finite() || !self.ic2.is_finite() {
+            self.ic1 = 0.0;
+            self.ic2 = 0.0;
+            return 0.0;
+        }
+        let output = match mode {
+            SAMPLER_FILTER_LP => v2,
+            SAMPLER_FILTER_HP => v0 - k * v1 - v2,
+            SAMPLER_FILTER_BP => v1 * k,
+            _ => v0,
+        };
+        if output.is_finite() {
+            output
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Applies the sampler's filter to the resampled preview buffer.
+/// Cutoff is clamped below the source Nyquist so the bilinear transform
+/// stays well conditioned even for low-rate source files.
+fn apply_sampler_filter(
+    samples: &mut [f32],
+    sample_rate: f64,
+    mode: u32,
+    cutoff_hz: f32,
+    resonance: f32,
+) {
+    if mode == SAMPLER_FILTER_OFF
+        || samples.is_empty()
+        || !sample_rate.is_finite()
+        || sample_rate <= 0.0
+    {
+        return;
+    }
+    let nyquist_guard = (sample_rate as f32 * 0.45).max(SAMPLER_FILTER_MIN_HZ);
+    let cutoff = cutoff_hz.clamp(SAMPLER_FILTER_MIN_HZ, nyquist_guard);
+    let g = (std::f32::consts::PI * cutoff / sample_rate as f32).tan();
+    if !g.is_finite() || g <= 0.0 {
+        return;
+    }
+    let q = 0.707_106_77 + resonance.clamp(0.0, 1.0) * 9.292_893;
+    let k = 1.0 / q;
+    let mut svf = SamplerSvf::new();
+    for sample in samples.iter_mut() {
+        *sample = svf.process(*sample, g, k, mode);
     }
 }
 
@@ -197,12 +293,24 @@ impl HirariCore {
         let Ok(mut state) = self.sampler.lock() else {
             return sampler_error_json("sampler_unavailable");
         };
-        let (loop_enabled, attack_ms, decay_ms, sustain, release_ms) = (
+        let (
+            loop_enabled,
+            attack_ms,
+            decay_ms,
+            sustain,
+            release_ms,
+            filter_mode,
+            filter_cutoff_hz,
+            filter_resonance,
+        ) = (
             state.loop_enabled,
             state.attack_ms,
             state.decay_ms,
             state.sustain,
             state.release_ms,
+            state.filter_mode,
+            state.filter_cutoff_hz,
+            state.filter_resonance,
         );
         *state = SamplerState {
             samples,
@@ -215,6 +323,9 @@ impl HirariCore {
             decay_ms,
             sustain,
             release_ms,
+            filter_mode,
+            filter_cutoff_hz,
+            filter_resonance,
             name: name.clone(),
         };
         serde_json::json!({
@@ -253,6 +364,10 @@ impl HirariCore {
                 "decay_ms": state.decay_ms,
                 "sustain": state.sustain,
                 "release_ms": state.release_ms,
+                "filter_mode": state.filter_mode,
+                "filter_name": sampler_filter_mode_name(state.filter_mode),
+                "filter_cutoff_hz": state.filter_cutoff_hz,
+                "filter_resonance": state.filter_resonance,
                 "name": "",
             })
             .to_string();
@@ -272,6 +387,10 @@ impl HirariCore {
             "decay_ms": state.decay_ms,
             "sustain": state.sustain,
             "release_ms": state.release_ms,
+            "filter_mode": state.filter_mode,
+            "filter_name": sampler_filter_mode_name(state.filter_mode),
+            "filter_cutoff_hz": state.filter_cutoff_hz,
+            "filter_resonance": state.filter_resonance,
             "name": state.name,
         })
         .to_string()
@@ -291,6 +410,9 @@ impl HirariCore {
             decay_ms,
             sustain,
             release_ms,
+            filter_mode,
+            filter_cutoff_hz,
+            filter_resonance,
         ) = {
             let Ok(state) = self.sampler.lock() else {
                 return sampler_error_json("sampler_unavailable");
@@ -308,6 +430,9 @@ impl HirariCore {
                 state.decay_ms,
                 state.sustain,
                 state.release_ms,
+                state.filter_mode,
+                state.filter_cutoff_hz,
+                state.filter_resonance,
             )
         };
         let ratio = 2.0_f64.powf((f64::from(pitch) - f64::from(root_pitch)) / 12.0);
@@ -337,6 +462,13 @@ impl HirariCore {
         if pitched.is_empty() {
             return sampler_error_json("empty_sample");
         }
+        apply_sampler_filter(
+            &mut pitched,
+            source_rate,
+            filter_mode,
+            filter_cutoff_hz,
+            filter_resonance,
+        );
         apply_sampler_envelope(
             &mut pitched,
             source_rate,
@@ -365,6 +497,8 @@ impl HirariCore {
             "name": name,
             "frames": pitched.len(),
             "peak": peak,
+            "filter_mode": filter_mode,
+            "filter_name": sampler_filter_mode_name(filter_mode),
         })
         .to_string()
     }
@@ -428,6 +562,31 @@ impl HirariCore {
             "decay_ms": decay_ms,
             "sustain": sustain,
             "release_ms": release_ms,
+        })
+        .to_string()
+    }
+
+    pub fn sampler_set_filter_json(&self, mode: u32, cutoff_hz: f32, resonance: f32) -> String {
+        if mode > SAMPLER_FILTER_BP
+            || !cutoff_hz.is_finite()
+            || !(SAMPLER_FILTER_MIN_HZ..=SAMPLER_FILTER_MAX_HZ).contains(&cutoff_hz)
+            || !resonance.is_finite()
+            || !(0.0..=1.0).contains(&resonance)
+        {
+            return sampler_error_json("invalid_filter");
+        }
+        let Ok(mut state) = self.sampler.lock() else {
+            return sampler_error_json("sampler_unavailable");
+        };
+        state.filter_mode = mode;
+        state.filter_cutoff_hz = cutoff_hz;
+        state.filter_resonance = resonance;
+        serde_json::json!({
+            "ok": true,
+            "filter_mode": mode,
+            "filter_name": sampler_filter_mode_name(mode),
+            "filter_cutoff_hz": cutoff_hz,
+            "filter_resonance": resonance,
         })
         .to_string()
     }
@@ -624,6 +783,128 @@ mod sampler_tests {
             serde_json::from_str(&core.sampler_state_json()).expect("state JSON");
         assert_eq!(state["root_override"], false);
         assert_eq!(state["sustain"], 0.5);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn sampler_filter_shapes_the_triggered_sample_and_validates_its_settings() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        assert!(core.apply_audio_config(48_000, 512));
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        let path = std::env::temp_dir().join(format!(
+            "hirari-sampler-filter-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        write_sine_wav(&path, 440.0, 4_800);
+        assert!(core.add_region(track, path.to_str().expect("path"), 0.0));
+        let layout: serde_json::Value =
+            serde_json::from_str(&core.get_project_layout_json()).expect("layout JSON");
+        let region = layout
+            .as_array()
+            .and_then(|tracks| tracks.first())
+            .and_then(|track| track.get("regions"))
+            .and_then(serde_json::Value::as_array)
+            .and_then(|regions| regions.first())
+            .and_then(|region| region.get("id"))
+            .and_then(serde_json::Value::as_u64)
+            .expect("region id") as u32;
+        let loaded: serde_json::Value =
+            serde_json::from_str(&core.sampler_load_region_json(track, region)).expect("load JSON");
+        assert_eq!(loaded["ok"], true);
+        let initial: serde_json::Value =
+            serde_json::from_str(&core.sampler_state_json()).expect("state JSON");
+        assert_eq!(initial["filter_mode"], 0);
+        assert_eq!(initial["filter_name"], "OFF");
+        assert_eq!(initial["filter_cutoff_hz"], 20_000.0);
+        assert_eq!(initial["filter_resonance"], 0.0);
+        let raw: serde_json::Value =
+            serde_json::from_str(&core.sampler_trigger_note_json(69)).expect("trigger JSON");
+        let raw_peak = raw["peak"].as_f64().expect("peak");
+        assert!((raw_peak - 0.6).abs() < 0.05, "raw peak {raw_peak}");
+
+        let lowpass: serde_json::Value =
+            serde_json::from_str(&core.sampler_set_filter_json(1, 100.0, 0.0))
+                .expect("filter JSON");
+        assert_eq!(lowpass["ok"], true);
+        assert_eq!(lowpass["filter_name"], "LP");
+        let state: serde_json::Value =
+            serde_json::from_str(&core.sampler_state_json()).expect("state JSON");
+        assert_eq!(state["filter_mode"], 1);
+        assert_eq!(state["filter_cutoff_hz"], 100.0);
+        let filtered: serde_json::Value =
+            serde_json::from_str(&core.sampler_trigger_note_json(69)).expect("trigger JSON");
+        let lowpass_peak = filtered["peak"].as_f64().expect("peak");
+        assert!(
+            lowpass_peak < 0.15 && lowpass_peak > 0.0,
+            "low-pass peak {lowpass_peak}"
+        );
+
+        let highpass: serde_json::Value =
+            serde_json::from_str(&core.sampler_set_filter_json(2, 100.0, 0.0))
+                .expect("filter JSON");
+        assert_eq!(highpass["ok"], true);
+        let highpassed: serde_json::Value =
+            serde_json::from_str(&core.sampler_trigger_note_json(69)).expect("trigger JSON");
+        let highpass_peak = highpassed["peak"].as_f64().expect("peak");
+        assert!(
+            (0.4..0.7).contains(&highpass_peak),
+            "high-pass peak {highpass_peak}"
+        );
+
+        let bandpass: serde_json::Value =
+            serde_json::from_str(&core.sampler_set_filter_json(3, 100.0, 0.0))
+                .expect("filter JSON");
+        assert_eq!(bandpass["ok"], true);
+        assert_eq!(bandpass["filter_name"], "BP");
+        let bandpassed: serde_json::Value =
+            serde_json::from_str(&core.sampler_trigger_note_json(69)).expect("trigger JSON");
+        let bandpass_peak = bandpassed["peak"].as_f64().expect("peak");
+        assert!(
+            bandpass_peak > 0.02 && bandpass_peak < 0.4,
+            "band-pass peak {bandpass_peak}"
+        );
+
+        // Invalid settings leave the current filter untouched.
+        for invalid in [
+            core.sampler_set_filter_json(4, 1_000.0, 0.0),
+            core.sampler_set_filter_json(1, 10.0, 0.0),
+            core.sampler_set_filter_json(1, 25_000.0, 0.0),
+            core.sampler_set_filter_json(1, 1_000.0, 1.5),
+            core.sampler_set_filter_json(1, f32::NAN, 0.0),
+        ] {
+            let parsed: serde_json::Value = serde_json::from_str(&invalid).expect("filter JSON");
+            assert_eq!(parsed["code"], "invalid_filter", "{parsed}");
+        }
+        let state: serde_json::Value =
+            serde_json::from_str(&core.sampler_state_json()).expect("state JSON");
+        assert_eq!(state["filter_mode"], 3);
+        assert_eq!(state["filter_cutoff_hz"], 100.0);
+
+        // Reloading a region keeps the filter; OFF restores the raw peak.
+        let reloaded: serde_json::Value =
+            serde_json::from_str(&core.sampler_load_region_json(track, region)).expect("load JSON");
+        assert_eq!(reloaded["ok"], true);
+        let state: serde_json::Value =
+            serde_json::from_str(&core.sampler_state_json()).expect("state JSON");
+        assert_eq!(state["filter_mode"], 3);
+        assert_eq!(state["filter_cutoff_hz"], 100.0);
+        let off: serde_json::Value =
+            serde_json::from_str(&core.sampler_set_filter_json(0, 20_000.0, 0.0))
+                .expect("filter JSON");
+        assert_eq!(off["ok"], true);
+        let restored: serde_json::Value =
+            serde_json::from_str(&core.sampler_trigger_note_json(69)).expect("trigger JSON");
+        let restored_peak = restored["peak"].as_f64().expect("peak");
+        assert!(
+            (restored_peak - raw_peak).abs() < 0.05,
+            "restored peak {restored_peak}"
+        );
         let _ = std::fs::remove_file(&path);
     }
 }

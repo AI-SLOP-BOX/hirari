@@ -1395,10 +1395,15 @@ pub struct HirariAmeApp {
     /// Piano roll track (0 = unset; defaults to the first track with
     /// notes) and its parsed notes.
     piano_track: State<u32>,
-    /// MIDI-page Sampler panel toggle, status line and envelope preset.
+    /// MIDI-page Sampler panel toggle, status line, envelope preset and
+    /// filter mirrors (mode OFF=0/LP=1/HP=2/BP=3, normalized cutoff and
+    /// resonance; the Core sampler state is authoritative).
     show_sampler: State<bool>,
     sampler_status: State<String>,
     sampler_env_preset: State<u32>,
+    sampler_filter_mode: State<u32>,
+    sampler_cutoff: State<f32>,
+    sampler_resonance: State<f32>,
     /// MIDI-page Arpeggiator panel toggle, status line and pattern settings.
     show_arpeggiator: State<bool>,
     arpeggiator_status: State<String>,
@@ -2173,6 +2178,9 @@ pub fn create_app(
         show_sampler: context.state(false),
         sampler_status: context.state("SAMPLER READY".to_owned()),
         sampler_env_preset: context.state(0u32),
+        sampler_filter_mode: context.state(0u32),
+        sampler_cutoff: context.state(1.0f32),
+        sampler_resonance: context.state(0.0f32),
         show_arpeggiator: context.state(false),
         arpeggiator_status: context.state("ARPEGGIATOR READY".to_owned()),
         arp_rate_index: context.state(2u32),
