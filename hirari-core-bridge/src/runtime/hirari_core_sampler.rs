@@ -4,6 +4,7 @@ pub(crate) struct SamplerState {
     root_pitch: u8,
     root_detected: bool,
     root_override: Option<u8>,
+    loop_enabled: bool,
     attack_ms: f32,
     decay_ms: f32,
     sustain: f32,
@@ -19,6 +20,7 @@ impl SamplerState {
             root_pitch: 60,
             root_detected: false,
             root_override: None,
+            loop_enabled: false,
             attack_ms: 0.0,
             decay_ms: 0.0,
             sustain: 1.0,
@@ -195,7 +197,8 @@ impl HirariCore {
         let Ok(mut state) = self.sampler.lock() else {
             return sampler_error_json("sampler_unavailable");
         };
-        let (attack_ms, decay_ms, sustain, release_ms) = (
+        let (loop_enabled, attack_ms, decay_ms, sustain, release_ms) = (
+            state.loop_enabled,
             state.attack_ms,
             state.decay_ms,
             state.sustain,
@@ -207,6 +210,7 @@ impl HirariCore {
             root_pitch,
             root_detected,
             root_override: None,
+            loop_enabled,
             attack_ms,
             decay_ms,
             sustain,
@@ -244,6 +248,7 @@ impl HirariCore {
                 "root_detected": false,
                 "root_override": state.root_override.is_some(),
                 "detected_root_pitch": state.root_pitch,
+                "loop": state.loop_enabled,
                 "attack_ms": state.attack_ms,
                 "decay_ms": state.decay_ms,
                 "sustain": state.sustain,
@@ -262,6 +267,7 @@ impl HirariCore {
             "root_detected": state.root_detected && state.root_override.is_none(),
             "root_override": state.root_override.is_some(),
             "detected_root_pitch": state.root_pitch,
+            "loop": state.loop_enabled,
             "attack_ms": state.attack_ms,
             "decay_ms": state.decay_ms,
             "sustain": state.sustain,
@@ -275,7 +281,17 @@ impl HirariCore {
     /// resampling it relative to the detected root pitch, then triggers
     /// the engine's preview sampler.
     pub fn sampler_trigger_note_json(&self, pitch: u8) -> String {
-        let (samples, source_rate, root_pitch, name, attack_ms, decay_ms, sustain, release_ms) = {
+        let (
+            samples,
+            source_rate,
+            root_pitch,
+            name,
+            loop_enabled,
+            attack_ms,
+            decay_ms,
+            sustain,
+            release_ms,
+        ) = {
             let Ok(state) = self.sampler.lock() else {
                 return sampler_error_json("sampler_unavailable");
             };
@@ -287,6 +303,7 @@ impl HirariCore {
                 state.source_rate,
                 state.effective_root(),
                 state.name.clone(),
+                state.loop_enabled,
                 state.attack_ms,
                 state.decay_ms,
                 state.sustain,
@@ -336,6 +353,7 @@ impl HirariCore {
         let Some(engine) = self.engine_opt() else {
             return sampler_error_json("engine_unavailable");
         };
+        engine.set_preview_sample_loop(loop_enabled);
         engine.set_preview_sample(&pitched, source_rate);
         engine.trigger_preview_sample();
         serde_json::json!({
@@ -369,6 +387,14 @@ impl HirariCore {
             "root_override": true,
         })
         .to_string()
+    }
+
+    pub fn sampler_set_loop_json(&self, enabled: bool) -> String {
+        let Ok(mut state) = self.sampler.lock() else {
+            return sampler_error_json("sampler_unavailable");
+        };
+        state.loop_enabled = enabled;
+        serde_json::json!({"ok": true, "loop": enabled}).to_string()
     }
 
     pub fn sampler_set_envelope_json(
@@ -411,6 +437,9 @@ impl HirariCore {
             return sampler_error_json("sampler_unavailable");
         };
         *state = SamplerState::new();
+        if let Some(engine) = self.engine_opt() {
+            engine.set_preview_sample_loop(false);
+        }
         serde_json::json!({"ok": true, "loaded": false}).to_string()
     }
 }
@@ -581,6 +610,13 @@ mod sampler_tests {
         assert_eq!(invalid["code"], "invalid_envelope");
 
         // Reloading a region clears the manual root override but keeps envelope.
+        let loop_on: serde_json::Value =
+            serde_json::from_str(&core.sampler_set_loop_json(true)).expect("loop JSON");
+        assert_eq!(loop_on["ok"], true);
+        assert_eq!(loop_on["loop"], true);
+        let looped_state: serde_json::Value =
+            serde_json::from_str(&core.sampler_state_json()).expect("state JSON");
+        assert_eq!(looped_state["loop"], true);
         let reloaded: serde_json::Value =
             serde_json::from_str(&core.sampler_load_region_json(track, region)).expect("load JSON");
         assert_eq!(reloaded["root_pitch"], 69);

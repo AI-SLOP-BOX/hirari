@@ -35,6 +35,7 @@ impl HirariAmeApp {
         let root_name = parsed["root_name"].as_str().unwrap_or("C4").to_owned();
         let sample_name = parsed["name"].as_str().unwrap_or("").to_owned();
         let frames = parsed["frames"].as_u64().unwrap_or(0);
+        let loop_enabled = parsed["loop"].as_bool().unwrap_or(false);
 
         let load_core = self.core.clone();
         let load_clip = self.selected_clip.clone();
@@ -150,6 +151,31 @@ impl HirariAmeApp {
                     root_up_status.set(format!("SAMPLER: {code}"));
                 }
             });
+        let loop_core = self.core.clone();
+        let loop_status = self.sampler_status.clone();
+        let loop_button = ButtonView::new(if loop_enabled { "LOOP ON" } else { "LOOP OFF" })
+            .action_id("sampler.loop_toggle")
+            .secondary()
+            .tooltip("Toggle looping of the triggered sampler sample")
+            .on_press(move |_| {
+                let Some(core) = &loop_core else {
+                    loop_status.set("SAMPLER UNAVAILABLE".to_owned());
+                    return;
+                };
+                let response = core.sampler_set_loop_json(!loop_enabled);
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&response).unwrap_or(serde_json::Value::Null);
+                if parsed["ok"].as_bool().unwrap_or(false) {
+                    let on = parsed["loop"].as_bool().unwrap_or(false);
+                    loop_status.set(format!("SAMPLER LOOP {}", if on { "ON" } else { "OFF" }));
+                } else {
+                    let code = parsed["code"]
+                        .as_str()
+                        .unwrap_or("failed")
+                        .to_ascii_uppercase();
+                    loop_status.set(format!("SAMPLER: {code}"));
+                }
+            });
         let env_core = self.core.clone();
         let env_state = self.sampler_env_preset.clone();
         let env_status = self.sampler_status.clone();
@@ -226,6 +252,7 @@ impl HirariAmeApp {
                 root_down.into(),
                 root_up.into(),
                 env_button.into(),
+                loop_button.into(),
             ]));
         } else {
             rows.push(View::Caption(
@@ -341,6 +368,12 @@ mod tests {
                     .expect("ENV button must paint");
                 assert!(harness.click_button(env).unwrap());
                 assert_eq!(harness.app().sampler_status.get(), "SAMPLER ENV PLUCK");
+                harness.refresh().unwrap();
+                let loop_toggle = harness
+                    .find_button_by_action("sampler.loop_toggle")
+                    .expect("LOOP button must paint");
+                assert!(harness.click_button(loop_toggle).unwrap());
+                assert_eq!(harness.app().sampler_status.get(), "SAMPLER LOOP ON");
                 harness.refresh().unwrap();
                 let clear = harness
                     .find_button_by_action("sampler.clear")

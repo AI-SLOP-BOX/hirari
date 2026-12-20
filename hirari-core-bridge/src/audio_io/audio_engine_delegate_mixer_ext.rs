@@ -356,6 +356,11 @@ impl crate::AudioEngine {
     pub fn set_preview_sample(&self, samples: &[f32], source_rate: f64) {
         crate::engine_transport::set_preview_sample(self.get_core(), samples, source_rate);
     }
+    pub fn set_preview_sample_loop(&self, looped: bool) {
+        unsafe {
+            crate::preview_sampler::hirari_preview_sampler_set_loop(preview_sampler(self), looped)
+        }
+    }
     pub fn non_finite_plugin_samples(&self) -> u64 {
         crate::engine_analysis_reads::non_finite_plugin_samples(self.get_core())
     }

@@ -7,7 +7,7 @@ pub(crate) unsafe fn render_into(
     left: &mut [f32],
     right: &mut [f32],
     cursor: &mut f64,
-) -> bool {
+) -> (bool, usize) {
     if !cursor.is_finite() || *cursor < 0.0 {
         *cursor = 0.0;
     }
@@ -18,6 +18,7 @@ pub(crate) unsafe fn render_into(
     };
     let step = rate / target_rate;
     let sample_count = source.len();
+    let mut rendered = 0usize;
     for (left, right) in left.iter_mut().zip(right) {
         if *cursor >= sample_count as f64 {
             break;
@@ -30,11 +31,12 @@ pub(crate) unsafe fn render_into(
         *left += sample;
         *right += sample;
         *cursor += step;
+        rendered += 1;
     }
     if *cursor >= sample_count as f64 {
         *cursor = 0.0;
-        false
+        (false, rendered)
     } else {
-        true
+        (true, rendered)
     }
 }

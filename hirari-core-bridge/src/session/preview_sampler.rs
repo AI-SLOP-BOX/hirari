@@ -19,6 +19,7 @@ struct PreviewSampler {
     published: AtomicPtr<PreviewBuffer>,
     trigger: AtomicBool,
     playing: AtomicBool,
+    loop_enabled: AtomicBool,
     position_bits: AtomicU64,
     // Superseded buffers stay allocated until reclaim runs, which the caller
     // only does after the audio callbacks are known to be quiescent.
@@ -52,6 +53,7 @@ impl PreviewSamplerState {
             .store(std::ptr::null_mut(), Ordering::Release);
         sampler.trigger.store(false, Ordering::Release);
         sampler.playing.store(false, Ordering::Release);
+        sampler.loop_enabled.store(false, Ordering::Release);
         sampler
             .position_bits
             .store(0.0f64.to_bits(), Ordering::Release);
@@ -118,16 +120,34 @@ impl PreviewSamplerState {
         };
         let mut position = f64::from_bits(sampler.position_bits.load(Ordering::Acquire));
         let source_rate = snapshot.source_rate;
-        let still_playing = unsafe {
-            render_into(
-                samples,
-                source_rate,
-                target_rate,
-                left,
-                right,
-                &mut position,
-            )
-        };
+        let looped = sampler.loop_enabled.load(Ordering::Acquire);
+        let mut offset = 0usize;
+        let mut still_playing = true;
+        while offset < frames as usize {
+            let (chunk_still, rendered) = unsafe {
+                render_into(
+                    samples,
+                    source_rate,
+                    target_rate,
+                    &mut left[offset..],
+                    &mut right[offset..],
+                    &mut position,
+                )
+            };
+            offset += rendered;
+            if chunk_still {
+                still_playing = true;
+                break;
+            }
+            if !looped {
+                still_playing = false;
+                break;
+            }
+            still_playing = true;
+            if rendered == 0 {
+                break;
+            }
+        }
         sampler
             .position_bits
             .store(position.to_bits(), Ordering::Release);
@@ -141,6 +161,7 @@ pub extern "C" fn hirari_preview_sampler_create() -> *mut c_void {
         published: AtomicPtr::new(std::ptr::null_mut()),
         trigger: AtomicBool::new(false),
         playing: AtomicBool::new(false),
+        loop_enabled: AtomicBool::new(false),
         position_bits: AtomicU64::new(0.0f64.to_bits()),
         owned: Mutex::new(Vec::new()),
     }))
@@ -174,6 +195,13 @@ pub unsafe extern "C" fn hirari_preview_sampler_clear(handle: *const c_void) {
 pub unsafe extern "C" fn hirari_preview_sampler_trigger(handle: *const c_void) {
     if let Some(sampler) = unsafe { sampler(handle) } {
         sampler.trigger.store(true, Ordering::Release);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hirari_preview_sampler_set_loop(handle: *const c_void, looped: bool) {
+    if let Some(sampler) = unsafe { sampler(handle) } {
+        sampler.loop_enabled.store(looped, Ordering::Release);
     }
 }
 
@@ -221,6 +249,23 @@ mod tests {
             );
         }
         (left, right)
+    }
+
+    #[test]
+    fn loop_keeps_the_sample_playing_past_its_end() {
+        let sampler = hirari_preview_sampler_create();
+        let samples = vec![0.5f32; 4];
+        unsafe {
+            hirari_preview_sampler_set(sampler, samples.as_ptr(), samples.len(), 48000.0);
+            hirari_preview_sampler_set_loop(sampler, true);
+            hirari_preview_sampler_trigger(sampler);
+            let (first, _) = render(sampler, 4);
+            assert!(first.iter().all(|value| *value != 0.0));
+            let (second, _) = render(sampler, 4);
+            assert!(second.iter().all(|value| *value != 0.0));
+            assert!(hirari_preview_sampler_is_active(sampler));
+            hirari_preview_sampler_destroy(sampler);
+        }
     }
 
     #[test]
