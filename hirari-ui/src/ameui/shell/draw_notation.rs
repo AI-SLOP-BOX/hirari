@@ -2142,17 +2142,20 @@ fn notation_beam_groups(
             flush(&mut current_events, &mut runs);
         }
     }
-    // Batch 541: cross-staff beaming (v1). A run may merge across
+    // Batch 541/855: cross-staff beaming. A run may merge across
     // the staff boundary when the neighbouring run abuts it
     // (same voice, opposite staff, no bar/subdivision break) and
-    // neither boundary onset has a simultaneous event on the
-    // other staff — simultaneous two-staff onsets mean two
-    // independent lines (two hands), which keep their own beams.
-    // A merged group shares one stem direction and tip line like
-    // any single-staff group (first-member rules); cross-staff
-    // chords never merge (their onsets trip the guard).
+    // neither boundary onset has a simultaneous *beamed* event on
+    // the other staff: two simultaneous beamed lines keep their own
+    // beams, while an unbeamed (quarter or longer) note sounding at
+    // the onset is an independent line that does not block the
+    // beamed line crossing between staves. A merged group shares
+    // one stem direction and tip line like any single-staff group
+    // (first-member rules); cross-staff chords never merge (their
+    // beamed onsets trip the guard).
     let onset_keys: std::collections::HashSet<(u8, bool, i64)> = events
         .iter()
+        .filter(|event| event.eligible)
         .map(|event| {
             (
                 notes[event.members[0]].voice,
@@ -15400,11 +15403,10 @@ mod tests {
             "the group really spans the staff boundary"
         );
 
-        // Simultaneity guard: a treble entry sounding AT the
-        // bass run's last onset means two independent lines —
-        // the boundary join is refused and groups stay split.
-        // (The simultaneous entry is a quarter: ineligible for
-        // beaming itself, but its onset still trips the guard.)
+        // Batch 855: a quarter (unbeamable) sounding AT the bass
+        // run's last onset is an independent line that no longer
+        // blocks the beamed eighth line from crossing the staff
+        // boundary; the quarter itself stays outside the group.
         let mut two_lines: Vec<NotationRenderNote> = [(60u8, 0.0), (59, 0.5)]
             .into_iter()
             .map(|(pitch, start)| render_test_note(pitch, start, 0.5))
@@ -15413,12 +15415,10 @@ mod tests {
         two_lines.push(render_test_note(65, 1.0, 0.5));
         two_lines.push(render_test_note(67, 1.5, 0.5));
         let (_, groups) = notation_layout_notes(&two_lines, &[0.0, 4.0], &[]);
-        assert!(
-            groups.iter().all(|group| {
-                group.iter().all(|&i| two_lines[i].steps < 2)
-                    || group.iter().all(|&i| two_lines[i].steps >= 2)
-            }),
-            "no cross-staff merge under simultaneity: {groups:?}"
+        assert_eq!(
+            groups,
+            vec![vec![0, 1, 3, 4]],
+            "the beamed line merges across staves despite a simultaneous quarter: {groups:?}"
         );
 
         // Subdivision guard: the same crossing at the half-bar
