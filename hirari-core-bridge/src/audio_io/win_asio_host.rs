@@ -21,6 +21,7 @@ use crate::audio_input_queue::AudioInputBlockQueue;
 
 type Handle = *mut c_void;
 type Hkey = *mut c_void;
+const HKEY_CURRENT_USER: Hkey = 0x8000_0001usize as Hkey;
 const HKEY_LOCAL_MACHINE: Hkey = 0x8000_0002usize as Hkey;
 const KEY_READ: u32 = 0x20019;
 const KEY_WOW64_64KEY: u32 = 0x0100;
@@ -221,19 +222,12 @@ fn clsid_string(clsid: &Guid) -> String {
     )
 }
 
-fn enumerate_view(view: u32) -> Vec<DriverEntry> {
+fn enumerate_view(root: Hkey, view: u32) -> Vec<DriverEntry> {
     let mut drivers = Vec::new();
     let asio_key = wide("SOFTWARE\\ASIO");
     let mut key: Hkey = ptr::null_mut();
-    if unsafe {
-        RegOpenKeyExW(
-            HKEY_LOCAL_MACHINE,
-            asio_key.as_ptr(),
-            0,
-            KEY_READ | view,
-            &mut key,
-        )
-    } != ERROR_SUCCESS
+    if unsafe { RegOpenKeyExW(root, asio_key.as_ptr(), 0, KEY_READ | view, &mut key) }
+        != ERROR_SUCCESS
     {
         return drivers;
     }
@@ -260,15 +254,8 @@ fn enumerate_view(view: u32) -> Vec<DriverEntry> {
         let name = wide_string(&name[..name_len as usize]);
         let driver_key = wide(&format!("SOFTWARE\\ASIO\\{name}"));
         let mut subkey: Hkey = ptr::null_mut();
-        if unsafe {
-            RegOpenKeyExW(
-                HKEY_LOCAL_MACHINE,
-                driver_key.as_ptr(),
-                0,
-                KEY_READ | view,
-                &mut subkey,
-            )
-        } != ERROR_SUCCESS
+        if unsafe { RegOpenKeyExW(root, driver_key.as_ptr(), 0, KEY_READ | view, &mut subkey) }
+            != ERROR_SUCCESS
         {
             continue;
         }
@@ -285,15 +272,8 @@ fn enumerate_view(view: u32) -> Vec<DriverEntry> {
             clsid_string(&clsid)
         ));
         let mut module: Hkey = ptr::null_mut();
-        if unsafe {
-            RegOpenKeyExW(
-                HKEY_LOCAL_MACHINE,
-                module_key.as_ptr(),
-                0,
-                KEY_READ | view,
-                &mut module,
-            )
-        } != ERROR_SUCCESS
+        if unsafe { RegOpenKeyExW(root, module_key.as_ptr(), 0, KEY_READ | view, &mut module) }
+            != ERROR_SUCCESS
         {
             continue;
         }
@@ -316,13 +296,19 @@ fn enumerate_view(view: u32) -> Vec<DriverEntry> {
     drivers
 }
 
+/// Machine-wide `HKLM\SOFTWARE\ASIO` is the ASIO registration standard.
+/// Per-user `HKCU\SOFTWARE\ASIO` entries are read only when no machine-wide
+/// driver exists, so a development or per-user install needs no elevation.
 fn enumerate_drivers() -> Vec<DriverEntry> {
-    let drivers = enumerate_view(KEY_WOW64_64KEY);
-    if drivers.is_empty() {
-        enumerate_view(KEY_WOW64_32KEY)
-    } else {
-        drivers
+    for root in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+        for view in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
+            let drivers = enumerate_view(root, view);
+            if !drivers.is_empty() {
+                return drivers;
+            }
+        }
     }
+    Vec::new()
 }
 
 /// Reads one COM vtable entry as a typed function pointer. The slot index is
@@ -1051,6 +1037,156 @@ pub(crate) fn view_selected_device_uid(handle: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "windows")]
+    struct MockProbe {
+        blocks: AtomicU64,
+        input_matches: AtomicU64,
+        output_written: AtomicU64,
+    }
+
+    /// The engine-shaped process callback the mock ASIO driver drives: it
+    /// checks the driver's injected input level and writes a constant output.
+    #[cfg(target_os = "windows")]
+    unsafe extern "C" fn mock_process(
+        inputs: *const *const f32,
+        input_channels: u32,
+        outputs: *const *mut f32,
+        output_channels: u32,
+        frames: u32,
+        context: *mut c_void,
+    ) {
+        let Some(probe) = (unsafe { (context as *const MockProbe).as_ref() }) else {
+            return;
+        };
+        probe.blocks.fetch_add(1, Ordering::Relaxed);
+        if input_channels < 2
+            || output_channels < 2
+            || inputs.is_null()
+            || outputs.is_null()
+            || frames == 0
+        {
+            return;
+        }
+        let left_in = unsafe { *inputs };
+        let right_in = unsafe { *inputs.add(1) };
+        let left_out = unsafe { *outputs };
+        let right_out = unsafe { *outputs.add(1) };
+        if left_in.is_null() || right_in.is_null() || left_out.is_null() || right_out.is_null() {
+            return;
+        }
+        let mut matched = true;
+        for frame in 0..frames as usize {
+            let left = unsafe { *left_in.add(frame) };
+            let right = unsafe { *right_in.add(frame) };
+            if (left - 0.25).abs() > 1.0e-6 || (right + 0.5).abs() > 1.0e-6 {
+                matched = false;
+            }
+        }
+        if matched {
+            probe.input_matches.fetch_add(1, Ordering::Relaxed);
+        }
+        for frame in 0..frames as usize {
+            unsafe {
+                *left_out.add(frame) = 0.75;
+                *right_out.add(frame) = -0.25;
+            }
+        }
+        probe.output_written.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn mock_asio_driver_streams_audio_through_the_host_when_registered() {
+        let Some(index) = enumerate_drivers()
+            .iter()
+            .position(|driver| driver.name == "Hirari Mock ASIO")
+        else {
+            eprintln!("HIRARI_MOCK_ASIO_SKIPPED: no mock driver registered");
+            return;
+        };
+        let mut probe = MockProbe {
+            blocks: AtomicU64::new(0),
+            input_matches: AtomicU64::new(0),
+            output_written: AtomicU64::new(0),
+        };
+        let context = (&mut probe as *mut MockProbe).cast::<c_void>();
+        let host = create(Some(mock_process), context);
+        assert!(!host.is_null());
+        assert!(!is_running(host));
+        assert_eq!(view_status(host as usize), "unavailable");
+        let selected = select_device(host, index as u32, 48_000.0, 512);
+        assert!(
+            selected,
+            "select_device failed error={} status={}",
+            last_error_code(host),
+            view_status(host as usize)
+        );
+        assert!(is_running(host));
+        assert_eq!(view_status(host as usize), "running");
+        assert_eq!(sample_rate(host), 48_000.0);
+        assert_eq!(buffer_size(host), 512);
+        assert_eq!(view_input_channel_count(host as usize), 2);
+        assert_eq!(view_output_channel_count(host as usize), 2);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut capture = None;
+        while std::time::Instant::now() < deadline {
+            let block = poll_input(host);
+            if !block.interleaved.is_empty() {
+                capture = Some(block);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let block = capture.expect("the mock driver delivered an input block");
+        assert_eq!(block.channel_count, 2);
+        assert!(block.interleaved.len() >= 2);
+        assert!((block.interleaved[0] - 0.25).abs() < 1.0e-6);
+        assert!((block.interleaved[1] + 0.5).abs() < 1.0e-6);
+
+        while probe.output_written.load(Ordering::Relaxed) == 0
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(probe.blocks.load(Ordering::Relaxed) > 0);
+        assert!(probe.input_matches.load(Ordering::Relaxed) > 0);
+        assert!(probe.output_written.load(Ordering::Relaxed) > 0);
+        assert!(view_callback_count(host as usize) > 0);
+        assert!((view_output_peak(host as usize) - 0.75).abs() < 1.0e-5);
+        assert!(view_io_latency_secs(host as usize) > 0.0);
+        let devices = view_list_devices_json(host as usize);
+        assert!(devices.contains("Hirari Mock ASIO"), "{devices}");
+        assert!(view_selected_device_uid(host as usize).starts_with("asio:{"));
+        eprintln!(
+            "HIRARI_MOCK_ASIO_PASS: blocks={} callbacks={} devices={devices}",
+            probe.blocks.load(Ordering::Relaxed),
+            view_callback_count(host as usize)
+        );
+
+        // A live format transition reopens the mock at the new rate and size
+        // and keeps streaming through the rebuilt buffers.
+        assert!(configure_processing(host as usize, 44_100.0, 256, || true));
+        assert!(is_running(host));
+        assert_eq!(sample_rate(host), 44_100.0);
+        assert_eq!(buffer_size(host), 256);
+        let before = probe.blocks.load(Ordering::Relaxed);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while probe.blocks.load(Ordering::Relaxed) == before && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(probe.blocks.load(Ordering::Relaxed) > before);
+
+        stop(host);
+        assert!(!is_running(host));
+        assert_eq!(view_status(host as usize), "stopped");
+        discard_pending_input(host);
+        assert!(poll_input(host).interleaved.is_empty());
+        // SAFETY: the host is this test's own and is not used after this.
+        unsafe { destroy(host) };
+    }
 
     #[test]
     fn clsid_round_trips_through_the_catalog_string() {

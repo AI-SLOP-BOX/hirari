@@ -34,7 +34,7 @@
 | 書き出し/納品 | bounce、stems、export queue、loudness preset/settle、score PNG/PDF。第564弾で単一書き出しのAIFF/AAC往復も固定（FLAC/MP3/キュー経路は既存） | 画面完結（Linux検証） | 納品先での再生確認は外部検証待ちの部分が残る |
 | 交換形式 | MIDI、MusicXML（grace/調号/wedge/notations/harmony/ending/repeat/transpose等。第599弾で読み込み時にtransposeのchromaticシフトを鳴音ピッチへ反映し、第604弾でharmonyの拡張音もdegree要素として書き出すようにした）、DAWproject、archive、Moufu snapshot公開 | 実装あり・部分 | Cubase等外部DAWでの実ファイル往復は未検証。Moufuは一方向スナップショット公開が中心 |
 | 空間音響 | speaker arrangement契約、HRTF kernel結線点。第841弾で空間パン（X/Y/Z→方位角・仰角）、5レイアウト（stereo/quad/5.1/7.1/7.1.4）のエネルギ保存スピーカーゲイン、128タップのバイノーラルHRTF合成（ITD・頭部遮蔽ILD・仰角ピンナ反射）をCore APIへ追加し、AUDIOページのSPATIAL AUDIOカード（X/Y/Z移動、レイアウト巡回、APPLY/CLEAR HRTF、スピーカーゲイン表示）へ接続した（Linuxのコア／UIテストで確認） | 画面完結（Linux検証） | Dolby Atmos等の外部レンダラー連携と実機ヘッドホンでの聴感評価は未実施（宣言付き） |
-| OS/実機バックエンド | Linux JACK/ALSA環境内プローブ、soakテスト、Windows ASIOホスト実装（x86_64-pc-windows-gnu で cargo check --tests 通過） | 外部検証待ち | Windows ASIO実機での動作確認、物理デバイス録音再生、第三者プラグイン網羅は未実施 |
+| OS/実機バックエンド | Linux JACK/ALSA環境内プローブ、soakテスト、Windows ASIOホスト実装（x86_64-pc-windows-gnu で cargo check --tests 通過）。第851弾でWindows 11 QEMU VM上に模擬ASIO COMドライバをHKCU登録して実行テストを通過：ドライバ列挙、COMロード、48kHz/512での出力・入力ストリーム、入力キュー、出力ピーク、コールバック数、44.1kHz/256への実行中再構成、停止、破棄 | 実装あり・部分 | 実ASIOハードウェア/実ドライバでの確認、物理デバイス録音再生、第三者プラグイン網羅は未実施 |
 | 配布/アクセシビリティ/長期運用 | diagnostics、recovery、history、署名・配布に向けた基盤作業。第559弾でPROJECT画面のアクセシビリティ監査（未ラベル44件→0件）を常設化し、第560弾で全画面（ARRANGE/MIXER/MIDI/AUDIO/PLUGINS/PROJECT）へ拡張して0件 | 実装あり・部分 | 第561弾でトラック／リージョンをシードしたデータ依存監査を追加（ARRANGEインスペクタの未ラベル2件を修正）。第562弾でネイティブコントロール表示＋トラックシードによりミキサーデスクも監査対象化し0件を確認。長時間・大規模セッションの実測は未完 |
 
 ## 第540弾で選んだ理由
