@@ -1827,7 +1827,11 @@ mod comp_lane_tests {
             name: "Keys".into(),
             kind: "Midi".into(),
             color: track_color(0),
-            clips: vec![clip(-1, true, 0.0), clip(11, false, 0.0), clip(-2, true, 16.0)],
+            clips: vec![
+                clip(-1, true, 0.0),
+                clip(11, false, 0.0),
+                clip(-2, true, 16.0),
+            ],
             volume: 1.0,
             pan: 0.0,
             muted: false,
@@ -1853,13 +1857,21 @@ mod comp_lane_tests {
         attach_comp_takes(&mut tracks, &takes);
         let midi_clip = &tracks[0].clips[0];
         assert_eq!(
-            midi_clip.comp_takes.iter().map(|take| take.id).collect::<Vec<_>>(),
+            midi_clip
+                .comp_takes
+                .iter()
+                .map(|take| take.id)
+                .collect::<Vec<_>>(),
             vec![1],
             "only the overlapping same-track lane take attaches to the MIDI span"
         );
         let audio_clip = &tracks[0].clips[1];
         assert_eq!(
-            audio_clip.comp_takes.iter().map(|take| take.id).collect::<Vec<_>>(),
+            audio_clip
+                .comp_takes
+                .iter()
+                .map(|take| take.id)
+                .collect::<Vec<_>>(),
             vec![9],
             "audio clip keeps only its region-linked audio take"
         );

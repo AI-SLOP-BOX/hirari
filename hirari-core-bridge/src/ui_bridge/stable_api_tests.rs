@@ -569,11 +569,7 @@ fn require_nested_ok_hard_fails_on_outer_false() {
     // 4-envelope table: outer ok x nested ok. Only both-true passes; an
     // explicit outer false hard-fails even when the nested result is ok.
     let cases = [
-        (
-            r#"{"ok":true,"result":{"ok":true,"value":1}}"#,
-            true,
-            "",
-        ),
+        (r#"{"ok":true,"result":{"ok":true,"value":1}}"#, true, ""),
         (
             r#"{"ok":true,"result":{"ok":false,"code":"inner_code"}}"#,
             false,
@@ -604,11 +600,7 @@ fn require_nested_ok_hard_fails_on_outer_false() {
         }
     }
     // No outer ok at all keeps the legacy nested-only reading.
-    assert!(require_nested_ok(
-        r#"{"result":{"ok":true}}"#.to_owned(),
-        "fallback_code"
-    )
-    .is_ok());
+    assert!(require_nested_ok(r#"{"result":{"ok":true}}"#.to_owned(), "fallback_code").is_ok());
 }
 
 #[test]

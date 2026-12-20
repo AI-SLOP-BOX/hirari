@@ -189,7 +189,14 @@ mod tests {
 
     #[test]
     fn unsupported_sample_rates_fall_back_to_the_module_default() {
-        for rejected in [0.0, 7_999.0, 384_001.0, 1_000_000.0, f32::NAN, f32::INFINITY] {
+        for rejected in [
+            0.0,
+            7_999.0,
+            384_001.0,
+            1_000_000.0,
+            f32::NAN,
+            f32::INFINITY,
+        ] {
             let report = analyze_vocal_quality(&[], &[], rejected);
             assert_eq!(report.sample_rate, 44_100.0, "{rejected} must fall back");
         }

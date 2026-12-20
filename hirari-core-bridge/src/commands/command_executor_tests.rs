@@ -472,7 +472,10 @@ fn failed_command_rolls_back_comping_table_and_histories() {
         after: current,
         native_undo_depth: Some(0),
     };
-    core.comping_history.lock().unwrap().push(seed_entry.clone());
+    core.comping_history
+        .lock()
+        .unwrap()
+        .push(seed_entry.clone());
     core.comping_redo_history.lock().unwrap().push(seed_entry);
     let comping_lens = (
         core.comping_history.lock().unwrap().len(),

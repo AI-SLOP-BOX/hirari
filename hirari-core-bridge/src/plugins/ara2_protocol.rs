@@ -389,10 +389,7 @@ mod tests {
         for accepted in [8_000.0, 48_000.0, 384_000.0] {
             let mut document = bound.clone();
             document.sample_rate = accepted;
-            assert!(
-                document.validate().is_ok(),
-                "{accepted} must stay admitted"
-            );
+            assert!(document.validate().is_ok(), "{accepted} must stay admitted");
             endpoint
                 .bind_document("melodyne", "vox-1", accepted, 2, 48_000)
                 .unwrap();
