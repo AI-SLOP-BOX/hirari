@@ -3,6 +3,11 @@ pub(crate) struct SamplerState {
     source_rate: f64,
     root_pitch: u8,
     root_detected: bool,
+    root_override: Option<u8>,
+    attack_ms: f32,
+    decay_ms: f32,
+    sustain: f32,
+    release_ms: f32,
     name: String,
 }
 
@@ -13,8 +18,54 @@ impl SamplerState {
             source_rate: 48_000.0,
             root_pitch: 60,
             root_detected: false,
+            root_override: None,
+            attack_ms: 0.0,
+            decay_ms: 0.0,
+            sustain: 1.0,
+            release_ms: 0.0,
             name: String::new(),
         }
+    }
+
+    fn effective_root(&self) -> u8 {
+        self.root_override.unwrap_or(self.root_pitch)
+    }
+}
+
+fn apply_sampler_envelope(
+    samples: &mut [f32],
+    sample_rate: f64,
+    attack_ms: f32,
+    decay_ms: f32,
+    sustain: f32,
+    release_ms: f32,
+) {
+    let frames = samples.len();
+    if frames == 0 || !sample_rate.is_finite() || sample_rate <= 0.0 {
+        return;
+    }
+    let attack = (f64::from(attack_ms) * sample_rate / 1000.0)
+        .round()
+        .max(0.0) as usize;
+    let decay = (f64::from(decay_ms) * sample_rate / 1000.0)
+        .round()
+        .max(0.0) as usize;
+    let release = (f64::from(release_ms) * sample_rate / 1000.0)
+        .round()
+        .max(0.0) as usize;
+    for (index, sample) in samples.iter_mut().enumerate() {
+        let mut gain = if index < attack {
+            index as f32 / attack.max(1) as f32
+        } else if index < attack.saturating_add(decay) {
+            1.0 - (1.0 - sustain) * ((index - attack) as f32 / decay.max(1) as f32)
+        } else {
+            sustain
+        };
+        if release > 0 && index >= frames.saturating_sub(release) {
+            let remaining = frames - index;
+            gain *= remaining as f32 / release as f32;
+        }
+        *sample *= gain.clamp(0.0, 1.0);
     }
 }
 
@@ -144,11 +195,22 @@ impl HirariCore {
         let Ok(mut state) = self.sampler.lock() else {
             return sampler_error_json("sampler_unavailable");
         };
+        let (attack_ms, decay_ms, sustain, release_ms) = (
+            state.attack_ms,
+            state.decay_ms,
+            state.sustain,
+            state.release_ms,
+        );
         *state = SamplerState {
             samples,
             source_rate,
             root_pitch,
             root_detected,
+            root_override: None,
+            attack_ms,
+            decay_ms,
+            sustain,
+            release_ms,
             name: name.clone(),
         };
         serde_json::json!({
@@ -170,15 +232,22 @@ impl HirariCore {
         let Ok(state) = self.sampler.lock() else {
             return sampler_error_json("sampler_unavailable");
         };
+        let root = state.effective_root();
         if state.samples.is_empty() {
             return serde_json::json!({
                 "ok": true,
                 "loaded": false,
                 "frames": 0,
                 "source_rate": state.source_rate,
-                "root_pitch": state.root_pitch,
-                "root_name": sampler_note_name(state.root_pitch),
+                "root_pitch": root,
+                "root_name": sampler_note_name(root),
                 "root_detected": false,
+                "root_override": state.root_override.is_some(),
+                "detected_root_pitch": state.root_pitch,
+                "attack_ms": state.attack_ms,
+                "decay_ms": state.decay_ms,
+                "sustain": state.sustain,
+                "release_ms": state.release_ms,
                 "name": "",
             })
             .to_string();
@@ -188,9 +257,15 @@ impl HirariCore {
             "loaded": true,
             "frames": state.samples.len(),
             "source_rate": state.source_rate,
-            "root_pitch": state.root_pitch,
-            "root_name": sampler_note_name(state.root_pitch),
-            "root_detected": state.root_detected,
+            "root_pitch": root,
+            "root_name": sampler_note_name(root),
+            "root_detected": state.root_detected && state.root_override.is_none(),
+            "root_override": state.root_override.is_some(),
+            "detected_root_pitch": state.root_pitch,
+            "attack_ms": state.attack_ms,
+            "decay_ms": state.decay_ms,
+            "sustain": state.sustain,
+            "release_ms": state.release_ms,
             "name": state.name,
         })
         .to_string()
@@ -200,7 +275,7 @@ impl HirariCore {
     /// resampling it relative to the detected root pitch, then triggers
     /// the engine's preview sampler.
     pub fn sampler_trigger_note_json(&self, pitch: u8) -> String {
-        let (samples, source_rate, root_pitch, name) = {
+        let (samples, source_rate, root_pitch, name, attack_ms, decay_ms, sustain, release_ms) = {
             let Ok(state) = self.sampler.lock() else {
                 return sampler_error_json("sampler_unavailable");
             };
@@ -210,8 +285,12 @@ impl HirariCore {
             (
                 state.samples.clone(),
                 state.source_rate,
-                state.root_pitch,
+                state.effective_root(),
                 state.name.clone(),
+                state.attack_ms,
+                state.decay_ms,
+                state.sustain,
+                state.release_ms,
             )
         };
         let ratio = 2.0_f64.powf((f64::from(pitch) - f64::from(root_pitch)) / 12.0);
@@ -241,6 +320,19 @@ impl HirariCore {
         if pitched.is_empty() {
             return sampler_error_json("empty_sample");
         }
+        apply_sampler_envelope(
+            &mut pitched,
+            source_rate,
+            attack_ms,
+            decay_ms,
+            sustain,
+            release_ms,
+        );
+        let peak = pitched
+            .iter()
+            .filter(|sample| sample.is_finite())
+            .map(|sample| sample.abs())
+            .fold(0.0_f32, f32::max);
         let Some(engine) = self.engine_opt() else {
             return sampler_error_json("engine_unavailable");
         };
@@ -254,6 +346,62 @@ impl HirariCore {
             "root_name": sampler_note_name(root_pitch),
             "name": name,
             "frames": pitched.len(),
+            "peak": peak,
+        })
+        .to_string()
+    }
+
+    pub fn sampler_set_root_json(&self, pitch: u8) -> String {
+        if pitch > 127 {
+            return sampler_error_json("invalid_pitch");
+        }
+        let Ok(mut state) = self.sampler.lock() else {
+            return sampler_error_json("sampler_unavailable");
+        };
+        if state.samples.is_empty() {
+            return sampler_error_json("not_loaded");
+        }
+        state.root_override = Some(pitch);
+        serde_json::json!({
+            "ok": true,
+            "root_pitch": pitch,
+            "root_name": sampler_note_name(pitch),
+            "root_override": true,
+        })
+        .to_string()
+    }
+
+    pub fn sampler_set_envelope_json(
+        &self,
+        attack_ms: f32,
+        decay_ms: f32,
+        sustain: f32,
+        release_ms: f32,
+    ) -> String {
+        if !attack_ms.is_finite()
+            || !decay_ms.is_finite()
+            || !sustain.is_finite()
+            || !release_ms.is_finite()
+            || !(0.0..=2_000.0).contains(&attack_ms)
+            || !(0.0..=2_000.0).contains(&decay_ms)
+            || !(0.0..=1.0).contains(&sustain)
+            || !(0.0..=5_000.0).contains(&release_ms)
+        {
+            return sampler_error_json("invalid_envelope");
+        }
+        let Ok(mut state) = self.sampler.lock() else {
+            return sampler_error_json("sampler_unavailable");
+        };
+        state.attack_ms = attack_ms;
+        state.decay_ms = decay_ms;
+        state.sustain = sustain;
+        state.release_ms = release_ms;
+        serde_json::json!({
+            "ok": true,
+            "attack_ms": attack_ms,
+            "decay_ms": decay_ms,
+            "sustain": sustain,
+            "release_ms": release_ms,
         })
         .to_string()
     }
@@ -358,6 +506,88 @@ mod sampler_tests {
         let missing: serde_json::Value =
             serde_json::from_str(&core.sampler_load_region_json(track, 0)).expect("load JSON");
         assert_eq!(missing["code"], "no_region");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn sampler_root_override_and_envelope_shape_the_triggered_sample() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        assert!(core.apply_audio_config(48_000, 512));
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        let path = std::env::temp_dir().join(format!(
+            "hirari-sampler-env-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        write_sine_wav(&path, 440.0, 4_800);
+        assert!(core.add_region(track, path.to_str().expect("path"), 0.0));
+        let layout: serde_json::Value =
+            serde_json::from_str(&core.get_project_layout_json()).expect("layout JSON");
+        let region = layout
+            .as_array()
+            .and_then(|tracks| tracks.first())
+            .and_then(|track| track.get("regions"))
+            .and_then(serde_json::Value::as_array)
+            .and_then(|regions| regions.first())
+            .and_then(|region| region.get("id"))
+            .and_then(serde_json::Value::as_u64)
+            .expect("region id") as u32;
+        let loaded: serde_json::Value =
+            serde_json::from_str(&core.sampler_load_region_json(track, region)).expect("load JSON");
+        assert_eq!(loaded["ok"], true);
+        let raw: serde_json::Value =
+            serde_json::from_str(&core.sampler_trigger_note_json(69)).expect("trigger JSON");
+        assert_eq!(raw["root_pitch"], 69);
+        assert_eq!(raw["frames"], 4_800);
+        let raw_peak = raw["peak"].as_f64().expect("peak");
+        assert!((raw_peak - 0.6).abs() < 0.05, "raw peak {raw_peak}");
+
+        let root: serde_json::Value =
+            serde_json::from_str(&core.sampler_set_root_json(81)).expect("root JSON");
+        assert_eq!(root["ok"], true);
+        assert_eq!(root["root_name"], "A5");
+        let state: serde_json::Value =
+            serde_json::from_str(&core.sampler_state_json()).expect("state JSON");
+        assert_eq!(state["root_pitch"], 81);
+        assert_eq!(state["root_override"], true);
+        assert_eq!(state["detected_root_pitch"], 69);
+        let same_note: serde_json::Value =
+            serde_json::from_str(&core.sampler_trigger_note_json(81)).expect("trigger JSON");
+        assert_eq!(same_note["frames"], 4_800);
+        let octave: serde_json::Value =
+            serde_json::from_str(&core.sampler_trigger_note_json(93)).expect("trigger JSON");
+        assert_eq!(octave["frames"], 2_400);
+
+        let envelope: serde_json::Value =
+            serde_json::from_str(&core.sampler_set_envelope_json(0.0, 0.0, 0.5, 0.0))
+                .expect("envelope JSON");
+        assert_eq!(envelope["ok"], true);
+        assert_eq!(envelope["sustain"], 0.5);
+        let shaped: serde_json::Value =
+            serde_json::from_str(&core.sampler_trigger_note_json(69)).expect("trigger JSON");
+        let shaped_peak = shaped["peak"].as_f64().expect("peak");
+        assert!(
+            (shaped_peak - 0.3).abs() < 0.05,
+            "shaped peak {shaped_peak}"
+        );
+        let invalid: serde_json::Value =
+            serde_json::from_str(&core.sampler_set_envelope_json(-1.0, 0.0, 1.5, 0.0))
+                .expect("envelope JSON");
+        assert_eq!(invalid["code"], "invalid_envelope");
+
+        // Reloading a region clears the manual root override but keeps envelope.
+        let reloaded: serde_json::Value =
+            serde_json::from_str(&core.sampler_load_region_json(track, region)).expect("load JSON");
+        assert_eq!(reloaded["root_pitch"], 69);
+        let state: serde_json::Value =
+            serde_json::from_str(&core.sampler_state_json()).expect("state JSON");
+        assert_eq!(state["root_override"], false);
+        assert_eq!(state["sustain"], 0.5);
         let _ = std::fs::remove_file(&path);
     }
 }

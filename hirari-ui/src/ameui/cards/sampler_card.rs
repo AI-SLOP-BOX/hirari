@@ -7,6 +7,11 @@ const SAMPLER_NOTE_NAMES: [&str; 12] = [
     "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
 ];
 const SAMPLER_PAD_OFFSETS: [u8; 8] = [0, 2, 4, 5, 7, 9, 11, 12];
+const SAMPLER_ENVELOPE_PRESETS: [(&str, f32, f32, f32, f32); 3] = [
+    ("RAW", 0.0, 0.0, 1.0, 0.0),
+    ("PLUCK", 5.0, 100.0, 0.7, 100.0),
+    ("PAD", 50.0, 200.0, 0.5, 300.0),
+];
 
 fn sampler_note_name(pitch: u8) -> String {
     format!(
@@ -91,6 +96,91 @@ impl HirariAmeApp {
                 }
             });
 
+        let root_down_core = self.core.clone();
+        let root_down_status = self.sampler_status.clone();
+        let root_down = ButtonView::new("ROOT -1")
+            .action_id("sampler.root_down")
+            .secondary()
+            .tooltip("Lower the sampler root note by one semitone")
+            .on_press(move |_| {
+                let Some(core) = &root_down_core else {
+                    root_down_status.set("SAMPLER UNAVAILABLE".to_owned());
+                    return;
+                };
+                let response = core.sampler_set_root_json(root_pitch.saturating_sub(1));
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&response).unwrap_or(serde_json::Value::Null);
+                if parsed["ok"].as_bool().unwrap_or(false) {
+                    root_down_status.set(format!(
+                        "SAMPLER ROOT {}",
+                        parsed["root_name"].as_str().unwrap_or("C4")
+                    ));
+                } else {
+                    let code = parsed["code"]
+                        .as_str()
+                        .unwrap_or("failed")
+                        .to_ascii_uppercase();
+                    root_down_status.set(format!("SAMPLER: {code}"));
+                }
+            });
+        let root_up_core = self.core.clone();
+        let root_up_status = self.sampler_status.clone();
+        let root_up = ButtonView::new("ROOT +1")
+            .action_id("sampler.root_up")
+            .secondary()
+            .tooltip("Raise the sampler root note by one semitone")
+            .on_press(move |_| {
+                let Some(core) = &root_up_core else {
+                    root_up_status.set("SAMPLER UNAVAILABLE".to_owned());
+                    return;
+                };
+                let response = core.sampler_set_root_json(root_pitch.saturating_add(1).min(127));
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&response).unwrap_or(serde_json::Value::Null);
+                if parsed["ok"].as_bool().unwrap_or(false) {
+                    root_up_status.set(format!(
+                        "SAMPLER ROOT {}",
+                        parsed["root_name"].as_str().unwrap_or("C4")
+                    ));
+                } else {
+                    let code = parsed["code"]
+                        .as_str()
+                        .unwrap_or("failed")
+                        .to_ascii_uppercase();
+                    root_up_status.set(format!("SAMPLER: {code}"));
+                }
+            });
+        let env_core = self.core.clone();
+        let env_state = self.sampler_env_preset.clone();
+        let env_status = self.sampler_status.clone();
+        let env_label = SAMPLER_ENVELOPE_PRESETS[(self.sampler_env_preset.get().min(2)) as usize].0;
+        let env_button = ButtonView::new(format!("ENV {env_label}"))
+            .action_id("sampler.env_preset")
+            .secondary()
+            .tooltip("Cycle the sampler amp envelope: RAW, PLUCK, PAD")
+            .on_press(move |_| {
+                let next = (env_state.get() + 1) % 3;
+                let Some(core) = &env_core else {
+                    env_status.set("SAMPLER UNAVAILABLE".to_owned());
+                    return;
+                };
+                let (label, attack, decay, sustain, release) =
+                    SAMPLER_ENVELOPE_PRESETS[next as usize];
+                let response = core.sampler_set_envelope_json(attack, decay, sustain, release);
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&response).unwrap_or(serde_json::Value::Null);
+                if parsed["ok"].as_bool().unwrap_or(false) {
+                    env_state.set(next);
+                    env_status.set(format!("SAMPLER ENV {label}"));
+                } else {
+                    let code = parsed["code"]
+                        .as_str()
+                        .unwrap_or("failed")
+                        .to_ascii_uppercase();
+                    env_status.set(format!("SAMPLER: {code}"));
+                }
+            });
+
         let mut rows = vec![View::HStack(vec![
             icon("synth"),
             View::Text("SAMPLER".to_owned()),
@@ -132,6 +222,11 @@ impl HirariAmeApp {
                 pads.push(button.into());
             }
             rows.push(View::HStack(pads));
+            rows.push(View::HStack(vec![
+                root_down.into(),
+                root_up.into(),
+                env_button.into(),
+            ]));
         } else {
             rows.push(View::Caption(
                 "LOAD AN AUDIO REGION TO SAMPLE AND DETECT ITS ROOT PITCH".to_owned(),
@@ -234,6 +329,18 @@ mod tests {
                     .expect("sampler pad 7 must paint");
                 assert!(harness.click_button(top_pad).unwrap());
                 assert_eq!(harness.app().sampler_status.get(), "SAMPLER NOTE A5");
+                harness.refresh().unwrap();
+                let root_up = harness
+                    .find_button_by_action("sampler.root_up")
+                    .expect("ROOT +1 button must paint");
+                assert!(harness.click_button(root_up).unwrap());
+                assert_eq!(harness.app().sampler_status.get(), "SAMPLER ROOT A#4");
+                harness.refresh().unwrap();
+                let env = harness
+                    .find_button_by_action("sampler.env_preset")
+                    .expect("ENV button must paint");
+                assert!(harness.click_button(env).unwrap());
+                assert_eq!(harness.app().sampler_status.get(), "SAMPLER ENV PLUCK");
                 harness.refresh().unwrap();
                 let clear = harness
                     .find_button_by_action("sampler.clear")
