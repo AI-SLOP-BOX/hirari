@@ -73,6 +73,10 @@ jobs:
           cargo check -p hirari-moufu-adapter --all-targets --locked
           --target x86_64-pc-windows-gnu
   amec-windows-cross:
+    # Informational: builds AmeUI's public main against the Windows target.
+    # AmeUI is maintained separately, so its build status is reported here
+    # without blocking Hirari's portable checks.
+    continue-on-error: true
     runs-on: ubuntu-latest
     steps:
       - name: Check out AmeUI main

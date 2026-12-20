@@ -64,6 +64,8 @@ libc = "0.2"
 coreaudio-sys = { version = "0.2.18", default-features = false, features = ["audio_unit"] }
 TOML
     printf '//! Manifest-only placeholder for the plugin protocol crate.\n' > "$PROTOCOL_DIR/src/lib.rs"
+    mkdir -p "$PROTOCOL_DIR/src/bin"
+    printf '//! Manifest-only placeholder for the plugin worker.\nfn main() {}\n' > "$PROTOCOL_DIR/src/bin/plugin_worker.rs"
     echo "Created a placeholder at $PROTOCOL_DIR (manifest only; not buildable)"
 fi
 
