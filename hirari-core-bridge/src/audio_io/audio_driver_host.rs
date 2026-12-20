@@ -198,7 +198,13 @@ pub(crate) mod linux;
 #[cfg(target_os = "linux")]
 use linux as device;
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(target_os = "windows")]
+#[path = "win_asio_host.rs"]
+pub(crate) mod win_asio;
+#[cfg(target_os = "windows")]
+use win_asio as device;
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 mod device {
     use std::ffi::{c_char, c_void};
     use std::ptr;
@@ -566,7 +572,7 @@ mod tests {
         unsafe { hirari_audio_driver_host_destroy(host) };
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     #[test]
     fn the_silent_host_reports_no_device_and_dispatches_only_a_supplied_block() {
         let _serial = DISPATCH_TEST_LOCK.lock().unwrap();
@@ -618,7 +624,7 @@ mod tests {
         unsafe { hirari_audio_driver_host_destroy(host) };
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     #[test]
     fn a_silent_host_without_a_callback_has_nothing_to_dispatch() {
         let host = hirari_audio_driver_host_create(None, ptr::null_mut());
@@ -632,6 +638,35 @@ mod tests {
         ));
         assert_eq!(left, [0.0_f32; 4]);
         // SAFETY: the host is this test's own and is not used after this.
+        unsafe { hirari_audio_driver_host_destroy(host) };
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_windows_asio_host_without_an_attached_driver_reports_unavailable() {
+        let _serial = DISPATCH_TEST_LOCK.lock().unwrap();
+        DISPATCHED_BLOCKS.store(0, Ordering::Release);
+        let host = hirari_audio_driver_host_create(Some(count_block), ptr::null_mut());
+        assert!(!host.is_null());
+        // Construction never opens a driver; only an explicit start or device
+        // selection attaches one.
+        assert!(!hirari_audio_driver_host_is_running(host));
+        assert_eq!(status_str(host), "unavailable");
+        assert_eq!(hirari_audio_driver_host_sample_rate(host), 44_100.0);
+        assert_eq!(hirari_audio_driver_host_buffer_size(host), 512);
+        assert_eq!(hirari_audio_driver_host_last_error_code(host), 0);
+        assert!(!hirari_audio_driver_host_dispatch_process(
+            host,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            4
+        ));
+        assert_eq!(DISPATCHED_BLOCKS.load(Ordering::Acquire), 0);
+        let block = poll_input(host as usize);
+        assert!(block.interleaved.is_empty());
+        assert_eq!((block.channel_count, block.dropped_blocks), (0, 0));
+        discard_pending_input(host as usize);
+        // SAFETY: this is the host created above and it is not used again.
         unsafe { hirari_audio_driver_host_destroy(host) };
     }
 

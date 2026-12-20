@@ -149,7 +149,7 @@ fn apply_config_locked_outcome(
     }
     let host = driver_host(engine);
     if !hirari_native_test_isolation() && hirari_audio_driver_host_is_running(host) {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         return if crate::audio_driver_host::hirari_audio_driver_host_reconfigure(
             host,
             f64::from(sr),
@@ -163,6 +163,17 @@ fn apply_config_locked_outcome(
         return if crate::audio_driver_host::linux::configure_processing(host as usize, sr, || {
             prepare_engine(engine, tempo, sr, bs)
         }) {
+            ApplyConfigOutcome::Applied
+        } else {
+            ApplyConfigOutcome::Rejected
+        };
+        #[cfg(target_os = "windows")]
+        return if crate::audio_driver_host::win_asio::configure_processing(
+            host as usize,
+            f64::from(sr),
+            bs,
+            || prepare_engine(engine, tempo, sr, bs),
+        ) {
             ApplyConfigOutcome::Applied
         } else {
             ApplyConfigOutcome::Rejected

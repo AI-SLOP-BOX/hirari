@@ -61,9 +61,7 @@
 //! so the capture is deterministic from playhead zero and no offline
 //! tail leaks into subsequent live playback.
 
-use std::ffi::{c_void, OsStr};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::MetadataExt;
+use std::ffi::c_void;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -109,6 +107,45 @@ pub const FREEZE_TAIL_SECONDS: u64 = 2;
 /// Frames per offline render block, so one freeze needs no more scratch than a
 /// single block at a time.
 const RENDER_BLOCK_FRAMES: u32 = 1024;
+
+/// Interprets a UTF-8 byte path from the FFI boundary as an OS path: Unix
+/// bytes are the OS path form, while Windows paths are UTF-8 text.
+fn os_path(bytes: &[u8]) -> &Path {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Path::new(std::ffi::OsStr::from_bytes(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        match std::str::from_utf8(bytes) {
+            Ok(text) => Path::new(text),
+            Err(_) => Path::new(""),
+        }
+    }
+}
+
+/// File identity pair used to detect a rewritten freeze artifact: device and
+/// inode on Unix, creation time on Windows (whose file index API is unstable).
+fn file_identity(metadata: &std::fs::Metadata) -> (u64, u64) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (metadata.dev(), metadata.ino())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Creation time stands in for the inode: a replaced artifact is a
+        // new file even when its size and modified time coincide.
+        (0, metadata.creation_time())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = metadata;
+        (0, 0)
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct FreezeProgress {
@@ -920,7 +957,7 @@ fn render_and_publish(
         let write_progress = |frames: usize| {
             progress.is_none_or(|job| job.update(85 + (frames as u64 * 14 / total_samples) as u8))
         };
-        let artifact_path = Path::new(OsStr::from_bytes(path));
+        let artifact_path = os_path(path);
         // The streaming writer writes a temp sibling and renames it over
         // `path` only in `finish()`. The detailed outcome separates the
         // two failure shapes (round-35 P3): FailedBeforeRename (cancel/
@@ -964,7 +1001,7 @@ fn render_and_publish(
             }
         }
         if wet && !append_wet_marker(path) {
-            let _ = std::fs::remove_file(Path::new(OsStr::from_bytes(path)));
+            let _ = std::fs::remove_file(os_path(path));
             return false;
         }
     }
@@ -991,7 +1028,7 @@ fn render_and_publish(
         return true;
     }
     if let Some(path) = &artifact {
-        let _ = std::fs::remove_file(Path::new(OsStr::from_bytes(path)));
+        let _ = std::fs::remove_file(os_path(path));
     }
     false
 }
@@ -999,11 +1036,20 @@ fn render_and_publish(
 /// Resolves a caller-supplied path the way `std::filesystem::absolute` did:
 /// relative paths get the current directory prepended, nothing is canonicalised.
 fn absolute_path(path: &[u8]) -> Option<Vec<u8>> {
-    let resolved = std::path::absolute(Path::new(OsStr::from_bytes(path))).ok()?;
+    let resolved = std::path::absolute(os_path(path)).ok()?;
     if resolved.as_os_str().is_empty() {
         return None;
     }
-    Some(resolved.into_os_string().into_vec())
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Some(resolved.into_os_string().into_vec())
+    }
+    #[cfg(not(unix))]
+    {
+        let text = resolved.to_string_lossy().into_owned();
+        (!text.is_empty()).then(|| text.into_bytes())
+    }
 }
 
 /// Chunk id marking a wet freeze artifact on disk. The project document
@@ -1020,7 +1066,7 @@ fn append_wet_marker(path: &[u8]) -> bool {
     let Ok(mut file) = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .open(Path::new(OsStr::from_bytes(path)))
+        .open(os_path(path))
     else {
         return false;
     };
@@ -1062,7 +1108,7 @@ fn append_wet_marker(path: &[u8]) -> bool {
 /// meaning — never as wet.
 pub(crate) fn freeze_artifact_is_wet(path: &[u8]) -> bool {
     use std::io::{Read, Seek, SeekFrom};
-    let Ok(mut file) = std::fs::File::open(Path::new(OsStr::from_bytes(path))) else {
+    let Ok(mut file) = std::fs::File::open(os_path(path)) else {
         return false;
     };
     let mut header = [0u8; 12];
@@ -1323,10 +1369,11 @@ impl FreezeCacheStamp {
         if path.is_empty() {
             return None;
         }
-        let file = std::fs::metadata(Path::new(OsStr::from_bytes(path))).ok()?;
+        let file = std::fs::metadata(os_path(path)).ok()?;
+        let (device, inode) = file_identity(&file);
         file.is_file().then_some(Self {
-            device: file.dev(),
-            inode: file.ino(),
+            device,
+            inode,
             size: file.len(),
             modified: file.modified().ok()?,
         })

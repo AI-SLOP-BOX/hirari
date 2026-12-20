@@ -365,8 +365,18 @@ pub(crate) unsafe fn gather_track(
 }
 
 pub(crate) fn path_bytes(path: &[u8]) -> &std::path::Path {
-    use std::os::unix::ffi::OsStrExt;
-    std::path::Path::new(std::ffi::OsStr::from_bytes(path))
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        std::path::Path::new(std::ffi::OsStr::from_bytes(path))
+    }
+    #[cfg(not(unix))]
+    {
+        match std::str::from_utf8(path) {
+            Ok(text) => std::path::Path::new(text),
+            Err(_) => std::path::Path::new(""),
+        }
+    }
 }
 
 pub(crate) unsafe fn gather(

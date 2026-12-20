@@ -103,6 +103,12 @@ impl AudioEngine {
             session.prepare_linux_device(rate, frames);
 
         }
+        #[cfg(target_os = "windows")]
+        if _started {
+            let rate = crate::audio_driver_host::hirari_audio_driver_host_sample_rate(session.driver);
+            let frames = crate::audio_driver_host::hirari_audio_driver_host_buffer_size(session.driver);
+            session.prepare_windows_device(rate, frames);
+        }
         session
     }
 
@@ -117,6 +123,21 @@ impl AudioEngine {
                 1,
                 0x2102,
                 &format!("LINUX_DEVICE_PREPARE_FAILED rate={rate} frames={frames}"),
+            );
+        }
+        configured
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(crate) fn prepare_windows_device(&self, rate: f64, frames: u32) -> bool {
+        // The engine joins in-flight device callbacks itself before swapping
+        // the format, so the ASIO callback thread needs no extra gate here.
+        let configured = self.engine.prepare_to_play(rate, frames);
+        if !configured {
+            log_post(
+                1,
+                0x2102,
+                &format!("WINDOWS_DEVICE_PREPARE_FAILED rate={rate} frames={frames}"),
             );
         }
         configured
@@ -180,7 +201,7 @@ impl AudioEngine {
         }
         let _lock = self.config_guard();
         if !self.driver.is_null() {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             let was_running = self.is_driver_running();
             crate::audio_driver_host::hirari_audio_driver_host_try_reconnect(self.driver);
             #[cfg(target_os = "linux")]
@@ -188,6 +209,17 @@ impl AudioEngine {
                 if !self.prepare_linux_device(
                     self.engine.get_sample_rate(),
                     crate::engine_config::block_frames(self),
+                ) {
+                    self.engine.set_playing(false);
+                }
+            }
+            #[cfg(target_os = "windows")]
+            if !was_running && self.is_driver_running() {
+                // A reconnect restarts the driver at the format it was
+                // opened with, so the graph is prepared for that same pair.
+                if !self.prepare_windows_device(
+                    crate::audio_driver_host::hirari_audio_driver_host_sample_rate(self.driver),
+                    crate::audio_driver_host::hirari_audio_driver_host_buffer_size(self.driver),
                 ) {
                     self.engine.set_playing(false);
                 }
