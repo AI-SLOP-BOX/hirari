@@ -174,6 +174,7 @@ pub struct HirariCore {
     undo_state: usize,
     log_state: usize,
     preview_audio: std::sync::Mutex<preview_audio_runtime::PreviewAudioRuntime>,
+    sampler: std::sync::Mutex<SamplerState>,
     recording_session:
         std::sync::Arc<std::sync::Mutex<Option<recording_session::RecordingSession>>>,
     /// Transport MIDI recording session (round-14 P1-2). Independent of
@@ -886,6 +887,7 @@ include!("hirari_core_import.rs");
 include!("hirari_core_legato.rs");
 include!("hirari_core_arrangement_arpeggiator.rs");
 include!("hirari_core_arrangement_chord_detect.rs");
+include!("hirari_core_sampler.rs");
 include!("ui_core_compat.rs");
 
 

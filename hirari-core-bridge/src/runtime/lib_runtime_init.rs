@@ -56,6 +56,7 @@ impl HirariCore {
             undo_state,
             log_state,
             preview_audio: std::sync::Mutex::new(preview_audio_runtime::PreviewAudioRuntime::new()),
+            sampler: std::sync::Mutex::new(SamplerState::new()),
             recording_session: std::sync::Arc::new(std::sync::Mutex::new(None)),
             midi_recording_session: std::sync::Mutex::new(None),
             punch_points: RevisionedMutex::new(PunchPoints::default()),

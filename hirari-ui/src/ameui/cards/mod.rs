@@ -29,6 +29,7 @@ mod plugin_strip;
 mod pool_card;
 mod project_bar;
 mod recording_recovery_card;
+mod sampler_card;
 mod sends_card;
 mod spatial_card;
 mod spotlight_card;
