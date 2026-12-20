@@ -181,6 +181,7 @@ impl HirariCore {
                 "root_pc": root_pc,
                 "quality": quality,
                 "name": format!("{}{}", NOTE_NAMES[root_pc as usize], suffix),
+                "intervals": [0, third, fifth],
                 "pitches": pitches,
             }));
         }

@@ -10,7 +10,7 @@ impl HirariAmeApp {
         let parsed: serde_json::Value =
             serde_json::from_str(&pads_json).unwrap_or(serde_json::Value::Null);
         let ok = parsed["ok"].as_bool().unwrap_or(false);
-        let pads: Vec<(String, Vec<i32>)> = parsed["pads"]
+        let pads: Vec<(String, Vec<i32>, u8, Vec<u8>)> = parsed["pads"]
             .as_array()
             .map(|pads| {
                 pads.iter()
@@ -25,7 +25,19 @@ impl HirariAmeApp {
                                     .collect()
                             })
                             .unwrap_or_default();
-                        (name, pitches)
+                        let root_pc = pad["root_pc"].as_u64().unwrap_or(0).min(127) as u8;
+                        let intervals: Vec<u8> = pad["intervals"]
+                            .as_array()
+                            .map(|intervals| {
+                                intervals
+                                    .iter()
+                                    .filter_map(|interval| {
+                                        interval.as_u64().map(|i| i.min(127) as u8)
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        (name, pitches, root_pc, intervals)
                     })
                     .collect()
             })
@@ -36,7 +48,7 @@ impl HirariAmeApp {
         ])];
         if ok && !pads.is_empty() {
             let mut pad_views: Vec<View> = Vec::with_capacity(pads.len());
-            for (index, (name, pitches)) in pads.iter().enumerate() {
+            for (index, (name, pitches, root_pc, intervals)) in pads.iter().enumerate() {
                 let pad_core = self.core.clone();
                 let pad_notes = self.piano_notes.clone();
                 let pad_track = self.piano_track.clone();
@@ -47,6 +59,8 @@ impl HirariAmeApp {
                 let pad_status = self.chord_pad_status.clone();
                 let pad_name = name.clone();
                 let pad_pitches = pitches.clone();
+                let pad_root_pc = *root_pc;
+                let pad_intervals = intervals.clone();
                 let button = ButtonView::new(name.clone())
                     .action_id(format!("chord_pads.pad.{index}"))
                     .secondary()
@@ -139,6 +153,18 @@ impl HirariAmeApp {
                             pad_status.set(format!("CHORD PAD {pad_name} ALREADY AT {beat:.1}"));
                             return;
                         }
+                        // Record the harmony on the chord track first so
+                        // progression-aware tooling sees the same symbol as
+                        // the inserted notes (the note replace is the last
+                        // undo entry, matching the piano-roll CHORD button).
+                        const TICKS_PER_BEAT: u64 = 960;
+                        let tick = (f64::from(beat) * TICKS_PER_BEAT as f64) as u64;
+                        let _ = core.add_chord_event(
+                            tick,
+                            pad_root_pc,
+                            pad_intervals.clone(),
+                            &pad_name,
+                        );
                         if replace_notes(core, &pad_notes, notes, None) {
                             pad_status.set(format!("CHORD PAD {pad_name} @ {beat:.1}"));
                         } else {
@@ -208,6 +234,14 @@ mod tests {
                     notes(harness.app()),
                     vec![(62, 1.0, 1.0), (65, 1.0, 1.0), (69, 1.0, 1.0)]
                 );
+                let chords: serde_json::Value =
+                    serde_json::from_str(&core.chord_track_json()).expect("chord JSON");
+                let chords = chords.as_array().expect("chord events");
+                assert_eq!(chords.len(), 1);
+                assert_eq!(chords[0]["name"], "Dm");
+                assert_eq!(chords[0]["root"], 2);
+                assert_eq!(chords[0]["tick"], 960);
+                assert_eq!(chords[0]["intervals"], serde_json::json!([0, 3, 7]));
                 harness.refresh().unwrap();
 
                 // A second press on the same beat is a duplicate no-op.
@@ -218,8 +252,8 @@ mod tests {
                 );
                 harness.refresh().unwrap();
 
-                // One undo removes the inserted notes, then D major
-                // changes pad 0 from C to D.
+                // Undo removes the inserted notes; D major changes pad 0
+                // from C to D.
                 core.undo();
                 harness.app().refresh_arrange_state(&core);
                 assert!(notes(harness.app()).is_empty());
