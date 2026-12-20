@@ -1,3 +1,4 @@
+mod arpeggiator_card;
 mod arrange_toolbar;
 mod audio_edit_card;
 mod audio_settings;

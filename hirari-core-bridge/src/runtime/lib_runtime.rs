@@ -884,6 +884,7 @@ include!("hirari_core_project_methods.rs");
 include!("hirari_core_ara2_methods.rs");
 include!("hirari_core_import.rs");
 include!("hirari_core_legato.rs");
+include!("hirari_core_arrangement_arpeggiator.rs");
 include!("ui_core_compat.rs");
 
 
