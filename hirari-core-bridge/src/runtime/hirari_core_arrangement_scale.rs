@@ -194,6 +194,104 @@ impl HirariCore {
         .to_string()
     }
 
+    /// Diatonic chord progression presets (Chord Assistant style) for the
+    /// current project key. Each progression is four chord degrees in the
+    /// scale, expanded with the same triad builder as `chord_pads_json` so
+    /// the inserted harmony follows the key, mode and scale length.
+    pub fn chord_progressions_json(&self) -> String {
+        let Ok(tonal) = self.tonal.lock() else {
+            return r#"{"ok":false,"code":"tonal_unavailable"}"#.to_owned();
+        };
+        let root = tonal.root_note.rem_euclid(12);
+        let mask = tonal.scale_type.scale_mask();
+        let scale_type_index = match tonal.scale_type {
+            crate::tonal_sync::ScaleTypeRust::Major => 0,
+            crate::tonal_sync::ScaleTypeRust::Minor => 1,
+            crate::tonal_sync::ScaleTypeRust::HarmonicMinor => 2,
+            crate::tonal_sync::ScaleTypeRust::MelodicMinor => 3,
+            crate::tonal_sync::ScaleTypeRust::Dorian => 4,
+            crate::tonal_sync::ScaleTypeRust::Phrygian => 5,
+            crate::tonal_sync::ScaleTypeRust::Lydian => 6,
+            crate::tonal_sync::ScaleTypeRust::Mixolydian => 7,
+            crate::tonal_sync::ScaleTypeRust::Aeolian => 8,
+            crate::tonal_sync::ScaleTypeRust::Locrian => 9,
+            crate::tonal_sync::ScaleTypeRust::PentatonicMajor => 10,
+            crate::tonal_sync::ScaleTypeRust::PentatonicMinor => 11,
+        };
+        let degrees: Vec<i32> = (0..12)
+            .filter(|degree| (mask & (1u16 << degree)) != 0)
+            .collect();
+        if degrees.len() < 3 {
+            return r#"{"ok":false,"code":"scale_too_sparse"}"#.to_owned();
+        }
+        const NOTE_NAMES: [&str; 12] = [
+            "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+        ];
+        let scale_length = degrees.len() as i32;
+        let chord_for = |degree_index: usize| -> serde_json::Value {
+            let degree = degree_index as i32 % scale_length;
+            let octave_shift = (degree_index as i32 / scale_length) * 12;
+            let root_pc = (root + degrees[degree as usize]) % 12;
+            let third_pc = (root + degrees[((degree + 2) % scale_length) as usize]) % 12;
+            let fifth_pc = (root + degrees[((degree + 4) % scale_length) as usize]) % 12;
+            let third = (third_pc - root_pc).rem_euclid(12);
+            let fifth = (fifth_pc - root_pc).rem_euclid(12);
+            let (quality, suffix) = match (third, fifth) {
+                (3, 7) => (1u32, "m"),
+                (3, 6) => (2u32, "dim"),
+                _ => (0u32, ""),
+            };
+            let root_midi = (60 + root_pc + octave_shift).clamp(0, 127);
+            let pitches: Vec<i32> = [root_midi, root_midi + third, root_midi + fifth]
+                .into_iter()
+                .filter(|pitch| (0..=127).contains(pitch))
+                .collect();
+            serde_json::json!({
+                "index": degree_index,
+                "degree": degree_index + 1,
+                "root": root_midi,
+                "root_pc": root_pc,
+                "quality": quality,
+                "name": format!("{}{}", NOTE_NAMES[root_pc as usize], suffix),
+                "intervals": [0, third, fifth],
+                "pitches": pitches,
+            })
+        };
+        const PROGRESSIONS: [(&str, [usize; 4]); 8] = [
+            ("Pop", [0, 4, 5, 3]),
+            ("Doo-Wop", [0, 5, 3, 4]),
+            ("Rock", [0, 3, 4, 3]),
+            ("Emotional", [5, 3, 0, 4]),
+            ("Jazz Turnaround", [1, 4, 0, 4]),
+            ("Canon", [0, 4, 5, 2]),
+            ("Folk", [0, 5, 1, 4]),
+            ("Minor Epic", [0, 5, 2, 6]),
+        ];
+        let progressions: Vec<serde_json::Value> = PROGRESSIONS
+            .iter()
+            .enumerate()
+            .map(|(index, (name, prog_degrees))| {
+                let chords: Vec<serde_json::Value> = prog_degrees
+                    .iter()
+                    .map(|&degree| chord_for(degree))
+                    .collect();
+                serde_json::json!({
+                    "index": index,
+                    "name": name,
+                    "degrees": prog_degrees,
+                    "chords": chords,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "ok": true,
+            "root": root,
+            "scale_type": scale_type_index,
+            "progressions": progressions,
+        })
+        .to_string()
+    }
+
     pub fn nearest_tonal_scale_pitch(&self, pitch: i32) -> i32 {
         let clamped = pitch.clamp(0, 127);
         let Ok(tonal) = self.tonal.lock() else {
@@ -819,6 +917,72 @@ mod chord_pad_tests {
             vec!["Cm", "Ddim", "D#", "Fm", "Gm", "G#", "A#", "Cm"]
         );
         assert_eq!(entries[0]["pitches"], serde_json::json!([60, 63, 67]));
+    }
+
+    #[test]
+    fn chord_progressions_follow_the_project_key() {
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let value: serde_json::Value =
+            serde_json::from_str(&core.chord_progressions_json()).expect("progressions JSON");
+        assert_eq!(value["ok"], true);
+        let progressions = value["progressions"].as_array().expect("progressions");
+        assert_eq!(progressions.len(), 8);
+        let names: Vec<&str> = progressions
+            .iter()
+            .map(|progression| progression["name"].as_str().expect("name"))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "Pop",
+                "Doo-Wop",
+                "Rock",
+                "Emotional",
+                "Jazz Turnaround",
+                "Canon",
+                "Folk",
+                "Minor Epic"
+            ]
+        );
+        let pop = progressions[0]["chords"].as_array().expect("Pop chords");
+        let chord_names: Vec<&str> = pop
+            .iter()
+            .map(|chord| chord["name"].as_str().expect("chord name"))
+            .collect();
+        assert_eq!(chord_names, vec!["C", "G", "Am", "F"]);
+        assert_eq!(pop[0]["pitches"], serde_json::json!([60, 64, 67]));
+        assert_eq!(pop[1]["pitches"], serde_json::json!([67, 71, 74]));
+        assert_eq!(pop[2]["pitches"], serde_json::json!([69, 72, 76]));
+        assert_eq!(pop[3]["pitches"], serde_json::json!([65, 69, 72]));
+        assert_eq!(pop[2]["intervals"], serde_json::json!([0, 3, 7]));
+
+        // D major shifts every chord with the key.
+        assert!(core.set_tonal_scale(2, 0));
+        let shifted: serde_json::Value =
+            serde_json::from_str(&core.chord_progressions_json()).expect("progressions JSON");
+        let pop = shifted["progressions"][0]["chords"]
+            .as_array()
+            .expect("Pop chords");
+        let chord_names: Vec<&str> = pop
+            .iter()
+            .map(|chord| chord["name"].as_str().expect("chord name"))
+            .collect();
+        assert_eq!(chord_names, vec!["D", "A", "Bm", "G"]);
+        assert_eq!(pop[0]["pitches"], serde_json::json!([62, 66, 69]));
+
+        // C minor keeps the degree shape diatonic to the minor scale.
+        assert!(core.set_tonal_scale(0, 1));
+        let minor: serde_json::Value =
+            serde_json::from_str(&core.chord_progressions_json()).expect("progressions JSON");
+        let pop = minor["progressions"][0]["chords"]
+            .as_array()
+            .expect("Pop chords");
+        let chord_names: Vec<&str> = pop
+            .iter()
+            .map(|chord| chord["name"].as_str().expect("chord name"))
+            .collect();
+        assert_eq!(chord_names, vec!["Cm", "Gm", "G#", "Fm"]);
+        assert_eq!(pop[0]["pitches"], serde_json::json!([60, 63, 67]));
     }
 }
 

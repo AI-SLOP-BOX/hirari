@@ -3,6 +3,135 @@
 //! the selected MIDI track (one undo entry per press).
 use crate::ameui::*;
 
+#[derive(Clone)]
+struct ChordSpec {
+    name: String,
+    pitches: Vec<i32>,
+    root_pc: u8,
+    intervals: Vec<u8>,
+}
+
+fn parse_chord(value: &serde_json::Value) -> ChordSpec {
+    ChordSpec {
+        name: value["name"].as_str().unwrap_or("?").to_owned(),
+        pitches: value["pitches"]
+            .as_array()
+            .map(|pitches| {
+                pitches
+                    .iter()
+                    .filter_map(|pitch| pitch.as_i64().map(|p| p as i32))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        root_pc: value["root_pc"].as_u64().unwrap_or(0).min(127) as u8,
+        intervals: value["intervals"]
+            .as_array()
+            .map(|intervals| {
+                intervals
+                    .iter()
+                    .filter_map(|interval| interval.as_u64().map(|i| i.min(127) as u8))
+                    .collect()
+            })
+            .unwrap_or_default(),
+    }
+}
+
+fn chord_note(track_id: u32, pitch: u8, beat: f32, length: f32) -> PianoNote {
+    PianoNote {
+        track_id,
+        region_id: 0,
+        pitch,
+        midi_channel: 0,
+        articulation: 0,
+        velocity: 100,
+        start_beat: beat,
+        length_beats: length,
+        lyric: String::new(),
+        phoneme: String::new(),
+        pitch_curve_cents: Vec::new(),
+        vibrato_depth_cents: 0,
+        vibrato_rate_millihz: 5_000,
+        portamento_samples: 0,
+        probability: 100,
+        repeat_count: 1,
+        take_id: 0,
+        voice: 0,
+        grace: false,
+        stem_up: None,
+        fermata: false,
+        volta: 0,
+        slur_start: false,
+        slur_end: false,
+        hairpin: 0,
+        breath: false,
+        ottava: 0,
+        ornament: 0,
+        arpeggio: false,
+        tremolo: 0,
+        gliss_start: false,
+        gliss_end: false,
+        cue: false,
+        harmonic: false,
+        fingering: 0,
+        let_ring: false,
+        slash_head: false,
+        string_number: 0,
+        parenthesized: false,
+        note_expression: Vec::new(),
+    }
+}
+
+/// Inserts one or more chords as notes on the track and records their
+/// harmony on the chord track. Notes are replaced once, so a multi-chord
+/// progression is one note undo step (the chord-track entries keep the
+/// existing per-entry undo behavior of the pad press).
+fn insert_chords(
+    core: &HirariCore,
+    notes_state: &State<Vec<PianoNote>>,
+    track_id: u32,
+    chords: &[(f32, ChordSpec)],
+    length: f32,
+) -> Option<usize> {
+    let mut notes = notes_state.get();
+    let before = notes.len();
+    let mut added: Vec<(f64, &ChordSpec)> = Vec::new();
+    for (beat, chord) in chords {
+        let mut any = false;
+        for pitch in &chord.pitches {
+            let pitch = *pitch;
+            if !(0..=127).contains(&pitch) {
+                continue;
+            }
+            let pitch = pitch as u8;
+            if notes.iter().any(|note| {
+                note.track_id == track_id
+                    && note.pitch == pitch
+                    && (note.start_beat - *beat).abs() < 0.01
+            }) {
+                continue;
+            }
+            notes.push(chord_note(track_id, pitch, *beat, length));
+            any = true;
+        }
+        if any {
+            added.push((f64::from(*beat), chord));
+        }
+    }
+    if added.is_empty() {
+        return Some(0);
+    }
+    const TICKS_PER_BEAT: u64 = 960;
+    for (beat, chord) in added {
+        let tick = (beat * TICKS_PER_BEAT as f64) as u64;
+        let _ = core.add_chord_event(tick, chord.root_pc, chord.intervals.clone(), &chord.name);
+    }
+    if replace_notes(core, notes_state, notes, None) {
+        Some(notes_state.get().len() - before)
+    } else {
+        None
+    }
+}
+
 impl HirariAmeApp {
     pub(crate) fn chord_pads_card_view(&self) -> View {
         let core = self.core.as_ref();
@@ -38,6 +167,27 @@ impl HirariAmeApp {
                             })
                             .unwrap_or_default();
                         (name, pitches, root_pc, intervals)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let progressions_json = core
+            .map(|core| core.chord_progressions_json())
+            .unwrap_or_default();
+        let parsed_progressions: serde_json::Value =
+            serde_json::from_str(&progressions_json).unwrap_or(serde_json::Value::Null);
+        let progressions: Vec<(String, Vec<ChordSpec>)> = parsed_progressions["progressions"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|item| {
+                        let name = item["name"].as_str().unwrap_or("?").to_owned();
+                        let chords = item["chords"]
+                            .as_array()
+                            .map(|chords| chords.iter().map(parse_chord).collect())
+                            .unwrap_or_default();
+                        (name, chords)
                     })
                     .collect()
             })
@@ -91,89 +241,82 @@ impl HirariAmeApp {
                             pad_status.set("CHORD PADS: INVALID LENGTH".to_owned());
                             return;
                         }
-                        let mut notes = pad_notes.get();
-                        let before = notes.len();
-                        for pitch in &pad_pitches {
-                            let pitch = *pitch;
-                            if !(0..=127).contains(&pitch) {
-                                continue;
+                        let spec = ChordSpec {
+                            name: pad_name.clone(),
+                            pitches: pad_pitches.clone(),
+                            root_pc: pad_root_pc,
+                            intervals: pad_intervals.clone(),
+                        };
+                        match insert_chords(core, &pad_notes, track_id, &[(beat, spec)], length) {
+                            Some(0) => {
+                                pad_status.set(format!("CHORD PAD {pad_name} ALREADY AT {beat:.1}"))
                             }
-                            let pitch = pitch as u8;
-                            if notes.iter().any(|note| {
-                                note.track_id == track_id
-                                    && note.pitch == pitch
-                                    && (note.start_beat - beat).abs() < 0.01
-                            }) {
-                                continue;
-                            }
-                            notes.push(PianoNote {
-                                track_id,
-                                region_id: 0,
-                                pitch,
-                                midi_channel: 0,
-                                articulation: 0,
-                                velocity: 100,
-                                start_beat: beat,
-                                length_beats: length,
-                                lyric: String::new(),
-                                phoneme: String::new(),
-                                pitch_curve_cents: Vec::new(),
-                                vibrato_depth_cents: 0,
-                                vibrato_rate_millihz: 5_000,
-                                portamento_samples: 0,
-                                probability: 100,
-                                repeat_count: 1,
-                                take_id: 0,
-                                voice: 0,
-                                grace: false,
-                                stem_up: None,
-                                fermata: false,
-                                volta: 0,
-                                slur_start: false,
-                                slur_end: false,
-                                hairpin: 0,
-                                breath: false,
-                                ottava: 0,
-                                ornament: 0,
-                                arpeggio: false,
-                                tremolo: 0,
-                                gliss_start: false,
-                                gliss_end: false,
-                                cue: false,
-                                harmonic: false,
-                                fingering: 0,
-                                let_ring: false,
-                                slash_head: false,
-                                string_number: 0,
-                                parenthesized: false,
-                                note_expression: Vec::new(),
-                            });
-                        }
-                        if notes.len() == before {
-                            pad_status.set(format!("CHORD PAD {pad_name} ALREADY AT {beat:.1}"));
-                            return;
-                        }
-                        // Record the harmony on the chord track first so
-                        // progression-aware tooling sees the same symbol as
-                        // the inserted notes (the note replace is the last
-                        // undo entry, matching the piano-roll CHORD button).
-                        const TICKS_PER_BEAT: u64 = 960;
-                        let tick = (f64::from(beat) * TICKS_PER_BEAT as f64) as u64;
-                        let _ = core.add_chord_event(
-                            tick,
-                            pad_root_pc,
-                            pad_intervals.clone(),
-                            &pad_name,
-                        );
-                        if replace_notes(core, &pad_notes, notes, None) {
-                            pad_status.set(format!("CHORD PAD {pad_name} @ {beat:.1}"));
-                        } else {
-                            pad_status.set("CHORD PAD FAILED".to_owned());
+                            Some(_) => pad_status.set(format!("CHORD PAD {pad_name} @ {beat:.1}")),
+                            None => pad_status.set("CHORD PAD FAILED".to_owned()),
                         }
                     });
                 pad_views.push(button.into());
             }
             rows.push(View::HStack(pad_views));
+            if !progressions.is_empty() {
+                rows.push(View::Caption("CHORD PROGRESSIONS".to_owned()));
+                let mut progression_views: Vec<View> = Vec::with_capacity(progressions.len());
+                for (index, (name, chords)) in progressions.iter().enumerate() {
+                    let prog_core = self.core.clone();
+                    let prog_notes = self.piano_notes.clone();
+                    let prog_track = self.piano_track.clone();
+                    let prog_selected = self.selected_clip.clone();
+                    let prog_locked = self.arrange_locked.clone();
+                    let prog_playhead = self.playhead_beats.clone();
+                    let prog_length = self.chord_length.clone();
+                    let prog_status = self.chord_pad_status.clone();
+                    let prog_name = name.clone();
+                    let prog_chords = chords.clone();
+                    let button = ButtonView::new(name.clone())
+                        .action_id(format!("chord_pads.progression.{index}"))
+                        .secondary()
+                        .tooltip(format!("Insert the {} progression at the playhead", name))
+                        .on_press(move |_| {
+                            if prog_locked.get() {
+                                prog_status.set("CHORD PADS: ARRANGE LOCKED".to_owned());
+                                return;
+                            }
+                            let Some(core) = &prog_core else {
+                                prog_status.set("CHORD PADS UNAVAILABLE".to_owned());
+                                return;
+                            };
+                            let track_id = prog_selected
+                                .get()
+                                .map(|(track, _)| track)
+                                .unwrap_or_else(|| prog_track.get());
+                            if track_id == 0 {
+                                prog_status.set("CHORD PADS: NO TRACK".to_owned());
+                                return;
+                            }
+                            let beat = prog_playhead.get().max(0.0) as f32;
+                            let length = prog_length.get();
+                            if !(0.0625..=64.0).contains(&length) {
+                                prog_status.set("CHORD PADS: INVALID LENGTH".to_owned());
+                                return;
+                            }
+                            let placements: Vec<(f32, ChordSpec)> = prog_chords
+                                .iter()
+                                .enumerate()
+                                .map(|(step, chord)| (beat + step as f32 * length, chord.clone()))
+                                .collect();
+                            match insert_chords(core, &prog_notes, track_id, &placements, length) {
+                                Some(0) => prog_status.set(format!(
+                                    "CHORD PROGRESSION {prog_name} ALREADY AT {beat:.1}"
+                                )),
+                                Some(_) => prog_status
+                                    .set(format!("CHORD PROGRESSION {prog_name} @ {beat:.1}")),
+                                None => prog_status.set("CHORD PROGRESSION FAILED".to_owned()),
+                            }
+                        });
+                    progression_views.push(button.into());
+                }
+                rows.push(View::HStack(progression_views));
+            }
         } else {
             rows.push(View::Caption(
                 "CHORD PADS NEED A PROJECT SCALE WITH AT LEAST THREE DEGREES".to_owned(),
@@ -269,6 +412,99 @@ mod tests {
                     notes(harness.app()),
                     vec![(62, 1.0, 1.0), (66, 1.0, 1.0), (69, 1.0, 1.0)]
                 );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn chord_progression_button_inserts_four_chords_and_one_undo_removes_them() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let track = core.add_midi_track();
+                assert_ne!(track, 0);
+                app.show_genesis.set(false);
+                app.workspace_screen.set("MIDI".to_owned());
+                app.show_chord_pads.set(true);
+                app.piano_track.set(track);
+                app.playhead_beats.set(1.0);
+                app.chord_length.set(1.0);
+                app.viewport_height.set(14000);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 14000,
+                    },
+                )
+                .unwrap();
+
+                let notes = |app: &HirariAmeApp| -> Vec<(u8, f32, f32)> {
+                    let mut notes: Vec<(u8, f32, f32)> = app
+                        .piano_notes
+                        .get()
+                        .iter()
+                        .filter(|note| note.track_id == track)
+                        .map(|note| (note.pitch, note.start_beat, note.length_beats))
+                        .collect();
+                    notes.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+                    notes
+                };
+                let button = harness
+                    .find_button_by_action("chord_pads.progression.0")
+                    .expect("Pop progression button must paint");
+                assert!(harness.click_button(button).unwrap());
+                assert_eq!(
+                    harness.app().chord_pad_status.get(),
+                    "CHORD PROGRESSION Pop @ 1.0"
+                );
+                assert_eq!(
+                    notes(harness.app()),
+                    vec![
+                        (60, 1.0, 1.0),
+                        (64, 1.0, 1.0),
+                        (67, 1.0, 1.0),
+                        (67, 2.0, 1.0),
+                        (71, 2.0, 1.0),
+                        (74, 2.0, 1.0),
+                        (69, 3.0, 1.0),
+                        (72, 3.0, 1.0),
+                        (76, 3.0, 1.0),
+                        (65, 4.0, 1.0),
+                        (69, 4.0, 1.0),
+                        (72, 4.0, 1.0),
+                    ]
+                );
+                let chords: serde_json::Value =
+                    serde_json::from_str(&core.chord_track_json()).expect("chord JSON");
+                let chords = chords.as_array().expect("chord events");
+                assert_eq!(chords.len(), 4);
+                assert_eq!(chords[0]["name"], "C");
+                assert_eq!(chords[0]["tick"], 960);
+                assert_eq!(chords[1]["name"], "G");
+                assert_eq!(chords[1]["tick"], 1920);
+                assert_eq!(chords[2]["name"], "Am");
+                assert_eq!(chords[2]["intervals"], serde_json::json!([0, 3, 7]));
+                assert_eq!(chords[3]["name"], "F");
+                assert_eq!(chords[3]["tick"], 3840);
+
+                harness.refresh().unwrap();
+                assert!(harness.click_button(button).unwrap());
+                assert_eq!(
+                    harness.app().chord_pad_status.get(),
+                    "CHORD PROGRESSION Pop ALREADY AT 1.0"
+                );
+                harness.refresh().unwrap();
+
+                // The progression's notes are one undo step.
+                core.undo();
+                harness.app().refresh_arrange_state(&core);
+                assert!(notes(harness.app()).is_empty());
             })
             .unwrap()
             .join()
