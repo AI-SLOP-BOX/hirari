@@ -192,6 +192,78 @@ impl HirariAmeApp {
                     .collect()
             })
             .unwrap_or_default();
+        let detect_core = self.core.clone();
+        let detect_notes = self.piano_notes.clone();
+        let detect_track = self.piano_track.clone();
+        let detect_clip = self.selected_clip.clone();
+        let detect_locked = self.arrange_locked.clone();
+        let detect_snap = self.arrange_snap_division.clone();
+        let detect_status = self.chord_pad_status.clone();
+        let detect_button = ButtonView::new("DETECT CHORDS")
+            .action_id("chord_pads.detect_chords")
+            .secondary()
+            .tooltip("Detect chord symbols from the selected MIDI track's notes on the snap grid")
+            .on_press(move |_| {
+                if detect_locked.get() {
+                    detect_status.set("CHORD PADS: ARRANGE LOCKED".to_owned());
+                    return;
+                }
+                let Some(core) = &detect_core else {
+                    detect_status.set("CHORD PADS UNAVAILABLE".to_owned());
+                    return;
+                };
+                let track_id = detect_clip
+                    .get()
+                    .map(|(track, _)| track)
+                    .unwrap_or_else(|| detect_track.get());
+                if track_id == 0 {
+                    detect_status.set("CHORD PADS: NO TRACK".to_owned());
+                    return;
+                }
+                let grid = 4.0 / f64::from(detect_snap.get().max(1.0));
+                let notes: Vec<PianoNote> = detect_notes
+                    .get()
+                    .into_iter()
+                    .filter(|note| note.track_id == track_id && note.length_beats > 0.0)
+                    .collect();
+                if notes.is_empty() {
+                    detect_status.set("CHORD DETECT: NO NOTES".to_owned());
+                    return;
+                }
+                let start_beat = notes
+                    .iter()
+                    .map(|note| f64::from(note.start_beat))
+                    .fold(f64::INFINITY, f64::min);
+                let end_beat = notes
+                    .iter()
+                    .map(|note| f64::from(note.start_beat + note.length_beats))
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let start = (start_beat / grid).floor() * grid;
+                let end = (end_beat / grid).ceil() * grid;
+                let request = serde_json::json!({
+                    "track_id": track_id,
+                    "start_beat": start,
+                    "end_beat": end,
+                    "grid_beats": grid,
+                })
+                .to_string();
+                let response = core.detect_chords_from_midi_json(&request);
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&response).unwrap_or(serde_json::Value::Null);
+                if parsed["ok"].as_bool().unwrap_or(false) {
+                    detect_status.set(format!(
+                        "CHORDS DETECTED: {}",
+                        parsed["detected"].as_u64().unwrap_or(0)
+                    ));
+                } else {
+                    let code = parsed["code"]
+                        .as_str()
+                        .unwrap_or("failed")
+                        .to_ascii_uppercase();
+                    detect_status.set(format!("CHORD DETECT: {code}"));
+                }
+            });
+
         let mut rows = vec![View::HStack(vec![
             icon("chord"),
             View::Text("CHORD PADS".to_owned()),
@@ -322,6 +394,7 @@ impl HirariAmeApp {
                 "CHORD PADS NEED A PROJECT SCALE WITH AT LEAST THREE DEGREES".to_owned(),
             ));
         }
+        rows.push(View::HStack(vec![detect_button.into()]));
         rows.push(View::Caption(self.chord_pad_status.get()));
         View::Card(vec![View::VStack(rows)])
     }
@@ -509,5 +582,112 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn detect_chords_button_finds_chords_from_the_selected_midi_track() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let track = core.add_midi_track();
+                assert_ne!(track, 0);
+                app.show_genesis.set(false);
+                app.workspace_screen.set("MIDI".to_owned());
+                app.show_chord_pads.set(true);
+                app.piano_track.set(track);
+                app.arrange_snap_division.set(4.0);
+                app.viewport_height.set(16000);
+                let seeded = vec![
+                    make_chord_note(track, 60, 1.0, 2.0),
+                    make_chord_note(track, 64, 1.0, 2.0),
+                    make_chord_note(track, 67, 1.0, 2.0),
+                    make_chord_note(track, 67, 3.0, 1.0),
+                    make_chord_note(track, 71, 3.0, 1.0),
+                    make_chord_note(track, 74, 3.0, 1.0),
+                ];
+                let notes_state = app.piano_notes.clone();
+                assert!(replace_notes(&core, &notes_state, seeded, None));
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 16000,
+                    },
+                )
+                .unwrap();
+                let detect = harness
+                    .find_button_by_action("chord_pads.detect_chords")
+                    .expect("DETECT CHORDS button must paint");
+                assert!(harness.click_button(detect).unwrap());
+                assert_eq!(harness.app().chord_pad_status.get(), "CHORDS DETECTED: 2");
+                let chords: serde_json::Value =
+                    serde_json::from_str(&core.chord_track_json()).expect("chord JSON");
+                let chords = chords.as_array().expect("chord events");
+                assert_eq!(chords.len(), 2);
+                assert_eq!(chords[0]["name"], "C");
+                assert_eq!(chords[0]["tick"], 960);
+                assert_eq!(chords[1]["name"], "G");
+                assert_eq!(chords[1]["tick"], 2880);
+
+                harness.refresh().unwrap();
+                let no_notes = harness.app().piano_notes.clone();
+                assert!(replace_notes(&core, &no_notes, Vec::new(), None));
+                assert!(harness.click_button(detect).unwrap());
+                assert_eq!(
+                    harness.app().chord_pad_status.get(),
+                    "CHORD DETECT: NO NOTES"
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn make_chord_note(track_id: u32, pitch: u8, start_beat: f32, length_beats: f32) -> PianoNote {
+        PianoNote {
+            track_id,
+            region_id: 0,
+            pitch,
+            midi_channel: 0,
+            articulation: 0,
+            velocity: 100,
+            start_beat,
+            length_beats,
+            lyric: String::new(),
+            phoneme: String::new(),
+            pitch_curve_cents: Vec::new(),
+            vibrato_depth_cents: 0,
+            vibrato_rate_millihz: 5_000,
+            portamento_samples: 0,
+            probability: 100,
+            repeat_count: 1,
+            take_id: 0,
+            voice: 0,
+            grace: false,
+            stem_up: None,
+            fermata: false,
+            volta: 0,
+            slur_start: false,
+            slur_end: false,
+            hairpin: 0,
+            breath: false,
+            ottava: 0,
+            ornament: 0,
+            arpeggio: false,
+            tremolo: 0,
+            gliss_start: false,
+            gliss_end: false,
+            cue: false,
+            harmonic: false,
+            fingering: 0,
+            let_ring: false,
+            slash_head: false,
+            string_number: 0,
+            parenthesized: false,
+            note_expression: Vec::new(),
+        }
     }
 }
