@@ -199,6 +199,8 @@ pub mod hardware;
 pub mod hardware_insert;
 #[path = "analysis/harmonic.rs"]
 pub mod harmonic;
+#[path = "analysis/formant_detector.rs"]
+pub mod formant_detector;
 #[path = "analysis/harmonic_context.rs"]
 pub mod harmonic_context;
 #[path = "ui_bridge/help_catalog.rs"]
