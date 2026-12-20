@@ -78,6 +78,98 @@ impl HirariAmeApp {
         committed
     }
 
+    /// Applies an affine transform (`value * scale + offset`) to the
+    /// selected automation points of the active lane in one undo
+    /// transaction, clamping each lane to its real value range
+    /// (volume 0..=2, pan -1..=1, track delay / plug-in 0..=1).
+    pub(in crate::ameui) fn transform_selected_auto_points(
+        core: &HirariCore,
+        tracks_state: &State<Vec<ArrangeTrack>>,
+        point_state: &State<Option<usize>>,
+        points_state: &State<Vec<usize>>,
+        track_state: &State<u32>,
+        lane_state: &State<u32>,
+        locked_state: &State<bool>,
+        feedback: &State<Option<String>>,
+        scale: f32,
+        offset: f32,
+    ) -> bool {
+        if locked_state.get() {
+            feedback.set(Some("Arrange is locked".to_owned()));
+            return false;
+        }
+        if !scale.is_finite() || !offset.is_finite() {
+            return false;
+        }
+        let effective = effective_auto_points(point_state.get(), &points_state.get());
+        if effective.is_empty() {
+            return false;
+        }
+        let tracks = tracks_state.get();
+        let track_id = track_state.get();
+        let lane = lane_state.get();
+        let Some(track) = tracks.iter().find(|track| track.id == track_id) else {
+            return false;
+        };
+        let (lower, upper) = match lane {
+            0 => (0.0f32, 2.0f32),
+            1 => (-1.0f32, 1.0f32),
+            _ => (0.0f32, 1.0f32),
+        };
+        let mut plugin_lane: Option<(u32, u32)> = None;
+        let mut points: Vec<crate::ui_shared::arrange_model::AutomationPoint> = match lane {
+            0 => track.volume_automation.clone(),
+            1 => track.pan_automation.clone(),
+            lane_index => {
+                let Some(plugin_lane_data) = track.plugin_automation.get((lane_index - 2) as usize)
+                else {
+                    return false;
+                };
+                plugin_lane = Some((plugin_lane_data.plugin_index, plugin_lane_data.parameter_id));
+                plugin_lane_data.points.clone()
+            }
+        };
+        if effective.iter().any(|index| *index >= points.len()) {
+            return false;
+        }
+        for index in &effective {
+            let Some(point) = points.get_mut(*index) else {
+                return false;
+            };
+            point.value = (point.value * scale + offset).clamp(lower, upper);
+        }
+        let native = crate::ui_shared::arrange_model::pack_automation_points(&points, |beat| {
+            core.beats_to_samples(beat) as f64
+        });
+        core.begin_undo_transaction("Edit Automation");
+        let accepted = if let Some((plugin_index, parameter_id)) = plugin_lane {
+            core.set_plugin_automation(track_id, plugin_index, parameter_id, native)
+        } else {
+            core.set_automation_data(track_id, lane, native)
+        };
+        let mut committed = false;
+        if engine_checked(accepted, "Automation edit", |msg| feedback.set(Some(msg))) {
+            committed = end_undo_checked(core, "Automation edit", |msg| feedback.set(Some(msg)));
+            tracks_state.set(HirariAmeApp::read_arrange_tracks(core));
+            if committed {
+                feedback.set(Some(if offset != 0.0 {
+                    format!("AUTOMATION TRIM {offset:+.2}")
+                } else {
+                    format!("AUTOMATION SCALE {scale:.2}x")
+                }));
+            }
+        } else {
+            abort_undo_checked(core, "Automation edit", |msg| {
+                let current = feedback.get();
+                feedback.set(Some(match current {
+                    Some(existing) => format!("{existing} · UNDO ABORT FAILED"),
+                    None => msg,
+                }));
+            });
+        }
+        committed
+    }
+
     /// Clears every point from the active automation lane (the
     /// `auto_track` / `auto_lane` pair DEL PT and CURVE already scope
     /// to) in ONE undo transaction: an empty pack through
@@ -381,6 +473,73 @@ impl HirariAmeApp {
                     &auto_clear_feedback,
                 );
             });
+        let transform_control = |label: &'static str,
+                                 action: &'static str,
+                                 tooltip: &'static str,
+                                 scale: f32,
+                                 offset: f32|
+         -> View {
+            let transform_core = self.core.clone();
+            let transform_tracks = self.tracks.clone();
+            let transform_point = self.auto_point.clone();
+            let transform_points = self.auto_points.clone();
+            let transform_track = self.auto_track.clone();
+            let transform_lane = self.auto_lane.clone();
+            let transform_locked = self.arrange_locked.clone();
+            let transform_feedback = self.transport_feedback.clone();
+            let no_selection = self.auto_point.get().is_none() && self.auto_points.get().is_empty();
+            ButtonView::new(label)
+                .content(View::Text(label.to_owned()).font_size(10))
+                .small()
+                .tooltip(tooltip)
+                .action_id(action)
+                .secondary()
+                .disabled(no_selection)
+                .on_press(move |_| {
+                    let Some(core) = &transform_core else { return };
+                    let _ = HirariAmeApp::transform_selected_auto_points(
+                        core,
+                        &transform_tracks,
+                        &transform_point,
+                        &transform_points,
+                        &transform_track,
+                        &transform_lane,
+                        &transform_locked,
+                        &transform_feedback,
+                        scale,
+                        offset,
+                    );
+                })
+                .into()
+        };
+        let auto_trim_up = transform_control(
+            "V+",
+            "arrange.auto_trim_up",
+            "Shift selected automation values up by 0.05 (clamped to the lane range)",
+            1.0,
+            0.05,
+        );
+        let auto_trim_down = transform_control(
+            "V-",
+            "arrange.auto_trim_down",
+            "Shift selected automation values down by 0.05 (clamped to the lane range)",
+            1.0,
+            -0.05,
+        );
+        let auto_scale_up = transform_control(
+            "S+",
+            "arrange.auto_scale_up",
+            "Scale selected automation values up by 1.10",
+            1.10,
+            0.0,
+        );
+        let auto_scale_down = transform_control(
+            "S-",
+            "arrange.auto_scale_down",
+            "Scale selected automation values down by 0.90",
+            0.90,
+            0.0,
+        );
         let mut toolbar_items = Vec::new();
         let active_tool = self.arrange_tool.get();
         for (tool, label, glyph) in [
@@ -565,6 +724,10 @@ impl HirariAmeApp {
                     .frame(Some(39), Some(32)),
             );
             toolbar_items.push(View::from(auto_clear_button).frame(Some(44), Some(32)));
+            toolbar_items.push(auto_trim_up.frame(Some(27), Some(32)));
+            toolbar_items.push(auto_trim_down.frame(Some(27), Some(32)));
+            toolbar_items.push(auto_scale_up.frame(Some(27), Some(32)));
+            toolbar_items.push(auto_scale_down.frame(Some(27), Some(32)));
         }
         toolbar_items.push(View::from(delete).frame(Some(27), Some(32)));
         let overview_width = width.saturating_sub(608).min(280);
@@ -699,5 +862,99 @@ mod clear_lane_button_tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[cfg(test)]
+    mod auto_transform_tests {
+        use super::*;
+
+        fn volume_values(core: &HirariCore, track: u32) -> Vec<f32> {
+            HirariAmeApp::read_arrange_tracks(core)
+                .iter()
+                .find(|item| item.id == track)
+                .expect("track must mirror")
+                .volume_automation
+                .iter()
+                .map(|point| point.value)
+                .collect()
+        }
+
+        #[test]
+        fn auto_transform_buttons_trim_scale_and_undo_the_selection() {
+            let context = ame_ui::app::StateContext::default();
+            let mut app = create_app(&context, None, None);
+            let core = app.core.clone().expect("offline engine");
+            let track = core.add_audio_track();
+            assert_ne!(track, 0);
+            let mut native = Vec::new();
+            for (beat, value) in [(0.0f64, 0.75f32), (2.0, 1.0), (4.0, 0.5)] {
+                native.extend_from_slice(&[core.beats_to_samples(beat) as f64, value as f64, 0.0]);
+            }
+            assert!(core.set_automation_data(track, 0, native));
+            app.workspace_screen.set("ARRANGE".to_owned());
+            app.show_genesis.set(false);
+            app.auto_mode.set(true);
+            app.auto_lane.set(0);
+            app.refresh_arrange_state(&core);
+            app.auto_track.set(track);
+            app.auto_point.set(Some(1));
+            let mut harness = ame_ui::testing::UiTestHarness::new(
+                app,
+                ame_ui::app::Viewport {
+                    width: 1900,
+                    height: 984,
+                },
+            )
+            .unwrap();
+
+            let trim_up = harness
+                .find_button_by_action("arrange.auto_trim_up")
+                .expect("value up button must paint");
+            assert!(harness.click_button(trim_up).unwrap());
+            assert_eq!(
+                harness.app().transport_feedback.get().as_deref(),
+                Some("AUTOMATION TRIM +0.05")
+            );
+            let values = volume_values(&core, track);
+            assert!((values[1] - 1.05).abs() < 1.0e-5, "values {values:?}");
+            assert!((values[0] - 0.75).abs() < 1.0e-5);
+            assert!((values[2] - 0.5).abs() < 1.0e-5);
+            harness.refresh().unwrap();
+
+            // Undo restores all values, then multi-selection scaling down.
+            core.undo();
+            harness.app().refresh_arrange_state(&core);
+            let values = volume_values(&core, track);
+            assert!((values[1] - 1.0).abs() < 1.0e-5, "values {values:?}");
+            harness.app().auto_point.set(Some(1));
+            harness.app().auto_points.set(vec![0, 2]);
+            harness.refresh().unwrap();
+            let scale_down = harness
+                .find_button_by_action("arrange.auto_scale_down")
+                .expect("scale down button must paint");
+            assert!(harness.click_button(scale_down).unwrap());
+            assert_eq!(
+                harness.app().transport_feedback.get().as_deref(),
+                Some("AUTOMATION SCALE 0.90x")
+            );
+            let values = volume_values(&core, track);
+            assert!((values[0] - 0.675).abs() < 1.0e-5, "values {values:?}");
+            assert!((values[1] - 0.9).abs() < 1.0e-5);
+            assert!((values[2] - 0.45).abs() < 1.0e-5);
+            harness.refresh().unwrap();
+
+            // Volume lane clamps at its 0..=2 range.
+            harness.app().auto_point.set(Some(1));
+            harness.app().auto_points.set(Vec::new());
+            harness.refresh().unwrap();
+            let trim_up = harness
+                .find_button_by_action("arrange.auto_trim_up")
+                .expect("value up button must paint");
+            for _ in 0..25 {
+                assert!(harness.click_button(trim_up).unwrap());
+            }
+            let values = volume_values(&core, track);
+            assert!((values[1] - 2.0).abs() < 1.0e-5, "values {values:?}");
+        }
     }
 }
