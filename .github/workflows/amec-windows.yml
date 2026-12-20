@@ -1,0 +1,32 @@
+name: AmeUI Windows amec cross-build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  amec-windows-cross:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out AmeUI main
+        uses: actions/checkout@v4
+        with:
+          repository: AI-SLOP-BOX/ameui
+          ref: main
+          path: ameui
+      - name: Install Rust with the Windows GNU target
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-gnu
+      - name: Install mingw C/C++ cross toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-mingw-w64-x86-64
+      - name: Build amec.exe for Windows
+        working-directory: ameui
+        run: cargo build --target x86_64-pc-windows-gnu --bin amec
+      - name: Report the cross-built binary
+        run: ls -la ameui/target/x86_64-pc-windows-gnu/debug/amec.exe

@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -53,3 +54,21 @@ jobs:
       # The DSP differential step (hirari-core-bridge --features
       # dsp-differential-reference) needs the AmeKit sibling tree and
       # runs on the internal Linux CI instead.
+  windows-portable:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.98.0
+          targets: x86_64-pc-windows-gnu
+      - name: Install mingw C/C++ cross linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-mingw-w64-x86-64
+      - name: Provide manifest-only placeholders for AmeUI and AmeKit
+        run: ./scripts/ensure_ameui_stub.sh
+      - name: Cross-compile the portable moufu adapter for Windows
+        run: >-
+          cargo check -p hirari-moufu-adapter --all-targets --locked
+          --target x86_64-pc-windows-gnu
