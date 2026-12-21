@@ -28,6 +28,16 @@ fn sampler_filter_cutoff_hz(normalized: f32) -> f32 {
     20.0_f32 * 1_000.0_f32.powf(normalized.clamp(0.0, 1.0))
 }
 
+fn sampler_velocity_u8(normalized: f32) -> u8 {
+    (1.0 + normalized.clamp(0.0, 1.0) * 126.0)
+        .round()
+        .clamp(1.0, 127.0) as u8
+}
+
+fn sampler_velocity_norm(velocity: f32) -> f32 {
+    ((velocity.clamp(1.0, 127.0) - 1.0) / 126.0).clamp(0.0, 1.0)
+}
+
 fn sampler_filter_cutoff_label(hz: f32) -> String {
     if hz >= 1_000.0 {
         format!("{:.1}k Hz", hz / 1_000.0)
@@ -104,6 +114,28 @@ impl HirariAmeApp {
             .and_then(|layer| layer["root_name"].as_str())
             .unwrap_or("C4")
             .to_owned();
+        let velocity = parsed["velocity"].as_u64().unwrap_or(100).clamp(1, 127) as u8;
+        let velocity_norm = sampler_velocity_norm(f32::from(velocity));
+        let layer_a_velocity_low = layers
+            .first()
+            .and_then(|layer| layer["velocity_low"].as_u64())
+            .unwrap_or(0);
+        let layer_a_velocity_high = layers
+            .first()
+            .and_then(|layer| layer["velocity_high"].as_u64())
+            .unwrap_or(127);
+        let layer_b_velocity_low = layers
+            .get(1)
+            .and_then(|layer| layer["velocity_low"].as_u64())
+            .unwrap_or(0);
+        let layer_b_velocity_high = layers
+            .get(1)
+            .and_then(|layer| layer["velocity_high"].as_u64())
+            .unwrap_or(127);
+        let velocity_split_on = layer_a_velocity_low == 1
+            && layer_a_velocity_high == 64
+            && layer_b_velocity_low == 65
+            && layer_b_velocity_high == 127;
         let round_robin_on = parsed["round_robin"].as_bool().unwrap_or(false);
         let root_pitch = parsed["root_pitch"].as_u64().unwrap_or(60).min(127) as u8;
         let root_name = parsed["root_name"].as_str().unwrap_or("C4").to_owned();
@@ -241,6 +273,8 @@ impl HirariAmeApp {
         let clear_end = self.sampler_end.clone();
         let clear_reverse = self.sampler_reverse.clone();
         let clear_round_robin = self.sampler_round_robin.clone();
+        let clear_velocity = self.sampler_velocity.clone();
+        let clear_velocity_split = self.sampler_velocity_split.clone();
         let clear_button = ButtonView::new("CLEAR")
             .action_id("sampler.clear")
             .secondary()
@@ -261,6 +295,8 @@ impl HirariAmeApp {
                     clear_end.set(1.0);
                     clear_reverse.set(false);
                     clear_round_robin.set(false);
+                    clear_velocity.set(100.0);
+                    clear_velocity_split.set(false);
                     clear_status.set("SAMPLER CLEARED".to_owned());
                 } else {
                     clear_status.set("SAMPLER CLEAR FAILED".to_owned());
@@ -557,6 +593,81 @@ impl HirariAmeApp {
             );
         });
 
+        let velocity_core = self.core.clone();
+        let velocity_state = self.sampler_velocity.clone();
+        let velocity_status = self.sampler_status.clone();
+        let velocity_slider = SliderView::new(velocity_norm, 0.0, 1.0)
+            .action_id("sampler.velocity")
+            .on_change(move |value| {
+                let vel = sampler_velocity_u8(value);
+                let Some(core) = &velocity_core else {
+                    return;
+                };
+                let response = core.sampler_set_velocity_json(vel);
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&response).unwrap_or(serde_json::Value::Null);
+                if parsed["ok"].as_bool().unwrap_or(false) {
+                    velocity_state.set(f32::from(vel));
+                    velocity_status.set(format!("SAMPLER VELOCITY {vel}"));
+                } else {
+                    let code = parsed["code"]
+                        .as_str()
+                        .unwrap_or("failed")
+                        .to_ascii_uppercase();
+                    velocity_status.set(format!("SAMPLER: {code}"));
+                }
+            });
+        let velocity_split_core = self.core.clone();
+        let velocity_split_status = self.sampler_status.clone();
+        let velocity_split_state = self.sampler_velocity_split.clone();
+        let velocity_split_button = ButtonView::new(if velocity_split_on {
+            "VEL SPLIT ON"
+        } else {
+            "VEL SPLIT OFF"
+        })
+        .action_id("sampler.velocity_split_toggle")
+        .secondary()
+        .tooltip("Split sampler layers by pad velocity (A 1-64, B 65-127)")
+        .on_press(move |_| {
+            let Some(core) = &velocity_split_core else {
+                velocity_split_status.set("SAMPLER UNAVAILABLE".to_owned());
+                return;
+            };
+            let next = !velocity_split_on;
+            let (a, b) = if next {
+                ((1u32, 64u32), (65u32, 127u32))
+            } else {
+                ((0u32, 127u32), (0u32, 127u32))
+            };
+            let first: serde_json::Value =
+                serde_json::from_str(&core.sampler_set_layer_velocity_json(0, a.0, a.1))
+                    .unwrap_or(serde_json::Value::Null);
+            if !first["ok"].as_bool().unwrap_or(false) {
+                let code = first["code"]
+                    .as_str()
+                    .unwrap_or("failed")
+                    .to_ascii_uppercase();
+                velocity_split_status.set(format!("SAMPLER: {code}"));
+                return;
+            }
+            let second: serde_json::Value =
+                serde_json::from_str(&core.sampler_set_layer_velocity_json(1, b.0, b.1))
+                    .unwrap_or(serde_json::Value::Null);
+            if second["ok"].as_bool().unwrap_or(false) {
+                velocity_split_state.set(next);
+                velocity_split_status.set(format!(
+                    "SAMPLER VEL SPLIT {}",
+                    if next { "ON" } else { "OFF" }
+                ));
+            } else {
+                let code = second["code"]
+                    .as_str()
+                    .unwrap_or("failed")
+                    .to_ascii_uppercase();
+                velocity_split_status.set(format!("SAMPLER: {code}"));
+            }
+        });
+
         let mut rows = vec![View::HStack(vec![
             icon("synth"),
             View::Text("SAMPLER".to_owned()),
@@ -591,7 +702,11 @@ impl HirariAmeApp {
                         let parsed: serde_json::Value =
                             serde_json::from_str(&response).unwrap_or(serde_json::Value::Null);
                         if parsed["ok"].as_bool().unwrap_or(false) {
-                            pad_status.set(format!("SAMPLER NOTE {pad_label}"));
+                            pad_status.set(format!(
+                                "SAMPLER NOTE {} · LAYER {}",
+                                pad_label,
+                                parsed["layer_name"].as_str().unwrap_or("A")
+                            ));
                         } else {
                             let code = parsed["code"]
                                 .as_str()
@@ -641,6 +756,14 @@ impl HirariAmeApp {
                     .with_accessibility_name("Sampler sample end"),
                 View::Caption(format!("{:.0}%", sample_end * 100.0)),
                 reverse_button.into(),
+            ]));
+            rows.push(View::HStack(vec![
+                View::Text("VEL".to_owned()).font_size(10),
+                View::from(velocity_slider)
+                    .frame(Some(150), Some(24))
+                    .with_accessibility_name("Sampler pad velocity"),
+                View::Caption(format!("{velocity}")),
+                velocity_split_button.into(),
             ]));
         } else {
             rows.push(View::Caption(
@@ -774,13 +897,19 @@ mod tests {
                     .find_button_by_action("sampler.pad.0")
                     .expect("sampler pad 0 must paint");
                 assert!(harness.click_button(pad).unwrap());
-                assert_eq!(harness.app().sampler_status.get(), "SAMPLER NOTE A4");
+                assert_eq!(
+                    harness.app().sampler_status.get(),
+                    "SAMPLER NOTE A4 · LAYER A"
+                );
                 harness.refresh().unwrap();
                 let top_pad = harness
                     .find_button_by_action("sampler.pad.7")
                     .expect("sampler pad 7 must paint");
                 assert!(harness.click_button(top_pad).unwrap());
-                assert_eq!(harness.app().sampler_status.get(), "SAMPLER NOTE A5");
+                assert_eq!(
+                    harness.app().sampler_status.get(),
+                    "SAMPLER NOTE A5 · LAYER A"
+                );
                 harness.refresh().unwrap();
                 let root_up = harness
                     .find_button_by_action("sampler.root_up")
@@ -819,6 +948,71 @@ mod tests {
                     "SAMPLER ROUND ROBIN OFF"
                 );
                 assert!(!harness.app().sampler_round_robin.get());
+                harness.refresh().unwrap();
+                let velocity_slider = find_slider_by_action(harness.tree(), "sampler.velocity")
+                    .expect("velocity slider must paint");
+                assert!(harness.drag_slider_to(velocity_slider, 0.25).unwrap());
+                let expected_velocity = sampler_velocity_u8(0.25);
+                assert_eq!(
+                    harness.app().sampler_status.get(),
+                    format!("SAMPLER VELOCITY {expected_velocity}")
+                );
+                assert!(
+                    (harness.app().sampler_velocity.get() - f32::from(expected_velocity)).abs()
+                        < 0.01
+                );
+                let state: serde_json::Value =
+                    serde_json::from_str(&core.sampler_state_json()).expect("state JSON");
+                assert_eq!(state["velocity"], u64::from(expected_velocity));
+                assert!(expected_velocity <= 64);
+                harness.refresh().unwrap();
+                let velocity_split = harness
+                    .find_button_by_action("sampler.velocity_split_toggle")
+                    .expect("VEL SPLIT button must paint");
+                assert!(harness.click_button(velocity_split).unwrap());
+                assert_eq!(harness.app().sampler_status.get(), "SAMPLER VEL SPLIT ON");
+                assert!(harness.app().sampler_velocity_split.get());
+                let state: serde_json::Value =
+                    serde_json::from_str(&core.sampler_state_json()).expect("state JSON");
+                assert_eq!(state["layers"][0]["velocity_low"], 1);
+                assert_eq!(state["layers"][0]["velocity_high"], 64);
+                assert_eq!(state["layers"][1]["velocity_low"], 65);
+                assert_eq!(state["layers"][1]["velocity_high"], 127);
+                harness.refresh().unwrap();
+                let pad = harness
+                    .find_button_by_action("sampler.pad.0")
+                    .expect("sampler pad 0 must repaint");
+                assert!(harness.click_button(pad).unwrap());
+                assert_eq!(
+                    harness.app().sampler_status.get(),
+                    "SAMPLER NOTE A#4 · LAYER A"
+                );
+                harness.refresh().unwrap();
+                let velocity_slider = find_slider_by_action(harness.tree(), "sampler.velocity")
+                    .expect("velocity slider must repaint");
+                assert!(harness.drag_slider_to(velocity_slider, 0.9).unwrap());
+                let high_velocity = sampler_velocity_u8(0.9);
+                assert!(high_velocity >= 65);
+                assert_eq!(
+                    harness.app().sampler_status.get(),
+                    format!("SAMPLER VELOCITY {high_velocity}")
+                );
+                harness.refresh().unwrap();
+                let pad = harness
+                    .find_button_by_action("sampler.pad.0")
+                    .expect("sampler pad 0 must repaint");
+                assert!(harness.click_button(pad).unwrap());
+                assert_eq!(
+                    harness.app().sampler_status.get(),
+                    "SAMPLER NOTE A#4 · LAYER B"
+                );
+                harness.refresh().unwrap();
+                let velocity_split = harness
+                    .find_button_by_action("sampler.velocity_split_toggle")
+                    .expect("VEL SPLIT button must repaint");
+                assert!(harness.click_button(velocity_split).unwrap());
+                assert_eq!(harness.app().sampler_status.get(), "SAMPLER VEL SPLIT OFF");
+                assert!(!harness.app().sampler_velocity_split.get());
                 harness.refresh().unwrap();
                 let filter = harness
                     .find_button_by_action("sampler.filter_mode")
@@ -897,8 +1091,15 @@ mod tests {
                 assert_eq!(harness.app().sampler_end.get(), 1.0);
                 assert!(!harness.app().sampler_reverse.get());
                 assert!(!harness.app().sampler_round_robin.get());
+                assert!(!harness.app().sampler_velocity_split.get());
+                assert_eq!(harness.app().sampler_velocity.get(), 100.0);
                 let state: serde_json::Value =
                     serde_json::from_str(&core.sampler_state_json()).expect("state JSON");
+                assert_eq!(state["velocity"], 100);
+                assert_eq!(state["layers"][0]["velocity_low"], 0);
+                assert_eq!(state["layers"][0]["velocity_high"], 127);
+                assert_eq!(state["layers"][1]["velocity_low"], 0);
+                assert_eq!(state["layers"][1]["velocity_high"], 127);
                 assert_eq!(state["filter_name"], "OFF");
                 assert_eq!(state["filter_cutoff_hz"], 20_000.0);
                 assert_eq!(state["sample_start"], 0.0);
