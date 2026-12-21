@@ -1577,6 +1577,7 @@ mod tests {
             plugin_automation: Vec::new(),
             visual_color: None,
             hidden: false,
+            stack_collapsed: false,
         }
     }
 

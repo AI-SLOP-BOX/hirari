@@ -215,6 +215,42 @@ fn visible_arrange_tracks_excludes_hidden_but_mirror_keeps_them() {
 }
 
 #[test]
+fn collapsed_track_stack_hides_member_lanes_and_expanding_restores_them() {
+    let json = r#"[
+        {"id":1,"name":"Lead","type":"MIDI","volume":1.0,"pan":0.0,"mute":false,"regions":[]},
+        {"id":2,"name":"Bass","type":"Audio","volume":1.0,"pan":0.0,"mute":false,"regions":[]},
+        {"id":3,"name":"Vocal","type":"Audio","volume":1.0,"pan":0.0,"mute":false,"regions":[]}
+    ]"#;
+    let mut tracks = parse_arrange_tracks(json, |samples| samples as f64 / 48000.0);
+    let collapsed = parse_track_stacks(
+        r#"[{"id":1,"name":"Folder","member_track_ids":[1,2],"master_gain":1.0,"collapsed":true}]"#,
+    );
+    attach_track_stack_collapse(&mut tracks, &collapsed);
+    // The full snapshot (mixer/track lists) keeps every member; only the
+    // arrange lanes drop the collapsed stack's members.
+    assert_eq!(tracks.len(), 3);
+    assert!(tracks.iter().any(|track| track.id == 1 && track.stack_collapsed));
+    assert!(tracks.iter().any(|track| track.id == 2 && track.stack_collapsed));
+    assert!(tracks.iter().any(|track| track.id == 3 && !track.stack_collapsed));
+    let visible = visible_arrange_tracks(tracks.clone());
+    assert_eq!(
+        visible.iter().map(|track| track.id).collect::<Vec<_>>(),
+        vec![3]
+    );
+    // Expanding the stack clears every member's collapse flag.
+    let expanded = parse_track_stacks(
+        r#"[{"id":1,"name":"Folder","member_track_ids":[1,2],"master_gain":1.0,"collapsed":false}]"#,
+    );
+    attach_track_stack_collapse(&mut tracks, &expanded);
+    assert!(tracks.iter().all(|track| !track.stack_collapsed));
+    let visible = visible_arrange_tracks(tracks);
+    assert_eq!(
+        visible.iter().map(|track| track.id).collect::<Vec<_>>(),
+        vec![1, 2, 3]
+    );
+}
+
+#[test]
 fn track_color_palette_packs_to_rgb() {
     assert_eq!(TRACK_COLOR_PALETTE.len(), 8);
     for (_label, packed) in TRACK_COLOR_PALETTE {
@@ -361,6 +397,7 @@ fn clip_at_finds_clip_under_point() {
         plugin_automation: Vec::new(),
         visual_color: None,
         hidden: false,
+        stack_collapsed: false,
         clips: vec![
             ArrangeClip {
                 id: 1,
@@ -1020,6 +1057,7 @@ fn last_clip_end_spans_all_lanes() {
             plugin_automation: Vec::new(),
             visual_color: None,
             hidden: false,
+            stack_collapsed: false,
             clips: vec![ArrangeClip {
                 id: 1,
                 name: "a".into(),
@@ -1072,6 +1110,7 @@ fn last_clip_end_spans_all_lanes() {
             plugin_automation: Vec::new(),
             visual_color: None,
             hidden: false,
+            stack_collapsed: false,
             clips: vec![ArrangeClip {
                 id: 2,
                 name: "b".into(),

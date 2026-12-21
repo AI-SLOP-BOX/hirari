@@ -1,8 +1,9 @@
 //! Engine-bound shell methods for the AmeUI app, split out of ameui/mod.rs.
 use crate::ameui::*;
 use crate::ui_shared::arrange_model::{
-    attach_comp_takes, attach_region_hitpoints, attach_track_visuals, group_midi_spans,
-    parse_comping_takes, try_parse_arrange_tracks, try_parse_arranger_sections,
+    attach_comp_takes, attach_region_hitpoints, attach_track_stack_collapse,
+    attach_track_visuals, group_midi_spans, parse_comping_takes, parse_track_stacks,
+    try_parse_arrange_tracks, try_parse_arranger_sections,
     try_parse_drum_lane_names, try_parse_grooves, try_parse_markers,
     try_parse_midi_notes_with_onsets, try_parse_repeat_sections, try_parse_track_visuals,
     ArrangeClip,
@@ -194,6 +195,12 @@ impl HirariAmeApp {
         let visuals = try_parse_track_visuals(&core.track_visuals_json());
         let visuals_failed = visuals.is_none();
         attach_track_visuals(&mut tracks, &visuals.unwrap_or_default());
+        // Collapsed Track Stacks hide their member lanes the same way:
+        // membership/collapse lives only in `track_stacks_json()`.
+        attach_track_stack_collapse(
+            &mut tracks,
+            &parse_track_stacks(&core.track_stacks_json()),
+        );
         let notes = try_parse_midi_notes_with_onsets(&core.midi_notes_json(), |samples| {
             core.samples_to_beats(samples)
         })?;

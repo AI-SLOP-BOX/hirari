@@ -2892,6 +2892,7 @@ mod mixer_visibility_scroll_tests {
             plugin_automation: Vec::new(),
             visual_color: None,
             hidden,
+            stack_collapsed: false,
         }
     }
 

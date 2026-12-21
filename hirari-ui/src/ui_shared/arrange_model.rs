@@ -496,6 +496,11 @@ pub struct ArrangeTrack {
     /// keep their mixer strip and list rows; only the arrange lanes
     /// drop them (see [`visible_arrange_tracks`]).
     pub hidden: bool,
+    /// True when the track is a member of a collapsed Track Stack
+    /// (folder). Only the arrange lanes drop it; the full snapshot the
+    /// mixer and track lists read keeps the track. Attached at refresh
+    /// from `track_stacks_json()` (see [`attach_track_stack_collapse`]).
+    pub stack_collapsed: bool,
 }
 
 impl ArrangeTrack {
@@ -679,11 +684,37 @@ pub fn attach_comp_takes(tracks: &mut [ArrangeTrack], takes: &[CompTake]) {
 /// their draw order. The mixer keeps the full snapshot; every arrangement
 /// lookup and hit target must use this same list so lane indices agree.
 /// Bus/Aux tracks never lane, and neither do tracks the user hid in the
-/// arrange (Core visual mirror, attached at refresh); hidden tracks stay
-/// in the full snapshot the mixer and track lists read.
+/// arrange (Core visual mirror, attached at refresh) or members of a
+/// collapsed Track Stack (attached from `track_stacks_json()` at refresh);
+/// hidden and collapsed members stay in the full snapshot the mixer and
+/// track lists read.
 pub fn visible_arrange_tracks(mut tracks: Vec<ArrangeTrack>) -> Vec<ArrangeTrack> {
-    tracks.retain(|track| !track.hidden && !matches!(track.kind.trim(), "Bus" | "Aux"));
+    tracks.retain(|track| {
+        !track.hidden
+            && !track.stack_collapsed
+            && !matches!(track.kind.trim(), "Bus" | "Aux")
+    });
     tracks
+}
+
+/// Attaches Track Stack collapse state to arranged tracks. Every track
+/// resets to visible first, so re-attaching a snapshot after expanding a
+/// stack clears its members; a collapsed stack then hides each of its
+/// member ids. Non-collapsed stacks leave membership irrelevant here.
+pub fn attach_track_stack_collapse(tracks: &mut [ArrangeTrack], stacks: &[TrackStack]) {
+    for track in tracks.iter_mut() {
+        track.stack_collapsed = false;
+    }
+    for stack in stacks {
+        if !stack.collapsed {
+            continue;
+        }
+        for track in tracks.iter_mut() {
+            if stack.member_track_ids.contains(&track.id) {
+                track.stack_collapsed = true;
+            }
+        }
+    }
 }
 
 /// One automation point in beat space. `curve` is the segment shape
@@ -1411,6 +1442,7 @@ pub fn try_parse_arrange_tracks_with_hitpoints(
                     // Bridge-side mirror only; attached at refresh.
                     visual_color: None,
                     hidden: false,
+                    stack_collapsed: false,
                 }
             })
             .collect(),
@@ -1749,6 +1781,7 @@ mod comp_lane_tests {
             plugin_automation: Vec::new(),
             visual_color: None,
             hidden: false,
+            stack_collapsed: false,
         }];
         attach_comp_takes(&mut tracks, &takes);
         let first = &tracks[0].clips[0];
@@ -1852,6 +1885,7 @@ mod comp_lane_tests {
             plugin_automation: Vec::new(),
             visual_color: None,
             hidden: false,
+            stack_collapsed: false,
         }];
         let takes = vec![
             lane_take(1, 7, 0.0, 4.0),
