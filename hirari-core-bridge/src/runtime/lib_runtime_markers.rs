@@ -927,6 +927,12 @@ impl HirariCore {
         if let Ok(mut bases) = self.track_stack_base_volumes.lock() {
             bases.clear();
         }
+        if let Ok(mut baselines) = self.track_stack_muted_members.lock() {
+            baselines.clear();
+        }
+        if let Ok(mut baselines) = self.track_stack_solo_members.lock() {
+            baselines.clear();
+        }
         self.apply_track_stack_gains()
     }
 
@@ -993,7 +999,176 @@ impl HirariCore {
         };
         *current = candidate;
         *current_bases = bases;
+        if let Ok(mut baselines) = self.track_stack_muted_members.lock() {
+            baselines.clear();
+        }
+        if let Ok(mut baselines) = self.track_stack_solo_members.lock() {
+            baselines.clear();
+        }
         true
+    }
+
+    /// Reads the live mute/solo flags of stack members from the native
+    /// layout JSON. Returns `None` when any member is missing or the
+    /// layout cannot be parsed, so callers never guess a track's state.
+    fn stack_member_states(&self, member_ids: &[u32]) -> Option<HashMap<u32, (bool, bool)>> {
+        let layout: serde_json::Value =
+            serde_json::from_str(&self.get_project_layout_json()).ok()?;
+        let tracks = layout.as_array()?;
+        let mut states = HashMap::with_capacity(member_ids.len());
+        for id in member_ids {
+            let track = tracks.iter().find(|track| {
+                track.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(*id))
+            })?;
+            let muted = track
+                .get("mute")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let solo = track
+                .get("solo")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            states.insert(*id, (muted, solo));
+        }
+        Some(states)
+    }
+
+    /// Applies member mute (muted_flag = true) or solo targets, rolling
+    /// back the already-applied members when one engine write is refused.
+    fn apply_stack_member_toggle(
+        engine: &crate::AudioEngine,
+        states: &HashMap<u32, (bool, bool)>,
+        targets: &[(u32, bool)],
+        muted_flag: bool,
+    ) -> bool {
+        let mut applied = Vec::with_capacity(targets.len());
+        for (member, target) in targets {
+            let previous = states
+                .get(member)
+                .map(|state| if muted_flag { state.0 } else { state.1 })
+                .unwrap_or(false);
+            let accepted = if muted_flag {
+                engine.set_track_mute(*member, *target)
+            } else {
+                engine.set_track_solo(*member, *target)
+            };
+            if !accepted {
+                for (rolled, prev) in applied {
+                    if muted_flag {
+                        let _ = engine.set_track_mute(rolled, prev);
+                    } else {
+                        let _ = engine.set_track_solo(rolled, prev);
+                    }
+                }
+                return false;
+            }
+            applied.push((*member, previous));
+        }
+        true
+    }
+
+    fn set_track_stack_toggle(&self, id: u32, enabled: bool, muted_flag: bool) -> bool {
+        if id == 0 {
+            return false;
+        }
+        let Some(engine) = self.engine_opt() else {
+            return false;
+        };
+        let (members, current) = {
+            let Ok(stacks) = self.track_stacks.lock() else {
+                return false;
+            };
+            let Some(stack) = stacks.iter().find(|stack| stack.id == id) else {
+                return false;
+            };
+            (
+                stack.member_track_ids.clone(),
+                if muted_flag { stack.muted } else { stack.solo },
+            )
+        };
+        if current == enabled {
+            return true;
+        }
+        let baseline = if enabled {
+            Vec::new()
+        } else {
+            let map = if muted_flag {
+                self.track_stack_muted_members.lock()
+            } else {
+                self.track_stack_solo_members.lock()
+            };
+            map.ok()
+                .and_then(|map| map.get(&id).cloned())
+                .unwrap_or_default()
+        };
+        let Some(states) = self.stack_member_states(&members) else {
+            return false;
+        };
+        let targets: Vec<(u32, bool)> = members
+            .iter()
+            .map(|member| {
+                (
+                    *member,
+                    if enabled {
+                        true
+                    } else {
+                        baseline.contains(member)
+                    },
+                )
+            })
+            .collect();
+        if !Self::apply_stack_member_toggle(engine, &states, &targets, muted_flag) {
+            return false;
+        }
+        let captured: Vec<u32> = if enabled {
+            members
+                .iter()
+                .copied()
+                .filter(|member| {
+                    states
+                        .get(member)
+                        .map(|state| if muted_flag { state.0 } else { state.1 })
+                        .unwrap_or(false)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let map_lock = if muted_flag {
+            self.track_stack_muted_members.lock()
+        } else {
+            self.track_stack_solo_members.lock()
+        };
+        if let Ok(mut maps) = map_lock {
+            if enabled {
+                maps.insert(id, captured);
+            } else {
+                maps.remove(&id);
+            }
+        }
+        if let Ok(mut stacks) = self.track_stacks.lock() {
+            if let Some(stack) = stacks.iter_mut().find(|stack| stack.id == id) {
+                if muted_flag {
+                    stack.muted = enabled;
+                } else {
+                    stack.solo = enabled;
+                }
+            }
+        }
+        true
+    }
+
+    /// Mutes or unmutes every member of a Track Stack. The members' own
+    /// mute flags are captured when the stack is muted and restored when
+    /// it is unmuted; a track added while muted is muted as well.
+    pub fn set_track_stack_mute(&self, id: u32, muted: bool) -> bool {
+        self.set_track_stack_toggle(id, muted, true)
+    }
+
+    /// Solos or unsolos every member of a Track Stack, preserving the
+    /// members' own solo flags the same way mute does.
+    pub fn set_track_stack_solo(&self, id: u32, solo: bool) -> bool {
+        self.set_track_stack_toggle(id, solo, false)
     }
 
     /// Recomputes native member faders from their unscaled project values.
@@ -1124,10 +1299,40 @@ impl HirariCore {
         {
             return false;
         }
+        let previous = {
+            let Ok(stacks) = self.track_stacks.lock() else {
+                return false;
+            };
+            stacks.clone()
+        };
+        let previous_stack = previous.iter().find(|stack| stack.id == id);
+        let preserve_muted = previous_stack.is_some_and(|stack| stack.muted);
+        let preserve_solo = previous_stack.is_some_and(|stack| stack.solo);
+        // Restore the old members' own mute/solo flags before the
+        // member list changes, then re-apply the stack flags below so
+        // newly added members are included and removed members are
+        // restored instead of staying muted/soloed behind the stack.
+        if preserve_muted && !self.set_track_stack_mute(id, false) {
+            return false;
+        }
+        if preserve_solo && !self.set_track_stack_solo(id, false) {
+            if preserve_muted {
+                let _ = self.set_track_stack_mute(id, true);
+            }
+            return false;
+        }
+        let mut rollback_stacks = previous.clone();
+        if let Some(stack) = rollback_stacks.iter_mut().find(|stack| stack.id == id) {
+            if preserve_muted {
+                stack.muted = false;
+            }
+            if preserve_solo {
+                stack.solo = false;
+            }
+        }
         let Ok(mut stacks) = self.track_stacks.lock() else {
             return false;
         };
-        let previous = stacks.clone();
         let candidate = TrackStackContract {
             id,
             name: name.trim().chars().take(256).collect(),
@@ -1138,6 +1343,8 @@ impl HirariCore {
             },
             master_gain,
             collapsed,
+            muted: false,
+            solo: false,
         };
         if let Some(existing) = stacks.iter_mut().find(|stack| stack.id == id) {
             *existing = candidate;
@@ -1155,14 +1362,34 @@ impl HirariCore {
                     .or_insert_with(|| engine.get_track_volume(*track_id));
             }
         }
-        if self.apply_track_stack_gains() {
-            return true;
+        if !self.apply_track_stack_gains() {
+            if let Ok(mut stacks) = self.track_stacks.lock() {
+                *stacks = rollback_stacks;
+            }
+            let _ = self.apply_track_stack_gains();
+            return false;
         }
-        if let Ok(mut stacks) = self.track_stacks.lock() {
-            *stacks = previous;
+        if preserve_muted && !self.set_track_stack_mute(id, true) {
+            if preserve_solo {
+                let _ = self.set_track_stack_solo(id, false);
+            }
+            let _ = self.set_track_stack_mute(id, false);
+            if let Ok(mut stacks) = self.track_stacks.lock() {
+                *stacks = rollback_stacks;
+            }
+            let _ = self.apply_track_stack_gains();
+            return false;
         }
-        let _ = self.apply_track_stack_gains();
-        false
+        if preserve_solo && !self.set_track_stack_solo(id, true) {
+            let _ = self.set_track_stack_mute(id, false);
+            let _ = self.set_track_stack_solo(id, false);
+            if let Ok(mut stacks) = self.track_stacks.lock() {
+                *stacks = rollback_stacks;
+            }
+            let _ = self.apply_track_stack_gains();
+            return false;
+        }
+        true
     }
 
     pub fn set_track_stack_gain(&self, id: u32, master_gain: f32) -> bool {
@@ -1207,6 +1434,52 @@ impl HirariCore {
         if id == 0 {
             return false;
         }
+        let Some(stack) = (match self.track_stacks.lock() {
+            Ok(stacks) => stacks.iter().find(|stack| stack.id == id).cloned(),
+            Err(_) => None,
+        }) else {
+            return false;
+        };
+        if stack.muted || stack.solo {
+            if let Some(engine) = self.engine_opt() {
+                if let Some(states) = self.stack_member_states(&stack.member_track_ids) {
+                    if stack.muted {
+                        let baseline = self
+                            .track_stack_muted_members
+                            .lock()
+                            .ok()
+                            .and_then(|maps| maps.get(&id).cloned())
+                            .unwrap_or_default();
+                        let targets: Vec<(u32, bool)> = stack
+                            .member_track_ids
+                            .iter()
+                            .map(|member| (*member, baseline.contains(member)))
+                            .collect();
+                        let _ = Self::apply_stack_member_toggle(engine, &states, &targets, true);
+                    }
+                    if stack.solo {
+                        let baseline = self
+                            .track_stack_solo_members
+                            .lock()
+                            .ok()
+                            .and_then(|maps| maps.get(&id).cloned())
+                            .unwrap_or_default();
+                        let targets: Vec<(u32, bool)> = stack
+                            .member_track_ids
+                            .iter()
+                            .map(|member| (*member, baseline.contains(member)))
+                            .collect();
+                        let _ = Self::apply_stack_member_toggle(engine, &states, &targets, false);
+                    }
+                }
+            }
+        }
+        if let Ok(mut maps) = self.track_stack_muted_members.lock() {
+            maps.remove(&id);
+        }
+        if let Ok(mut maps) = self.track_stack_solo_members.lock() {
+            maps.remove(&id);
+        }
         let Ok(mut stacks) = self.track_stacks.lock() else {
             return false;
         };
@@ -1223,18 +1496,20 @@ impl HirariCore {
         if stack_id == 0 || track_id == 0 {
             return false;
         }
-        let Ok(mut stacks) = self.track_stacks.lock() else {
-            return false;
+        let (muted, solo) = {
+            let Ok(mut stacks) = self.track_stacks.lock() else {
+                return false;
+            };
+            let Some(stack) = stacks.iter_mut().find(|stack| stack.id == stack_id) else {
+                return false;
+            };
+            if stack.member_track_ids.contains(&track_id) {
+                return true;
+            }
+            stack.member_track_ids.push(track_id);
+            stack.member_track_ids.sort_unstable();
+            (stack.muted, stack.solo)
         };
-        let Some(stack) = stacks.iter_mut().find(|stack| stack.id == stack_id) else {
-            return false;
-        };
-        if stack.member_track_ids.contains(&track_id) {
-            return true;
-        }
-        stack.member_track_ids.push(track_id);
-        stack.member_track_ids.sort_unstable();
-        drop(stacks);
         if let (Ok(mut bases), Some(engine)) =
             (self.track_stack_base_volumes.lock(), self.engine_opt())
         {
@@ -1242,15 +1517,73 @@ impl HirariCore {
                 .entry(track_id)
                 .or_insert_with(|| engine.get_track_volume(track_id));
         }
-        if self.apply_track_stack_gains() {
-            return true;
+        let rollback = |core: &Self| {
+            if let Ok(mut stacks) = core.track_stacks.lock() {
+                if let Some(stack) = stacks.iter_mut().find(|stack| stack.id == stack_id) {
+                    stack.member_track_ids.retain(|member| *member != track_id);
+                }
+            }
+            let _ = core.apply_track_stack_gains();
+        };
+        if !self.apply_track_stack_gains() {
+            rollback(self);
+            return false;
         }
-        if let Ok(mut stacks) = self.track_stacks.lock() {
-            if let Some(stack) = stacks.iter_mut().find(|stack| stack.id == stack_id) {
-                stack.member_track_ids.retain(|member| *member != track_id);
+        if muted || solo {
+            let Some(engine) = self.engine_opt() else {
+                rollback(self);
+                return false;
+            };
+            let Some(states) = self.stack_member_states(&[track_id]) else {
+                rollback(self);
+                return false;
+            };
+            let Some(&(was_muted, was_solo)) = states.get(&track_id) else {
+                rollback(self);
+                return false;
+            };
+            if muted {
+                if !engine.set_track_mute(track_id, true) {
+                    rollback(self);
+                    return false;
+                }
+                if was_muted {
+                    if let Ok(mut maps) = self.track_stack_muted_members.lock() {
+                        let entry = maps.entry(stack_id).or_default();
+                        if !entry.contains(&track_id) {
+                            entry.push(track_id);
+                            entry.sort_unstable();
+                        }
+                    }
+                }
+            }
+            if solo {
+                if !engine.set_track_solo(track_id, true) {
+                    if muted {
+                        let _ = engine.set_track_mute(track_id, was_muted);
+                        if was_muted {
+                            if let Ok(mut maps) = self.track_stack_muted_members.lock() {
+                                if let Some(entry) = maps.get_mut(&stack_id) {
+                                    entry.retain(|member| *member != track_id);
+                                }
+                            }
+                        }
+                    }
+                    rollback(self);
+                    return false;
+                }
+                if was_solo {
+                    if let Ok(mut maps) = self.track_stack_solo_members.lock() {
+                        let entry = maps.entry(stack_id).or_default();
+                        if !entry.contains(&track_id) {
+                            entry.push(track_id);
+                            entry.sort_unstable();
+                        }
+                    }
+                }
             }
         }
-        false
+        true
     }
 }
 

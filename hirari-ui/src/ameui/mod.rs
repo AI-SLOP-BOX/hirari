@@ -1140,6 +1140,9 @@ pub struct HirariAmeApp {
     stack_gain: State<f32>,
     /// Collapsed state mirrored from `track_stacks_json()`.
     stack_collapsed: State<bool>,
+    /// Folder-track mute/solo state mirrored from `track_stacks_json()`.
+    stack_muted: State<bool>,
+    stack_solo: State<bool>,
     /// Label of the currently selected stack from `track_stacks_json()`.
     stack_name: State<String>,
     /// Sync-group input text for flex-pitch.
@@ -2069,6 +2072,8 @@ pub fn create_app(
         stack_selected_id: context.state(0u32),
         stack_gain: context.state(1.0f32),
         stack_collapsed: context.state(false),
+        stack_muted: context.state(false),
+        stack_solo: context.state(false),
         stack_name: context.state(String::new()),
         flex_sync_group_text: context.state("0".to_owned()),
         flex_quantize_strength: context.state(1.0f32),

@@ -702,6 +702,108 @@ fn track_stack_baselines_survive_zero_gain_and_fader_clamping() {
 }
 
 #[test]
+fn track_stack_mute_and_solo_propagate_preserve_member_flags_and_round_trip() {
+    use crate::project_contracts::TrackStackContract;
+    let fixture = CoreProjectLoadFixture::new("stack-mute-solo");
+    let a = fixture.core.add_audio_track();
+    let b = fixture.core.add_audio_track();
+    let c = fixture.core.add_audio_track();
+    assert_ne!(a, 0);
+    assert_ne!(b, 0);
+    assert_ne!(c, 0);
+    assert!(fixture.core.set_track_name(a, "A"));
+    assert!(fixture.core.set_track_name(b, "B"));
+    assert!(fixture.core.set_track_name(c, "C"));
+    assert!(fixture.core.set_mute_checked(b, true));
+    assert!(fixture.core.set_solo_checked(c, true));
+    let flag = |track_id: u32, key: &str| -> bool {
+        let layout: serde_json::Value =
+            serde_json::from_str(&fixture.core.get_project_layout_json()).unwrap();
+        layout
+            .as_array()
+            .and_then(|tracks| {
+                tracks.iter().find(|track| {
+                    track.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(track_id))
+                })
+            })
+            .and_then(|track| track.get(key))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    };
+    assert!(fixture
+        .core
+        .upsert_track_stack(760, "Folder", &[a, b], 1.0, false));
+    assert!(!flag(a, "mute"));
+    assert!(flag(b, "mute"));
+
+    assert!(fixture.core.set_track_stack_mute(760, true));
+    assert!(flag(a, "mute"));
+    assert!(flag(b, "mute"));
+    let stacks: Vec<TrackStackContract> =
+        serde_json::from_str(&fixture.core.track_stacks_json()).unwrap();
+    assert!(stacks.iter().find(|stack| stack.id == 760).unwrap().muted);
+    assert!(fixture.core.set_track_stack_mute(760, false));
+    assert!(!flag(a, "mute"));
+    assert!(flag(b, "mute"));
+
+    // A member added while muted is muted and its own flag is captured.
+    assert!(fixture.core.set_track_stack_mute(760, true));
+    assert!(fixture.core.add_track_stack_member(760, c));
+    assert!(flag(c, "mute"));
+    assert!(fixture.core.set_track_stack_mute(760, false));
+    assert!(!flag(c, "mute"));
+
+    // Solo follows the same capture/restore rule (c was already soloed).
+    assert!(fixture.core.set_track_stack_solo(760, true));
+    assert!(flag(a, "solo"));
+    assert!(flag(b, "solo"));
+    assert!(flag(c, "solo"));
+    assert!(fixture.core.set_track_stack_solo(760, false));
+    assert!(!flag(a, "solo"));
+    assert!(!flag(b, "solo"));
+    assert!(flag(c, "solo"));
+
+    // Deleting a muted stack restores each member's own mute flag.
+    assert!(fixture.core.set_track_stack_mute(760, true));
+    assert!(fixture.core.delete_track_stack(760));
+    assert!(!flag(a, "mute"));
+    assert!(flag(b, "mute"));
+    assert!(!flag(c, "mute"));
+
+    // The stack's muted flag itself survives save/load; the transient
+    // per-member baseline does not, so unmuting after reload clears
+    // every member (documented post-reload limitation).
+    assert!(fixture
+        .core
+        .upsert_track_stack(762, "Persisted Folder", &[a, b], 1.0, false));
+    assert!(fixture.core.set_track_stack_mute(762, true));
+    fixture
+        .core
+        .save_project_v2(&fixture.path, "Stack Mute", 120.0)
+        .unwrap();
+    let saved = fixture.document();
+    let saved_stack = saved
+        .track_stacks
+        .iter()
+        .find(|stack| stack.id == 762)
+        .unwrap();
+    assert!(saved_stack.muted);
+    assert!(!saved_stack.solo);
+    fixture.core.load_project_v2(&fixture.path).unwrap();
+    let reloaded: Vec<TrackStackContract> =
+        serde_json::from_str(&fixture.core.track_stacks_json()).unwrap();
+    let reloaded_stack = reloaded.iter().find(|stack| stack.id == 762).unwrap();
+    assert!(reloaded_stack.muted);
+    let a = fixture.track_id("A");
+    let b = fixture.track_id("B");
+    assert!(flag(a, "mute"));
+    assert!(flag(b, "mute"));
+    assert!(fixture.core.set_track_stack_mute(762, false));
+    assert!(!flag(a, "mute"));
+    assert!(!flag(b, "mute"));
+}
+
+#[test]
 fn macro_and_native_midi_learn_mutations_advance_project_revision() {
     let fixture = CoreProjectLoadFixture::new("control-revisions");
     let before = fixture.core.project_state_revision();
@@ -1342,6 +1444,8 @@ fn hydration_preserves_every_field_the_document_carries() {
         member_track_ids: vec![audio, midi],
         master_gain: 1.0,
         collapsed: false,
+        muted: false,
+        solo: false,
     }];
     // Persisted explicitly because an empty list means "legacy document" and
     // hydration then derives the values from the post-stack faders.
@@ -1594,6 +1698,8 @@ fn an_empty_track_stack_is_refused_before_the_write() {
         member_track_ids: Vec::new(),
         master_gain: 1.0,
         collapsed: false,
+        muted: false,
+        solo: false,
     });
     let error = document
         .save_atomic(&fixture.path)
@@ -1628,6 +1734,8 @@ fn out_of_order_track_stack_members_are_refused_before_the_write() {
         member_track_ids: vec![second, first],
         master_gain: 1.0,
         collapsed: false,
+        muted: false,
+        solo: false,
     });
     let error = document
         .save_atomic(&fixture.path)
@@ -1656,6 +1764,8 @@ fn out_of_order_track_stack_base_volumes_are_refused_before_the_write() {
         member_track_ids: vec![first, second],
         master_gain: 1.0,
         collapsed: false,
+        muted: false,
+        solo: false,
     });
     document.track_stack_base_volumes = vec![
         TrackStackBaseVolumeContract {
@@ -3528,6 +3638,8 @@ fn too_many_track_stacks_are_refused_before_the_write() {
             member_track_ids: vec![audio],
             master_gain: 1.0,
             collapsed: false,
+            muted: false,
+            solo: false,
         })
         .collect();
     let error = document

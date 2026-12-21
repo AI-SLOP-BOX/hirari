@@ -329,6 +329,10 @@ pub struct HirariCore {
     /// Per-member fader baselines used to apply stack gain without repeatedly
     /// multiplying an already-scaled native fader.
     track_stack_base_volumes: std::sync::Arc<std::sync::Mutex<HashMap<u32, f32>>>,
+    /// Transient member mute/solo baselines captured when a stack is
+    /// muted/soloed, so unmuting/unsoloing restores each member's own flag.
+    track_stack_muted_members: std::sync::Arc<std::sync::Mutex<HashMap<u32, Vec<u32>>>>,
+    track_stack_solo_members: std::sync::Arc<std::sync::Mutex<HashMap<u32, Vec<u32>>>>,
     markers: RevisionedMutex<Vec<MarkerContract>>,
     /// Authored repeat sections mirror (batch 572): canonical
     /// (start, end, id) order, persisted in the document like

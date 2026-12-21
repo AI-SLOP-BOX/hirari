@@ -68,10 +68,12 @@ impl HirariAmeApp {
             let select_name = self.stack_name.clone();
             let select_gain = self.stack_gain.clone();
             let select_collapsed = self.stack_collapsed.clone();
+            let select_muted = self.stack_muted.clone();
+            let select_solo = self.stack_solo.clone();
             let select_button = ButtonView::new("NEXT STACK")
                 .action_id("stacks.select_next")
                 .secondary()
-                .tooltip("Select the next existing track stack — gain, collapse and delete then act on it")
+                .tooltip("Select the next existing track stack — gain, collapse, mute, solo and delete then act on it")
                 .disabled(existing_ids.is_empty())
                 .on_press(move |_| {
                     let Some(core) = &select_core else { return };
@@ -87,6 +89,8 @@ impl HirariAmeApp {
                     select_name.set(stack.name.clone());
                     select_gain.set(stack.master_gain.clamp(0.0, 2.0));
                     select_collapsed.set(stack.collapsed);
+                    select_muted.set(stack.muted);
+                    select_solo.set(stack.solo);
                 });
             let add_core = self.core.clone();
             let add_selection = self.piano_track.clone();
@@ -154,6 +158,73 @@ impl HirariAmeApp {
                         }
                     }
                 });
+            let stack_selected = self.stack_selected_id.get() != 0;
+            let mute_core = self.core.clone();
+            let mute_id = self.stack_selected_id.clone();
+            let mute_state = self.stack_muted.clone();
+            let mute_feedback = self.transport_feedback.clone();
+            let muted = self.stack_muted.get();
+            let mute_button = ButtonView::new(if muted { "UNMUTE" } else { "MUTE" })
+                .action_id("stacks.mute")
+                .secondary()
+                .disabled(!stack_selected)
+                .tooltip(
+                    "Mute or unmute every member track, restoring their own mute flags on unmute",
+                )
+                .on_press(move |_| {
+                    let id = mute_id.get();
+                    if id == 0 {
+                        return;
+                    }
+                    let Some(core) = &mute_core else { return };
+                    let next = !mute_state.get();
+                    let report = mute_feedback.clone();
+                    if engine_checked(
+                        core.set_track_stack_mute(id, next),
+                        "Mute stack",
+                        move |msg| report.set(Some(msg)),
+                    ) {
+                        mute_state.set(next);
+                    }
+                });
+            let mute_button = if muted {
+                mute_button.primary()
+            } else {
+                mute_button.secondary()
+            };
+            let solo_core = self.core.clone();
+            let solo_id = self.stack_selected_id.clone();
+            let solo_state = self.stack_solo.clone();
+            let solo_feedback = self.transport_feedback.clone();
+            let solo = self.stack_solo.get();
+            let solo_button = ButtonView::new(if solo { "UNSOLO" } else { "SOLO" })
+                .action_id("stacks.solo")
+                .secondary()
+                .disabled(!stack_selected)
+                .tooltip(
+                    "Solo or unsolo every member track, restoring their own solo flags on unsolo",
+                )
+                .on_press(move |_| {
+                    let id = solo_id.get();
+                    if id == 0 {
+                        return;
+                    }
+                    let Some(core) = &solo_core else { return };
+                    let next = !solo_state.get();
+                    let report = solo_feedback.clone();
+                    if engine_checked(
+                        core.set_track_stack_solo(id, next),
+                        "Solo stack",
+                        move |msg| report.set(Some(msg)),
+                    ) {
+                        solo_state.set(next);
+                    }
+                });
+            let solo_button = if solo {
+                solo_button.primary()
+            } else {
+                solo_button.secondary()
+            };
             let delete_core = self.core.clone();
             let delete_id = self.stack_selected_id.clone();
             let delete_feedback = self.transport_feedback.clone();
@@ -187,18 +258,24 @@ impl HirariAmeApp {
                     self.stack_name.get()
                 )
             };
-            View::Card(vec![View::HStack(vec![
-                icon("project"),
-                View::Text("TRACK STACKS".to_owned()),
-                create_button.into(),
-                select_button.into(),
-                add_button.into(),
-                View::Caption(caption),
-                View::from(gain_slider).with_accessibility_name("Stack gain"),
-                collapse_button.into(),
-                icon("delete"),
-                delete_button.into(),
-            ])])
+            View::Card(vec![
+                View::HStack(vec![
+                    icon("project"),
+                    View::Text("TRACK STACKS".to_owned()),
+                    create_button.into(),
+                    select_button.into(),
+                    add_button.into(),
+                    View::Caption(caption),
+                ]),
+                View::HStack(vec![
+                    View::from(gain_slider).with_accessibility_name("Stack gain"),
+                    collapse_button.into(),
+                    mute_button.into(),
+                    solo_button.into(),
+                    icon("delete"),
+                    delete_button.into(),
+                ]),
+            ])
         };
 
         stacks_card
@@ -267,16 +344,69 @@ mod tests {
                         app.stack_name.get(),
                         app.stack_gain.get(),
                         app.stack_collapsed.get(),
+                        app.stack_muted.get(),
+                        app.stack_solo.get(),
                     )
+                };
+                let track_flag = |track_id: u32, flag: &str| -> bool {
+                    let layout: serde_json::Value =
+                        serde_json::from_str(&core.get_project_layout_json()).unwrap();
+                    layout
+                        .as_array()
+                        .and_then(|tracks| {
+                            tracks.iter().find(|track| {
+                                track.get("id").and_then(serde_json::Value::as_u64)
+                                    == Some(u64::from(track_id))
+                            })
+                        })
+                        .and_then(|track| track.get(flag))
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false)
                 };
 
                 click_next(&mut harness);
-                assert_eq!(selected(&harness), (1, "Alpha".to_owned(), 0.5, true));
+                assert_eq!(
+                    selected(&harness),
+                    (1, "Alpha".to_owned(), 0.5, true, false, false)
+                );
+                let mute = harness
+                    .find_button_by_action("stacks.mute")
+                    .expect("MUTE button must paint");
+                assert!(harness.click_button(mute).unwrap());
+                assert!(harness.app().stack_muted.get());
+                assert!(track_flag(first_track, "mute"));
+                harness.refresh().unwrap();
+                let unmute = harness
+                    .find_button_by_action("stacks.mute")
+                    .expect("UNMUTE button must repaint");
+                assert!(harness.click_button(unmute).unwrap());
+                assert!(!harness.app().stack_muted.get());
+                assert!(!track_flag(first_track, "mute"));
+                harness.refresh().unwrap();
+                let solo = harness
+                    .find_button_by_action("stacks.solo")
+                    .expect("SOLO button must paint");
+                assert!(harness.click_button(solo).unwrap());
+                assert!(harness.app().stack_solo.get());
+                assert!(track_flag(first_track, "solo"));
+                harness.refresh().unwrap();
+                let unsolo = harness
+                    .find_button_by_action("stacks.solo")
+                    .expect("UNSOLO button must repaint");
+                assert!(harness.click_button(unsolo).unwrap());
+                assert!(!harness.app().stack_solo.get());
+                assert!(!track_flag(first_track, "solo"));
                 click_next(&mut harness);
-                assert_eq!(selected(&harness), (2, "Beta".to_owned(), 1.5, false));
+                assert_eq!(
+                    selected(&harness),
+                    (2, "Beta".to_owned(), 1.5, false, false, false)
+                );
                 // Wrapping past the last stack returns to the first.
                 click_next(&mut harness);
-                assert_eq!(selected(&harness), (1, "Alpha".to_owned(), 0.5, true));
+                assert_eq!(
+                    selected(&harness),
+                    (1, "Alpha".to_owned(), 0.5, true, false, false)
+                );
             })
             .unwrap()
             .join()

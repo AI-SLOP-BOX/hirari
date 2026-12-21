@@ -15,6 +15,8 @@ impl HirariAmeApp {
             Some(stack) => {
                 self.stack_gain.set(stack.master_gain.clamp(0.0, 2.0));
                 self.stack_collapsed.set(stack.collapsed);
+                self.stack_muted.set(stack.muted);
+                self.stack_solo.set(stack.solo);
                 self.stack_name.set(stack.name.clone());
             }
             None => {
@@ -22,6 +24,8 @@ impl HirariAmeApp {
                     self.stack_selected_id.set(0);
                     self.stack_gain.set(1.0);
                     self.stack_collapsed.set(false);
+                    self.stack_muted.set(false);
+                    self.stack_solo.set(false);
                     self.stack_name.set(String::new());
                 }
             }

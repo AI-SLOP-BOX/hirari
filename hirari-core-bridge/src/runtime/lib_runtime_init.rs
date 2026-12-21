@@ -111,6 +111,8 @@ impl HirariCore {
             audio_input_assignments: RevisionedMutex::new(Vec::new()),
             track_stacks: RevisionedMutex::new(Vec::new()),
             track_stack_base_volumes: Default::default(),
+            track_stack_muted_members: Default::default(),
+            track_stack_solo_members: Default::default(),
             markers: RevisionedMutex::new(vec![
                 MarkerContract {
                     id: 1,

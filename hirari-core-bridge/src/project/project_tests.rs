@@ -70,6 +70,8 @@ mod tests {
                 member_track_ids: vec![first, second],
                 master_gain: 0.0,
                 collapsed: false,
+                muted: false,
+                solo: false,
             });
         assert!(
             project.validate().is_ok(),
@@ -103,6 +105,8 @@ mod tests {
                 member_track_ids: vec![first, second],
                 master_gain: 0.75,
                 collapsed: false,
+                muted: false,
+                solo: false,
             });
         assert!(
             project.validate().is_ok(),

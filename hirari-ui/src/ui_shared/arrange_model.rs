@@ -245,6 +245,11 @@ pub struct TrackStack {
     pub master_gain: f32,
     #[serde(default)]
     pub collapsed: bool,
+    /// Folder-track mute/solo state mirrored from the Core stack table.
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub solo: bool,
 }
 
 fn one() -> f32 {

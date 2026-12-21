@@ -2201,6 +2201,13 @@ pub struct TrackStackContract {
     pub master_gain: f32,
     #[serde(default)]
     pub collapsed: bool,
+    /// Folder-track mute/solo state. The engine applies these to the
+    /// member tracks' runtime mute/solo flags; skip-if-false keeps
+    /// legacy documents byte-identical.
+    #[serde(default, skip_serializing_if = "crate::project_contracts::is_false")]
+    pub muted: bool,
+    #[serde(default, skip_serializing_if = "crate::project_contracts::is_false")]
+    pub solo: bool,
 }
 
 /// Persisted VCA control topology. Unlike an audio bus, a VCA multiplies
