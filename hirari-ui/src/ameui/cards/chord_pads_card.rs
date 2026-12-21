@@ -135,7 +135,10 @@ fn insert_chords(
 impl HirariAmeApp {
     pub(crate) fn chord_pads_card_view(&self) -> View {
         let core = self.core.as_ref();
-        let pads_json = core.map(|core| core.chord_pads_json()).unwrap_or_default();
+        let voicing = self.chord_pad_voicing.get().min(3);
+        let pads_json = core
+            .map(|core| core.chord_pads_voicing_json(voicing))
+            .unwrap_or_default();
         let parsed: serde_json::Value =
             serde_json::from_str(&pads_json).unwrap_or(serde_json::Value::Null);
         let ok = parsed["ok"].as_bool().unwrap_or(false);
@@ -287,9 +290,25 @@ impl HirariAmeApp {
                 }
             });
 
+        let voicing_state = self.chord_pad_voicing.clone();
+        let voicing_status = self.chord_pad_status.clone();
+        let voicing_label = ["ROOT", "1ST", "2ND", "OPEN"][voicing as usize];
+        let voicing_button = ButtonView::new(format!("VOICING {voicing_label}"))
+            .action_id("chord_pads.voicing")
+            .secondary()
+            .tooltip("Cycle chord pad voicing: ROOT, 1ST, 2ND, OPEN")
+            .on_press(move |_| {
+                let next = (voicing_state.get() + 1) % 4;
+                voicing_state.set(next);
+                voicing_status.set(format!(
+                    "CHORD PADS VOICING {}",
+                    ["ROOT", "1ST", "2ND", "OPEN"][next as usize]
+                ));
+            });
         let mut rows = vec![View::HStack(vec![
             icon("chord"),
             View::Text("CHORD PADS".to_owned()),
+            voicing_button.into(),
         ])];
         if ok && !pads.is_empty() {
             let mut pad_views: Vec<View> = Vec::with_capacity(pads.len());
@@ -572,6 +591,69 @@ mod tests {
                     notes(harness.app()),
                     vec![(62, 1.0, 1.0), (66, 1.0, 1.0), (69, 1.0, 1.0)]
                 );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn chord_pad_voicing_cycles_and_inserts_inverted_notes() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let track = core.add_midi_track();
+                assert_ne!(track, 0);
+                app.show_genesis.set(false);
+                app.workspace_screen.set("MIDI".to_owned());
+                app.show_chord_pads.set(true);
+                app.piano_track.set(track);
+                app.playhead_beats.set(1.0);
+                app.chord_length.set(1.0);
+                app.viewport_height.set(12000);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 12000,
+                    },
+                )
+                .unwrap();
+                let voicing = harness
+                    .find_button_by_action("chord_pads.voicing")
+                    .expect("VOICING button must paint");
+                assert!(harness.click_button(voicing).unwrap());
+                assert_eq!(
+                    harness.app().chord_pad_status.get(),
+                    "CHORD PADS VOICING 1ST"
+                );
+                assert_eq!(harness.app().chord_pad_voicing.get(), 1);
+                harness.refresh().unwrap();
+                let pad = harness
+                    .find_button_by_action("chord_pads.pad.0")
+                    .expect("C pad must paint");
+                assert!(harness.click_button(pad).unwrap());
+                assert_eq!(harness.app().chord_pad_status.get(), "CHORD PAD C @ 1.0");
+                let pitches: Vec<(u8, f32)> = harness
+                    .app()
+                    .piano_notes
+                    .get()
+                    .iter()
+                    .filter(|note| note.track_id == track)
+                    .map(|note| (note.pitch, note.start_beat))
+                    .collect();
+                assert_eq!(
+                    pitches,
+                    vec![(64, 1.0), (67, 1.0), (72, 1.0)],
+                    "first inversion must insert E G C"
+                );
+                let chords: serde_json::Value =
+                    serde_json::from_str(&core.chord_track_json()).expect("chord JSON");
+                assert_eq!(chords[0]["name"], "C");
+                assert_eq!(chords[0]["intervals"], serde_json::json!([0, 4, 7]));
             })
             .unwrap()
             .join()

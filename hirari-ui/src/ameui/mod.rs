@@ -1419,6 +1419,7 @@ pub struct HirariAmeApp {
     /// MIDI-page Chord Pads panel toggle and status line.
     show_chord_pads: State<bool>,
     chord_pad_status: State<String>,
+    chord_pad_voicing: State<u32>,
     /// MIDI-page MIDI modifiers panel toggle and status line.
     show_midi_modifiers: State<bool>,
     midi_modifier_status: State<String>,
@@ -2199,6 +2200,7 @@ pub fn create_app(
         arp_gate_percent: context.state(75u32),
         show_chord_pads: context.state(false),
         chord_pad_status: context.state("CHORD PADS READY".to_owned()),
+        chord_pad_voicing: context.state(0u32),
         show_midi_modifiers: context.state(false),
         midi_modifier_status: context.state("MIDI MODIFIERS READY".to_owned()),
         spatial_layout: context.state("7.1.4".to_owned()),

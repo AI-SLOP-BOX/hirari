@@ -126,6 +126,16 @@ impl HirariCore {
     /// name, root pitch class, and the quality index accepted by the
     /// chord generator (0 major, 1 minor, 2 diminished).
     pub fn chord_pads_json(&self) -> String {
+        self.chord_pads_voicing_json(0)
+    }
+
+    /// Diatonic chord pads with a voicing applied to every pad:
+    /// 0 root position, 1 first inversion, 2 second inversion,
+    /// 3 open voicing (root, fifth, third an octave up).
+    pub fn chord_pads_voicing_json(&self, voicing: u32) -> String {
+        if voicing > 3 {
+            return r#"{"ok":false,"code":"invalid_voicing"}"#.to_owned();
+        }
         let Ok(tonal) = self.tonal.lock() else {
             return r#"{"ok":false,"code":"tonal_unavailable"}"#.to_owned();
         };
@@ -170,10 +180,31 @@ impl HirariCore {
                 _ => (0u32, ""),
             };
             let root_midi = (60 + root_pc + octave_shift).clamp(0, 127);
-            let pitches: Vec<i32> = [root_midi, root_midi + third, root_midi + fifth]
+            let mut voiced: Vec<i32> = [root_midi, root_midi + third, root_midi + fifth]
                 .into_iter()
                 .filter(|pitch| (0..=127).contains(pitch))
                 .collect();
+            voiced.sort_unstable();
+            match voicing {
+                1 if voiced.len() >= 3 => {
+                    let root_note = voiced.remove(0);
+                    voiced.push(root_note + 12);
+                }
+                2 if voiced.len() >= 3 => {
+                    let root_note = voiced.remove(0);
+                    let third_note = voiced.remove(0);
+                    voiced.push(root_note + 12);
+                    voiced.push(third_note + 12);
+                }
+                3 if voiced.len() >= 3 => {
+                    let middle = voiced.remove(1);
+                    voiced.push(middle + 12);
+                }
+                _ => {}
+            }
+            voiced.sort_unstable();
+            voiced.retain(|pitch| (0..=127).contains(pitch));
+            let pitches = voiced;
             pads.push(serde_json::json!({
                 "index": index,
                 "degree": index + 1,
@@ -189,6 +220,7 @@ impl HirariCore {
             "ok": true,
             "root": root,
             "scale_type": scale_type_index,
+            "voicing": voicing,
             "pads": pads,
         })
         .to_string()
@@ -917,6 +949,30 @@ mod chord_pad_tests {
             vec!["Cm", "Ddim", "D#", "Fm", "Gm", "G#", "A#", "Cm"]
         );
         assert_eq!(entries[0]["pitches"], serde_json::json!([60, 63, 67]));
+    }
+
+    #[test]
+    fn chord_pad_voicing_inverts_and_opens_triads() {
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let voicing_pitches = |voicing: u32, pad: usize| -> serde_json::Value {
+            let value: serde_json::Value =
+                serde_json::from_str(&core.chord_pads_voicing_json(voicing)).expect("pads JSON");
+            assert_eq!(value["ok"], true, "{value}");
+            assert_eq!(value["voicing"], voicing);
+            value["pads"][pad]["pitches"].clone()
+        };
+        assert_eq!(voicing_pitches(0, 0), serde_json::json!([60, 64, 67]));
+        assert_eq!(voicing_pitches(1, 0), serde_json::json!([64, 67, 72]));
+        assert_eq!(voicing_pitches(2, 0), serde_json::json!([67, 72, 76]));
+        assert_eq!(voicing_pitches(3, 0), serde_json::json!([60, 67, 76]));
+        assert_eq!(voicing_pitches(1, 1), serde_json::json!([65, 69, 74]));
+        assert_eq!(voicing_pitches(2, 1), serde_json::json!([69, 74, 77]));
+        assert_eq!(voicing_pitches(3, 1), serde_json::json!([62, 69, 77]));
+        assert!(core.set_tonal_scale(2, 0));
+        assert_eq!(voicing_pitches(2, 0), serde_json::json!([69, 74, 78]));
+        let invalid: serde_json::Value =
+            serde_json::from_str(&core.chord_pads_voicing_json(4)).expect("pads JSON");
+        assert_eq!(invalid["code"], "invalid_voicing");
     }
 
     #[test]
