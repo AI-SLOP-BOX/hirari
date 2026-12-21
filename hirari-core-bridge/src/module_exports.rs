@@ -89,7 +89,7 @@ pub mod automation_capture_runtime;
 pub mod automation_edit_host;
 #[path = "automation/automation_recorder.rs"]
 pub mod automation_recorder;
-#[path = "tracks/aux.rs"]
+#[path = "tracks/aux_tracks.rs"]
 pub mod aux;
 #[path = "bounce_export/bounce_driver.rs"]
 pub mod bounce_driver;
