@@ -229,9 +229,15 @@ fn collapsed_track_stack_hides_member_lanes_and_expanding_restores_them() {
     // The full snapshot (mixer/track lists) keeps every member; only the
     // arrange lanes drop the collapsed stack's members.
     assert_eq!(tracks.len(), 3);
-    assert!(tracks.iter().any(|track| track.id == 1 && track.stack_collapsed));
-    assert!(tracks.iter().any(|track| track.id == 2 && track.stack_collapsed));
-    assert!(tracks.iter().any(|track| track.id == 3 && !track.stack_collapsed));
+    assert!(tracks
+        .iter()
+        .any(|track| track.id == 1 && track.stack_collapsed));
+    assert!(tracks
+        .iter()
+        .any(|track| track.id == 2 && track.stack_collapsed));
+    assert!(tracks
+        .iter()
+        .any(|track| track.id == 3 && !track.stack_collapsed));
     let visible = visible_arrange_tracks(tracks.clone());
     assert_eq!(
         visible.iter().map(|track| track.id).collect::<Vec<_>>(),

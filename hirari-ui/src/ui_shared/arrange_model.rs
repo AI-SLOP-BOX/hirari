@@ -690,9 +690,7 @@ pub fn attach_comp_takes(tracks: &mut [ArrangeTrack], takes: &[CompTake]) {
 /// track lists read.
 pub fn visible_arrange_tracks(mut tracks: Vec<ArrangeTrack>) -> Vec<ArrangeTrack> {
     tracks.retain(|track| {
-        !track.hidden
-            && !track.stack_collapsed
-            && !matches!(track.kind.trim(), "Bus" | "Aux")
+        !track.hidden && !track.stack_collapsed && !matches!(track.kind.trim(), "Bus" | "Aux")
     });
     tracks
 }
