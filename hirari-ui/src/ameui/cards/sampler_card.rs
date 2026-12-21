@@ -81,6 +81,30 @@ impl HirariAmeApp {
         let parsed: serde_json::Value =
             serde_json::from_str(&state_json).unwrap_or(serde_json::Value::Null);
         let loaded = parsed["loaded"].as_bool().unwrap_or(false);
+        let layers = parsed["layers"].as_array().cloned().unwrap_or_default();
+        let layer_a_loaded = layers
+            .first()
+            .and_then(|layer| layer["loaded"].as_bool())
+            .unwrap_or(false);
+        let layer_b_loaded = layers
+            .get(1)
+            .and_then(|layer| layer["loaded"].as_bool())
+            .unwrap_or(false);
+        let layer_b_name = layers
+            .get(1)
+            .and_then(|layer| layer["name"].as_str())
+            .unwrap_or("")
+            .to_owned();
+        let layer_b_frames = layers
+            .get(1)
+            .and_then(|layer| layer["frames"].as_u64())
+            .unwrap_or(0);
+        let layer_b_root = layers
+            .get(1)
+            .and_then(|layer| layer["root_name"].as_str())
+            .unwrap_or("C4")
+            .to_owned();
+        let round_robin_on = parsed["round_robin"].as_bool().unwrap_or(false);
         let root_pitch = parsed["root_pitch"].as_u64().unwrap_or(60).min(127) as u8;
         let root_name = parsed["root_name"].as_str().unwrap_or("C4").to_owned();
         let sample_name = parsed["name"].as_str().unwrap_or("").to_owned();
@@ -134,6 +158,80 @@ impl HirariAmeApp {
                 }
             });
 
+        let load_b_core = self.core.clone();
+        let load_b_clip = self.selected_clip.clone();
+        let load_b_status = self.sampler_status.clone();
+        let load_b_button = ButtonView::new("LOAD B")
+            .action_id("sampler.load_layer_b")
+            .secondary()
+            .tooltip("Load the selected audio region into sampler layer B")
+            .on_press(move |_| {
+                let Some(core) = &load_b_core else {
+                    load_b_status.set("SAMPLER UNAVAILABLE".to_owned());
+                    return;
+                };
+                let Some((track_id, clip_id)) = load_b_clip.get() else {
+                    load_b_status.set("SAMPLER: NO REGION".to_owned());
+                    return;
+                };
+                if clip_id <= 0 {
+                    load_b_status.set("SAMPLER: NO REGION".to_owned());
+                    return;
+                }
+                let response = core.sampler_load_layer_json(1, track_id, clip_id as u32);
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&response).unwrap_or(serde_json::Value::Null);
+                if parsed["ok"].as_bool().unwrap_or(false) {
+                    load_b_status.set(format!(
+                        "SAMPLER LAYER B LOADED: {} {} FRAMES ROOT {}",
+                        parsed["name"].as_str().unwrap_or("Region"),
+                        parsed["frames"].as_u64().unwrap_or(0),
+                        parsed["root_name"].as_str().unwrap_or("C4"),
+                    ));
+                } else {
+                    let code = parsed["code"]
+                        .as_str()
+                        .unwrap_or("failed")
+                        .to_ascii_uppercase();
+                    load_b_status.set(format!("SAMPLER: {code}"));
+                }
+            });
+
+        let round_robin_core = self.core.clone();
+        let round_robin_status = self.sampler_status.clone();
+        let round_robin_state = self.sampler_round_robin.clone();
+        let round_robin_button = ButtonView::new(if round_robin_on {
+            "ROUND ROBIN ON"
+        } else {
+            "ROUND ROBIN OFF"
+        })
+        .action_id("sampler.round_robin_toggle")
+        .secondary()
+        .tooltip("Alternate triggers between sampler layers A and B")
+        .on_press(move |_| {
+            let Some(core) = &round_robin_core else {
+                round_robin_status.set("SAMPLER UNAVAILABLE".to_owned());
+                return;
+            };
+            let response = core.sampler_set_round_robin_json(!round_robin_on);
+            let parsed: serde_json::Value =
+                serde_json::from_str(&response).unwrap_or(serde_json::Value::Null);
+            if parsed["ok"].as_bool().unwrap_or(false) {
+                let on = parsed["round_robin"].as_bool().unwrap_or(false);
+                round_robin_state.set(on);
+                round_robin_status.set(format!(
+                    "SAMPLER ROUND ROBIN {}",
+                    if on { "ON" } else { "OFF" }
+                ));
+            } else {
+                let code = parsed["code"]
+                    .as_str()
+                    .unwrap_or("failed")
+                    .to_ascii_uppercase();
+                round_robin_status.set(format!("SAMPLER: {code}"));
+            }
+        });
+
         let clear_core = self.core.clone();
         let clear_status = self.sampler_status.clone();
         let clear_mode = self.sampler_filter_mode.clone();
@@ -142,6 +240,7 @@ impl HirariAmeApp {
         let clear_start = self.sampler_start.clone();
         let clear_end = self.sampler_end.clone();
         let clear_reverse = self.sampler_reverse.clone();
+        let clear_round_robin = self.sampler_round_robin.clone();
         let clear_button = ButtonView::new("CLEAR")
             .action_id("sampler.clear")
             .secondary()
@@ -161,6 +260,7 @@ impl HirariAmeApp {
                     clear_start.set(0.0);
                     clear_end.set(1.0);
                     clear_reverse.set(false);
+                    clear_round_robin.set(false);
                     clear_status.set("SAMPLER CLEARED".to_owned());
                 } else {
                     clear_status.set("SAMPLER CLEAR FAILED".to_owned());
@@ -466,6 +566,11 @@ impl HirariAmeApp {
                 "{} · {frames} FRAMES · ROOT {root_name}",
                 sample_name
             )));
+            if layer_a_loaded && layer_b_loaded {
+                rows.push(View::Caption(format!(
+                    "LAYER B · {layer_b_name} · {layer_b_frames} FRAMES · ROOT {layer_b_root}"
+                )));
+            }
             let mut pads: Vec<View> = Vec::with_capacity(SAMPLER_PAD_OFFSETS.len());
             for (index, &offset) in SAMPLER_PAD_OFFSETS.iter().enumerate() {
                 let pitch = root_pitch.saturating_add(offset).min(127);
@@ -502,7 +607,10 @@ impl HirariAmeApp {
                 root_down.into(),
                 root_up.into(),
                 env_button.into(),
+            ]));
+            rows.push(View::HStack(vec![
                 loop_button.into(),
+                round_robin_button.into(),
             ]));
             rows.push(View::HStack(vec![
                 filter_button.into(),
@@ -539,7 +647,11 @@ impl HirariAmeApp {
                 "LOAD AN AUDIO REGION TO SAMPLE AND DETECT ITS ROOT PITCH".to_owned(),
             ));
         }
-        rows.push(View::HStack(vec![load_button.into(), clear_button.into()]));
+        rows.push(View::HStack(vec![
+            load_button.into(),
+            load_b_button.into(),
+            clear_button.into(),
+        ]));
         rows.push(View::Caption(self.sampler_status.get()));
         View::Card(vec![View::VStack(rows)])
     }
@@ -641,6 +753,23 @@ mod tests {
                 assert!(loaded.starts_with("SAMPLER LOADED:"), "{loaded}");
                 assert!(loaded.ends_with("4800 FRAMES ROOT A4"), "{loaded}");
                 harness.refresh().unwrap();
+                let load_b = harness
+                    .find_button_by_action("sampler.load_layer_b")
+                    .expect("LOAD B button must paint");
+                assert!(harness.click_button(load_b).unwrap());
+                let loaded_b = harness.app().sampler_status.get();
+                assert!(
+                    loaded_b.starts_with("SAMPLER LAYER B LOADED:"),
+                    "{loaded_b}"
+                );
+                assert!(loaded_b.ends_with("4800 FRAMES ROOT A4"), "{loaded_b}");
+                assert!(!harness.app().sampler_round_robin.get());
+                let state: serde_json::Value =
+                    serde_json::from_str(&core.sampler_state_json()).expect("state JSON");
+                assert_eq!(state["layers"][0]["loaded"], true);
+                assert_eq!(state["layers"][1]["loaded"], true);
+                assert_eq!(state["layers"][1]["root_pitch"], 69);
+                harness.refresh().unwrap();
                 let pad = harness
                     .find_button_by_action("sampler.pad.0")
                     .expect("sampler pad 0 must paint");
@@ -670,6 +799,26 @@ mod tests {
                     .expect("LOOP button must paint");
                 assert!(harness.click_button(loop_toggle).unwrap());
                 assert_eq!(harness.app().sampler_status.get(), "SAMPLER LOOP ON");
+                harness.refresh().unwrap();
+                let round_robin = harness
+                    .find_button_by_action("sampler.round_robin_toggle")
+                    .expect("ROUND ROBIN button must paint");
+                assert!(harness.click_button(round_robin).unwrap());
+                assert_eq!(harness.app().sampler_status.get(), "SAMPLER ROUND ROBIN ON");
+                assert!(harness.app().sampler_round_robin.get());
+                let state: serde_json::Value =
+                    serde_json::from_str(&core.sampler_state_json()).expect("state JSON");
+                assert_eq!(state["round_robin"], true);
+                harness.refresh().unwrap();
+                let round_robin = harness
+                    .find_button_by_action("sampler.round_robin_toggle")
+                    .expect("ROUND ROBIN button must repaint");
+                assert!(harness.click_button(round_robin).unwrap());
+                assert_eq!(
+                    harness.app().sampler_status.get(),
+                    "SAMPLER ROUND ROBIN OFF"
+                );
+                assert!(!harness.app().sampler_round_robin.get());
                 harness.refresh().unwrap();
                 let filter = harness
                     .find_button_by_action("sampler.filter_mode")
@@ -747,6 +896,7 @@ mod tests {
                 assert_eq!(harness.app().sampler_start.get(), 0.0);
                 assert_eq!(harness.app().sampler_end.get(), 1.0);
                 assert!(!harness.app().sampler_reverse.get());
+                assert!(!harness.app().sampler_round_robin.get());
                 let state: serde_json::Value =
                     serde_json::from_str(&core.sampler_state_json()).expect("state JSON");
                 assert_eq!(state["filter_name"], "OFF");

@@ -16,6 +16,14 @@ pub(crate) struct SamplerState {
     sample_end: f32,
     reverse: bool,
     name: String,
+    alt_samples: Vec<f32>,
+    alt_source_rate: f64,
+    alt_root_pitch: u8,
+    alt_root_detected: bool,
+    alt_root_override: Option<u8>,
+    alt_name: String,
+    round_robin: bool,
+    next_alt: bool,
 }
 
 impl SamplerState {
@@ -38,11 +46,63 @@ impl SamplerState {
             sample_end: 1.0,
             reverse: false,
             name: String::new(),
+            alt_samples: Vec::new(),
+            alt_source_rate: 48_000.0,
+            alt_root_pitch: 60,
+            alt_root_detected: false,
+            alt_root_override: None,
+            alt_name: String::new(),
+            round_robin: false,
+            next_alt: false,
         }
     }
 
     fn effective_root(&self) -> u8 {
         self.root_override.unwrap_or(self.root_pitch)
+    }
+
+    fn layer_effective_root(&self, alt: bool) -> u8 {
+        if alt {
+            self.alt_root_override.unwrap_or(self.alt_root_pitch)
+        } else {
+            self.effective_root()
+        }
+    }
+
+    fn layer_name(&self, alt: bool) -> &str {
+        if alt { &self.alt_name } else { &self.name }
+    }
+
+    fn layer_root(&self, alt: bool) -> u8 {
+        if alt { self.alt_root_pitch } else { self.root_pitch }
+    }
+
+    fn layer_detected(&self, alt: bool) -> bool {
+        if alt {
+            self.alt_root_detected && self.alt_root_override.is_none()
+        } else {
+            self.root_detected && self.root_override.is_none()
+        }
+    }
+
+    fn layer_override(&self, alt: bool) -> bool {
+        if alt {
+            self.alt_root_override.is_some()
+        } else {
+            self.root_override.is_some()
+        }
+    }
+
+    fn layer_frames(&self, alt: bool) -> usize {
+        if alt {
+            self.alt_samples.len()
+        } else {
+            self.samples.len()
+        }
+    }
+
+    fn layer_loaded(&self, alt: bool) -> bool {
+        self.layer_frames(alt) > 0
     }
 }
 
@@ -194,6 +254,21 @@ impl HirariCore {
     /// its root pitch. Warped regions are refused (v1); the first
     /// 1,048,576 source frames are loaded when the region is longer.
     pub fn sampler_load_region_json(&self, track_id: u32, region_id: u32) -> String {
+        self.sampler_load_layer_json(0, track_id, region_id)
+    }
+
+    /// Loads a region into sampler layer A (0) or B (1). Each layer
+    /// keeps its own samples, source rate, root and name; tone settings
+    /// (loop, envelope, filter, sample range, reverse) are shared.
+    pub fn sampler_load_layer_json(
+        &self,
+        layer: u32,
+        track_id: u32,
+        region_id: u32,
+    ) -> String {
+        if layer > 1 {
+            return sampler_error_json("invalid_layer");
+        }
         if track_id == 0 || region_id == 0 {
             return sampler_error_json("no_region");
         }
@@ -299,54 +374,27 @@ impl HirariCore {
         let Ok(mut state) = self.sampler.lock() else {
             return sampler_error_json("sampler_unavailable");
         };
-        let (
-            loop_enabled,
-            attack_ms,
-            decay_ms,
-            sustain,
-            release_ms,
-            filter_mode,
-            filter_cutoff_hz,
-            filter_resonance,
-            sample_start,
-            sample_end,
-            reverse,
-        ) = (
-            state.loop_enabled,
-            state.attack_ms,
-            state.decay_ms,
-            state.sustain,
-            state.release_ms,
-            state.filter_mode,
-            state.filter_cutoff_hz,
-            state.filter_resonance,
-            state.sample_start,
-            state.sample_end,
-            state.reverse,
-        );
-        *state = SamplerState {
-            samples,
-            source_rate,
-            root_pitch,
-            root_detected,
-            root_override: None,
-            loop_enabled,
-            attack_ms,
-            decay_ms,
-            sustain,
-            release_ms,
-            filter_mode,
-            filter_cutoff_hz,
-            filter_resonance,
-            sample_start,
-            sample_end,
-            reverse,
-            name: name.clone(),
-        };
+        if layer == 0 {
+            state.samples = samples;
+            state.source_rate = source_rate;
+            state.root_pitch = root_pitch;
+            state.root_detected = root_detected;
+            state.root_override = None;
+            state.name = name.clone();
+        } else {
+            state.alt_samples = samples;
+            state.alt_source_rate = source_rate;
+            state.alt_root_pitch = root_pitch;
+            state.alt_root_detected = root_detected;
+            state.alt_root_override = None;
+            state.alt_name = name.clone();
+        }
         serde_json::json!({
             "ok": true,
             "track_id": track_id,
             "region_id": region_id,
+            "layer": layer,
+            "layer_name": if layer == 0 { "A" } else { "B" },
             "name": name,
             "frames": frames,
             "source_rate": source_rate,
@@ -362,8 +410,27 @@ impl HirariCore {
         let Ok(state) = self.sampler.lock() else {
             return sampler_error_json("sampler_unavailable");
         };
-        let root = state.effective_root();
-        if state.samples.is_empty() {
+        let layer_view = |alt: bool| {
+            let root = state.layer_effective_root(alt);
+            serde_json::json!({
+                "layer": if alt { 1 } else { 0 },
+                "layer_name": if alt { "B" } else { "A" },
+                "loaded": state.layer_loaded(alt),
+                "frames": state.layer_frames(alt),
+                "source_rate": if alt { state.alt_source_rate } else { state.source_rate },
+                "root_pitch": root,
+                "root_name": sampler_note_name(root),
+                "root_detected": state.layer_detected(alt),
+                "root_override": state.layer_override(alt),
+                "detected_root_pitch": state.layer_root(alt),
+                "name": state.layer_name(alt),
+            })
+        };
+        let layers = vec![layer_view(false), layer_view(true)];
+        let main_loaded = state.layer_loaded(false);
+        let alt_loaded = state.layer_loaded(true);
+        if !main_loaded && !alt_loaded {
+            let root = state.effective_root();
             return serde_json::json!({
                 "ok": true,
                 "loaded": false,
@@ -386,20 +453,26 @@ impl HirariCore {
                 "sample_start": state.sample_start,
                 "sample_end": state.sample_end,
                 "reverse": state.reverse,
+                "round_robin": state.round_robin,
+                "next_layer": if state.next_alt { "B" } else { "A" },
+                "layers": layers,
                 "name": "",
             })
             .to_string();
         }
+        let active_alt = !main_loaded;
+        let root = state.layer_effective_root(active_alt);
         serde_json::json!({
             "ok": true,
             "loaded": true,
-            "frames": state.samples.len(),
-            "source_rate": state.source_rate,
+            "active_layer": if active_alt { "B" } else { "A" },
+            "frames": state.layer_frames(active_alt),
+            "source_rate": if active_alt { state.alt_source_rate } else { state.source_rate },
             "root_pitch": root,
             "root_name": sampler_note_name(root),
-            "root_detected": state.root_detected && state.root_override.is_none(),
-            "root_override": state.root_override.is_some(),
-            "detected_root_pitch": state.root_pitch,
+            "root_detected": state.layer_detected(active_alt),
+            "root_override": state.layer_override(active_alt),
+            "detected_root_pitch": state.layer_root(active_alt),
             "loop": state.loop_enabled,
             "attack_ms": state.attack_ms,
             "decay_ms": state.decay_ms,
@@ -412,7 +485,10 @@ impl HirariCore {
             "sample_start": state.sample_start,
             "sample_end": state.sample_end,
             "reverse": state.reverse,
-            "name": state.name,
+            "round_robin": state.round_robin,
+            "next_layer": if state.next_alt { "B" } else { "A" },
+            "layers": layers,
+            "name": state.layer_name(active_alt),
         })
         .to_string()
     }
@@ -426,6 +502,8 @@ impl HirariCore {
             source_rate,
             root_pitch,
             name,
+            layer_alt,
+            round_robin,
             loop_enabled,
             attack_ms,
             decay_ms,
@@ -438,17 +516,37 @@ impl HirariCore {
             sample_end,
             reverse,
         ) = {
-            let Ok(state) = self.sampler.lock() else {
+            let Ok(mut state) = self.sampler.lock() else {
                 return sampler_error_json("sampler_unavailable");
             };
-            if state.samples.is_empty() {
+            let main_loaded = state.layer_loaded(false);
+            let alt_loaded = state.layer_loaded(true);
+            if !main_loaded && !alt_loaded {
                 return sampler_error_json("not_loaded");
             }
+            let use_alt = if main_loaded && alt_loaded {
+                state.round_robin && state.next_alt
+            } else {
+                alt_loaded
+            };
+            if main_loaded && alt_loaded && state.round_robin {
+                state.next_alt = !use_alt;
+            }
             (
-                state.samples.clone(),
-                state.source_rate,
-                state.effective_root(),
-                state.name.clone(),
+                if use_alt {
+                    state.alt_samples.clone()
+                } else {
+                    state.samples.clone()
+                },
+                if use_alt {
+                    state.alt_source_rate
+                } else {
+                    state.source_rate
+                },
+                state.layer_effective_root(use_alt),
+                state.layer_name(use_alt).to_owned(),
+                use_alt,
+                state.round_robin,
                 state.loop_enabled,
                 state.attack_ms,
                 state.decay_ms,
@@ -534,6 +632,9 @@ impl HirariCore {
             "root_pitch": root_pitch,
             "root_name": sampler_note_name(root_pitch),
             "name": name,
+            "layer": if layer_alt { 1 } else { 0 },
+            "layer_name": if layer_alt { "B" } else { "A" },
+            "round_robin": round_robin,
             "frames": pitched.len(),
             "peak": peak,
             "filter_mode": filter_mode,
@@ -552,15 +653,21 @@ impl HirariCore {
         let Ok(mut state) = self.sampler.lock() else {
             return sampler_error_json("sampler_unavailable");
         };
-        if state.samples.is_empty() {
+        if state.samples.is_empty() && state.alt_samples.is_empty() {
             return sampler_error_json("not_loaded");
         }
-        state.root_override = Some(pitch);
+        let alt = state.samples.is_empty();
+        if alt {
+            state.alt_root_override = Some(pitch);
+        } else {
+            state.root_override = Some(pitch);
+        }
         serde_json::json!({
             "ok": true,
             "root_pitch": pitch,
             "root_name": sampler_note_name(pitch),
             "root_override": true,
+            "layer": if alt { 1 } else { 0 },
         })
         .to_string()
     }
@@ -633,6 +740,22 @@ impl HirariCore {
             "sample_start": start,
             "sample_end": end,
             "reverse": reverse,
+        })
+        .to_string()
+    }
+
+    pub fn sampler_set_round_robin_json(&self, enabled: bool) -> String {
+        let Ok(mut state) = self.sampler.lock() else {
+            return sampler_error_json("sampler_unavailable");
+        };
+        state.round_robin = enabled;
+        if enabled {
+            state.next_alt = false;
+        }
+        serde_json::json!({
+            "ok": true,
+            "round_robin": enabled,
+            "next_layer": if state.next_alt { "B" } else { "A" },
         })
         .to_string()
     }
@@ -735,6 +858,125 @@ mod sampler_tests {
             wav.extend_from_slice(&pcm.to_le_bytes());
         }
         std::fs::write(path, wav).expect("sampler wav must be writable");
+    }
+
+    #[test]
+    fn sampler_second_layer_and_round_robin_alternate_triggers() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        assert!(core.apply_audio_config(48_000, 512));
+        let first_track = core.add_audio_track();
+        let second_track = core.add_audio_track();
+        assert_ne!(first_track, 0);
+        assert_ne!(second_track, 0);
+        let base = format!(
+            "hirari-sampler-layers-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let first_path = std::env::temp_dir().join(format!("{base}-a.wav"));
+        let second_path = std::env::temp_dir().join(format!("{base}-b.wav"));
+        write_sine_wav(&first_path, 440.0, 4_800);
+        write_sine_wav(&second_path, 220.0, 4_800);
+        assert!(core.add_region(first_track, first_path.to_str().expect("path"), 0.0));
+        assert!(core.add_region(second_track, second_path.to_str().expect("path"), 0.0));
+        let region_for = |track_id: u32| -> u32 {
+            let layout: serde_json::Value =
+                serde_json::from_str(&core.get_project_layout_json()).expect("layout JSON");
+            layout
+                .as_array()
+                .and_then(|tracks| {
+                    tracks.iter().find(|track| {
+                        track.get("id").and_then(serde_json::Value::as_u64)
+                            == Some(u64::from(track_id))
+                    })
+                })
+                .and_then(|track| track.get("regions"))
+                .and_then(serde_json::Value::as_array)
+                .and_then(|regions| regions.first())
+                .and_then(|region| region.get("id"))
+                .and_then(serde_json::Value::as_u64)
+                .expect("region id") as u32
+        };
+        let first_region = region_for(first_track);
+        let second_region = region_for(second_track);
+        let loaded_a: serde_json::Value =
+            serde_json::from_str(&core.sampler_load_region_json(first_track, first_region))
+                .expect("load JSON");
+        assert_eq!(loaded_a["ok"], true);
+        assert_eq!(loaded_a["layer_name"], "A");
+        assert_eq!(loaded_a["root_pitch"], 69);
+        let loaded_b: serde_json::Value = serde_json::from_str(
+            &core.sampler_load_layer_json(1, second_track, second_region),
+        )
+        .expect("load JSON");
+        assert_eq!(loaded_b["ok"], true);
+        assert_eq!(loaded_b["layer_name"], "B");
+        assert_eq!(loaded_b["root_pitch"], 57);
+        let invalid: serde_json::Value = serde_json::from_str(
+            &core.sampler_load_layer_json(2, second_track, second_region),
+        )
+        .expect("load JSON");
+        assert_eq!(invalid["code"], "invalid_layer");
+        let state: serde_json::Value =
+            serde_json::from_str(&core.sampler_state_json()).expect("state JSON");
+        assert_eq!(state["layers"][0]["loaded"], true);
+        assert_eq!(state["layers"][0]["root_pitch"], 69);
+        assert_eq!(state["layers"][1]["loaded"], true);
+        assert_eq!(state["layers"][1]["root_pitch"], 57);
+        assert_eq!(state["round_robin"], false);
+
+        let first: serde_json::Value =
+            serde_json::from_str(&core.sampler_trigger_note_json(69)).expect("trigger JSON");
+        assert_eq!(first["layer_name"], "A");
+        assert_eq!(first["root_pitch"], 69);
+        let rr: serde_json::Value =
+            serde_json::from_str(&core.sampler_set_round_robin_json(true))
+                .expect("round robin JSON");
+        assert_eq!(rr["ok"], true);
+        assert_eq!(rr["round_robin"], true);
+        assert_eq!(rr["next_layer"], "A");
+        let a: serde_json::Value =
+            serde_json::from_str(&core.sampler_trigger_note_json(69)).expect("trigger JSON");
+        assert_eq!(a["layer_name"], "A");
+        assert_eq!(a["root_pitch"], 69);
+        let b: serde_json::Value =
+            serde_json::from_str(&core.sampler_trigger_note_json(69)).expect("trigger JSON");
+        assert_eq!(b["layer_name"], "B");
+        assert_eq!(b["root_pitch"], 57);
+        let next_a: serde_json::Value =
+            serde_json::from_str(&core.sampler_trigger_note_json(69)).expect("trigger JSON");
+        assert_eq!(next_a["layer_name"], "A");
+
+        // Clearing resets both layers and round robin.
+        let _ = core.sampler_clear_json();
+        let state: serde_json::Value =
+            serde_json::from_str(&core.sampler_state_json()).expect("state JSON");
+        assert_eq!(state["loaded"], false);
+        assert_eq!(state["round_robin"], false);
+        assert_eq!(state["layers"][0]["loaded"], false);
+        assert_eq!(state["layers"][1]["loaded"], false);
+
+        // Layer B alone also triggers and reports as the active layer.
+        let loaded_b: serde_json::Value = serde_json::from_str(
+            &core.sampler_load_layer_json(1, second_track, second_region),
+        )
+        .expect("load JSON");
+        assert_eq!(loaded_b["ok"], true);
+        let state: serde_json::Value =
+            serde_json::from_str(&core.sampler_state_json()).expect("state JSON");
+        assert_eq!(state["loaded"], true);
+        assert_eq!(state["active_layer"], "B");
+        assert_eq!(state["root_pitch"], 57);
+        let b_only: serde_json::Value =
+            serde_json::from_str(&core.sampler_trigger_note_json(69)).expect("trigger JSON");
+        assert_eq!(b_only["layer_name"], "B");
+        assert_eq!(b_only["root_pitch"], 57);
+        let _ = std::fs::remove_file(&first_path);
+        let _ = std::fs::remove_file(&second_path);
     }
 
     #[test]

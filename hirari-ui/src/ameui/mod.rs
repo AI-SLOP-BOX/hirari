@@ -1410,6 +1410,7 @@ pub struct HirariAmeApp {
     sampler_start: State<f32>,
     sampler_end: State<f32>,
     sampler_reverse: State<bool>,
+    sampler_round_robin: State<bool>,
     /// MIDI-page Arpeggiator panel toggle, status line and pattern settings.
     show_arpeggiator: State<bool>,
     arpeggiator_status: State<String>,
@@ -2193,6 +2194,7 @@ pub fn create_app(
         sampler_start: context.state(0.0f32),
         sampler_end: context.state(1.0f32),
         sampler_reverse: context.state(false),
+        sampler_round_robin: context.state(false),
         show_arpeggiator: context.state(false),
         arpeggiator_status: context.state("ARPEGGIATOR READY".to_owned()),
         arp_rate_index: context.state(2u32),
