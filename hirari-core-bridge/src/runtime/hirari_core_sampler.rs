@@ -12,6 +12,9 @@ pub(crate) struct SamplerState {
     filter_mode: u32,
     filter_cutoff_hz: f32,
     filter_resonance: f32,
+    sample_start: f32,
+    sample_end: f32,
+    reverse: bool,
     name: String,
 }
 
@@ -31,6 +34,9 @@ impl SamplerState {
             filter_mode: 0,
             filter_cutoff_hz: 20_000.0,
             filter_resonance: 0.0,
+            sample_start: 0.0,
+            sample_end: 1.0,
+            reverse: false,
             name: String::new(),
         }
     }
@@ -302,6 +308,9 @@ impl HirariCore {
             filter_mode,
             filter_cutoff_hz,
             filter_resonance,
+            sample_start,
+            sample_end,
+            reverse,
         ) = (
             state.loop_enabled,
             state.attack_ms,
@@ -311,6 +320,9 @@ impl HirariCore {
             state.filter_mode,
             state.filter_cutoff_hz,
             state.filter_resonance,
+            state.sample_start,
+            state.sample_end,
+            state.reverse,
         );
         *state = SamplerState {
             samples,
@@ -326,6 +338,9 @@ impl HirariCore {
             filter_mode,
             filter_cutoff_hz,
             filter_resonance,
+            sample_start,
+            sample_end,
+            reverse,
             name: name.clone(),
         };
         serde_json::json!({
@@ -368,6 +383,9 @@ impl HirariCore {
                 "filter_name": sampler_filter_mode_name(state.filter_mode),
                 "filter_cutoff_hz": state.filter_cutoff_hz,
                 "filter_resonance": state.filter_resonance,
+                "sample_start": state.sample_start,
+                "sample_end": state.sample_end,
+                "reverse": state.reverse,
                 "name": "",
             })
             .to_string();
@@ -391,6 +409,9 @@ impl HirariCore {
             "filter_name": sampler_filter_mode_name(state.filter_mode),
             "filter_cutoff_hz": state.filter_cutoff_hz,
             "filter_resonance": state.filter_resonance,
+            "sample_start": state.sample_start,
+            "sample_end": state.sample_end,
+            "reverse": state.reverse,
             "name": state.name,
         })
         .to_string()
@@ -413,6 +434,9 @@ impl HirariCore {
             filter_mode,
             filter_cutoff_hz,
             filter_resonance,
+            sample_start,
+            sample_end,
+            reverse,
         ) = {
             let Ok(state) = self.sampler.lock() else {
                 return sampler_error_json("sampler_unavailable");
@@ -433,13 +457,28 @@ impl HirariCore {
                 state.filter_mode,
                 state.filter_cutoff_hz,
                 state.filter_resonance,
+                state.sample_start,
+                state.sample_end,
+                state.reverse,
             )
         };
+        let total_frames = samples.len();
+        let start_frame = ((sample_start.clamp(0.0, 1.0) * total_frames as f32).floor() as usize)
+            .min(total_frames.saturating_sub(1));
+        let end_frame = ((sample_end.clamp(0.0, 1.0) * total_frames as f32).ceil() as usize)
+            .clamp(start_frame.saturating_add(1), total_frames);
+        if start_frame >= end_frame {
+            return sampler_error_json("empty_sample");
+        }
+        let mut source = samples[start_frame..end_frame].to_vec();
+        if reverse {
+            source.reverse();
+        }
         let ratio = 2.0_f64.powf((f64::from(pitch) - f64::from(root_pitch)) / 12.0);
         if !ratio.is_finite() || ratio <= 0.0 {
             return sampler_error_json("invalid_pitch");
         }
-        let output_len = ((samples.len() as f64) / ratio).ceil() as usize;
+        let output_len = ((source.len() as f64) / ratio).ceil() as usize;
         if output_len == 0 {
             return sampler_error_json("empty_sample");
         }
@@ -447,14 +486,14 @@ impl HirariCore {
         let output_len = output_len.min(MAX_OUTPUT_FRAMES);
         let mut pitched = Vec::with_capacity(output_len);
         let mut cursor = 0.0_f64;
-        let last = samples.len() - 1;
+        let last = source.len() - 1;
         for _ in 0..output_len {
             let index = cursor as usize;
             if index > last {
                 break;
             }
-            let a = samples[index];
-            let b = samples.get(index + 1).copied().unwrap_or(a);
+            let a = source[index];
+            let b = source.get(index + 1).copied().unwrap_or(a);
             let fraction = (cursor - index as f64) as f32;
             pitched.push(a + (b - a) * fraction);
             cursor += ratio;
@@ -499,6 +538,9 @@ impl HirariCore {
             "peak": peak,
             "filter_mode": filter_mode,
             "filter_name": sampler_filter_mode_name(filter_mode),
+            "sample_start": sample_start,
+            "sample_end": sample_end,
+            "reverse": reverse,
         })
         .to_string()
     }
@@ -566,6 +608,35 @@ impl HirariCore {
         .to_string()
     }
 
+    pub fn sampler_set_bounds_json(
+        &self,
+        start: f32,
+        end: f32,
+        reverse: bool,
+    ) -> String {
+        if !start.is_finite()
+            || !end.is_finite()
+            || !(0.0..=1.0).contains(&start)
+            || !(0.0..=1.0).contains(&end)
+            || end <= start
+        {
+            return sampler_error_json("invalid_bounds");
+        }
+        let Ok(mut state) = self.sampler.lock() else {
+            return sampler_error_json("sampler_unavailable");
+        };
+        state.sample_start = start;
+        state.sample_end = end;
+        state.reverse = reverse;
+        serde_json::json!({
+            "ok": true,
+            "sample_start": start,
+            "sample_end": end,
+            "reverse": reverse,
+        })
+        .to_string()
+    }
+
     pub fn sampler_set_filter_json(&self, mode: u32, cutoff_hz: f32, resonance: f32) -> String {
         if mode > SAMPLER_FILTER_BP
             || !cutoff_hz.is_finite()
@@ -629,6 +700,170 @@ mod sampler_tests {
             wav.extend_from_slice(&pcm.to_le_bytes());
         }
         std::fs::write(path, wav).expect("sampler wav must be writable");
+    }
+
+    fn write_split_amplitude_wav(
+        path: &std::path::Path,
+        frequency: f64,
+        frames: u32,
+        first_amp: f64,
+        second_amp: f64,
+    ) {
+        let sample_rate = 48_000.0_f64;
+        let mut wav = Vec::with_capacity(44 + frames as usize * 2);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + frames * 2).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&96_000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(frames * 2).to_le_bytes());
+        for frame in 0..frames {
+            let time = f64::from(frame) / sample_rate;
+            let amp = if frame < frames / 2 {
+                first_amp
+            } else {
+                second_amp
+            };
+            let sample = (2.0 * std::f64::consts::PI * frequency * time).sin() * amp;
+            let pcm = (sample * 32_767.0) as i16;
+            wav.extend_from_slice(&pcm.to_le_bytes());
+        }
+        std::fs::write(path, wav).expect("sampler wav must be writable");
+    }
+
+    #[test]
+    fn sampler_sample_bounds_and_reverse_shape_the_triggered_sample() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        assert!(core.apply_audio_config(48_000, 512));
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        let path = std::env::temp_dir().join(format!(
+            "hirari-sampler-bounds-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        write_split_amplitude_wav(&path, 440.0, 4_800, 0.6, 0.2);
+        assert!(core.add_region(track, path.to_str().expect("path"), 0.0));
+        let layout: serde_json::Value =
+            serde_json::from_str(&core.get_project_layout_json()).expect("layout JSON");
+        let region = layout
+            .as_array()
+            .and_then(|tracks| tracks.first())
+            .and_then(|track| track.get("regions"))
+            .and_then(serde_json::Value::as_array)
+            .and_then(|regions| regions.first())
+            .and_then(|region| region.get("id"))
+            .and_then(serde_json::Value::as_u64)
+            .expect("region id") as u32;
+        let loaded: serde_json::Value =
+            serde_json::from_str(&core.sampler_load_region_json(track, region)).expect("load JSON");
+        assert_eq!(loaded["ok"], true, "{loaded}");
+        let initial: serde_json::Value =
+            serde_json::from_str(&core.sampler_state_json()).expect("state JSON");
+        assert_eq!(initial["sample_start"], 0.0);
+        assert_eq!(initial["sample_end"], 1.0);
+        assert_eq!(initial["reverse"], false);
+        let raw: serde_json::Value =
+            serde_json::from_str(&core.sampler_trigger_note_json(69)).expect("trigger JSON");
+        assert_eq!(raw["frames"], 4_800);
+        let raw_peak = raw["peak"].as_f64().expect("peak");
+        assert!((raw_peak - 0.6).abs() < 0.05, "raw peak {raw_peak}");
+
+        let first_half: serde_json::Value =
+            serde_json::from_str(&core.sampler_set_bounds_json(0.0, 0.5, false))
+                .expect("bounds JSON");
+        assert_eq!(first_half["ok"], true);
+        let first: serde_json::Value =
+            serde_json::from_str(&core.sampler_trigger_note_json(69)).expect("trigger JSON");
+        assert_eq!(first["frames"], 2_400);
+        let first_peak = first["peak"].as_f64().expect("peak");
+        assert!((first_peak - 0.6).abs() < 0.05, "first peak {first_peak}");
+
+        assert!(serde_json::from_str::<serde_json::Value>(
+            &core.sampler_set_bounds_json(0.5, 1.0, false)
+        )
+        .expect("bounds JSON")["ok"]
+            == true);
+        let second: serde_json::Value =
+            serde_json::from_str(&core.sampler_trigger_note_json(69)).expect("trigger JSON");
+        assert_eq!(second["frames"], 2_400);
+        let second_peak = second["peak"].as_f64().expect("peak");
+        assert!((second_peak - 0.2).abs() < 0.05, "second peak {second_peak}");
+
+        for invalid in [
+            core.sampler_set_bounds_json(0.5, 0.5, false),
+            core.sampler_set_bounds_json(0.75, 0.25, false),
+            core.sampler_set_bounds_json(-0.1, 0.5, false),
+            core.sampler_set_bounds_json(0.0, 1.1, false),
+            core.sampler_set_bounds_json(f32::NAN, 1.0, false),
+        ] {
+            let parsed: serde_json::Value =
+                serde_json::from_str(&invalid).expect("bounds JSON");
+            assert_eq!(parsed["code"], "invalid_bounds", "{parsed}");
+        }
+        let state: serde_json::Value =
+            serde_json::from_str(&core.sampler_state_json()).expect("state JSON");
+        assert_eq!(state["sample_start"], 0.5);
+        assert_eq!(state["sample_end"], 1.0);
+
+        // With a full-length attack ramp, reversing the sample changes which
+        // amplitude half is attenuated: normal peaks near 0.3, reversed near 0.6.
+        assert!(serde_json::from_str::<serde_json::Value>(
+            &core.sampler_set_envelope_json(100.0, 0.0, 1.0, 0.0)
+        )
+        .expect("envelope JSON")["ok"]
+            == true);
+        assert!(serde_json::from_str::<serde_json::Value>(
+            &core.sampler_set_bounds_json(0.0, 1.0, false)
+        )
+        .expect("bounds JSON")["ok"]
+            == true);
+        let normal: serde_json::Value =
+            serde_json::from_str(&core.sampler_trigger_note_json(69)).expect("trigger JSON");
+        let normal_peak = normal["peak"].as_f64().expect("peak");
+        let reversed: serde_json::Value =
+            serde_json::from_str(&core.sampler_set_bounds_json(0.0, 1.0, true))
+                .expect("bounds JSON");
+        assert_eq!(reversed["reverse"], true);
+        let flipped: serde_json::Value =
+            serde_json::from_str(&core.sampler_trigger_note_json(69)).expect("trigger JSON");
+        let flipped_peak = flipped["peak"].as_f64().expect("peak");
+        assert!(
+            flipped_peak > normal_peak + 0.15,
+            "normal peak {normal_peak}, reversed peak {flipped_peak}"
+        );
+
+        // Reloading a region keeps bounds and reverse.
+        assert!(serde_json::from_str::<serde_json::Value>(
+            &core.sampler_set_bounds_json(0.25, 0.75, true)
+        )
+        .expect("bounds JSON")["ok"]
+            == true);
+        let reloaded: serde_json::Value =
+            serde_json::from_str(&core.sampler_load_region_json(track, region)).expect("load JSON");
+        assert_eq!(reloaded["ok"], true);
+        let state: serde_json::Value =
+            serde_json::from_str(&core.sampler_state_json()).expect("state JSON");
+        assert_eq!(state["sample_start"], 0.25);
+        assert_eq!(state["sample_end"], 0.75);
+        assert_eq!(state["reverse"], true);
+        let _ = core.sampler_clear_json();
+        let state: serde_json::Value =
+            serde_json::from_str(&core.sampler_state_json()).expect("state JSON");
+        assert_eq!(state["sample_start"], 0.0);
+        assert_eq!(state["sample_end"], 1.0);
+        assert_eq!(state["reverse"], false);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

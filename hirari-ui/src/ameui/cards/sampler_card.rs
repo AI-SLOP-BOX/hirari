@@ -36,6 +36,41 @@ fn sampler_filter_cutoff_label(hz: f32) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn apply_sampler_bounds(
+    core: &HirariCore,
+    start_state: &State<f32>,
+    end_state: &State<f32>,
+    reverse_state: &State<bool>,
+    status: &State<String>,
+    start: f32,
+    end: f32,
+    reverse: bool,
+) -> bool {
+    let response = core.sampler_set_bounds_json(start, end, reverse);
+    let parsed: serde_json::Value =
+        serde_json::from_str(&response).unwrap_or(serde_json::Value::Null);
+    if parsed["ok"].as_bool().unwrap_or(false) {
+        start_state.set(start);
+        end_state.set(end);
+        reverse_state.set(reverse);
+        status.set(format!(
+            "SAMPLER RANGE {:.0}–{:.0}%{}",
+            start * 100.0,
+            end * 100.0,
+            if reverse { " REV" } else { "" }
+        ));
+        true
+    } else {
+        let code = parsed["code"]
+            .as_str()
+            .unwrap_or("failed")
+            .to_ascii_uppercase();
+        status.set(format!("SAMPLER: {code}"));
+        false
+    }
+}
+
 impl HirariAmeApp {
     pub(crate) fn sampler_card_view(&self) -> View {
         let state_json = self
@@ -56,6 +91,9 @@ impl HirariAmeApp {
         let cutoff_norm = self.sampler_cutoff.get().clamp(0.0, 1.0);
         let cutoff_hz = sampler_filter_cutoff_hz(cutoff_norm);
         let resonance = self.sampler_resonance.get().clamp(0.0, 1.0);
+        let sample_start = self.sampler_start.get().clamp(0.0, 1.0);
+        let sample_end = self.sampler_end.get().clamp(0.0, 1.0);
+        let sample_reverse = self.sampler_reverse.get();
 
         let load_core = self.core.clone();
         let load_clip = self.selected_clip.clone();
@@ -101,6 +139,9 @@ impl HirariAmeApp {
         let clear_mode = self.sampler_filter_mode.clone();
         let clear_cutoff = self.sampler_cutoff.clone();
         let clear_resonance = self.sampler_resonance.clone();
+        let clear_start = self.sampler_start.clone();
+        let clear_end = self.sampler_end.clone();
+        let clear_reverse = self.sampler_reverse.clone();
         let clear_button = ButtonView::new("CLEAR")
             .action_id("sampler.clear")
             .secondary()
@@ -117,6 +158,9 @@ impl HirariAmeApp {
                     clear_mode.set(0);
                     clear_cutoff.set(1.0);
                     clear_resonance.set(0.0);
+                    clear_start.set(0.0);
+                    clear_end.set(1.0);
+                    clear_reverse.set(false);
                     clear_status.set("SAMPLER CLEARED".to_owned());
                 } else {
                     clear_status.set("SAMPLER CLEAR FAILED".to_owned());
@@ -334,6 +378,85 @@ impl HirariAmeApp {
                 }
             });
 
+        let start_core = self.core.clone();
+        let start_state = self.sampler_start.clone();
+        let start_end_state = self.sampler_end.clone();
+        let start_reverse_state = self.sampler_reverse.clone();
+        let start_status = self.sampler_status.clone();
+        let start_slider = SliderView::new(sample_start, 0.0, 1.0)
+            .action_id("sampler.sample_start")
+            .on_change(move |value| {
+                let Some(core) = &start_core else {
+                    return;
+                };
+                let end = start_end_state.get().clamp(0.0, 1.0);
+                let start = value.clamp(0.0, (end - 0.01).max(0.0));
+                let _ = apply_sampler_bounds(
+                    core,
+                    &start_state,
+                    &start_end_state,
+                    &start_reverse_state,
+                    &start_status,
+                    start,
+                    end,
+                    start_reverse_state.get(),
+                );
+            });
+        let end_core = self.core.clone();
+        let end_start_state = self.sampler_start.clone();
+        let end_state = self.sampler_end.clone();
+        let end_reverse_state = self.sampler_reverse.clone();
+        let end_status = self.sampler_status.clone();
+        let end_slider = SliderView::new(sample_end, 0.0, 1.0)
+            .action_id("sampler.sample_end")
+            .on_change(move |value| {
+                let Some(core) = &end_core else {
+                    return;
+                };
+                let start = end_start_state.get().clamp(0.0, 1.0);
+                let end = value.clamp((start + 0.01).min(1.0), 1.0);
+                let _ = apply_sampler_bounds(
+                    core,
+                    &end_start_state,
+                    &end_state,
+                    &end_reverse_state,
+                    &end_status,
+                    start,
+                    end,
+                    end_reverse_state.get(),
+                );
+            });
+        let reverse_core = self.core.clone();
+        let reverse_start_state = self.sampler_start.clone();
+        let reverse_end_state = self.sampler_end.clone();
+        let reverse_state = self.sampler_reverse.clone();
+        let reverse_status = self.sampler_status.clone();
+        let reverse_button = ButtonView::new(if sample_reverse {
+            "REVERSE ON"
+        } else {
+            "REVERSE OFF"
+        })
+        .action_id("sampler.reverse_toggle")
+        .secondary()
+        .tooltip("Toggle reverse playback of the trimmed sampler range")
+        .on_press(move |_| {
+            let Some(core) = &reverse_core else {
+                reverse_status.set("SAMPLER UNAVAILABLE".to_owned());
+                return;
+            };
+            let next = !reverse_state.get();
+            let _ = apply_sampler_bounds(
+                core,
+                &reverse_start_state,
+                &reverse_end_state,
+                &reverse_state,
+                &reverse_status,
+                reverse_start_state.get().clamp(0.0, 1.0),
+                reverse_end_state.get().clamp(0.0, 1.0),
+                next,
+            );
+        });
+
         let mut rows = vec![View::HStack(vec![
             icon("synth"),
             View::Text("SAMPLER".to_owned()),
@@ -395,6 +518,21 @@ impl HirariAmeApp {
                     .frame(Some(150), Some(24))
                     .with_accessibility_name("Sampler filter resonance"),
                 View::Caption(format!("{:.0}%", resonance * 100.0)),
+            ]));
+            rows.push(View::HStack(vec![
+                View::Text("START".to_owned()).font_size(10),
+                View::from(start_slider)
+                    .frame(Some(150), Some(24))
+                    .with_accessibility_name("Sampler sample start"),
+                View::Caption(format!("{:.0}%", sample_start * 100.0)),
+            ]));
+            rows.push(View::HStack(vec![
+                View::Text("END".to_owned()).font_size(10),
+                View::from(end_slider)
+                    .frame(Some(150), Some(24))
+                    .with_accessibility_name("Sampler sample end"),
+                View::Caption(format!("{:.0}%", sample_end * 100.0)),
+                reverse_button.into(),
             ]));
         } else {
             rows.push(View::Caption(
@@ -571,6 +709,33 @@ mod tests {
                 assert!(harness.click_button(filter).unwrap());
                 assert_eq!(harness.app().sampler_status.get(), "SAMPLER FILTER HP");
                 harness.refresh().unwrap();
+                let start_slider = find_slider_by_action(harness.tree(), "sampler.sample_start")
+                    .expect("start slider must paint");
+                assert!(harness.drag_slider_to(start_slider, 0.25).unwrap());
+                assert_eq!(harness.app().sampler_status.get(), "SAMPLER RANGE 25–100%");
+                assert!((harness.app().sampler_start.get() - 0.25).abs() < 0.01);
+                harness.refresh().unwrap();
+                let end_slider = find_slider_by_action(harness.tree(), "sampler.sample_end")
+                    .expect("end slider must paint");
+                assert!(harness.drag_slider_to(end_slider, 0.75).unwrap());
+                assert_eq!(harness.app().sampler_status.get(), "SAMPLER RANGE 25–75%");
+                assert!((harness.app().sampler_end.get() - 0.75).abs() < 0.01);
+                harness.refresh().unwrap();
+                let reverse = harness
+                    .find_button_by_action("sampler.reverse_toggle")
+                    .expect("REVERSE button must paint");
+                assert!(harness.click_button(reverse).unwrap());
+                assert_eq!(
+                    harness.app().sampler_status.get(),
+                    "SAMPLER RANGE 25–75% REV"
+                );
+                assert!(harness.app().sampler_reverse.get());
+                let state: serde_json::Value =
+                    serde_json::from_str(&core.sampler_state_json()).expect("state JSON");
+                assert_eq!(state["sample_start"], 0.25);
+                assert_eq!(state["sample_end"], 0.75);
+                assert_eq!(state["reverse"], true);
+                harness.refresh().unwrap();
                 let clear = harness
                     .find_button_by_action("sampler.clear")
                     .expect("CLEAR button must paint");
@@ -579,10 +744,16 @@ mod tests {
                 assert_eq!(harness.app().sampler_filter_mode.get(), 0);
                 assert_eq!(harness.app().sampler_cutoff.get(), 1.0);
                 assert_eq!(harness.app().sampler_resonance.get(), 0.0);
+                assert_eq!(harness.app().sampler_start.get(), 0.0);
+                assert_eq!(harness.app().sampler_end.get(), 1.0);
+                assert!(!harness.app().sampler_reverse.get());
                 let state: serde_json::Value =
                     serde_json::from_str(&core.sampler_state_json()).expect("state JSON");
                 assert_eq!(state["filter_name"], "OFF");
                 assert_eq!(state["filter_cutoff_hz"], 20_000.0);
+                assert_eq!(state["sample_start"], 0.0);
+                assert_eq!(state["sample_end"], 1.0);
+                assert_eq!(state["reverse"], false);
                 let _ = std::fs::remove_file(&path);
             })
             .unwrap()
