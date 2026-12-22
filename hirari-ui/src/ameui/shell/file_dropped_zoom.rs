@@ -10,6 +10,7 @@ pub(in crate::ameui) enum DropImportKind {
     Audio,
     Midi,
     MusicXml,
+    ReaperProject,
     Video,
 }
 
@@ -26,6 +27,8 @@ pub(in crate::ameui) fn drop_import_kind(path: &str) -> DropImportKind {
         || extension.eq_ignore_ascii_case("xml")
     {
         DropImportKind::MusicXml
+    } else if extension.eq_ignore_ascii_case("rpp") {
+        DropImportKind::ReaperProject
     } else if extension.eq_ignore_ascii_case("mp4")
         || extension.eq_ignore_ascii_case("mov")
         || extension.eq_ignore_ascii_case("mkv")
@@ -71,6 +74,50 @@ impl HirariAmeApp {
                 }
                 let diagnostic = core.import_musicxml_file_diagnostic_json(path);
                 self.report_note_import_result(&core, &diagnostic, "MusicXML");
+                return;
+            }
+            DropImportKind::ReaperProject => {
+                if self.arrange_locked.get() {
+                    self.set_transport_feedback("Arrange is locked".to_owned());
+                    return;
+                }
+                let diagnostic = core.import_reaper_project_diagnostic_json(path);
+                let value: serde_json::Value =
+                    serde_json::from_str(&diagnostic).unwrap_or_default();
+                if value.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
+                    self.refresh_arrange_state(&core);
+                    self.markers.set(parse_markers(&core.markers_json()));
+                    let tracks = value
+                        .get("tracks")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0);
+                    let regions = value
+                        .get("regions")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0);
+                    let markers = value
+                        .get("markers")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0);
+                    let missing = value
+                        .get("missing_files")
+                        .and_then(serde_json::Value::as_array)
+                        .map_or(0, Vec::len);
+                    self.status.set(format!(
+                        "REAPER PROJECT IMPORTED: {tracks} TRACKS · {regions} REGIONS · {markers} MARKERS"
+                    ));
+                    self.set_transport_feedback(if missing > 0 {
+                        format!("REAPER import: {missing} missing audio file(s)")
+                    } else {
+                        "REAPER import complete".to_owned()
+                    });
+                } else {
+                    let code = value
+                        .get("code")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("failed");
+                    self.set_transport_feedback(format!("REAPER import failed: {code}"));
+                }
                 return;
             }
             DropImportKind::Video => {
@@ -246,6 +293,51 @@ mod tests {
         assert_eq!(drop_import_kind("score.musicxml"), DropImportKind::MusicXml);
         assert_eq!(drop_import_kind("score.mxl"), DropImportKind::MusicXml);
         assert_eq!(drop_import_kind("score.xml"), DropImportKind::MusicXml);
+        assert_eq!(
+            drop_import_kind("session.rpp"),
+            DropImportKind::ReaperProject
+        );
+        assert_eq!(
+            drop_import_kind("SESSION.RPP"),
+            DropImportKind::ReaperProject
+        );
+    }
+
+    #[test]
+    fn dropped_reaper_project_imports_tracks_and_reports_missing_audio() {
+        let base = std::env::temp_dir().join(format!("hirari-reaper-drop-{}", std::process::id()));
+        std::fs::create_dir_all(&base).expect("temp dir must create");
+        let rpp = base.join("session.RPP");
+        std::fs::write(
+            &rpp,
+            r#"<REAPER_PROJECT 0.1 "7.0/linux-x86_64" 123
+  <TRACK {GUID-1}
+    NAME "Dropped Drums"
+    <ITEM
+      POSITION 0
+      LENGTH 1
+      <SOURCE WAVE
+        FILE "absent.wav"
+      >
+    >
+  >
+>
+"#,
+        )
+        .expect("rpp must write");
+        let (mut app, core) = drop_app();
+        app.on_file_dropped(&rpp.to_string_lossy(), None, None);
+        let layout: serde_json::Value =
+            serde_json::from_str(&core.get_project_layout_json()).expect("layout JSON");
+        let tracks = layout.as_array().expect("track list");
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0]["name"], "Dropped Drums");
+        assert!(app.status.get().starts_with("REAPER PROJECT IMPORTED:"));
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("REAPER import: 1 missing audio file(s)")
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

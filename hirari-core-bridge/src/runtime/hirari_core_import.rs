@@ -2210,3 +2210,555 @@ mod import_tests {
         );
     }
 }
+
+
+// ---------------------------------------------------------------------------
+// REAPER project (.RPP) migration import
+// ---------------------------------------------------------------------------
+
+struct ReaperRppItem {
+    position: f64,
+    file: Option<String>,
+}
+
+impl Default for ReaperRppItem {
+    fn default() -> Self {
+        Self {
+            position: 0.0,
+            file: None,
+        }
+    }
+}
+
+struct ReaperRppTrack {
+    name: String,
+    volume: f32,
+    pan: f32,
+    mute: bool,
+    solo: bool,
+    items: Vec<ReaperRppItem>,
+}
+
+impl Default for ReaperRppTrack {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            volume: 1.0,
+            pan: 0.0,
+            mute: false,
+            solo: false,
+            items: Vec::new(),
+        }
+    }
+}
+
+struct ParsedReaperProject {
+    tempo: Option<f64>,
+    tracks: Vec<ReaperRppTrack>,
+    markers: Vec<(u32, String, f64)>,
+}
+
+/// Splits one RPP line into tokens, keeping double-quoted strings
+/// together and unescaping backslash escapes inside quotes.
+fn rpp_tokens(line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for ch in line.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            continue;
+        }
+        if ch.is_whitespace() && !in_quotes {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(ch);
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn rpp_clean_text(text: &str) -> String {
+    text.chars()
+        .filter(|character| !character.is_control() || *character == ' ')
+        .take(256)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+/// Minimal REAPER `.RPP` reader: tempo, track names/volume/pan/
+/// mute/solo, WAVE item placement, and top-level markers. It reads the
+/// text tree block by block; anything outside the supported fields is
+/// skipped instead of failing the import.
+fn parse_reaper_project_text(text: &str) -> Result<ParsedReaperProject, (&'static str, String)> {
+    let mut project = ParsedReaperProject {
+        tempo: None,
+        tracks: Vec::new(),
+        markers: Vec::new(),
+    };
+    let mut stack: Vec<&'static str> = Vec::new();
+    let mut current_track: Option<ReaperRppTrack> = None;
+    let mut current_item: Option<ReaperRppItem> = None;
+    let mut saw_header = false;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('<') {
+            let tokens = rpp_tokens(line);
+            let head = tokens
+                .first()
+                .map(|token| token.trim_start_matches('<').to_uppercase())
+                .unwrap_or_default();
+            if head == "REAPER_PROJECT" {
+                saw_header = true;
+                stack.push("PROJECT");
+            } else if head == "TRACK" {
+                current_track = Some(ReaperRppTrack::default());
+                stack.push("TRACK");
+            } else if head == "ITEM" {
+                current_item = Some(ReaperRppItem::default());
+                stack.push("ITEM");
+            } else if head == "SOURCE" {
+                let audio = tokens.iter().skip(1).any(|token| {
+                    matches!(
+                        token.to_uppercase().as_str(),
+                        "WAVE" | "FLAC" | "MP3" | "OGG" | "VORBIS" | "AIFF" | "WAV"
+                    )
+                });
+                stack.push(if audio { "SOURCE_AUDIO" } else { "SOURCE_OTHER" });
+            } else {
+                stack.push("OTHER");
+            }
+            continue;
+        }
+        if line.starts_with('>') {
+            if let Some(kind) = stack.pop() {
+                if kind == "ITEM" {
+                    if let (Some(item), Some(track)) = (current_item.take(), current_track.as_mut()) {
+                        if track.items.len() < 2048 {
+                            track.items.push(item);
+                        }
+                    }
+                } else if kind == "TRACK" {
+                    if let Some(track) = current_track.take() {
+                        if project.tracks.len() < 256 {
+                            project.tracks.push(track);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        let tokens = rpp_tokens(line);
+        let Some(keyword) = tokens.first().map(String::as_str) else {
+            continue;
+        };
+        let context = stack.last().copied();
+        match keyword {
+            "TEMPO" if stack.len() == 1 => {
+                if let Some(bpm) = tokens.get(1).and_then(|value| value.parse::<f64>().ok()) {
+                    if bpm.is_finite() && (20.0..=300.0).contains(&bpm) {
+                        project.tempo = Some(bpm);
+                    }
+                }
+            }
+            "MARKER" if stack.len() == 1 && tokens.len() >= 3 => {
+                let id = tokens
+                    .get(1)
+                    .and_then(|value| value.parse::<u32>().ok())
+                    .unwrap_or(0);
+                let position = tokens
+                    .get(2)
+                    .and_then(|value| value.parse::<f64>().ok())
+                    .unwrap_or(-1.0);
+                if id > 0 && position.is_finite() && position >= 0.0 {
+                    let label = tokens
+                        .get(3)
+                        .map(|value| rpp_clean_text(value))
+                        .filter(|value| !value.is_empty())
+                        .unwrap_or_else(|| format!("Mark {id}"));
+                    if project.markers.len() < 256 {
+                        project.markers.push((id, label, position));
+                    }
+                }
+            }
+            "NAME" if context == Some("TRACK") => {
+                if let Some(track) = current_track.as_mut() {
+                    let name = tokens[1..].join(" ");
+                    if !name.trim().is_empty() {
+                        track.name = rpp_clean_text(&name);
+                    }
+                }
+            }
+            "VOLPAN" if context == Some("TRACK") && tokens.len() >= 3 => {
+                if let Some(track) = current_track.as_mut() {
+                    if let Ok(volume) = tokens[1].parse::<f32>() {
+                        if volume.is_finite() {
+                            track.volume = volume.clamp(0.0, 4.0);
+                        }
+                    }
+                    if let Ok(pan) = tokens[2].parse::<f32>() {
+                        if pan.is_finite() {
+                            track.pan = pan.clamp(-1.0, 1.0);
+                        }
+                    }
+                }
+            }
+            "MUTESOLO" if context == Some("TRACK") && tokens.len() >= 3 => {
+                if let Some(track) = current_track.as_mut() {
+                    track.mute = tokens[1] == "1";
+                    track.solo = tokens[2] == "1";
+                }
+            }
+            "POSITION" if context == Some("ITEM") => {
+                if let Some(item) = current_item.as_mut() {
+                    if let Some(position) = tokens.get(1).and_then(|value| value.parse::<f64>().ok())
+                    {
+                        if position.is_finite() && position >= 0.0 {
+                            item.position = position;
+                        }
+                    }
+                }
+            }
+            "FILE" if context == Some("SOURCE_AUDIO") => {
+                if let Some(item) = current_item.as_mut() {
+                    let path = tokens[1..].join(" ").trim().to_owned();
+                    if !path.is_empty() {
+                        item.file = Some(path);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !saw_header && stack.is_empty() && project.tracks.is_empty() {
+        return Err(("not_reaper_project", "the file is not a REAPER project".to_owned()));
+    }
+    if !saw_header {
+        return Err(("not_reaper_project", "the file is not a REAPER project".to_owned()));
+    }
+    Ok(project)
+}
+
+fn rpp_resolve_audio_path(rpp_path: &str, file: &str) -> std::path::PathBuf {
+    let normalized = file.replace('\\', "/");
+    let candidate = std::path::PathBuf::from(&normalized);
+    if candidate.is_absolute() {
+        candidate
+    } else {
+        std::path::Path::new(rpp_path)
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join(candidate)
+    }
+}
+
+impl HirariCore {
+    /// Imports a REAPER `.RPP` project as a migration aid: track names,
+    /// volume/pan/mute/solo, WAVE item placement (relative paths
+    /// resolved against the RPP folder), top-level tempo, and markers.
+    /// One undo transaction named `Import REAPER Project`.
+    pub fn import_reaper_project_diagnostic_json(&self, path: &str) -> String {
+        match self.import_reaper_project_inner(path) {
+            Ok(value) => value.to_string(),
+            Err(failure) => serde_json::json!({
+                "ok": false,
+                "code": failure.code,
+                "message": failure.message,
+                "retryable": failure.retryable,
+            })
+            .to_string(),
+        }
+    }
+
+    fn import_reaper_project_inner(
+        &self,
+        path: &str,
+    ) -> Result<serde_json::Value, NoteImportFailure> {
+        if path.trim().is_empty() || path.contains('\0') {
+            return Err(NoteImportFailure::new(
+                "invalid_import_path",
+                "REAPER project path is required",
+            ));
+        }
+        let text = std::fs::read_to_string(path).map_err(|error| {
+            NoteImportFailure::new(
+                "read_failed",
+                format!("REAPER project could not be read: {error}"),
+            )
+        })?;
+        let parsed = parse_reaper_project_text(&text)
+            .map_err(|(code, message)| NoteImportFailure::new(code, message))?;
+        if parsed.tracks.is_empty() && parsed.markers.is_empty() {
+            return Err(NoteImportFailure::new(
+                "empty_import",
+                "the REAPER project contains nothing to import",
+            ));
+        }
+        if self.engine_opt().is_none() {
+            return Err(NoteImportFailure::retryable(
+                "engine_unavailable",
+                "audio engine unavailable",
+            ));
+        }
+        let engine = match self.engine_opt() {
+            Some(engine) => engine,
+            None => {
+                return Err(NoteImportFailure::retryable(
+                    "engine_unavailable",
+                    "audio engine unavailable",
+                ))
+            }
+        };
+        if engine.is_undo_transaction_active() {
+            return Err(NoteImportFailure::retryable(
+                "undo_transaction_active",
+                "finish the current edit before importing",
+            ));
+        }
+        self.begin_undo_transaction("Import REAPER Project");
+        if !engine.is_undo_transaction_active() {
+            return Err(NoteImportFailure::retryable(
+                "transaction_rejected",
+                "the import undo transaction could not be opened",
+            ));
+        }
+        let fail = |failure: NoteImportFailure| {
+            let _ = self.abort_undo_transaction();
+            failure
+        };
+        let sample_rate = self.get_sample_rate().max(1.0);
+        let mut tempo_imported = false;
+        if let Some(bpm) = parsed.tempo {
+            if self.set_tempo(bpm as f32) {
+                tempo_imported = true;
+            }
+        }
+        let mut imported_tracks = 0usize;
+        let mut imported_regions = 0usize;
+        let mut skipped_items = 0usize;
+        let mut missing_files: Vec<String> = Vec::new();
+        for (index, track) in parsed.tracks.iter().enumerate() {
+            let has_audio_item = track
+                .items
+                .iter()
+                .any(|item| item.file.as_deref().is_some_and(|file| !file.is_empty()));
+            let track_id = if has_audio_item || track.items.is_empty() {
+                self.add_audio_track()
+            } else {
+                self.add_midi_track()
+            };
+            if track_id == 0 {
+                return Err(fail(NoteImportFailure::new(
+                    "track_create_failed",
+                    "a REAPER track could not be created",
+                )));
+            }
+            imported_tracks += 1;
+            let fallback_name = format!("Reaper Track {}", index + 1);
+            let name = if track.name.trim().is_empty() {
+                fallback_name
+            } else {
+                track.name.clone()
+            };
+            let _ = self.set_track_name(track_id, &name);
+            if (track.volume - 1.0).abs() > 0.0001 {
+                let _ = self.set_track_volume_with_stack(track_id, track.volume);
+            }
+            if track.pan.abs() > 0.0001 {
+                self.set_track_pan(track_id, track.pan);
+            }
+            if track.mute {
+                let _ = self.set_mute_checked(track_id, true);
+            }
+            if track.solo {
+                let _ = self.set_solo_checked(track_id, true);
+            }
+            for item in &track.items {
+                let Some(file) = item.file.as_deref() else {
+                    skipped_items += 1;
+                    continue;
+                };
+                let audio_path = rpp_resolve_audio_path(path, file);
+                if !audio_path.is_file() {
+                    missing_files.push(file.to_owned());
+                    continue;
+                }
+                let Some(audio_str) = audio_path.to_str() else {
+                    missing_files.push(file.to_owned());
+                    continue;
+                };
+                let beat = self.samples_to_beats((item.position.max(0.0) * sample_rate) as u64);
+                if self.add_region_at_beat(track_id, audio_str, beat) {
+                    imported_regions += 1;
+                } else {
+                    missing_files.push(file.to_owned());
+                }
+            }
+        }
+        let mut imported_markers = 0usize;
+        for (id, label, position) in &parsed.markers {
+            let beat = self.samples_to_beats((position.max(0.0) * sample_rate) as u64);
+            if self.upsert_marker(*id, label, beat, "#646496") {
+                imported_markers += 1;
+            }
+        }
+        if !self.end_undo_transaction() {
+            return Err(fail(NoteImportFailure::retryable(
+                "transaction_commit_failed",
+                "the import transaction could not be committed",
+            )));
+        }
+        Ok(serde_json::json!({
+            "ok": true,
+            "operation": "import_reaper_project",
+            "tracks": imported_tracks,
+            "regions": imported_regions,
+            "markers": imported_markers,
+            "skipped_items": skipped_items,
+            "missing_files": missing_files,
+            "tempo_imported": tempo_imported,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod reaper_import_tests {
+    use super::*;
+
+    fn write_test_wav(path: &std::path::Path, frames: u32) {
+        let sample_rate = 48_000.0_f64;
+        let mut wav = Vec::with_capacity(44 + frames as usize * 2);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + frames * 2).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&96_000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(frames * 2).to_le_bytes());
+        for frame in 0..frames {
+            let time = f64::from(frame) / sample_rate;
+            let sample = (2.0 * std::f64::consts::PI * 440.0 * time).sin() * 0.5;
+            wav.extend_from_slice(&((sample * 32_767.0) as i16).to_le_bytes());
+        }
+        std::fs::write(path, wav).expect("test wav must be writable");
+    }
+
+    #[test]
+    fn reaper_rpp_imports_tracks_items_tempo_and_markers() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        assert!(core.apply_audio_config(48_000, 512));
+        let base = std::env::temp_dir().join(format!(
+            "hirari-rpp-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).expect("temp dir must create");
+        let wav = base.join("kick.wav");
+        write_test_wav(&wav, 24_000);
+        let rpp = base.join("session.RPP");
+        let text = r#"<REAPER_PROJECT 0.1 "7.0/linux-x86_64" 123
+  TEMPO 96
+  MARKER 1 4 "Chorus" 0 0 1 B {646496}
+  <TRACK {GUID-1}
+    NAME "Drums"
+    VOLPAN 0.5 0.25 -1 -1
+    MUTESOLO 0 1 0
+    <ITEM
+      POSITION 2
+      LENGTH 1
+      NAME "Kick"
+      <SOURCE WAVE
+        FILE "kick.wav"
+      >
+    >
+    <ITEM
+      POSITION 3
+      LENGTH 1
+      NAME "Missing"
+      <SOURCE WAVE
+        FILE "missing.wav"
+      >
+    >
+  >
+  <TRACK {GUID-2}
+    NAME "Bass Notes"
+    <ITEM
+      POSITION 0
+      LENGTH 1
+      NAME "MIDI Take"
+      <SOURCE MIDI
+        FILE "notes.mid"
+      >
+    >
+  >
+>
+"#;
+        std::fs::write(&rpp, text).expect("rpp must write");
+        let report: serde_json::Value =
+            serde_json::from_str(&core.import_reaper_project_diagnostic_json(
+                rpp.to_str().expect("path"),
+            ))
+            .expect("import JSON");
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(report["tracks"], 2);
+        assert_eq!(report["regions"], 1);
+        assert_eq!(report["markers"], 1);
+        assert_eq!(report["skipped_items"], 1);
+        assert_eq!(report["tempo_imported"], true);
+        assert_eq!(report["missing_files"][0], "missing.wav");
+        let layout: serde_json::Value = serde_json::from_str(&core.get_project_layout_json())
+            .expect("layout JSON");
+        let tracks = layout.as_array().expect("track list");
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0]["name"], "Drums");
+        assert_eq!(tracks[1]["name"], "Bass Notes");
+        let regions = tracks[0]["regions"].as_array().expect("regions");
+        assert_eq!(regions.len(), 1);
+
+        // A file that is not an RPP is refused with a stable code.
+        let bogus = base.join("bogus.txt");
+        std::fs::write(&bogus, "not a project").expect("bogus must write");
+        let rejected: serde_json::Value =
+            serde_json::from_str(&core.import_reaper_project_diagnostic_json(
+                bogus.to_str().expect("path"),
+            ))
+            .expect("import JSON");
+        assert_eq!(rejected["ok"], false);
+        assert_eq!(rejected["code"], "not_reaper_project");
+        let missing: serde_json::Value =
+            serde_json::from_str(&core.import_reaper_project_diagnostic_json(
+                base.join("missing.RPP").to_str().expect("path"),
+            ))
+            .expect("import JSON");
+        assert_eq!(missing["code"], "read_failed");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
