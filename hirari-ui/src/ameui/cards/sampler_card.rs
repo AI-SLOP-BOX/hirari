@@ -38,6 +38,26 @@ fn sampler_velocity_norm(velocity: f32) -> f32 {
     ((velocity.clamp(1.0, 127.0) - 1.0) / 126.0).clamp(0.0, 1.0)
 }
 
+fn sampler_gain_db(normalized: f32) -> f32 {
+    -24.0 + normalized.clamp(0.0, 1.0) * 48.0
+}
+
+fn sampler_gain_norm(db: f32) -> f32 {
+    ((db.clamp(-24.0, 24.0) + 24.0) / 48.0).clamp(0.0, 1.0)
+}
+
+fn sampler_tune_cents(normalized: f32) -> f32 {
+    (normalized.clamp(0.0, 1.0) * 2.0 - 1.0) * 100.0
+}
+
+fn sampler_tune_norm(cents: f32) -> f32 {
+    ((cents.clamp(-100.0, 100.0) / 100.0 + 1.0) / 2.0).clamp(0.0, 1.0)
+}
+
+fn sampler_tune_label(cents: f32) -> String {
+    format!("{:+.0} CENT", cents)
+}
+
 fn sampler_filter_cutoff_label(hz: f32) -> String {
     if hz >= 1_000.0 {
         format!("{:.1}k Hz", hz / 1_000.0)
@@ -156,6 +176,10 @@ impl HirariAmeApp {
             && layer_a_key_high == 59
             && layer_b_key_low == 60
             && layer_b_key_high == 127;
+        let gain_db = parsed["gain_db"].as_f64().unwrap_or(0.0) as f32;
+        let gain_norm = sampler_gain_norm(gain_db);
+        let tune_cents = parsed["tune_cents"].as_f64().unwrap_or(0.0) as f32;
+        let tune_norm = sampler_tune_norm(tune_cents);
         let round_robin_on = parsed["round_robin"].as_bool().unwrap_or(false);
         let root_pitch = parsed["root_pitch"].as_u64().unwrap_or(60).min(127) as u8;
         let root_name = parsed["root_name"].as_str().unwrap_or("C4").to_owned();
@@ -296,6 +320,8 @@ impl HirariAmeApp {
         let clear_velocity = self.sampler_velocity.clone();
         let clear_velocity_split = self.sampler_velocity_split.clone();
         let clear_key_split = self.sampler_key_split.clone();
+        let clear_gain = self.sampler_gain.clone();
+        let clear_tune = self.sampler_tune.clone();
         let clear_button = ButtonView::new("CLEAR")
             .action_id("sampler.clear")
             .secondary()
@@ -319,6 +345,8 @@ impl HirariAmeApp {
                     clear_velocity.set(100.0);
                     clear_velocity_split.set(false);
                     clear_key_split.set(false);
+                    clear_gain.set(0.0);
+                    clear_tune.set(0.0);
                     clear_status.set("SAMPLER CLEARED".to_owned());
                 } else {
                     clear_status.set("SAMPLER CLEAR FAILED".to_owned());
@@ -741,6 +769,55 @@ impl HirariAmeApp {
             }
         });
 
+        let gain_core = self.core.clone();
+        let gain_state = self.sampler_gain.clone();
+        let gain_status = self.sampler_status.clone();
+        let gain_slider = SliderView::new(gain_norm, 0.0, 1.0)
+            .action_id("sampler.gain")
+            .on_change(move |value| {
+                let db = sampler_gain_db(value);
+                let Some(core) = &gain_core else {
+                    return;
+                };
+                let response = core.sampler_set_gain_json(db);
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&response).unwrap_or(serde_json::Value::Null);
+                if parsed["ok"].as_bool().unwrap_or(false) {
+                    gain_state.set(db);
+                    gain_status.set(format!("SAMPLER GAIN {:+.1} dB", db));
+                } else {
+                    let code = parsed["code"]
+                        .as_str()
+                        .unwrap_or("failed")
+                        .to_ascii_uppercase();
+                    gain_status.set(format!("SAMPLER: {code}"));
+                }
+            });
+        let tune_core = self.core.clone();
+        let tune_state = self.sampler_tune.clone();
+        let tune_status = self.sampler_status.clone();
+        let tune_slider = SliderView::new(tune_norm, 0.0, 1.0)
+            .action_id("sampler.tune")
+            .on_change(move |value| {
+                let cents = sampler_tune_cents(value);
+                let Some(core) = &tune_core else {
+                    return;
+                };
+                let response = core.sampler_set_tune_json(cents);
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&response).unwrap_or(serde_json::Value::Null);
+                if parsed["ok"].as_bool().unwrap_or(false) {
+                    tune_state.set(cents);
+                    tune_status.set(format!("SAMPLER TUNE {}", sampler_tune_label(cents)));
+                } else {
+                    let code = parsed["code"]
+                        .as_str()
+                        .unwrap_or("failed")
+                        .to_ascii_uppercase();
+                    tune_status.set(format!("SAMPLER: {code}"));
+                }
+            });
+
         let mut rows = vec![View::HStack(vec![
             icon("synth"),
             View::Text("SAMPLER".to_owned()),
@@ -840,6 +917,20 @@ impl HirariAmeApp {
             rows.push(View::HStack(vec![
                 velocity_split_button.into(),
                 key_split_button.into(),
+            ]));
+            rows.push(View::HStack(vec![
+                View::Text("GAIN".to_owned()).font_size(10),
+                View::from(gain_slider)
+                    .frame(Some(150), Some(24))
+                    .with_accessibility_name("Sampler output gain"),
+                View::Caption(format!("{:+.1} dB", gain_db)),
+            ]));
+            rows.push(View::HStack(vec![
+                View::Text("TUNE".to_owned()).font_size(10),
+                View::from(tune_slider)
+                    .frame(Some(150), Some(24))
+                    .with_accessibility_name("Sampler fine tune"),
+                View::Caption(sampler_tune_label(tune_cents)),
             ]));
         } else {
             rows.push(View::Caption(
@@ -1119,6 +1210,27 @@ mod tests {
                 assert_eq!(harness.app().sampler_status.get(), "SAMPLER KEY SPLIT OFF");
                 assert!(!harness.app().sampler_key_split.get());
                 harness.refresh().unwrap();
+                let gain_slider = find_slider_by_action(harness.tree(), "sampler.gain")
+                    .expect("gain slider must paint");
+                assert!(harness.drag_slider_to(gain_slider, 0.25).unwrap());
+                assert_eq!(harness.app().sampler_status.get(), "SAMPLER GAIN -12.0 dB");
+                assert!((harness.app().sampler_gain.get() + 12.0).abs() < 0.01);
+                let state: serde_json::Value =
+                    serde_json::from_str(&core.sampler_state_json()).expect("state JSON");
+                assert!((state["gain_db"].as_f64().unwrap() + 12.0).abs() < 0.01);
+                harness.refresh().unwrap();
+                let tune_slider = find_slider_by_action(harness.tree(), "sampler.tune")
+                    .expect("tune slider must paint");
+                assert!(harness.drag_slider_to(tune_slider, 0.25).unwrap());
+                assert_eq!(
+                    harness.app().sampler_status.get(),
+                    format!("SAMPLER TUNE {}", sampler_tune_label(-50.0))
+                );
+                assert!((harness.app().sampler_tune.get() + 50.0).abs() < 0.01);
+                let state: serde_json::Value =
+                    serde_json::from_str(&core.sampler_state_json()).expect("state JSON");
+                assert!((state["tune_cents"].as_f64().unwrap() + 50.0).abs() < 0.01);
+                harness.refresh().unwrap();
                 let filter = harness
                     .find_button_by_action("sampler.filter_mode")
                     .expect("FILTER button must paint");
@@ -1199,9 +1311,13 @@ mod tests {
                 assert!(!harness.app().sampler_velocity_split.get());
                 assert_eq!(harness.app().sampler_velocity.get(), 100.0);
                 assert!(!harness.app().sampler_key_split.get());
+                assert_eq!(harness.app().sampler_gain.get(), 0.0);
+                assert_eq!(harness.app().sampler_tune.get(), 0.0);
                 let state: serde_json::Value =
                     serde_json::from_str(&core.sampler_state_json()).expect("state JSON");
                 assert_eq!(state["velocity"], 100);
+                assert_eq!(state["gain_db"], 0.0);
+                assert_eq!(state["tune_cents"], 0.0);
                 assert_eq!(state["layers"][0]["velocity_low"], 0);
                 assert_eq!(state["layers"][0]["velocity_high"], 127);
                 assert_eq!(state["layers"][1]["velocity_low"], 0);

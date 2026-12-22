@@ -33,6 +33,8 @@ pub(crate) struct SamplerState {
     key_high: u8,
     alt_key_low: u8,
     alt_key_high: u8,
+    gain_db: f32,
+    tune_cents: f32,
 }
 
 impl SamplerState {
@@ -72,6 +74,8 @@ impl SamplerState {
             key_high: 127,
             alt_key_low: 0,
             alt_key_high: 127,
+            gain_db: 0.0,
+            tune_cents: 0.0,
         }
     }
 
@@ -149,6 +153,11 @@ impl SamplerState {
         (low..=high).contains(&pitch)
     }
 }
+
+const SAMPLER_GAIN_MIN_DB: f32 = -24.0;
+const SAMPLER_GAIN_MAX_DB: f32 = 24.0;
+const SAMPLER_TUNE_MIN_CENTS: f32 = -100.0;
+const SAMPLER_TUNE_MAX_CENTS: f32 = 100.0;
 
 const SAMPLER_FILTER_OFF: u32 = 0;
 const SAMPLER_FILTER_LP: u32 = 1;
@@ -501,6 +510,8 @@ impl HirariCore {
                 "sample_start": state.sample_start,
                 "sample_end": state.sample_end,
                 "reverse": state.reverse,
+                "gain_db": state.gain_db,
+                "tune_cents": state.tune_cents,
                 "round_robin": state.round_robin,
                 "next_layer": if state.next_alt { "B" } else { "A" },
                 "velocity": state.velocity,
@@ -534,6 +545,8 @@ impl HirariCore {
             "sample_start": state.sample_start,
             "sample_end": state.sample_end,
             "reverse": state.reverse,
+            "gain_db": state.gain_db,
+            "tune_cents": state.tune_cents,
             "round_robin": state.round_robin,
             "next_layer": if state.next_alt { "B" } else { "A" },
             "velocity": state.velocity,
@@ -578,6 +591,8 @@ impl HirariCore {
             sample_start,
             sample_end,
             reverse,
+            gain_db,
+            tune_cents,
             trigger_velocity,
         ) = {
             let Ok(mut state) = self.sampler.lock() else {
@@ -637,6 +652,8 @@ impl HirariCore {
                 state.sample_start,
                 state.sample_end,
                 state.reverse,
+                state.gain_db,
+                state.tune_cents,
                 trigger_velocity,
             )
         };
@@ -652,7 +669,9 @@ impl HirariCore {
         if reverse {
             source.reverse();
         }
-        let ratio = 2.0_f64.powf((f64::from(pitch) - f64::from(root_pitch)) / 12.0);
+        let ratio = 2.0_f64.powf(
+            (f64::from(pitch) - f64::from(root_pitch) + f64::from(tune_cents) / 100.0) / 12.0,
+        );
         if !ratio.is_finite() || ratio <= 0.0 {
             return sampler_error_json("invalid_pitch");
         }
@@ -694,6 +713,12 @@ impl HirariCore {
             sustain,
             release_ms,
         );
+        let gain = 10.0_f32.powf(gain_db / 20.0);
+        if gain.is_finite() {
+            for sample in &mut pitched {
+                *sample *= gain;
+            }
+        }
         let peak = pitched
             .iter()
             .filter(|sample| sample.is_finite())
@@ -723,6 +748,8 @@ impl HirariCore {
             "sample_start": sample_start,
             "sample_end": sample_end,
             "reverse": reverse,
+            "gain_db": gain_db,
+            "tune_cents": tune_cents,
         })
         .to_string()
     }
@@ -908,6 +935,32 @@ impl HirariCore {
             "key_high": high,
         })
         .to_string()
+    }
+
+    pub fn sampler_set_gain_json(&self, gain_db: f32) -> String {
+        if !gain_db.is_finite()
+            || !(SAMPLER_GAIN_MIN_DB..=SAMPLER_GAIN_MAX_DB).contains(&gain_db)
+        {
+            return sampler_error_json("invalid_gain");
+        }
+        let Ok(mut state) = self.sampler.lock() else {
+            return sampler_error_json("sampler_unavailable");
+        };
+        state.gain_db = gain_db;
+        serde_json::json!({"ok": true, "gain_db": gain_db}).to_string()
+    }
+
+    pub fn sampler_set_tune_json(&self, cents: f32) -> String {
+        if !cents.is_finite()
+            || !(SAMPLER_TUNE_MIN_CENTS..=SAMPLER_TUNE_MAX_CENTS).contains(&cents)
+        {
+            return sampler_error_json("invalid_tune");
+        }
+        let Ok(mut state) = self.sampler.lock() else {
+            return sampler_error_json("sampler_unavailable");
+        };
+        state.tune_cents = cents;
+        serde_json::json!({"ok": true, "tune_cents": cents}).to_string()
     }
 
     pub fn sampler_set_filter_json(&self, mode: u32, cutoff_hz: f32, resonance: f32) -> String {
@@ -1421,6 +1474,129 @@ mod sampler_tests {
         assert_eq!(state["layers"][1]["velocity_high"], 127);
         let _ = std::fs::remove_file(&first_path);
         let _ = std::fs::remove_file(&second_path);
+    }
+
+    #[test]
+    fn sampler_gain_and_tune_shape_the_triggered_sample() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        assert!(core.apply_audio_config(48_000, 512));
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        let path = std::env::temp_dir().join(format!(
+            "hirari-sampler-gaintune-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        write_sine_wav(&path, 440.0, 4_800);
+        assert!(core.add_region(track, path.to_str().expect("path"), 0.0));
+        let layout: serde_json::Value =
+            serde_json::from_str(&core.get_project_layout_json()).expect("layout JSON");
+        let region = layout
+            .as_array()
+            .and_then(|tracks| tracks.first())
+            .and_then(|track| track.get("regions"))
+            .and_then(serde_json::Value::as_array)
+            .and_then(|regions| regions.first())
+            .and_then(|region| region.get("id"))
+            .and_then(serde_json::Value::as_u64)
+            .expect("region id") as u32;
+        let _: serde_json::Value =
+            serde_json::from_str(&core.sampler_load_region_json(track, region))
+                .expect("load JSON");
+        let state: serde_json::Value =
+            serde_json::from_str(&core.sampler_state_json()).expect("state JSON");
+        assert_eq!(state["gain_db"], 0.0);
+        assert_eq!(state["tune_cents"], 0.0);
+        let raw: serde_json::Value =
+            serde_json::from_str(&core.sampler_trigger_note_json(69)).expect("trigger JSON");
+        assert_eq!(raw["frames"], 4_800);
+        assert_eq!(raw["gain_db"], 0.0);
+        assert_eq!(raw["tune_cents"], 0.0);
+        let raw_peak = raw["peak"].as_f64().expect("peak");
+
+        let quiet: serde_json::Value =
+            serde_json::from_str(&core.sampler_set_gain_json(-6.0)).expect("gain JSON");
+        assert_eq!(quiet["ok"], true);
+        let quiet_note: serde_json::Value =
+            serde_json::from_str(&core.sampler_trigger_note_json(69)).expect("trigger JSON");
+        assert_eq!(quiet_note["frames"], 4_800);
+        assert_eq!(quiet_note["gain_db"], -6.0);
+        let quiet_peak = quiet_note["peak"].as_f64().expect("peak");
+        assert!((quiet_peak - raw_peak * 0.501_187).abs() < 0.03, "{quiet_peak}");
+        for invalid in [25.0_f32, -25.0, f32::NAN] {
+            let rejected: serde_json::Value =
+                serde_json::from_str(&core.sampler_set_gain_json(invalid)).expect("gain JSON");
+            assert_eq!(rejected["code"], "invalid_gain");
+        }
+        let state: serde_json::Value =
+            serde_json::from_str(&core.sampler_state_json()).expect("state JSON");
+        assert_eq!(state["gain_db"], -6.0);
+
+        // Fine tune shifts pitch continuously: +100 cents matches one
+        // semitone up, and -100 cents matches one semitone down.
+        let _: serde_json::Value = serde_json::from_str(&core.sampler_set_gain_json(0.0))
+            .expect("gain JSON");
+        let tuned_up: serde_json::Value = serde_json::from_str(&core.sampler_set_tune_json(100.0))
+            .expect("tune JSON");
+        assert_eq!(tuned_up["ok"], true);
+        let up_note: serde_json::Value =
+            serde_json::from_str(&core.sampler_trigger_note_json(69)).expect("trigger JSON");
+        assert_eq!(up_note["tune_cents"], 100.0);
+        let up_frames = up_note["frames"].as_u64().expect("frames");
+        assert!(up_frames < 4_800 && up_frames > 4_400, "{up_frames}");
+        let _: serde_json::Value = serde_json::from_str(&core.sampler_set_tune_json(0.0))
+            .expect("tune JSON");
+        let semitone_up: serde_json::Value =
+            serde_json::from_str(&core.sampler_trigger_note_json(70)).expect("trigger JSON");
+        assert_eq!(semitone_up["frames"].as_u64().expect("frames"), up_frames);
+
+        let _: serde_json::Value = serde_json::from_str(&core.sampler_set_tune_json(-100.0))
+            .expect("tune JSON");
+        let down_note: serde_json::Value =
+            serde_json::from_str(&core.sampler_trigger_note_json(69)).expect("trigger JSON");
+        assert_eq!(down_note["tune_cents"], -100.0);
+        let down_frames = down_note["frames"].as_u64().expect("frames");
+        assert!(down_frames > 4_800 && down_frames < 5_200, "{down_frames}");
+        let _: serde_json::Value = serde_json::from_str(&core.sampler_set_tune_json(0.0))
+            .expect("tune JSON");
+        let semitone_down: serde_json::Value =
+            serde_json::from_str(&core.sampler_trigger_note_json(68)).expect("trigger JSON");
+        assert_eq!(
+            semitone_down["frames"].as_u64().expect("frames"),
+            down_frames
+        );
+        for invalid in [101.0_f32, -101.0, f32::NAN] {
+            let rejected: serde_json::Value =
+                serde_json::from_str(&core.sampler_set_tune_json(invalid)).expect("tune JSON");
+            assert_eq!(rejected["code"], "invalid_tune");
+        }
+        let state: serde_json::Value =
+            serde_json::from_str(&core.sampler_state_json()).expect("state JSON");
+        assert_eq!(state["tune_cents"], 0.0);
+
+        // Reloading a region keeps the output gain and fine tune.
+        let _: serde_json::Value = serde_json::from_str(&core.sampler_set_gain_json(-6.0))
+            .expect("gain JSON");
+        let _: serde_json::Value = serde_json::from_str(&core.sampler_set_tune_json(50.0))
+            .expect("tune JSON");
+        let _: serde_json::Value =
+            serde_json::from_str(&core.sampler_load_region_json(track, region))
+                .expect("load JSON");
+        let state: serde_json::Value =
+            serde_json::from_str(&core.sampler_state_json()).expect("state JSON");
+        assert_eq!(state["gain_db"], -6.0);
+        assert_eq!(state["tune_cents"], 50.0);
+
+        let _ = core.sampler_clear_json();
+        let state: serde_json::Value =
+            serde_json::from_str(&core.sampler_state_json()).expect("state JSON");
+        assert_eq!(state["gain_db"], 0.0);
+        assert_eq!(state["tune_cents"], 0.0);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
