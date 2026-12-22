@@ -1424,8 +1424,12 @@ impl HirariAmeApp {
         } else {
             (viewport_width * 16 / 100).clamp(158, 234)
         };
+        // Reserve the transport accessories strip (238px) plus the
+        // 16px horizontal padding and four 8px gaps explicitly: the
+        // old 112px reserve left the 230px output meter 130px past
+        // the right edge at 1440px (the master knob was clipped).
         let transport_width = viewport_width
-            .saturating_sub(nav_width + output_width + 112)
+            .saturating_sub(nav_width + output_width + 238 + 16 + 32)
             .min(680);
         let (transport, transport_accessories) = self.transport_view(transport_width);
         let transport_surface = View::Svg {
@@ -1466,8 +1470,8 @@ impl HirariAmeApp {
         let master_button = ButtonView::new("MASTER")
             .content(View::Svg {
                 source: include_str!("../../resources/icons/master_knob.svg").to_owned(),
-                width: 44,
-                height: 44,
+                width: 42,
+                height: 42,
                 fit: ame_ui::view::ImageFit::Contain,
                 primary: None,
                 secondary: None,
@@ -9389,10 +9393,22 @@ mod screen_preview_tests {
                 a11y.unlabeled_interactive_count,
                 a11y.interactive_nodes
             );
+            let find_desc = |id: ame_ui::view::ViewId| -> String {
+                let mut stack = vec![&harness.tree().root];
+                while let Some(node) = stack.pop() {
+                    if node.id == id {
+                        return format!("{:?}", node.kind).chars().take(140).collect();
+                    }
+                    stack.extend(&node.children);
+                }
+                String::new()
+            };
             for (i, o) in overflows.iter().take(12).enumerate() {
+                let pb = harness.layout_metrics(o.parent).map(|m| m.bounds);
+                let nb = harness.layout_metrics(o.node).map(|m| m.bounds);
                 eprintln!(
-                    "  overflow[{i}] parent={:?} node={:?} x={:.1} y={:.1} h={} v={}",
-                    o.parent, o.node, o.overflow_x, o.overflow_y, o.horizontal, o.vertical
+                    "  overflow[{i}] parent={:?} node={:?} x={:.1} y={:.1} pb={:?} nb={:?} p={} n={}",
+                    o.parent, o.node, o.overflow_x, o.overflow_y, pb, nb, find_desc(o.parent), find_desc(o.node)
                 );
             }
             for (i, c) in clips.iter().take(12).enumerate() {
@@ -9401,6 +9417,39 @@ mod screen_preview_tests {
             for role in a11y.unlabeled_roles.iter().take(20) {
                 eprintln!("  unlabeled role={role}");
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod layout_fit_tests {
+        use super::*;
+
+        #[test]
+        fn wide_top_chrome_keeps_the_master_button_on_window() {
+            let context = StateContext::default();
+            let app = create_app(&context, None, None);
+            app.show_genesis.set(false);
+            app.workspace_screen.set("MASTER".to_owned());
+            let mut harness = ame_ui::testing::UiTestHarness::new(
+                app,
+                ame_ui::app::Viewport {
+                    width: 1440,
+                    height: 900,
+                },
+            )
+            .unwrap();
+            let button = harness
+                .find_button("MASTER")
+                .expect("master knob must paint");
+            let metrics = harness
+                .layout_metrics(button)
+                .expect("master knob must have layout metrics");
+            let [x, _y, width, _height] = metrics.bounds;
+            assert!(
+                x >= 0.0 && x + width <= 1441.0,
+                "master knob must stay inside the 1440px window: {:?}",
+                metrics.bounds
+            );
         }
     }
 }

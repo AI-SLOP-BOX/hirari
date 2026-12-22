@@ -389,7 +389,7 @@ impl HirariAmeApp {
                 View::Caption("Format".to_owned()),
                 View::from(format).frame(Some(188), None),
                 View::Caption("Mix / stem tail".to_owned()),
-                View::from(tail).frame(Some(88), None),
+                View::from(tail).frame(Some(144), None),
             ]),
         ];
         if let Some(bitrate_row) = bitrate_row {

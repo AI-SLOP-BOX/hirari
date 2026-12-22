@@ -413,7 +413,7 @@ impl HirariAmeApp {
                 View::Caption("TEMPO".to_owned()).font_size(9),
                 View::from(tempo_slider)
                     .with_accessibility_name("Tempo")
-                    .frame(Some(if compact { 42 } else { 58 }), Some(28)),
+                    .frame(Some(if compact { 42 } else { 58 }), Some(32)),
             ],
         }
         .frame(Some(if compact { 42 } else { 58 }), Some(48));
