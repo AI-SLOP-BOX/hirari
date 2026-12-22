@@ -924,7 +924,7 @@ mod tests {
                         width: 1600,
                         // The PROJECT page stacks several cards above
                         // this one; tall enough that its rows paint.
-                        height: 4000,
+                        height: 5000,
                     },
                 )
                 .unwrap();
@@ -1077,7 +1077,7 @@ mod tests {
                     app,
                     ame_ui::app::Viewport {
                         width: 1600,
-                        height: 4000,
+                        height: 5000,
                     },
                 )
                 .unwrap();

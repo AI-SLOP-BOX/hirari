@@ -1469,7 +1469,7 @@ mod tests {
 
         let viewport = ame_ui::app::Viewport {
             width: 1586,
-            height: 1400,
+            height: 1800,
         };
         let mut harness = ame_ui::testing::UiTestHarness::new(app, viewport).unwrap();
         harness.set_full_bleed(true).unwrap();
