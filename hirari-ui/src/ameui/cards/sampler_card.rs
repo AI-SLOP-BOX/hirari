@@ -136,6 +136,26 @@ impl HirariAmeApp {
             && layer_a_velocity_high == 64
             && layer_b_velocity_low == 65
             && layer_b_velocity_high == 127;
+        let layer_a_key_low = layers
+            .first()
+            .and_then(|layer| layer["key_low"].as_u64())
+            .unwrap_or(0);
+        let layer_a_key_high = layers
+            .first()
+            .and_then(|layer| layer["key_high"].as_u64())
+            .unwrap_or(127);
+        let layer_b_key_low = layers
+            .get(1)
+            .and_then(|layer| layer["key_low"].as_u64())
+            .unwrap_or(0);
+        let layer_b_key_high = layers
+            .get(1)
+            .and_then(|layer| layer["key_high"].as_u64())
+            .unwrap_or(127);
+        let key_split_on = layer_a_key_low == 0
+            && layer_a_key_high == 59
+            && layer_b_key_low == 60
+            && layer_b_key_high == 127;
         let round_robin_on = parsed["round_robin"].as_bool().unwrap_or(false);
         let root_pitch = parsed["root_pitch"].as_u64().unwrap_or(60).min(127) as u8;
         let root_name = parsed["root_name"].as_str().unwrap_or("C4").to_owned();
@@ -275,6 +295,7 @@ impl HirariAmeApp {
         let clear_round_robin = self.sampler_round_robin.clone();
         let clear_velocity = self.sampler_velocity.clone();
         let clear_velocity_split = self.sampler_velocity_split.clone();
+        let clear_key_split = self.sampler_key_split.clone();
         let clear_button = ButtonView::new("CLEAR")
             .action_id("sampler.clear")
             .secondary()
@@ -297,6 +318,7 @@ impl HirariAmeApp {
                     clear_round_robin.set(false);
                     clear_velocity.set(100.0);
                     clear_velocity_split.set(false);
+                    clear_key_split.set(false);
                     clear_status.set("SAMPLER CLEARED".to_owned());
                 } else {
                     clear_status.set("SAMPLER CLEAR FAILED".to_owned());
@@ -668,6 +690,57 @@ impl HirariAmeApp {
             }
         });
 
+        let key_split_core = self.core.clone();
+        let key_split_status = self.sampler_status.clone();
+        let key_split_state = self.sampler_key_split.clone();
+        let key_split_button = ButtonView::new(if key_split_on {
+            "KEY SPLIT ON"
+        } else {
+            "KEY SPLIT OFF"
+        })
+        .action_id("sampler.key_split_toggle")
+        .secondary()
+        .tooltip("Split sampler layers by key (A C-1-B3, B C4-G9)")
+        .on_press(move |_| {
+            let Some(core) = &key_split_core else {
+                key_split_status.set("SAMPLER UNAVAILABLE".to_owned());
+                return;
+            };
+            let next = !key_split_on;
+            let (a, b) = if next {
+                ((0u32, 59u32), (60u32, 127u32))
+            } else {
+                ((0u32, 127u32), (0u32, 127u32))
+            };
+            let first: serde_json::Value =
+                serde_json::from_str(&core.sampler_set_layer_key_json(0, a.0, a.1))
+                    .unwrap_or(serde_json::Value::Null);
+            if !first["ok"].as_bool().unwrap_or(false) {
+                let code = first["code"]
+                    .as_str()
+                    .unwrap_or("failed")
+                    .to_ascii_uppercase();
+                key_split_status.set(format!("SAMPLER: {code}"));
+                return;
+            }
+            let second: serde_json::Value =
+                serde_json::from_str(&core.sampler_set_layer_key_json(1, b.0, b.1))
+                    .unwrap_or(serde_json::Value::Null);
+            if second["ok"].as_bool().unwrap_or(false) {
+                key_split_state.set(next);
+                key_split_status.set(format!(
+                    "SAMPLER KEY SPLIT {}",
+                    if next { "ON" } else { "OFF" }
+                ));
+            } else {
+                let code = second["code"]
+                    .as_str()
+                    .unwrap_or("failed")
+                    .to_ascii_uppercase();
+                key_split_status.set(format!("SAMPLER: {code}"));
+            }
+        });
+
         let mut rows = vec![View::HStack(vec![
             icon("synth"),
             View::Text("SAMPLER".to_owned()),
@@ -763,7 +836,10 @@ impl HirariAmeApp {
                     .frame(Some(150), Some(24))
                     .with_accessibility_name("Sampler pad velocity"),
                 View::Caption(format!("{velocity}")),
+            ]));
+            rows.push(View::HStack(vec![
                 velocity_split_button.into(),
+                key_split_button.into(),
             ]));
         } else {
             rows.push(View::Caption(
@@ -1014,6 +1090,35 @@ mod tests {
                 assert_eq!(harness.app().sampler_status.get(), "SAMPLER VEL SPLIT OFF");
                 assert!(!harness.app().sampler_velocity_split.get());
                 harness.refresh().unwrap();
+                let key_split = harness
+                    .find_button_by_action("sampler.key_split_toggle")
+                    .expect("KEY SPLIT button must paint");
+                assert!(harness.click_button(key_split).unwrap());
+                assert_eq!(harness.app().sampler_status.get(), "SAMPLER KEY SPLIT ON");
+                assert!(harness.app().sampler_key_split.get());
+                let state: serde_json::Value =
+                    serde_json::from_str(&core.sampler_state_json()).expect("state JSON");
+                assert_eq!(state["layers"][0]["key_low"], 0);
+                assert_eq!(state["layers"][0]["key_high"], 59);
+                assert_eq!(state["layers"][1]["key_low"], 60);
+                assert_eq!(state["layers"][1]["key_high"], 127);
+                harness.refresh().unwrap();
+                let pad = harness
+                    .find_button_by_action("sampler.pad.0")
+                    .expect("sampler pad 0 must repaint");
+                assert!(harness.click_button(pad).unwrap());
+                assert_eq!(
+                    harness.app().sampler_status.get(),
+                    "SAMPLER NOTE A#4 · LAYER B"
+                );
+                harness.refresh().unwrap();
+                let key_split = harness
+                    .find_button_by_action("sampler.key_split_toggle")
+                    .expect("KEY SPLIT button must repaint");
+                assert!(harness.click_button(key_split).unwrap());
+                assert_eq!(harness.app().sampler_status.get(), "SAMPLER KEY SPLIT OFF");
+                assert!(!harness.app().sampler_key_split.get());
+                harness.refresh().unwrap();
                 let filter = harness
                     .find_button_by_action("sampler.filter_mode")
                     .expect("FILTER button must paint");
@@ -1093,6 +1198,7 @@ mod tests {
                 assert!(!harness.app().sampler_round_robin.get());
                 assert!(!harness.app().sampler_velocity_split.get());
                 assert_eq!(harness.app().sampler_velocity.get(), 100.0);
+                assert!(!harness.app().sampler_key_split.get());
                 let state: serde_json::Value =
                     serde_json::from_str(&core.sampler_state_json()).expect("state JSON");
                 assert_eq!(state["velocity"], 100);
@@ -1100,6 +1206,10 @@ mod tests {
                 assert_eq!(state["layers"][0]["velocity_high"], 127);
                 assert_eq!(state["layers"][1]["velocity_low"], 0);
                 assert_eq!(state["layers"][1]["velocity_high"], 127);
+                assert_eq!(state["layers"][0]["key_low"], 0);
+                assert_eq!(state["layers"][0]["key_high"], 127);
+                assert_eq!(state["layers"][1]["key_low"], 0);
+                assert_eq!(state["layers"][1]["key_high"], 127);
                 assert_eq!(state["filter_name"], "OFF");
                 assert_eq!(state["filter_cutoff_hz"], 20_000.0);
                 assert_eq!(state["sample_start"], 0.0);

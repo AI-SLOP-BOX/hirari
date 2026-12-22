@@ -29,6 +29,10 @@ pub(crate) struct SamplerState {
     velocity_high: u8,
     alt_velocity_low: u8,
     alt_velocity_high: u8,
+    key_low: u8,
+    key_high: u8,
+    alt_key_low: u8,
+    alt_key_high: u8,
 }
 
 impl SamplerState {
@@ -64,6 +68,10 @@ impl SamplerState {
             velocity_high: 127,
             alt_velocity_low: 0,
             alt_velocity_high: 127,
+            key_low: 0,
+            key_high: 127,
+            alt_key_low: 0,
+            alt_key_high: 127,
         }
     }
 
@@ -126,6 +134,19 @@ impl SamplerState {
     fn layer_accepts_velocity(&self, alt: bool, velocity: u8) -> bool {
         let (low, high) = self.layer_velocity_range(alt);
         (low..=high).contains(&velocity)
+    }
+
+    fn layer_key_range(&self, alt: bool) -> (u8, u8) {
+        if alt {
+            (self.alt_key_low, self.alt_key_high)
+        } else {
+            (self.key_low, self.key_high)
+        }
+    }
+
+    fn layer_accepts_key(&self, alt: bool, pitch: u8) -> bool {
+        let (low, high) = self.layer_key_range(alt);
+        (low..=high).contains(&pitch)
     }
 }
 
@@ -448,6 +469,8 @@ impl HirariCore {
                 "detected_root_pitch": state.layer_root(alt),
                 "velocity_low": state.layer_velocity_range(alt).0,
                 "velocity_high": state.layer_velocity_range(alt).1,
+                "key_low": state.layer_key_range(alt).0,
+                "key_high": state.layer_key_range(alt).1,
                 "name": state.layer_name(alt),
             })
         };
@@ -566,8 +589,12 @@ impl HirariCore {
                 return sampler_error_json("not_loaded");
             }
             let trigger_velocity = velocity.unwrap_or(state.velocity);
-            let main_match = main_loaded && state.layer_accepts_velocity(false, trigger_velocity);
-            let alt_match = alt_loaded && state.layer_accepts_velocity(true, trigger_velocity);
+            let main_match = main_loaded
+                && state.layer_accepts_velocity(false, trigger_velocity)
+                && state.layer_accepts_key(false, pitch);
+            let alt_match = alt_loaded
+                && state.layer_accepts_velocity(true, trigger_velocity)
+                && state.layer_accepts_key(true, pitch);
             let use_alt = if main_loaded && alt_loaded {
                 if main_match && alt_match {
                     state.round_robin && state.next_alt
@@ -850,6 +877,35 @@ impl HirariCore {
             "layer_name": if layer == 0 { "A" } else { "B" },
             "velocity_low": low,
             "velocity_high": high,
+        })
+        .to_string()
+    }
+
+    pub fn sampler_set_layer_key_json(&self, layer: u32, low: u32, high: u32) -> String {
+        if layer > 1 {
+            return sampler_error_json("invalid_layer");
+        }
+        if low > 127 || high > 127 || low > high {
+            return sampler_error_json("invalid_key_range");
+        }
+        let Ok(mut state) = self.sampler.lock() else {
+            return sampler_error_json("sampler_unavailable");
+        };
+        let low = low as u8;
+        let high = high as u8;
+        if layer == 0 {
+            state.key_low = low;
+            state.key_high = high;
+        } else {
+            state.alt_key_low = low;
+            state.alt_key_high = high;
+        }
+        serde_json::json!({
+            "ok": true,
+            "layer": layer,
+            "layer_name": if layer == 0 { "A" } else { "B" },
+            "key_low": low,
+            "key_high": high,
         })
         .to_string()
     }
@@ -1227,6 +1283,138 @@ mod sampler_tests {
         let state: serde_json::Value =
             serde_json::from_str(&core.sampler_state_json()).expect("state JSON");
         assert_eq!(state["velocity"], 100);
+        assert_eq!(state["layers"][0]["velocity_low"], 0);
+        assert_eq!(state["layers"][0]["velocity_high"], 127);
+        assert_eq!(state["layers"][1]["velocity_low"], 0);
+        assert_eq!(state["layers"][1]["velocity_high"], 127);
+        let _ = std::fs::remove_file(&first_path);
+        let _ = std::fs::remove_file(&second_path);
+    }
+
+    #[test]
+    fn sampler_key_ranges_select_layers_with_velocity_and_validate_bounds() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        assert!(core.apply_audio_config(48_000, 512));
+        let first_track = core.add_audio_track();
+        let second_track = core.add_audio_track();
+        assert_ne!(first_track, 0);
+        assert_ne!(second_track, 0);
+        let base = format!(
+            "hirari-sampler-keyrange-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let first_path = std::env::temp_dir().join(format!("{base}-a.wav"));
+        let second_path = std::env::temp_dir().join(format!("{base}-b.wav"));
+        write_sine_wav(&first_path, 440.0, 4_800);
+        write_sine_wav(&second_path, 220.0, 4_800);
+        assert!(core.add_region(first_track, first_path.to_str().expect("path"), 0.0));
+        assert!(core.add_region(second_track, second_path.to_str().expect("path"), 0.0));
+        let region_for = |track_id: u32| -> u32 {
+            let layout: serde_json::Value =
+                serde_json::from_str(&core.get_project_layout_json()).expect("layout JSON");
+            layout
+                .as_array()
+                .and_then(|tracks| {
+                    tracks.iter().find(|track| {
+                        track.get("id").and_then(serde_json::Value::as_u64)
+                            == Some(u64::from(track_id))
+                    })
+                })
+                .and_then(|track| track.get("regions"))
+                .and_then(serde_json::Value::as_array)
+                .and_then(|regions| regions.first())
+                .and_then(|region| region.get("id"))
+                .and_then(serde_json::Value::as_u64)
+                .expect("region id") as u32
+        };
+        let first_region = region_for(first_track);
+        let second_region = region_for(second_track);
+        let _: serde_json::Value =
+            serde_json::from_str(&core.sampler_load_region_json(first_track, first_region))
+                .expect("load JSON");
+        let _: serde_json::Value = serde_json::from_str(&core.sampler_load_layer_json(
+            1,
+            second_track,
+            second_region,
+        ))
+        .expect("load JSON");
+        let state: serde_json::Value =
+            serde_json::from_str(&core.sampler_state_json()).expect("state JSON");
+        assert_eq!(state["layers"][0]["key_low"], 0);
+        assert_eq!(state["layers"][0]["key_high"], 127);
+        assert_eq!(state["layers"][1]["key_low"], 0);
+        assert_eq!(state["layers"][1]["key_high"], 127);
+
+        let split_a: serde_json::Value =
+            serde_json::from_str(&core.sampler_set_layer_key_json(0, 0, 59))
+                .expect("layer key JSON");
+        assert_eq!(split_a["ok"], true);
+        assert_eq!(split_a["layer_name"], "A");
+        let split_b: serde_json::Value =
+            serde_json::from_str(&core.sampler_set_layer_key_json(1, 60, 127))
+                .expect("layer key JSON");
+        assert_eq!(split_b["ok"], true);
+        assert_eq!(split_b["key_low"], 60);
+        for (layer, low, high) in [(2, 0, 127), (0, 70, 60), (1, 0, 128)] {
+            let invalid: serde_json::Value =
+                serde_json::from_str(&core.sampler_set_layer_key_json(layer, low, high))
+                    .expect("layer key JSON");
+            let expected = if layer == 2 {
+                "invalid_layer"
+            } else {
+                "invalid_key_range"
+            };
+            assert_eq!(invalid["code"], expected);
+        }
+        let low_key: serde_json::Value =
+            serde_json::from_str(&core.sampler_trigger_note_json(48)).expect("trigger JSON");
+        assert_eq!(low_key["layer_name"], "A");
+        assert_eq!(low_key["root_pitch"], 69);
+        assert_eq!(low_key["velocity"], 100);
+        let high_key: serde_json::Value =
+            serde_json::from_str(&core.sampler_trigger_note_json(72)).expect("trigger JSON");
+        assert_eq!(high_key["layer_name"], "B");
+        assert_eq!(high_key["root_pitch"], 57);
+
+        // Key and velocity ranges both have to accept the note for a layer.
+        let _: serde_json::Value =
+            serde_json::from_str(&core.sampler_set_layer_velocity_json(0, 1, 50))
+                .expect("velocity JSON");
+        let _: serde_json::Value =
+            serde_json::from_str(&core.sampler_set_layer_velocity_json(1, 51, 127))
+                .expect("velocity JSON");
+        let a_both: serde_json::Value =
+            serde_json::from_str(&core.sampler_trigger_note_velocity_json(48, 40))
+                .expect("trigger JSON");
+        assert_eq!(a_both["layer_name"], "A");
+        assert_eq!(a_both["velocity"], 40);
+        let b_both: serde_json::Value =
+            serde_json::from_str(&core.sampler_trigger_note_velocity_json(72, 90))
+                .expect("trigger JSON");
+        assert_eq!(b_both["layer_name"], "B");
+        assert_eq!(b_both["velocity"], 90);
+        // Neither layer matches both ranges: fall back to the main layer.
+        let fallback_key: serde_json::Value =
+            serde_json::from_str(&core.sampler_trigger_note_velocity_json(48, 90))
+                .expect("trigger JSON");
+        assert_eq!(fallback_key["layer_name"], "A");
+        let fallback_velocity: serde_json::Value =
+            serde_json::from_str(&core.sampler_trigger_note_velocity_json(72, 40))
+                .expect("trigger JSON");
+        assert_eq!(fallback_velocity["layer_name"], "A");
+
+        let _ = core.sampler_clear_json();
+        let state: serde_json::Value =
+            serde_json::from_str(&core.sampler_state_json()).expect("state JSON");
+        assert_eq!(state["layers"][0]["key_low"], 0);
+        assert_eq!(state["layers"][0]["key_high"], 127);
+        assert_eq!(state["layers"][1]["key_low"], 0);
+        assert_eq!(state["layers"][1]["key_high"], 127);
         assert_eq!(state["layers"][0]["velocity_low"], 0);
         assert_eq!(state["layers"][0]["velocity_high"], 127);
         assert_eq!(state["layers"][1]["velocity_low"], 0);
