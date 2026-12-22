@@ -31,11 +31,47 @@ const SPOTLIGHT_COVERED_MENU_IDS: [&str; 5] = [
     "project.undo",
 ];
 
+/// How many recently run palette entries are kept for the RECENT
+/// section and the empty-query Enter shortcut.
+const SPOTLIGHT_RECENT_LIMIT: usize = 6;
+
 /// What palette Enter runs for a query: a palette special, or a menu
 /// action painted below the specials.
+#[derive(Clone)]
 enum SpotlightEnterMatch {
     Special(SpotlightCommand),
     MenuAction(String),
+}
+
+/// One menu-table entry painted in the palette, kept with its menu
+/// section so results group under File, Edit, View, ... like a launcher.
+#[derive(Clone)]
+struct SpotlightMenuEntry {
+    section: String,
+    label: String,
+    action_id: String,
+    disabled: bool,
+    checked: bool,
+}
+
+/// Palette search: every whitespace-separated token has to match the
+/// label either as a substring or as a character subsequence, so
+/// "tl" finds TOGGLE LOOP and "save proj" finds Save Project.
+fn spotlight_matches(query: &str, label: &str) -> bool {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return true;
+    }
+    let label = label.to_lowercase();
+    query.split_whitespace().all(|token| {
+        if label.contains(token) {
+            return true;
+        }
+        let mut chars = label.chars();
+        token
+            .chars()
+            .all(|needle| chars.by_ref().any(|c| c == needle))
+    })
 }
 
 /// First palette entry Enter runs for `query`, in paint order: the
@@ -49,9 +85,8 @@ fn spotlight_enter_match(
     query: &str,
     menu_entries: &[(String, String, bool, bool)],
 ) -> Option<SpotlightEnterMatch> {
-    let filter = query.to_lowercase();
     for (label, command) in SPOTLIGHT_COMMANDS {
-        if filter.is_empty() || label.to_lowercase().contains(&filter) {
+        if spotlight_matches(query, label) {
             return Some(SpotlightEnterMatch::Special(command));
         }
     }
@@ -59,11 +94,114 @@ fn spotlight_enter_match(
         if *disabled || SPOTLIGHT_COVERED_MENU_IDS.contains(&action_id.as_str()) {
             continue;
         }
-        if filter.is_empty() || label.to_lowercase().contains(&filter) {
+        if spotlight_matches(query, label) {
             return Some(SpotlightEnterMatch::MenuAction(action_id.clone()));
         }
     }
     None
+}
+
+fn spotlight_special_key(command: SpotlightCommand) -> Option<String> {
+    SPOTLIGHT_COMMANDS
+        .iter()
+        .position(|(_, candidate)| *candidate == command)
+        .map(|index| format!("special:{index}"))
+}
+
+fn spotlight_menu_key(action_id: &str) -> String {
+    format!("menu:{action_id}")
+}
+
+fn resolve_spotlight_recent(
+    key: &str,
+    menu_entries: &[SpotlightMenuEntry],
+) -> Option<SpotlightEnterMatch> {
+    if let Some(index) = key.strip_prefix("special:") {
+        let index: usize = index.parse().ok()?;
+        let (_, command) = SPOTLIGHT_COMMANDS.get(index)?;
+        return Some(SpotlightEnterMatch::Special(*command));
+    }
+    if let Some(action_id) = key.strip_prefix("menu:") {
+        let entry = menu_entries.iter().find(|entry| {
+            entry.action_id == action_id
+                && !entry.disabled
+                && !SPOTLIGHT_COVERED_MENU_IDS.contains(&entry.action_id.as_str())
+        })?;
+        return Some(SpotlightEnterMatch::MenuAction(entry.action_id.clone()));
+    }
+    None
+}
+
+/// Moves `key` to the front of the RECENT list, de-duplicating and
+/// keeping only the newest `SPOTLIGHT_RECENT_LIMIT` entries.
+fn push_spotlight_recent(recent: &ame_ui::app::State<Vec<String>>, key: String) {
+    let mut list = recent.get();
+    list.retain(|existing| existing != &key);
+    list.insert(0, key);
+    list.truncate(SPOTLIGHT_RECENT_LIMIT);
+    recent.set(list);
+}
+
+/// Splits a menu-table label like `Undo Set Tempo  Ctrl+Z` into the
+/// visible name and its shortcut suffix when one is present.
+fn split_spotlight_label(label: &str) -> (String, Option<String>) {
+    if let Some((name, shortcut)) = label.rsplit_once("  ") {
+        let shortcut = shortcut.trim();
+        if !shortcut.is_empty() && (shortcut.contains('+') || shortcut.starts_with('⌘')) {
+            return (name.trim().to_owned(), Some(shortcut.to_owned()));
+        }
+    }
+    (label.to_owned(), None)
+}
+
+/// Shortcut hints for menu actions whose bindings are wired in
+/// `on_shortcut` even though the menu label carries no suffix.
+fn spotlight_shortcut_for(action_id: &str) -> Option<&'static str> {
+    match action_id {
+        "project.save" => Some("Ctrl+S"),
+        "project.save_as" => Some("Ctrl+Shift+S"),
+        "project.undo" => Some("Ctrl+Z"),
+        "project.redo" => Some("Ctrl+Shift+Z"),
+        _ => None,
+    }
+}
+
+/// Shortcut hints for palette specials whose global keys are wired in
+/// `on_shortcut`.
+fn spotlight_special_shortcut(command: SpotlightCommand) -> Option<&'static str> {
+    match command {
+        SpotlightCommand::TogglePlay => Some("Space"),
+        SpotlightCommand::ToggleLoop => Some("L"),
+        SpotlightCommand::Undo => Some("Ctrl+Z"),
+        SpotlightCommand::Save => Some("Ctrl+S"),
+        _ => None,
+    }
+}
+
+/// One full-width palette row: optional checked mark, name, and a
+/// right-aligned shortcut hint.
+fn spotlight_row_content(
+    title: &str,
+    shortcut: Option<&str>,
+    checked: bool,
+    row_width: u32,
+) -> View {
+    let mut children = Vec::with_capacity(4);
+    if checked {
+        children.push(icons::sized_icon("check", 14));
+    }
+    children.push(View::Text(title.to_owned()).font_size(13));
+    children.push(View::Spacer);
+    if let Some(shortcut) = shortcut {
+        children.push(View::Caption(shortcut.to_owned()));
+    }
+    View::AlignedStack {
+        axis: ame_ui::view::StackAxis::Horizontal,
+        spacing: 8,
+        align_items: ame_ui::view::CrossAlignment::Center,
+        children,
+    }
+    .frame(Some(row_width), Some(30))
 }
 
 /// Owned handles spotlight command execution needs. Button
@@ -83,6 +221,7 @@ struct SpotlightDeps {
     dirty_layout: std::rc::Rc<std::cell::Cell<u64>>,
     pending_midi: DialogSlot,
     save_dialog_open: ame_ui::app::State<bool>,
+    spotlight_recent: ame_ui::app::State<Vec<String>>,
 }
 
 /// Executes a locally dispatched spotlight command. Save, New and
@@ -91,6 +230,9 @@ struct SpotlightDeps {
 /// exhaustiveness, as before.
 fn run_local_spotlight_command(deps: &SpotlightDeps, command: SpotlightCommand) {
     let Some(core) = &deps.core else { return };
+    if let Some(key) = spotlight_special_key(command) {
+        push_spotlight_recent(&deps.spotlight_recent, key);
+    }
     match command {
         SpotlightCommand::TogglePlay => {
             deps.transport_commands
@@ -208,32 +350,70 @@ impl HirariAmeApp {
             dirty_layout: self.dirty_layout.clone(),
             pending_midi: self.pending_midi.clone(),
             save_dialog_open: self.save_dialog_open.clone(),
+            spotlight_recent: self.spotlight_recent.clone(),
+        }
+    }
+
+    /// Records a palette special dispatched through the central
+    /// action aliases (Save/New/RenderMaster) as a recent entry.
+    pub(in crate::ameui) fn note_spotlight_special_recent(&self, command: SpotlightCommand) {
+        if let Some(key) = spotlight_special_key(command) {
+            push_spotlight_recent(&self.spotlight_recent, key);
         }
     }
 
     /// Palette Enter: runs the first painted entry matching the
     /// submitted query and closes the palette, in the same order the
-    /// buttons paint (specials, then menu entries). Save/New/
-    /// RenderMaster take the same central dispatch their buttons
-    /// use; other specials run locally; a menu entry forwards its
-    /// action id into the central dispatch its button relies on. No
-    /// match keeps the palette open and reports through the transport
-    /// feedback.
+    /// buttons paint (recent on an empty query, then specials, then
+    /// menu entries). Save/New/RenderMaster take the same central
+    /// dispatch their buttons use; other specials run locally; a menu
+    /// entry forwards its action id into the central dispatch its
+    /// button relies on. No match keeps the palette open and reports
+    /// through the transport feedback.
     pub(in crate::ameui) fn run_first_spotlight_match(&mut self, query: &str) {
         // Menu entries in the same collection order the palette
         // paints them below the specials, so Enter's first match is
         // the first matching painted button.
         let snapshot = self.menu_snapshot();
-        let mut menu_entries: Vec<(String, String, bool, bool)> = Vec::new();
-        for (_section, items) in Self::build_menu_table(&snapshot) {
-            collect_menu_action_items(&items, &mut menu_entries);
+        let mut section_entries: Vec<SpotlightMenuEntry> = Vec::new();
+        for (section, items) in Self::build_menu_table(&snapshot) {
+            collect_menu_section_items(&section, &items, &mut section_entries);
         }
-        let Some(command) = spotlight_enter_match(query, &menu_entries) else {
+        let mut menu_entries: Vec<(String, String, bool, bool)> = Vec::new();
+        for entry in &section_entries {
+            menu_entries.push((
+                entry.label.clone(),
+                entry.action_id.clone(),
+                entry.disabled,
+                entry.checked,
+            ));
+        }
+        let recent_match = if query.trim().is_empty() {
+            self.spotlight_recent
+                .get()
+                .iter()
+                .find_map(|key| resolve_spotlight_recent(key, &section_entries))
+        } else {
+            None
+        };
+        let Some(command) = recent_match.or_else(|| spotlight_enter_match(query, &menu_entries))
+        else {
             self.transport_feedback
                 .set(Some("SPOTLIGHT: NO MATCHING COMMAND".to_owned()));
             return;
         };
+        match &command {
+            SpotlightEnterMatch::Special(special) => {
+                if let Some(key) = spotlight_special_key(*special) {
+                    push_spotlight_recent(&self.spotlight_recent, key);
+                }
+            }
+            SpotlightEnterMatch::MenuAction(action_id) => {
+                push_spotlight_recent(&self.spotlight_recent, spotlight_menu_key(action_id));
+            }
+        }
         self.show_spotlight.set(false);
+        self.spotlight_query.set(String::new());
         match command {
             SpotlightEnterMatch::Special(SpotlightCommand::Save) => self.request_project_save(),
             SpotlightEnterMatch::Special(SpotlightCommand::New) => {
@@ -262,105 +442,267 @@ impl HirariAmeApp {
         }
     }
 
+    /// Quick command palette as an Arc-style modal launcher: a
+    /// frosted, pointer-lit panel over a dimmed scrim with the query
+    /// field pinned on top, a scrollable grouped result list
+    /// (RECENT, QUICK ACTIONS, then each menu section) with shortcut
+    /// hints and the top Enter target highlighted, and an empty state
+    /// when nothing matches.
     pub(crate) fn spotlight_card_view(&self) -> View {
-        let spotlight_card = {
-            let query_state = self.spotlight_query.clone();
-            let query_field = TextFieldView::new(
-                self.spotlight_query.get(),
-                "Filter commands (play, save, render...)",
-            )
-            .change_action_id("spotlight.query")
-            .submit_action_id("spotlight.query")
-            // #129: the palette field takes focus when the
-            // spotlight opens (upstream focuses an autofocus field
-            // once per mount), so typing filters immediately
-            // instead of needing a click first.
-            .autofocus(true)
-            .on_change(move |value| query_state.set(value));
-            // Enter submits via submit_action_id above; the central
-            // "spotlight.query" arm runs the first match (batch 435).
-            let deps = self.spotlight_deps();
-            let filter = self.spotlight_query.get().to_lowercase();
-            let commands = SPOTLIGHT_COMMANDS;
-            let matches: Vec<(String, SpotlightCommand)> = if filter.is_empty() {
-                commands
-                    .into_iter()
-                    .map(|(label, command)| (label.to_owned(), command))
-                    .collect()
+        let palette_width = self
+            .viewport_width
+            .get()
+            .saturating_sub(120)
+            .clamp(520, 760);
+        let row_width = palette_width.saturating_sub(64);
+        let query_state = self.spotlight_query.clone();
+        let query_field = TextFieldView::new(
+            self.spotlight_query.get(),
+            "Search commands, tools, screens...",
+        )
+        .change_action_id("spotlight.query")
+        .submit_action_id("spotlight.query")
+        // #129: the palette field takes focus when the
+        // spotlight opens (upstream focuses an autofocus field
+        // once per mount), so typing filters immediately
+        // instead of needing a click first.
+        .autofocus(true)
+        .on_change(move |value| query_state.set(value));
+        // Enter submits via submit_action_id above; the central
+        // "spotlight.query" arm runs the first match (batch 435).
+        let deps = self.spotlight_deps();
+        let filter = self.spotlight_query.get();
+        let snapshot = self.menu_snapshot();
+        let mut menu_entries: Vec<SpotlightMenuEntry> = Vec::new();
+        for (section, items) in Self::build_menu_table(&snapshot) {
+            collect_menu_section_items(&section, &items, &mut menu_entries);
+        }
+        let mut flat_menu_entries: Vec<(String, String, bool, bool)> = Vec::new();
+        for entry in &menu_entries {
+            flat_menu_entries.push((
+                entry.label.clone(),
+                entry.action_id.clone(),
+                entry.disabled,
+                entry.checked,
+            ));
+        }
+        let recent_keys = self.spotlight_recent.get();
+        let enter_target = if filter.trim().is_empty() {
+            recent_keys
+                .iter()
+                .find_map(|key| resolve_spotlight_recent(key, &menu_entries))
+                .or_else(|| spotlight_enter_match(&filter, &flat_menu_entries))
+        } else {
+            spotlight_enter_match(&filter, &flat_menu_entries)
+        };
+        let top_key = enter_target.as_ref().map(|target| match target {
+            SpotlightEnterMatch::Special(command) => {
+                spotlight_special_key(*command).unwrap_or_default()
+            }
+            SpotlightEnterMatch::MenuAction(action_id) => spotlight_menu_key(action_id),
+        });
+        let special_button = |label: &str, command: SpotlightCommand, is_top: bool| -> View {
+            let deps = deps.clone();
+            let (title, suffix) = split_spotlight_label(label);
+            let shortcut =
+                suffix.or_else(|| spotlight_special_shortcut(command).map(str::to_owned));
+            let content = spotlight_row_content(&title, shortcut.as_deref(), false, row_width);
+            let button = ButtonView::new(label.to_owned())
+                .content(content)
+                .action_id(format!("spotlight.{}", label.to_lowercase()))
+                .press_scale(0.985)
+                // #131: exactly one dispatch path per entry.
+                // Save/New/RenderMaster dispatch centrally (their
+                // on_press arms above are intentionally empty), so
+                // they are ActionOnly; every other special runs
+                // locally and its spotlight.* id is not handled
+                // centrally, so it is LocalOnly.
+                .press_handling(
+                    if matches!(
+                        command,
+                        SpotlightCommand::Save
+                            | SpotlightCommand::New
+                            | SpotlightCommand::RenderMaster
+                    ) {
+                        ame_ui::view::ButtonPressHandling::ActionOnly
+                    } else {
+                        ame_ui::view::ButtonPressHandling::LocalOnly
+                    },
+                )
+                .on_press(move |_| run_local_spotlight_command(&deps, command));
+            if is_top {
+                button.primary().into()
             } else {
-                commands
-                    .into_iter()
-                    .filter(|(label, _)| label.to_lowercase().contains(&filter))
-                    .map(|(label, command)| (label.to_owned(), command))
-                    .collect()
-            };
-            let mut buttons: Vec<View> = Vec::new();
-            for (label, command) in matches {
-                let deps = deps.clone();
-                let button = ButtonView::new(label.to_owned())
-                    .action_id(format!("spotlight.{}", label.to_lowercase()))
-                    .secondary()
-                    // #131: exactly one dispatch path per entry.
-                    // Save/New/RenderMaster dispatch centrally (their
-                    // on_press arms above are intentionally empty), so
-                    // they are ActionOnly; every other special runs
-                    // locally and its spotlight.* id is not handled
-                    // centrally, so it is LocalOnly.
-                    .press_handling(
-                        if matches!(
-                            command,
-                            SpotlightCommand::Save
-                                | SpotlightCommand::New
-                                | SpotlightCommand::RenderMaster
-                        ) {
-                            ame_ui::view::ButtonPressHandling::ActionOnly
-                        } else {
-                            ame_ui::view::ButtonPressHandling::LocalOnly
-                        },
-                    )
-                    .on_press(move |_| run_local_spotlight_command(&deps, command));
-                buttons.push(button.into());
+                button.ghost().into()
             }
-            // Round-13 F9: every menu-table command is palette-reachable
-            // too. Entries carry the menu action id with NO on_press, so
-            // the framework fires the same central dispatch arm the menu
-            // bar uses (nothing local to double-run). Ids already covered
-            // by the specials above (direct handlers or the spotlight.*
-            // aliases) are skipped to avoid duplicate entries.
-            let snapshot = self.menu_snapshot();
-            let mut menu_entries: Vec<(String, String, bool, bool)> = Vec::new();
-            for (_section, items) in Self::build_menu_table(&snapshot) {
-                collect_menu_action_items(&items, &mut menu_entries);
+        };
+        let menu_button = |entry: &SpotlightMenuEntry, is_top: bool| -> View {
+            let (title, suffix) = split_spotlight_label(&entry.label);
+            let shortcut =
+                suffix.or_else(|| spotlight_shortcut_for(&entry.action_id).map(str::to_owned));
+            let content =
+                spotlight_row_content(&title, shortcut.as_deref(), entry.checked, row_width);
+            let recent_state = self.spotlight_recent.clone();
+            let key = spotlight_menu_key(&entry.action_id);
+            let button = ButtonView::new(entry.label.clone())
+                .content(content)
+                .action_id(entry.action_id.clone())
+                .press_scale(0.985)
+                .disabled(entry.disabled)
+                // Default press handling (Both) keeps central
+                // dispatch on the menu action id while this local
+                // handler only remembers the command as recent.
+                .on_press(move |_| push_spotlight_recent(&recent_state, key.clone()));
+            if is_top && !entry.disabled {
+                button.primary().into()
+            } else {
+                button.ghost().into()
             }
-            for (label, action_id, disabled, checked) in menu_entries {
-                if SPOTLIGHT_COVERED_MENU_IDS.contains(&action_id.as_str()) {
-                    continue;
-                }
-                if !filter.is_empty() && !label.to_lowercase().contains(&filter) {
-                    continue;
-                }
-                let button = ButtonView::new(label)
-                    .action_id(action_id)
-                    .disabled(disabled);
-                let button = if checked {
-                    button.primary()
-                } else {
-                    button.secondary()
-                };
-                buttons.push(button.into());
-            }
-            View::Card(vec![
-                View::HStack(vec![
-                    icon("command"),
-                    icon("focus"),
-                    View::Text("CMD+K · QUICK".to_owned()),
-                ]),
-                query_field.into(),
-                View::HStack(buttons),
-            ])
         };
 
-        spotlight_card
+        let mut result_rows: Vec<View> = Vec::new();
+        let mut result_count = 0usize;
+        if filter.trim().is_empty() && !recent_keys.is_empty() {
+            let mut rows: Vec<View> = Vec::new();
+            for key in recent_keys.iter().take(SPOTLIGHT_RECENT_LIMIT) {
+                match resolve_spotlight_recent(key, &menu_entries) {
+                    Some(SpotlightEnterMatch::Special(command)) => {
+                        let label = SPOTLIGHT_COMMANDS
+                            .iter()
+                            .find(|(_, candidate)| *candidate == command)
+                            .map(|(label, _)| *label)
+                            .unwrap_or("COMMAND");
+                        let is_top =
+                            top_key.as_deref() == spotlight_special_key(command).as_deref();
+                        rows.push(special_button(label, command, is_top));
+                    }
+                    Some(SpotlightEnterMatch::MenuAction(action_id)) => {
+                        if let Some(entry) = menu_entries
+                            .iter()
+                            .find(|entry| entry.action_id == action_id)
+                        {
+                            let is_top = top_key.as_deref()
+                                == Some(spotlight_menu_key(&entry.action_id).as_str());
+                            rows.push(menu_button(entry, is_top));
+                        }
+                    }
+                    None => {}
+                }
+            }
+            if !rows.is_empty() {
+                result_count += rows.len();
+                result_rows.push(View::HStack(vec![
+                    icons::sized_icon("recent", 14),
+                    View::Caption("RECENT".to_owned()),
+                ]));
+                result_rows.extend(rows);
+            }
+        }
+        let special_matches: Vec<(&str, SpotlightCommand)> = SPOTLIGHT_COMMANDS
+            .into_iter()
+            .filter(|(label, _)| spotlight_matches(&filter, label))
+            .collect();
+        if !special_matches.is_empty() {
+            result_rows.push(View::HStack(vec![
+                icons::sized_icon("command", 14),
+                View::Caption("QUICK ACTIONS".to_owned()),
+            ]));
+            for (label, command) in special_matches {
+                let is_top = top_key.as_deref() == spotlight_special_key(command).as_deref();
+                result_rows.push(special_button(label, command, is_top));
+                result_count += 1;
+            }
+        }
+        let mut grouped: Vec<(String, Vec<SpotlightMenuEntry>)> = Vec::new();
+        for entry in &menu_entries {
+            if SPOTLIGHT_COVERED_MENU_IDS.contains(&entry.action_id.as_str()) {
+                continue;
+            }
+            if !spotlight_matches(&filter, &entry.label) {
+                continue;
+            }
+            if let Some((_, rows)) = grouped
+                .iter_mut()
+                .find(|(section, _)| section == &entry.section)
+            {
+                rows.push(entry.clone());
+            } else {
+                grouped.push((entry.section.clone(), vec![entry.clone()]));
+            }
+        }
+        for (section, entries) in grouped {
+            result_rows.push(View::HStack(vec![
+                icons::sized_icon("list", 14),
+                View::Caption(section.to_uppercase()),
+            ]));
+            for entry in &entries {
+                let is_top =
+                    top_key.as_deref() == Some(spotlight_menu_key(&entry.action_id).as_str());
+                result_rows.push(menu_button(entry, is_top));
+                result_count += 1;
+            }
+        }
+        if result_count == 0 {
+            result_rows.push(
+                View::VStack(vec![
+                    View::Center(vec![icons::sized_icon("search", 28)]),
+                    View::Text("No matching commands".to_owned()).font_size(14),
+                    View::Caption(
+                        "Try a shorter keyword, or press Esc to close the palette.".to_owned(),
+                    ),
+                ])
+                .padding(18),
+            );
+        }
+        let results_height = self
+            .viewport_height
+            .get()
+            .saturating_sub(240)
+            .clamp(240, 560);
+        let results = View::ScrollView {
+            height: results_height,
+            follow_bottom: false,
+            scroll_to: None,
+            children: vec![View::VStack(result_rows)],
+        }
+        .scrollbar(ame_ui::view::ScrollbarVisibility::Auto);
+        let footer = View::HStack(vec![
+            View::Caption(format!("{result_count} RESULTS")),
+            View::Spacer,
+            View::Caption("ENTER RUN · ESC CLOSE · CTRL+K TOGGLE".to_owned()),
+        ]);
+        let palette = View::VStack(vec![
+            View::HStack(vec![
+                icons::sized_icon("command", 18),
+                View::Text("HIRARI COMMAND".to_owned())
+                    .font_size(15)
+                    .weight(ame_ui::view::TextWeight::Bold),
+                View::Spacer,
+                View::Caption("CTRL+K".to_owned()),
+            ]),
+            query_field.into(),
+            results.into(),
+            footer,
+        ]);
+        crate::ameui::view::frosted_frame(vec![palette], "#161322F5", "#5C517A", 16.0, 16, 10, 20)
+            .frame(Some(palette_width), None)
+            .pointer_lighting(true)
+    }
+
+    /// Wraps the shell in the palette modal overlay when the palette is
+    /// open (and not in focus mode): a 55% dim scrim from `Overlay`,
+    /// Escape/backdrop dismissal routed through `spotlight.dismiss`,
+    /// and the dialog centered over the workspace.
+    pub(in crate::ameui) fn with_spotlight_overlay(&self, base: View) -> View {
+        if !self.show_spotlight.get() || self.focus_mode.get() {
+            return base;
+        }
+        let palette = self.spotlight_card_view();
+        View::Overlay {
+            base: Box::new(base),
+            foreground: Box::new(View::Center(vec![palette])),
+            dismiss_action_id: Some("spotlight.dismiss".to_owned()),
+        }
     }
 }
 
@@ -379,12 +721,43 @@ fn collect_menu_action_items(
             collect_menu_action_items(&item.submenu, out);
             continue;
         }
+        if item.action_id.is_empty() {
+            continue;
+        }
         out.push((
             item.label.clone(),
             item.action_id.clone(),
             item.disabled,
             item.checked,
         ));
+    }
+}
+
+/// Same walk as `collect_menu_action_items`, keeping the top-level menu
+/// section each leaf belongs to for the palette's grouped results.
+fn collect_menu_section_items(
+    section: &str,
+    items: &[ame_ui::view::ContextMenuItem],
+    out: &mut Vec<SpotlightMenuEntry>,
+) {
+    for item in items {
+        if item.separator {
+            continue;
+        }
+        if !item.submenu.is_empty() {
+            collect_menu_section_items(section, &item.submenu, out);
+            continue;
+        }
+        if item.action_id.is_empty() {
+            continue;
+        }
+        out.push(SpotlightMenuEntry {
+            section: section.to_owned(),
+            label: item.label.clone(),
+            action_id: item.action_id.clone(),
+            disabled: item.disabled,
+            checked: item.checked,
+        });
     }
 }
 
@@ -597,7 +970,7 @@ mod tests {
         )
         .unwrap();
         let field = harness
-            .find_text_field("Filter commands (play, save, render...)")
+            .find_text_field("Search commands, tools, screens...")
             .expect("spotlight query field must paint while shown");
         assert_eq!(
             harness.focused_widget_id(),
@@ -749,5 +1122,77 @@ mod tests {
             "a matched Enter closes the palette"
         );
         assert_eq!(harness.app().transport_feedback.get(), None);
+    }
+
+    #[test]
+    fn spotlight_fuzzy_matches_tokens_and_subsequences() {
+        assert!(spotlight_matches("", "TOGGLE LOOP"));
+        assert!(spotlight_matches("toggle loop", "TOGGLE LOOP"));
+        assert!(spotlight_matches("tl", "TOGGLE LOOP"));
+        assert!(spotlight_matches("save proj", "Save Project"));
+        assert!(!spotlight_matches("zzz", "TOGGLE LOOP"));
+        assert!(!spotlight_matches("loop play", "TOGGLE LOOP"));
+        let (name, shortcut) = split_spotlight_label("Undo Set Tempo  Ctrl+Z");
+        assert_eq!(name, "Undo Set Tempo");
+        assert_eq!(shortcut.as_deref(), Some("Ctrl+Z"));
+        assert_eq!(split_spotlight_label("Open...").1, None);
+        assert_eq!(spotlight_shortcut_for("project.save"), Some("Ctrl+S"));
+        assert_eq!(spotlight_shortcut_for("project.redo"), Some("Ctrl+Shift+Z"));
+        assert_eq!(
+            spotlight_special_shortcut(SpotlightCommand::TogglePlay),
+            Some("Space")
+        );
+        assert_eq!(
+            spotlight_special_shortcut(SpotlightCommand::ToggleLoop),
+            Some("L")
+        );
+    }
+
+    #[test]
+    fn spotlight_remembers_recent_and_empty_enter_repeats_it() {
+        let context = ame_ui::app::StateContext::default();
+        let app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        core.set_loop(false);
+        app.loop_enabled.set(false);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("MASTER".to_owned());
+        app.show_spotlight.set(true);
+        app.show_spectrum.set(false);
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 2200,
+                height: 1400,
+            },
+        )
+        .unwrap();
+        harness.type_text("toggle loop").unwrap();
+        harness.press_enter().unwrap();
+        assert!(core.is_loop_enabled());
+        assert!(!harness.app().show_spotlight.get());
+        assert_eq!(
+            harness
+                .app()
+                .spotlight_recent
+                .get()
+                .first()
+                .map(String::as_str),
+            Some("special:1"),
+            "running a palette special must remember it as recent"
+        );
+        // Reopen with an empty query: Enter repeats the most recent
+        // command instead of jumping back to the first special.
+        harness.app().show_spotlight.set(true);
+        harness.refresh().unwrap();
+        assert!(harness
+            .find_button_by_action("spotlight.toggle loop")
+            .is_some());
+        harness.press_enter().unwrap();
+        assert!(
+            !core.is_loop_enabled(),
+            "empty Enter must repeat the recent loop toggle"
+        );
+        assert_eq!(harness.app().loop_enabled.get(), core.is_loop_enabled());
     }
 }

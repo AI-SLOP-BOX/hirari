@@ -17,7 +17,7 @@ fn frosted_glass(radius: f32) -> ame_ui::view::MaterialSpec {
     }
 }
 
-fn frosted_frame(
+pub(in crate::ameui) fn frosted_frame(
     children: Vec<View>,
     background: &str,
     border: &str,
@@ -1077,14 +1077,16 @@ impl HirariAmeApp {
             // the middle of the window instead of hugging the project bar.
             return self.with_about_overlay(
                 self.with_project_confirmation(
-                    View::VStack(vec![
-                        project_bar,
-                        View::Spacer,
-                        genesis,
-                        recovery,
-                        View::Spacer,
-                    ])
-                    .frame(None, Some(viewport_height.saturating_sub(28))),
+                    self.with_spotlight_overlay(
+                        View::VStack(vec![
+                            project_bar,
+                            View::Spacer,
+                            genesis,
+                            recovery,
+                            View::Spacer,
+                        ])
+                        .frame(None, Some(viewport_height.saturating_sub(28))),
+                    ),
                 ),
             );
         }
@@ -1123,7 +1125,6 @@ impl HirariAmeApp {
         let history_card = self.history_card_view();
         let pool_card = self.media_pool_card_view();
         let versions_card = self.versions_card_view();
-        let spotlight_card = self.spotlight_card_view();
 
         // Each major DAW area gets its own page so secondary tools do not
         // stretch the arrangement into one endless dashboard.
@@ -3131,9 +3132,6 @@ impl HirariAmeApp {
                 // alongside the browser, inspector and mixer dock.
             }
         }
-        if self.show_spotlight.get() && !self.focus_mode.get() {
-            page_views.push(spotlight_card);
-        }
         let tracks = self.tracks.get();
         // Plugin parameter strip for the selected plugin of the selected
         // track (normalized 0..1 sliders, as in the plugin UI).
@@ -3894,11 +3892,13 @@ impl HirariAmeApp {
             ame_ui::view::StableKey::from(page_key),
             page,
         )]));
-        self.with_about_overlay(self.with_project_confirmation(View::Stack {
-            axis: ame_ui::view::StackAxis::Vertical,
-            spacing: 0,
-            children: shell_views,
-        }))
+        self.with_about_overlay(self.with_project_confirmation(self.with_spotlight_overlay(
+            View::Stack {
+                axis: ame_ui::view::StackAxis::Vertical,
+                spacing: 0,
+                children: shell_views,
+            },
+        )))
     }
 }
 
@@ -4975,18 +4975,33 @@ impl App for HirariAmeApp {
                 "close.save" => self.confirm_close_save(),
                 "close.discard" => self.confirm_close_discard(),
                 "about.dismiss" => self.about_open.set(false),
+                "spotlight.dismiss" => {
+                    self.show_spotlight.set(false);
+                    self.spotlight_query.set(String::new());
+                }
                 "library.scan" => self.open_library_scan_dialog(),
                 "window.close" => self.request_close(),
                 "project.new" | "spotlight.new project" => {
+                    if self.show_spotlight.get() {
+                        self.note_spotlight_special_recent(SpotlightCommand::New);
+                    }
                     self.request_project_transition(ProjectTransition::New);
                 }
                 "export.render" | "spotlight.render master" => {
+                    if self.show_spotlight.get() {
+                        self.note_spotlight_special_recent(SpotlightCommand::RenderMaster);
+                    }
                     self.choose_audio_export(AudioExportKind::Mix);
                 }
                 "export.bounce_selection" => self.choose_audio_export(AudioExportKind::Cycle),
                 "export.stems" => self.choose_audio_export(AudioExportKind::Stems),
                 "export.cancel" => self.cancel_audio_export(),
-                "project.save" | "spotlight.save project" => self.request_project_save(),
+                "project.save" | "spotlight.save project" => {
+                    if self.show_spotlight.get() {
+                        self.note_spotlight_special_recent(SpotlightCommand::Save);
+                    }
+                    self.request_project_save();
+                }
                 "project.save_as" => {
                     if !self.close_confirm.get() {
                         self.request_project_save_as();
@@ -5283,7 +5298,11 @@ impl App for HirariAmeApp {
         }
 
         if (modifiers.control || modifiers.super_key) && matches!(key, "k" | "K") {
-            self.show_spotlight.set(!self.show_spotlight.get());
+            let next = !self.show_spotlight.get();
+            self.show_spotlight.set(next);
+            if next {
+                self.spotlight_query.set(String::new());
+            }
             return true;
         }
         // Cubase-standard undo: Cmd/Ctrl+Z steps back, Shift inverts to

@@ -119,7 +119,7 @@ impl ButtonView {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum SpotlightCommand {
     TogglePlay,
     ToggleLoop,
@@ -1255,6 +1255,7 @@ pub struct HirariAmeApp {
     /// Spotlight palette: toggled with Cmd/Ctrl+K or the project-bar button.
     show_spotlight: State<bool>,
     spotlight_query: State<String>,
+    spotlight_recent: State<Vec<String>>,
     /// Active workspace page shown below the global transport.
     workspace_screen: State<String>,
     /// Current logical window height used to size the page scroller.
@@ -2100,6 +2101,7 @@ pub fn create_app(
         note_expr_status: context.state("NOTE EXPRESSION READY".to_owned()),
         show_spotlight: context.state(false),
         spotlight_query: context.state(String::new()),
+        spotlight_recent: context.state(Vec::new()),
         workspace_screen: context.state(preview_screen.clone()),
         viewport_height: context.state(800u32),
         viewport_width: context.state(1440u32),

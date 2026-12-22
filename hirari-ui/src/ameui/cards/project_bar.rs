@@ -44,14 +44,20 @@ impl HirariAmeApp {
             .small()
             .ghost();
         let spotlight_state = self.show_spotlight.clone();
+        let spotlight_query = self.spotlight_query.clone();
         let spotlight_button = ButtonView::new("CMD+K")
             .content(icons::centered_button_icon("command", 32, 28))
             .tooltip("Quick actions · Command K")
             .action_id("spotlight.toggle")
             .small()
             .ghost()
+            .press_handling(ame_ui::view::ButtonPressHandling::LocalOnly)
             .on_press(move |_| {
-                spotlight_state.set(!spotlight_state.get());
+                let next = !spotlight_state.get();
+                spotlight_state.set(next);
+                if next {
+                    spotlight_query.set(String::new());
+                }
             });
         let close_button = ButtonView::new("Close")
             .content(icons::centered_button_icon("close", 32, 28))
