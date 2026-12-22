@@ -1,5 +1,6 @@
 //! View cards for the AmeUI shell.
 use crate::ameui::*;
+use crate::ui_shared::arrange_model::ArrangeClip;
 
 /// Every palette special, in paint order. Shared by the button
 /// builder and Enter-to-run-first-match (batch 435).
@@ -35,12 +36,189 @@ const SPOTLIGHT_COVERED_MENU_IDS: [&str; 5] = [
 /// section and the empty-query Enter shortcut.
 const SPOTLIGHT_RECENT_LIMIT: usize = 6;
 
-/// What palette Enter runs for a query: a palette special, or a menu
-/// action painted below the specials.
+/// A DAW tool panel reachable from the omnibox: the palette switches
+/// to the tool's workspace and opens it, so every editing tool has one
+/// keyboard entry point without hunting through page toggles.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SpotlightTool {
+    Chords,
+    StepSeq,
+    MidiLearn,
+    Notation,
+    Mpe,
+    NoteExpr,
+    Modifiers,
+    ChordPads,
+    Arpeggiator,
+    Sampler,
+    Sends,
+    ControlRoom,
+    Vca,
+    Snapshots,
+    NativeMixerControls,
+    Diagnostics,
+    MoufuHub,
+    Video,
+}
+
+impl SpotlightTool {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Chords => "CHORDS",
+            Self::StepSeq => "STEP SEQ",
+            Self::MidiLearn => "MIDI LEARN",
+            Self::Notation => "NOTATION",
+            Self::Mpe => "MPE",
+            Self::NoteExpr => "NOTE EXPR",
+            Self::Modifiers => "MODIFIERS",
+            Self::ChordPads => "CHORD PADS",
+            Self::Arpeggiator => "ARPEG",
+            Self::Sampler => "SMPL",
+            Self::Sends => "SENDS",
+            Self::ControlRoom => "CONTROL ROOM",
+            Self::Vca => "VCA",
+            Self::Snapshots => "SNAPSHOTS",
+            Self::NativeMixerControls => "CHANNEL CONTROLS",
+            Self::Diagnostics => "SYSTEMS",
+            Self::MoufuHub => "MOUFU HUB",
+            Self::Video => "VIDEO",
+        }
+    }
+
+    fn summary(self) -> &'static str {
+        match self {
+            Self::Chords => "Chord lane and harmony tools",
+            Self::StepSeq => "Step sequencer pattern editor",
+            Self::MidiLearn => "MIDI learn mappings",
+            Self::Notation => "Score and notation editor",
+            Self::Mpe => "MPE voice routing",
+            Self::NoteExpr => "Note expression curves",
+            Self::Modifiers => "MIDI transpose and velocity modifiers",
+            Self::ChordPads => "Chord pads and progressions",
+            Self::Arpeggiator => "Arpeggiator patterns",
+            Self::Sampler => "Sampler instrument pads",
+            Self::Sends => "Mixer sends and sidechain",
+            Self::ControlRoom => "Control Room monitoring",
+            Self::Vca => "VCA groups",
+            Self::Snapshots => "Mix snapshots",
+            Self::NativeMixerControls => "Native mixer channel controls",
+            Self::Diagnostics => "Diagnostics and system state",
+            Self::MoufuHub => "Moufu Hub remote",
+            Self::Video => "Video playback and sync",
+        }
+    }
+
+    fn glyph(self) -> &'static str {
+        match self {
+            Self::Chords | Self::ChordPads => "chord",
+            Self::StepSeq => "drum",
+            Self::MidiLearn | Self::Mpe | Self::Modifiers | Self::Arpeggiator => "midi",
+            Self::Notation | Self::NoteExpr => "note",
+            Self::Sampler => "synth",
+            Self::Sends => "send",
+            Self::ControlRoom => "headphones",
+            Self::Vca => "audio",
+            Self::Snapshots => "save",
+            Self::NativeMixerControls => "automation",
+            Self::Diagnostics => "cpu",
+            Self::MoufuHub => "plugin",
+            Self::Video => "video",
+        }
+    }
+
+    fn workspace(self) -> &'static str {
+        match self {
+            Self::Chords
+            | Self::StepSeq
+            | Self::MidiLearn
+            | Self::Notation
+            | Self::Mpe
+            | Self::NoteExpr
+            | Self::Modifiers
+            | Self::ChordPads
+            | Self::Arpeggiator
+            | Self::Sampler => "MIDI",
+            Self::Sends
+            | Self::ControlRoom
+            | Self::Vca
+            | Self::Snapshots
+            | Self::NativeMixerControls => "MIXER",
+            Self::Diagnostics | Self::MoufuHub | Self::Video => "PROJECT",
+        }
+    }
+}
+
+const SPOTLIGHT_TOOLS: [SpotlightTool; 18] = [
+    SpotlightTool::Chords,
+    SpotlightTool::StepSeq,
+    SpotlightTool::MidiLearn,
+    SpotlightTool::Notation,
+    SpotlightTool::Mpe,
+    SpotlightTool::NoteExpr,
+    SpotlightTool::Modifiers,
+    SpotlightTool::ChordPads,
+    SpotlightTool::Arpeggiator,
+    SpotlightTool::Sampler,
+    SpotlightTool::Sends,
+    SpotlightTool::ControlRoom,
+    SpotlightTool::Vca,
+    SpotlightTool::Snapshots,
+    SpotlightTool::NativeMixerControls,
+    SpotlightTool::Diagnostics,
+    SpotlightTool::MoufuHub,
+    SpotlightTool::Video,
+];
+
+/// Workspace destinations reachable from the omnibox ("go to"); the
+/// screen code is the workspace_screen value, the label is the word
+/// users type and see.
+const SPOTLIGHT_SCREENS: [(&str, &str, &str, &str); 7] = [
+    (
+        "ARRANGE",
+        "Arrange",
+        "arrangement",
+        "Compose and edit the complete timeline",
+    ),
+    (
+        "MIXER",
+        "Mix",
+        "mixer",
+        "Balance tracks, routing and monitor levels",
+    ),
+    (
+        "MIDI",
+        "Edit",
+        "piano",
+        "Shape notes, rhythm and performance",
+    ),
+    (
+        "AUDIO",
+        "Sound",
+        "waveform",
+        "Inspect waveforms, edit clips and browse sounds",
+    ),
+    ("PLUGINS", "Browse", "library", "Instruments and effects"),
+    ("MASTER", "Master", "meter", "Master and monitoring"),
+    (
+        "PROJECT",
+        "Session",
+        "project",
+        "Tempo, media, exports and system state",
+    ),
+];
+
+/// What palette Enter runs for a query: a palette special, a menu
+/// action, a jump to a project object, a workspace destination, or a
+/// tool panel to open.
 #[derive(Clone)]
 enum SpotlightEnterMatch {
     Special(SpotlightCommand),
     MenuAction(String),
+    Track(u32),
+    Clip(u32, i32),
+    Marker(u32),
+    Screen(String),
+    Tool(SpotlightTool),
 }
 
 /// One menu-table entry painted in the palette, kept with its menu
@@ -88,6 +266,65 @@ fn spotlight_enter_match(
     for (label, command) in SPOTLIGHT_COMMANDS {
         if spotlight_matches(query, label) {
             return Some(SpotlightEnterMatch::Special(command));
+        }
+    }
+    for (label, action_id, disabled, _checked) in menu_entries {
+        if *disabled || SPOTLIGHT_COVERED_MENU_IDS.contains(&action_id.as_str()) {
+            continue;
+        }
+        if spotlight_matches(query, label) {
+            return Some(SpotlightEnterMatch::MenuAction(action_id.clone()));
+        }
+    }
+    None
+}
+
+/// Omnibox Enter target: specials first (as before), then project
+/// objects for non-empty queries in the same order the palette paints
+/// them (tracks, clips, markers, tools, workspaces), then menu entries.
+/// Kept separate from `spotlight_enter_match` so the command-only
+/// ordering tests stay pinned without a harness.
+fn spotlight_search_target(
+    query: &str,
+    menu_entries: &[(String, String, bool, bool)],
+    tracks: &[ArrangeTrack],
+    markers: &[ArrangeMarker],
+) -> Option<SpotlightEnterMatch> {
+    for (label, command) in SPOTLIGHT_COMMANDS {
+        if spotlight_matches(query, label) {
+            return Some(SpotlightEnterMatch::Special(command));
+        }
+    }
+    if !query.trim().is_empty() {
+        for track in tracks {
+            if !track.name.trim().is_empty() && spotlight_matches(query, &track.name) {
+                return Some(SpotlightEnterMatch::Track(track.id));
+            }
+        }
+        for track in tracks {
+            for clip in &track.clips {
+                if !clip.name.trim().is_empty() && spotlight_matches(query, &clip.name) {
+                    return Some(SpotlightEnterMatch::Clip(track.id, clip.id));
+                }
+            }
+        }
+        for marker in markers {
+            if !marker.label.trim().is_empty() && spotlight_matches(query, &marker.label) {
+                return Some(SpotlightEnterMatch::Marker(marker.id));
+            }
+        }
+        for tool in SPOTLIGHT_TOOLS {
+            if spotlight_matches(query, tool.label()) || spotlight_matches(query, tool.summary()) {
+                return Some(SpotlightEnterMatch::Tool(tool));
+            }
+        }
+        for (screen, label, _glyph, summary) in SPOTLIGHT_SCREENS {
+            if spotlight_matches(query, label)
+                || spotlight_matches(query, screen)
+                || spotlight_matches(query, summary)
+            {
+                return Some(SpotlightEnterMatch::Screen(screen.to_owned()));
+            }
         }
     }
     for (label, action_id, disabled, _checked) in menu_entries {
@@ -200,6 +437,32 @@ fn spotlight_row_content(
         spacing: 8,
         align_items: ame_ui::view::CrossAlignment::Center,
         children,
+    }
+    .frame(Some(row_width), Some(30))
+}
+
+fn spotlight_short_detail(detail: &str) -> String {
+    if detail.chars().count() <= 40 {
+        detail.to_owned()
+    } else {
+        let kept: String = detail.chars().take(39).collect();
+        format!("{}…", kept.trim_end())
+    }
+}
+
+/// One navigation result row: glyph, object name, and a dim right-hand
+/// context detail (track kind, clip position, tool workspace, ...).
+fn spotlight_nav_row(glyph: &str, title: &str, detail: &str, row_width: u32) -> View {
+    View::AlignedStack {
+        axis: ame_ui::view::StackAxis::Horizontal,
+        spacing: 10,
+        align_items: ame_ui::view::CrossAlignment::Center,
+        children: vec![
+            icons::sized_icon(glyph, 16),
+            View::Text(title.to_owned()).font_size(13),
+            View::Spacer,
+            View::Caption(spotlight_short_detail(detail)),
+        ],
     }
     .frame(Some(row_width), Some(30))
 }
@@ -362,6 +625,111 @@ impl HirariAmeApp {
         }
     }
 
+    /// The State<bool> that opens one omnibox tool panel.
+    fn spotlight_tool_state(&self, tool: SpotlightTool) -> ame_ui::app::State<bool> {
+        match tool {
+            SpotlightTool::Chords => self.show_chords.clone(),
+            SpotlightTool::StepSeq => self.show_step_seq.clone(),
+            SpotlightTool::MidiLearn => self.show_midi.clone(),
+            SpotlightTool::Notation => self.show_notation.clone(),
+            SpotlightTool::Mpe => self.show_mpe.clone(),
+            SpotlightTool::NoteExpr => self.show_note_expr.clone(),
+            SpotlightTool::Modifiers => self.show_midi_modifiers.clone(),
+            SpotlightTool::ChordPads => self.show_chord_pads.clone(),
+            SpotlightTool::Arpeggiator => self.show_arpeggiator.clone(),
+            SpotlightTool::Sampler => self.show_sampler.clone(),
+            SpotlightTool::Sends => self.show_sends.clone(),
+            SpotlightTool::ControlRoom => self.show_control_room.clone(),
+            SpotlightTool::Vca => self.show_vca.clone(),
+            SpotlightTool::Snapshots => self.show_snapshots.clone(),
+            SpotlightTool::NativeMixerControls => self.show_native_mixer_controls.clone(),
+            SpotlightTool::Diagnostics => self.show_diagnostics.clone(),
+            SpotlightTool::MoufuHub => self.show_moufu.clone(),
+            SpotlightTool::Video => self.show_video.clone(),
+        }
+    }
+
+    pub(in crate::ameui) fn open_spotlight_tool(&mut self, tool: SpotlightTool) {
+        self.workspace_screen.set(tool.workspace().to_owned());
+        self.spotlight_tool_state(tool).set(true);
+        self.show_spotlight.set(false);
+        self.spotlight_query.set(String::new());
+        self.status.set(format!("{} PANEL OPEN", tool.label()));
+    }
+
+    pub(in crate::ameui) fn go_to_spotlight_track(&mut self, track_id: u32) {
+        let name = self.tracks.with(|tracks| {
+            tracks
+                .iter()
+                .find(|track| track.id == track_id)
+                .map(|track| track.name.clone())
+        });
+        if name.is_none() {
+            return;
+        }
+        self.piano_track.set(track_id);
+        self.selected_clip.set(None);
+        self.selected_clips.set(Vec::new());
+        self.workspace_screen.set("ARRANGE".to_owned());
+        self.show_spotlight.set(false);
+        self.spotlight_query.set(String::new());
+        if let Some(name) = name {
+            self.status.set(format!("TRACK {name} SELECTED"));
+        }
+    }
+
+    pub(in crate::ameui) fn go_to_spotlight_clip(&mut self, track_id: u32, clip_id: i32) {
+        let found = self.tracks.with(|tracks| {
+            tracks
+                .iter()
+                .find(|track| track.id == track_id)
+                .and_then(|track| {
+                    track
+                        .clips
+                        .iter()
+                        .find(|clip| clip.id == clip_id)
+                        .map(|clip| (clip.name.clone(), clip.start_beat))
+                })
+        });
+        let Some((name, start)) = found else { return };
+        self.piano_track.set(track_id);
+        self.selected_clip.set(Some((track_id, clip_id)));
+        self.selected_clips.set(vec![(track_id, clip_id)]);
+        self.playhead_beats.set(f64::from(start));
+        if let Some(core) = &self.core {
+            core.set_playhead(core.beats_to_samples(f64::from(start)));
+        }
+        self.workspace_screen.set("ARRANGE".to_owned());
+        self.show_spotlight.set(false);
+        self.spotlight_query.set(String::new());
+        self.status.set(format!("CLIP {name} AT BEAT {start:.2}"));
+    }
+
+    pub(in crate::ameui) fn go_to_spotlight_marker(&mut self, marker_id: u32) {
+        let found = self.markers.with(|markers| {
+            markers
+                .iter()
+                .find(|marker| marker.id == marker_id)
+                .map(|marker| (marker.label.clone(), marker.beat))
+        });
+        let Some((label, beat)) = found else { return };
+        self.playhead_beats.set(beat);
+        if let Some(core) = &self.core {
+            core.set_playhead(core.beats_to_samples(beat));
+        }
+        self.workspace_screen.set("ARRANGE".to_owned());
+        self.show_spotlight.set(false);
+        self.spotlight_query.set(String::new());
+        self.status.set(format!("MARKER {label} AT BEAT {beat:.2}"));
+    }
+
+    pub(in crate::ameui) fn go_to_spotlight_screen(&mut self, screen: &str) {
+        self.workspace_screen.set(screen.to_owned());
+        self.show_spotlight.set(false);
+        self.spotlight_query.set(String::new());
+        self.status.set(format!("WORKSPACE {screen}"));
+    }
+
     /// Palette Enter: runs the first painted entry matching the
     /// submitted query and closes the palette, in the same order the
     /// buttons paint (recent on an empty query, then specials, then
@@ -388,6 +756,8 @@ impl HirariAmeApp {
                 entry.checked,
             ));
         }
+        let tracks = self.tracks.get();
+        let markers = self.markers.get();
         let recent_match = if query.trim().is_empty() {
             self.spotlight_recent
                 .get()
@@ -396,7 +766,8 @@ impl HirariAmeApp {
         } else {
             None
         };
-        let Some(command) = recent_match.or_else(|| spotlight_enter_match(query, &menu_entries))
+        let Some(command) = recent_match
+            .or_else(|| spotlight_search_target(query, &menu_entries, &tracks, &markers))
         else {
             self.transport_feedback
                 .set(Some("SPOTLIGHT: NO MATCHING COMMAND".to_owned()));
@@ -411,6 +782,11 @@ impl HirariAmeApp {
             SpotlightEnterMatch::MenuAction(action_id) => {
                 push_spotlight_recent(&self.spotlight_recent, spotlight_menu_key(action_id));
             }
+            SpotlightEnterMatch::Track(_)
+            | SpotlightEnterMatch::Clip(..)
+            | SpotlightEnterMatch::Marker(_)
+            | SpotlightEnterMatch::Screen(_)
+            | SpotlightEnterMatch::Tool(_) => {}
         }
         self.show_spotlight.set(false);
         self.spotlight_query.set(String::new());
@@ -439,6 +815,13 @@ impl HirariAmeApp {
                     },
                 );
             }
+            SpotlightEnterMatch::Track(track_id) => self.go_to_spotlight_track(track_id),
+            SpotlightEnterMatch::Clip(track_id, clip_id) => {
+                self.go_to_spotlight_clip(track_id, clip_id)
+            }
+            SpotlightEnterMatch::Marker(marker_id) => self.go_to_spotlight_marker(marker_id),
+            SpotlightEnterMatch::Screen(screen) => self.go_to_spotlight_screen(&screen),
+            SpotlightEnterMatch::Tool(tool) => self.open_spotlight_tool(tool),
         }
     }
 
@@ -458,7 +841,7 @@ impl HirariAmeApp {
         let query_state = self.spotlight_query.clone();
         let query_field = TextFieldView::new(
             self.spotlight_query.get(),
-            "Search commands, tools, screens...",
+            "Search tracks, clips, tools, commands...",
         )
         .change_action_id("spotlight.query")
         .submit_action_id("spotlight.query")
@@ -486,6 +869,8 @@ impl HirariAmeApp {
                 entry.checked,
             ));
         }
+        let tracks_state = self.tracks.get();
+        let markers_state = self.markers.get();
         let recent_keys = self.spotlight_recent.get();
         let enter_target = if filter.trim().is_empty() {
             recent_keys
@@ -493,13 +878,18 @@ impl HirariAmeApp {
                 .find_map(|key| resolve_spotlight_recent(key, &menu_entries))
                 .or_else(|| spotlight_enter_match(&filter, &flat_menu_entries))
         } else {
-            spotlight_enter_match(&filter, &flat_menu_entries)
+            spotlight_search_target(&filter, &flat_menu_entries, &tracks_state, &markers_state)
         };
         let top_key = enter_target.as_ref().map(|target| match target {
             SpotlightEnterMatch::Special(command) => {
                 spotlight_special_key(*command).unwrap_or_default()
             }
             SpotlightEnterMatch::MenuAction(action_id) => spotlight_menu_key(action_id),
+            SpotlightEnterMatch::Track(id) => format!("track:{id}"),
+            SpotlightEnterMatch::Clip(track, clip) => format!("clip:{track}:{clip}"),
+            SpotlightEnterMatch::Marker(id) => format!("marker:{id}"),
+            SpotlightEnterMatch::Screen(screen) => format!("screen:{screen}"),
+            SpotlightEnterMatch::Tool(tool) => format!("tool:{}", tool.label()),
         });
         let special_button = |label: &str, command: SpotlightCommand, is_top: bool| -> View {
             let deps = deps.clone();
@@ -593,6 +983,7 @@ impl HirariAmeApp {
                             rows.push(menu_button(entry, is_top));
                         }
                     }
+                    Some(_) => {}
                     None => {}
                 }
             }
@@ -620,6 +1011,269 @@ impl HirariAmeApp {
                 top_highlighted |= is_top;
                 result_rows.push(special_button(label, command, is_top));
                 result_count += 1;
+            }
+        }
+        if !filter.trim().is_empty() {
+            let workspace_state = self.workspace_screen.clone();
+            let show_state = self.show_spotlight.clone();
+            let reset_query = self.spotlight_query.clone();
+            let status_state = self.status.clone();
+            let piano_track_state = self.piano_track.clone();
+            let selected_clip_state = self.selected_clip.clone();
+            let selected_clips_state = self.selected_clips.clone();
+            let playhead_state = self.playhead_beats.clone();
+            let core_nav = self.core.clone();
+            let track_rows: Vec<&ArrangeTrack> = tracks_state
+                .iter()
+                .filter(|track| {
+                    !track.name.trim().is_empty() && spotlight_matches(&filter, &track.name)
+                })
+                .collect();
+            if !track_rows.is_empty() {
+                result_rows.push(View::HStack(vec![
+                    icons::sized_icon("arrangement", 14),
+                    View::Caption("TRACKS".to_owned()),
+                ]));
+                for track in track_rows {
+                    let key = format!("track:{}", track.id);
+                    let is_top = !top_highlighted && top_key.as_deref() == Some(key.as_str());
+                    top_highlighted |= is_top;
+                    let title = track.name.clone();
+                    let detail = format!(
+                        "TRACK · {} · {} CLIPS",
+                        track.kind.to_uppercase(),
+                        track.clips.len()
+                    );
+                    let content = spotlight_nav_row("arrangement", &title, &detail, row_width);
+                    let piano = piano_track_state.clone();
+                    let workspace = workspace_state.clone();
+                    let show = show_state.clone();
+                    let reset = reset_query.clone();
+                    let status = status_state.clone();
+                    let selected_clip = selected_clip_state.clone();
+                    let selected_clips = selected_clips_state.clone();
+                    let track_id = track.id;
+                    let track_name = title.clone();
+                    let button = ButtonView::new(title)
+                        .content(content)
+                        .action_id(format!("spotlight.track.{track_id}"))
+                        .press_scale(0.985)
+                        .press_handling(ame_ui::view::ButtonPressHandling::LocalOnly)
+                        .on_press(move |_| {
+                            piano.set(track_id);
+                            selected_clip.set(None);
+                            selected_clips.set(Vec::new());
+                            workspace.set("ARRANGE".to_owned());
+                            status.set(format!("TRACK {track_name} SELECTED"));
+                            show.set(false);
+                            reset.set(String::new());
+                        });
+                    let button: View = if is_top {
+                        button.primary().into()
+                    } else {
+                        button.ghost().into()
+                    };
+                    result_rows.push(button);
+                    result_count += 1;
+                }
+            }
+            let clip_rows: Vec<(&ArrangeTrack, &ArrangeClip)> = tracks_state
+                .iter()
+                .flat_map(|track| track.clips.iter().map(move |clip| (track, clip)))
+                .filter(|(_, clip)| {
+                    !clip.name.trim().is_empty() && spotlight_matches(&filter, &clip.name)
+                })
+                .collect();
+            if !clip_rows.is_empty() {
+                result_rows.push(View::HStack(vec![
+                    icons::sized_icon("waveform", 14),
+                    View::Caption("CLIPS".to_owned()),
+                ]));
+                for (track, clip) in clip_rows {
+                    let key = format!("clip:{}:{}", track.id, clip.id);
+                    let is_top = !top_highlighted && top_key.as_deref() == Some(key.as_str());
+                    top_highlighted |= is_top;
+                    let title = clip.name.clone();
+                    let detail = format!("CLIP · {} · BEAT {:.2}", track.name, clip.start_beat);
+                    let content = spotlight_nav_row("waveform", &title, &detail, row_width);
+                    let piano = piano_track_state.clone();
+                    let workspace = workspace_state.clone();
+                    let show = show_state.clone();
+                    let reset = reset_query.clone();
+                    let status = status_state.clone();
+                    let selected_clip = selected_clip_state.clone();
+                    let selected_clips = selected_clips_state.clone();
+                    let playhead = playhead_state.clone();
+                    let core = core_nav.clone();
+                    let track_id = track.id;
+                    let clip_id = clip.id;
+                    let clip_name = title.clone();
+                    let start = clip.start_beat;
+                    let button = ButtonView::new(title)
+                        .content(content)
+                        .action_id(format!("spotlight.clip.{track_id}.{clip_id}"))
+                        .press_scale(0.985)
+                        .press_handling(ame_ui::view::ButtonPressHandling::LocalOnly)
+                        .on_press(move |_| {
+                            piano.set(track_id);
+                            selected_clip.set(Some((track_id, clip_id)));
+                            selected_clips.set(vec![(track_id, clip_id)]);
+                            playhead.set(f64::from(start));
+                            if let Some(core) = &core {
+                                core.set_playhead(core.beats_to_samples(f64::from(start)));
+                            }
+                            workspace.set("ARRANGE".to_owned());
+                            status.set(format!("CLIP {clip_name} AT BEAT {start:.2}"));
+                            show.set(false);
+                            reset.set(String::new());
+                        });
+                    let button: View = if is_top {
+                        button.primary().into()
+                    } else {
+                        button.ghost().into()
+                    };
+                    result_rows.push(button);
+                    result_count += 1;
+                }
+            }
+            let marker_rows: Vec<&ArrangeMarker> = markers_state
+                .iter()
+                .filter(|marker| {
+                    !marker.label.trim().is_empty() && spotlight_matches(&filter, &marker.label)
+                })
+                .collect();
+            if !marker_rows.is_empty() {
+                result_rows.push(View::HStack(vec![
+                    icons::sized_icon("marker", 14),
+                    View::Caption("MARKERS".to_owned()),
+                ]));
+                for marker in marker_rows {
+                    let key = format!("marker:{}", marker.id);
+                    let is_top = !top_highlighted && top_key.as_deref() == Some(key.as_str());
+                    top_highlighted |= is_top;
+                    let title = marker.label.clone();
+                    let detail = format!("MARKER · BEAT {:.2}", marker.beat);
+                    let content = spotlight_nav_row("marker", &title, &detail, row_width);
+                    let workspace = workspace_state.clone();
+                    let show = show_state.clone();
+                    let reset = reset_query.clone();
+                    let status = status_state.clone();
+                    let playhead = playhead_state.clone();
+                    let core = core_nav.clone();
+                    let marker_id = marker.id;
+                    let marker_label = title.clone();
+                    let beat = marker.beat;
+                    let button = ButtonView::new(title)
+                        .content(content)
+                        .action_id(format!("spotlight.marker.{marker_id}"))
+                        .press_scale(0.985)
+                        .press_handling(ame_ui::view::ButtonPressHandling::LocalOnly)
+                        .on_press(move |_| {
+                            playhead.set(beat);
+                            if let Some(core) = &core {
+                                core.set_playhead(core.beats_to_samples(beat));
+                            }
+                            workspace.set("ARRANGE".to_owned());
+                            status.set(format!("MARKER {marker_label} AT BEAT {beat:.2}"));
+                            show.set(false);
+                            reset.set(String::new());
+                        });
+                    let button: View = if is_top {
+                        button.primary().into()
+                    } else {
+                        button.ghost().into()
+                    };
+                    result_rows.push(button);
+                    result_count += 1;
+                }
+            }
+            let tool_rows: Vec<SpotlightTool> = SPOTLIGHT_TOOLS
+                .into_iter()
+                .filter(|tool| {
+                    spotlight_matches(&filter, tool.label())
+                        || spotlight_matches(&filter, tool.summary())
+                })
+                .collect();
+            if !tool_rows.is_empty() {
+                result_rows.push(View::HStack(vec![
+                    icons::sized_icon("synth", 14),
+                    View::Caption("TOOLS".to_owned()),
+                ]));
+                for tool in tool_rows {
+                    let key = format!("tool:{}", tool.label());
+                    let is_top = !top_highlighted && top_key.as_deref() == Some(key.as_str());
+                    top_highlighted |= is_top;
+                    let detail = format!("OPEN · {}", tool.workspace());
+                    let content = spotlight_nav_row(tool.glyph(), tool.label(), &detail, row_width);
+                    let workspace = workspace_state.clone();
+                    let show = show_state.clone();
+                    let reset = reset_query.clone();
+                    let status = status_state.clone();
+                    let tool_state = self.spotlight_tool_state(tool);
+                    let label = tool.label();
+                    let button = ButtonView::new(label)
+                        .content(content)
+                        .action_id(format!("spotlight.tool.{}", label.to_lowercase()))
+                        .press_scale(0.985)
+                        .press_handling(ame_ui::view::ButtonPressHandling::LocalOnly)
+                        .on_press(move |_| {
+                            workspace.set(tool.workspace().to_owned());
+                            tool_state.set(true);
+                            status.set(format!("{label} PANEL OPEN"));
+                            show.set(false);
+                            reset.set(String::new());
+                        });
+                    let button: View = if is_top {
+                        button.primary().into()
+                    } else {
+                        button.ghost().into()
+                    };
+                    result_rows.push(button);
+                    result_count += 1;
+                }
+            }
+            let screen_rows: Vec<(&str, &str, &str, &str)> = SPOTLIGHT_SCREENS
+                .into_iter()
+                .filter(|(screen, label, _glyph, summary)| {
+                    spotlight_matches(&filter, label)
+                        || spotlight_matches(&filter, screen)
+                        || spotlight_matches(&filter, summary)
+                })
+                .collect();
+            if !screen_rows.is_empty() {
+                result_rows.push(View::HStack(vec![
+                    icons::sized_icon("command", 14),
+                    View::Caption("GO TO".to_owned()),
+                ]));
+                for (screen, label, glyph, _summary) in screen_rows {
+                    let key = format!("screen:{screen}");
+                    let is_top = !top_highlighted && top_key.as_deref() == Some(key.as_str());
+                    top_highlighted |= is_top;
+                    let content = spotlight_nav_row(glyph, label, "WORKSPACE", row_width);
+                    let workspace = workspace_state.clone();
+                    let show = show_state.clone();
+                    let reset = reset_query.clone();
+                    let status = status_state.clone();
+                    let screen_value = screen.to_owned();
+                    let button = ButtonView::new(label)
+                        .content(content)
+                        .action_id(format!("spotlight.screen.{}", screen.to_lowercase()))
+                        .press_scale(0.985)
+                        .press_handling(ame_ui::view::ButtonPressHandling::LocalOnly)
+                        .on_press(move |_| {
+                            workspace.set(screen_value.clone());
+                            status.set(format!("WORKSPACE {screen_value}"));
+                            show.set(false);
+                            reset.set(String::new());
+                        });
+                    let button: View = if is_top {
+                        button.primary().into()
+                    } else {
+                        button.ghost().into()
+                    };
+                    result_rows.push(button);
+                    result_count += 1;
+                }
             }
         }
         let mut grouped: Vec<(String, Vec<SpotlightMenuEntry>)> = Vec::new();
@@ -774,6 +1428,29 @@ fn collect_menu_section_items(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write_sine_wav(path: &std::path::Path, frequency: f64, frames: u32) {
+        let sample_rate = 48_000.0_f64;
+        let mut wav = Vec::with_capacity(44 + frames as usize * 2);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + frames * 2).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&96_000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(frames * 2).to_le_bytes());
+        for frame in 0..frames {
+            let time = f64::from(frame) / sample_rate;
+            let sample = (2.0 * std::f64::consts::PI * frequency * time).sin() * 0.6;
+            wav.extend_from_slice(&((sample * 32_767.0) as i16).to_le_bytes());
+        }
+        std::fs::write(path, wav).expect("palette test wav must be writable");
+    }
 
     #[test]
     fn export_midi_launches_once_and_defers_while_save_dialog_open() {
@@ -980,7 +1657,7 @@ mod tests {
         )
         .unwrap();
         let field = harness
-            .find_text_field("Search commands, tools, screens...")
+            .find_text_field("Search tracks, clips, tools, commands...")
             .expect("spotlight query field must paint while shown");
         assert_eq!(
             harness.focused_widget_id(),
@@ -1204,6 +1881,101 @@ mod tests {
             "empty Enter must repeat the recent loop toggle"
         );
         assert_eq!(harness.app().loop_enabled.get(), core.is_loop_enabled());
+    }
+
+    #[test]
+    fn omnibox_jumps_to_track_clip_marker_tool_and_screen() {
+        let context = ame_ui::app::StateContext::default();
+        let app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.apply_audio_config(48_000, 512));
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        assert!(core.set_track_name(track, "Drums"));
+        let path = std::env::temp_dir().join(format!(
+            "hirari-nav-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        write_sine_wav(&path, 440.0, 4_800);
+        assert!(core.add_region(track, path.to_str().expect("path"), 4.0));
+        assert!(core.upsert_marker(1, "Chorus", 8.0, "#646496"));
+        app.refresh_arrange_state(&core);
+        app.markers.set(parse_markers(&core.markers_json()));
+        let (clip_id, clip_name, clip_start) = app
+            .tracks
+            .with(|tracks| {
+                tracks.iter().find(|t| t.id == track).and_then(|t| {
+                    t.clips
+                        .first()
+                        .map(|clip| (clip.id, clip.name.clone(), clip.start_beat))
+                })
+            })
+            .expect("new region must publish a clip");
+        app.show_genesis.set(false);
+        app.workspace_screen.set("MASTER".to_owned());
+        app.show_spotlight.set(true);
+        app.show_spectrum.set(false);
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1600,
+                height: 1400,
+            },
+        )
+        .unwrap();
+
+        harness.type_text("drums").unwrap();
+        harness.press_enter().unwrap();
+        assert!(!harness.app().show_spotlight.get());
+        assert_eq!(harness.app().piano_track.get(), track);
+        assert_eq!(harness.app().workspace_screen.get(), "ARRANGE");
+        assert!(harness
+            .app()
+            .status
+            .get()
+            .starts_with("TRACK Drums SELECTED"));
+
+        harness.app().show_spotlight.set(true);
+        harness.refresh().unwrap();
+        harness.type_text("chorus").unwrap();
+        harness.press_enter().unwrap();
+        assert!((harness.app().playhead_beats.get() - 8.0).abs() < 0.001);
+        assert_eq!(harness.app().workspace_screen.get(), "ARRANGE");
+        assert!(harness
+            .app()
+            .status
+            .get()
+            .starts_with("MARKER Chorus AT BEAT 8.00"));
+
+        harness.app().show_spotlight.set(true);
+        harness.refresh().unwrap();
+        harness.type_text("sampler").unwrap();
+        harness.press_enter().unwrap();
+        assert_eq!(harness.app().workspace_screen.get(), "MIDI");
+        assert!(harness.app().show_sampler.get());
+        assert_eq!(harness.app().status.get(), "SMPL PANEL OPEN");
+
+        harness.app().show_spotlight.set(true);
+        harness.refresh().unwrap();
+        harness.type_text("mix").unwrap();
+        harness.press_enter().unwrap();
+        assert_eq!(harness.app().workspace_screen.get(), "MIXER");
+
+        // Clip results select the clip and seek to its start; the clip
+        // name comes from the temp region file stem.
+        if !clip_name.trim().is_empty() {
+            harness.app().show_spotlight.set(true);
+            harness.refresh().unwrap();
+            harness.type_text(&clip_name).unwrap();
+            harness.press_enter().unwrap();
+            assert_eq!(harness.app().selected_clip.get(), Some((track, clip_id)));
+            assert!((harness.app().playhead_beats.get() - f64::from(clip_start)).abs() < 0.001);
+        }
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
