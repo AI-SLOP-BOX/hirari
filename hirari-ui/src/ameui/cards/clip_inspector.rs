@@ -694,6 +694,10 @@ impl HirariAmeApp {
         let follow_feedback = self.transport_feedback.clone();
         let follow_track = track.id;
         let follow_button = ButtonView::new("FOLLOW CHORDS")
+            .content(
+                View::Center(vec![View::Text("FOLLOW".to_owned())])
+                    .frame(Some(92), Some(20)),
+            )
             .small()
             .action_id(format!("inspector.chord_follow.{follow_track}"))
             .tooltip(
@@ -728,6 +732,7 @@ impl HirariAmeApp {
         let apply_feedback = self.transport_feedback.clone();
         let apply_track = track.id;
         let apply_button = ButtonView::new("APPLY CHORD FOLLOW")
+            .content(View::Center(vec![View::Text("APPLY".to_owned())]).frame(Some(92), Some(20)))
             .small()
             .secondary()
             .action_id(format!("inspector.chord_follow_apply.{apply_track}"))
@@ -748,13 +753,17 @@ impl HirariAmeApp {
                     report.set(Some("CHORD FOLLOW APPLIED".to_owned()));
                 }
             });
-        let chord_follow = section(vec![row(vec![
-            View::Text("Chords".to_owned())
-                .font_size(11)
-                .frame(Some(46), None),
-            View::from(follow_button).frame(Some(118), Some(28)),
-            View::from(apply_button).frame(Some(132), Some(28)),
-        ])]);
+        // Side-by-side stack of two equal-width buttons under the
+        // label: the old 46 + 118 + 132 row was 60px wider than the
+        // 214px inspector body, so APPLY was clipped off-window.
+        let chord_half = width.saturating_sub(5) / 2;
+        let chord_follow = section(vec![
+            View::Text("Chords".to_owned()).font_size(11),
+            row(vec![
+                View::from(follow_button).frame(Some(chord_half), Some(28)),
+                View::from(apply_button).frame(Some(chord_half), Some(28)),
+            ]),
+        ]);
         let faders = section(vec![
             row(vec![
                 View::Text("Volume".to_owned())
@@ -2292,5 +2301,42 @@ mod tests {
             !texts.iter().any(|text| text == "READ-ONLY"),
             "editable notation must not keep the stale READ-ONLY label: {texts:?}"
         );
+    }
+
+    #[test]
+    fn chord_follow_buttons_fit_inside_the_inspector_column() {
+        let context = ame_ui::app::StateContext::default();
+        let app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        app.refresh_arrange_state(&core);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1440,
+                height: 900,
+            },
+        )
+        .unwrap();
+        for action in [
+            format!("inspector.chord_follow.{track}"),
+            format!("inspector.chord_follow_apply.{track}"),
+        ] {
+            let button = harness
+                .find_button_by_action(&action)
+                .unwrap_or_else(|| panic!("{action} must paint"));
+            let metrics = harness
+                .layout_metrics(button)
+                .unwrap_or_else(|| panic!("{action} must have layout metrics"));
+            let [x, _y, width, _height] = metrics.bounds;
+            assert!(
+                x >= 0.0 && x + width <= 1441.0,
+                "{action} must fit inside the 1440px window: {:?}",
+                metrics.bounds
+            );
+        }
     }
 }

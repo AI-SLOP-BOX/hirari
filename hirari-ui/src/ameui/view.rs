@@ -9353,4 +9353,54 @@ mod screen_preview_tests {
         }
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn audits_workspace_screens() {
+        if std::env::var("HIRARI_SCREEN_AUDIT").is_err() {
+            return;
+        }
+        let context = ame_ui::app::StateContext::default();
+        for screen in ["ARRANGE", "MIDI", "MIXER", "AUDIO", "PROJECT", "PLUGINS"] {
+            let app = create_app(&context, None, None);
+            let core = app.core.clone().expect("headless core must exist");
+            let _ = core.apply_audio_config(48_000, 512);
+            let drums = core.add_audio_track();
+            let synth = core.add_midi_track();
+            let _ = core.set_track_name(drums, "DRUMS");
+            let _ = core.set_track_name(synth, "SYNTH");
+            app.refresh_arrange_state(&core);
+            app.show_genesis.set(false);
+            app.workspace_screen.set(screen.to_owned());
+            let mut harness = ame_ui::testing::UiTestHarness::new(
+                app,
+                ame_ui::app::Viewport {
+                    width: 1440,
+                    height: 900,
+                },
+            )
+            .unwrap();
+            let overflows = harness.layout_overflows();
+            let clips = harness.paint_clips().unwrap_or_default();
+            let a11y = harness.audit_accessibility();
+            eprintln!(
+                "SCREEN {screen}: overflows={} clips={} a11y_unlabeled={}/{}",
+                overflows.len(),
+                clips.len(),
+                a11y.unlabeled_interactive_count,
+                a11y.interactive_nodes
+            );
+            for (i, o) in overflows.iter().take(12).enumerate() {
+                eprintln!(
+                    "  overflow[{i}] parent={:?} node={:?} x={:.1} y={:.1} h={} v={}",
+                    o.parent, o.node, o.overflow_x, o.overflow_y, o.horizontal, o.vertical
+                );
+            }
+            for (i, c) in clips.iter().take(12).enumerate() {
+                eprintln!("  clip[{i}] {:?}", c);
+            }
+            for role in a11y.unlabeled_roles.iter().take(20) {
+                eprintln!("  unlabeled role={role}");
+            }
+        }
+    }
 }
