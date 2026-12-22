@@ -53,6 +53,63 @@ impl HirariAmeApp {
     /// lane under the point when there is one, else the
     /// selected/first Video track (created when none exists) — the
     /// same placement as the VIDEO card's PLACE AT PLAYHEAD.
+    /// Reports a REAPER `.RPP` migration import: refreshes the arrange
+    /// and marker mirrors, publishes the completion report overlay
+    /// (source/file/counts/missing files), and sets the status and
+    /// feedback lines. Shared by the file-drop path and the migration
+    /// dialog drain so both show the same result.
+    pub(in crate::ameui) fn report_reaper_import_result(
+        &self,
+        core: &HirariCore,
+        diagnostic: &str,
+        path: &str,
+    ) {
+        let mut value: serde_json::Value = serde_json::from_str(diagnostic).unwrap_or_default();
+        if value.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
+            self.refresh_arrange_state(core);
+            self.markers.set(parse_markers(&core.markers_json()));
+            let tracks = value
+                .get("tracks")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let regions = value
+                .get("regions")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let markers = value
+                .get("markers")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let missing = value
+                .get("missing_files")
+                .and_then(serde_json::Value::as_array)
+                .map_or(0, Vec::len);
+            value["source"] = serde_json::Value::String("REAPER .RPP".to_owned());
+            value["file"] = serde_json::Value::String(
+                std::path::Path::new(path)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("Project.RPP")
+                    .to_owned(),
+            );
+            self.status.set(format!(
+                "REAPER PROJECT IMPORTED: {tracks} TRACKS · {regions} REGIONS · {markers} MARKERS"
+            ));
+            self.set_transport_feedback(if missing > 0 {
+                format!("REAPER import: {missing} missing audio file(s)")
+            } else {
+                "REAPER import complete".to_owned()
+            });
+            self.migration_report.set(value.to_string());
+        } else {
+            let code = value
+                .get("code")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("failed");
+            self.set_transport_feedback(format!("REAPER import failed: {code}"));
+        }
+    }
+
     pub(in crate::ameui) fn on_file_dropped(&mut self, path: &str, x: Option<f64>, y: Option<f64>) {
         let Some(core) = self.core.clone() else {
             return;
@@ -82,42 +139,7 @@ impl HirariAmeApp {
                     return;
                 }
                 let diagnostic = core.import_reaper_project_diagnostic_json(path);
-                let value: serde_json::Value =
-                    serde_json::from_str(&diagnostic).unwrap_or_default();
-                if value.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
-                    self.refresh_arrange_state(&core);
-                    self.markers.set(parse_markers(&core.markers_json()));
-                    let tracks = value
-                        .get("tracks")
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or(0);
-                    let regions = value
-                        .get("regions")
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or(0);
-                    let markers = value
-                        .get("markers")
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or(0);
-                    let missing = value
-                        .get("missing_files")
-                        .and_then(serde_json::Value::as_array)
-                        .map_or(0, Vec::len);
-                    self.status.set(format!(
-                        "REAPER PROJECT IMPORTED: {tracks} TRACKS · {regions} REGIONS · {markers} MARKERS"
-                    ));
-                    self.set_transport_feedback(if missing > 0 {
-                        format!("REAPER import: {missing} missing audio file(s)")
-                    } else {
-                        "REAPER import complete".to_owned()
-                    });
-                } else {
-                    let code = value
-                        .get("code")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("failed");
-                    self.set_transport_feedback(format!("REAPER import failed: {code}"));
-                }
+                self.report_reaper_import_result(&core, &diagnostic, path);
                 return;
             }
             DropImportKind::Video => {

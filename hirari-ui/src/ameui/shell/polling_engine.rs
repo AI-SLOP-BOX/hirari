@@ -865,6 +865,44 @@ impl HirariAmeApp {
                 }
             }
         }
+        // REAPER migration import dialog result: run the core import
+        // and publish the completion report overlay. Same guards and
+        // whole-slot consumption as the MIDI/MusicXML drains above.
+        if !self.save_dialog_open.get() {
+            let mut imported = false;
+            for (handle, outcomes) in drain_dialog_outcome_groups(&self.pending_daw_import) {
+                if imported {
+                    break;
+                }
+                for outcome in outcomes {
+                    if imported {
+                        break;
+                    }
+                    match dialog_picked_path(outcome) {
+                        Ok(Some(path)) => {
+                            discard_dialog_queue(&handle);
+                            clear_dialog_slot(&self.pending_daw_import);
+                            imported = true;
+                            if self.arrange_locked.get() {
+                                self.set_transport_feedback("Arrange is locked".to_owned());
+                            } else {
+                                let diagnostic = core
+                                    .import_reaper_project_diagnostic_json(&path.to_string_lossy());
+                                self.report_reaper_import_result(
+                                    &core,
+                                    &diagnostic,
+                                    &path.to_string_lossy(),
+                                );
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            self.set_transport_feedback(format!("REAPER import failed: {error}"))
+                        }
+                    }
+                }
+            }
+        }
         // Export-queue execution dialog result: arm an async queue run
         // into the picked folder. The drive below starts the front job
         // on the render worker and returns immediately; each later job

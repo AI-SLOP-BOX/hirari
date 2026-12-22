@@ -458,6 +458,7 @@ impl HirariAmeApp {
             item("project.open", "Open…"),
             item("project.import_midi", "Import MIDI…"),
             item("project.import_musicxml", "Import MusicXML…"),
+            item("project.import_reaper", "Import REAPER Project…"),
             item("project.save", "Save"),
             item("project.save_as", "Save As…"),
             item("project.save_as_template", "Save as Template…"),
@@ -665,6 +666,24 @@ impl HirariAmeApp {
         let dialog = ame_ui::platform::NativeFileDialog::new()
             .add_filter("MusicXML", &["musicxml", "mxl", "xml"]);
         store_dialog_handle(&self.pending_musicxml_import, dialog.pick_file_handle());
+    }
+
+    /// Pick-file behind `project.import_reaper`: a REAPER `.RPP`
+    /// project imported as a migration aid, with the same lock/save/
+    /// pending guards as the MIDI/MusicXML pickers. The completion
+    /// report overlay opens when the import lands.
+    pub(in crate::ameui) fn open_reaper_import_dialog(&self) {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return;
+        }
+        if self.save_dialog_open.get() || dialog_slot_pending(&self.pending_daw_import) {
+            self.set_transport_feedback("IMPORT REAPER: ANOTHER FILE DIALOG IS OPEN".to_owned());
+            return;
+        }
+        let dialog =
+            ame_ui::platform::NativeFileDialog::new().add_filter("REAPER project", &["rpp"]);
+        store_dialog_handle(&self.pending_daw_import, dialog.pick_file_handle());
     }
 
     /// Reports one engine note-import diagnostic (dialog drain or file
@@ -981,6 +1000,94 @@ impl HirariAmeApp {
         }
     }
 
+    /// Migration completion report: a centered frosted dialog over the
+    /// dimmed shell summarizing what was imported, any missing audio
+    /// files, and the two clear next steps (open the arrangement or
+    /// dismiss). Dismiss routes through `migration.dismiss`; opening the
+    /// arrangement also clears the report.
+    pub(in crate::ameui) fn with_migration_overlay(&self, base: View) -> View {
+        let report = self.migration_report.get();
+        if report.trim().is_empty() {
+            return base;
+        }
+        let value: serde_json::Value = serde_json::from_str(&report).unwrap_or_default();
+        let source = value["source"].as_str().unwrap_or("Project").to_owned();
+        let file = value["file"].as_str().unwrap_or("").to_owned();
+        let tracks = value["tracks"].as_u64().unwrap_or(0);
+        let regions = value["regions"].as_u64().unwrap_or(0);
+        let markers = value["markers"].as_u64().unwrap_or(0);
+        let skipped = value["skipped_items"].as_u64().unwrap_or(0);
+        let tempo_imported = value["tempo_imported"].as_bool().unwrap_or(false);
+        let missing: Vec<String> = value["missing_files"]
+            .as_array()
+            .map(|files| {
+                files
+                    .iter()
+                    .filter_map(|file| file.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut rows = vec![
+            View::HStack(vec![
+                icons::sized_icon("import", 18),
+                View::Text(format!("Imported from {source}")).font_size(16),
+                View::Spacer,
+                View::Caption(file),
+            ]),
+            View::HStack(vec![
+                View::Caption(format!("{tracks} TRACKS")),
+                View::Caption("·".to_owned()),
+                View::Caption(format!("{regions} REGIONS")),
+                View::Caption("·".to_owned()),
+                View::Caption(format!("{markers} MARKERS")),
+                if tempo_imported {
+                    View::Caption("· TEMPO IMPORTED".to_owned())
+                } else {
+                    View::Spacer
+                },
+            ]),
+        ];
+        if skipped > 0 {
+            rows.push(View::Caption(format!(
+                "SKIPPED ITEMS · {skipped} (MIDI items / unsupported blocks)"
+            )));
+        }
+        if !missing.is_empty() {
+            rows.push(View::Caption("MISSING AUDIO FILES".to_owned()));
+            for name in missing.iter().take(6) {
+                rows.push(View::HStack(vec![
+                    icons::sized_icon("waveform", 14),
+                    View::Caption(name.clone()),
+                ]));
+            }
+            if missing.len() > 6 {
+                rows.push(View::Caption(format!("+{} MORE", missing.len() - 6)));
+            }
+            rows.push(View::Caption(
+                "Keep the audio beside the project, then re-import to relink.".to_owned(),
+            ));
+        }
+        rows.push(View::HStack(vec![
+            View::Spacer,
+            ButtonView::new("Dismiss")
+                .action_id("migration.dismiss")
+                .secondary()
+                .press_scale(0.96)
+                .into(),
+            ButtonView::new("Open Arrangement")
+                .action_id("migration.open_arrange")
+                .press_scale(0.96)
+                .into(),
+        ]));
+        let card =
+            frosted_frame(rows, "#161322F5", "#5C517A", 16.0, 20, 10, 20).frame(Some(500), None);
+        View::Overlay {
+            base: Box::new(base),
+            foreground: Box::new(View::Center(vec![card])),
+            dismiss_action_id: Some("migration.dismiss".to_owned()),
+        }
+    }
+
     fn describe(&mut self) -> View {
         let project_bar = self.project_bar_view();
         if self.show_genesis.get() {
@@ -1134,6 +1241,16 @@ impl HirariAmeApp {
             } else {
                 genesis_rows.push(View::VStack(recent_rows));
             }
+            genesis_rows.push(View::Caption("MIGRATING FROM ANOTHER DAW?".to_owned()));
+            genesis_rows.push(View::HStack(vec![
+                ButtonView::new("Import REAPER Project…")
+                    .action_id("project.import_reaper")
+                    .secondary()
+                    .press_scale(0.97)
+                    .tooltip("Import a REAPER .RPP project")
+                    .into(),
+                View::Caption("Drop .RPP / .mid / .musicxml / audio anywhere".to_owned()),
+            ]));
             let genesis = frosted_frame(genesis_rows, "#161322F0", "#5C517A", 18.0, 24, 14, 24)
                 // Exact frame (not just a cap) so both cards share one
                 // width and flush-align instead of intrinsic 604/500px.
@@ -1149,14 +1266,16 @@ impl HirariAmeApp {
             return self.with_about_overlay(
                 self.with_project_confirmation(
                     self.with_spotlight_overlay(
-                        View::VStack(vec![
-                            project_bar,
-                            View::Spacer,
-                            genesis,
-                            recovery,
-                            View::Spacer,
-                        ])
-                        .frame(None, Some(viewport_height.saturating_sub(28))),
+                        self.with_migration_overlay(
+                            View::VStack(vec![
+                                project_bar,
+                                View::Spacer,
+                                genesis,
+                                recovery,
+                                View::Spacer,
+                            ])
+                            .frame(None, Some(viewport_height.saturating_sub(28))),
+                        ),
                     ),
                 ),
             );
@@ -3965,11 +4084,11 @@ impl HirariAmeApp {
             page,
         )]));
         self.with_about_overlay(self.with_project_confirmation(self.with_spotlight_overlay(
-            View::Stack {
+            self.with_migration_overlay(View::Stack {
                 axis: ame_ui::view::StackAxis::Vertical,
                 spacing: 0,
                 children: shell_views,
-            },
+            }),
         )))
     }
 }
@@ -5047,6 +5166,11 @@ impl App for HirariAmeApp {
                 "close.save" => self.confirm_close_save(),
                 "close.discard" => self.confirm_close_discard(),
                 "about.dismiss" => self.about_open.set(false),
+                "migration.dismiss" => self.migration_report.set(String::new()),
+                "migration.open_arrange" => {
+                    self.workspace_screen.set("ARRANGE".to_owned());
+                    self.migration_report.set(String::new());
+                }
                 "spotlight.dismiss" => {
                     self.show_spotlight.set(false);
                     self.spotlight_query.set(String::new());
@@ -5088,6 +5212,7 @@ impl App for HirariAmeApp {
                 "project.open" => self.open_project_dialog(),
                 "project.import_midi" => self.open_midi_import_dialog(),
                 "project.import_musicxml" => self.open_musicxml_import_dialog(),
+                "project.import_reaper" => self.open_reaper_import_dialog(),
                 "project.undo" => {
                     if let Some(core) = &self.core {
                         let name = core.undo_top_name();
@@ -7886,8 +8011,11 @@ mod menu_table_tests {
         assert_eq!(file_items[open_at + 1].label, "Import MIDI…");
         assert_eq!(file_items[open_at + 2].action_id, "project.import_musicxml");
         assert_eq!(file_items[open_at + 2].label, "Import MusicXML…");
+        assert_eq!(file_items[open_at + 3].action_id, "project.import_reaper");
+        assert_eq!(file_items[open_at + 3].label, "Import REAPER Project…");
         assert!(!file_items[open_at + 1].disabled);
         assert!(!file_items[open_at + 2].disabled);
+        assert!(!file_items[open_at + 3].disabled);
     }
 
     #[test]
@@ -9055,5 +9183,97 @@ mod preview_tests {
         harness
             .render_frame_png(std::path::Path::new(&output))
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod migration_ui_tests {
+    use super::*;
+
+    fn invoke(app: &mut HirariAmeApp, action_id: &str) {
+        app.on_event(&ame_ui::event::AmeEvent::ActionInvoked {
+            target: ame_ui::view::ViewId(0),
+            action_id: action_id.to_owned(),
+            value: None,
+        });
+    }
+
+    #[test]
+    fn reaper_import_dialog_reports_and_overlay_opens_arrangement() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("MIDI".to_owned());
+        ame_ui::platform::test_hooks::set_next_file_dialog(
+            std::env::temp_dir().join("hirari-migration-arm.rpp"),
+        );
+        invoke(&mut app, "project.import_reaper");
+        assert_eq!(
+            app.pending_daw_import.borrow().len(),
+            1,
+            "the migration pick must occupy the pending slot"
+        );
+        app.save_dialog_open.set(true);
+        invoke(&mut app, "project.import_reaper");
+        assert_eq!(
+            app.pending_daw_import.borrow().len(),
+            1,
+            "a second pick while a dialog is open must not stack"
+        );
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("IMPORT REAPER: ANOTHER FILE DIALOG IS OPEN")
+        );
+        app.pending_daw_import.borrow_mut().clear();
+        app.save_dialog_open.set(false);
+
+        app.migration_report.set(
+            serde_json::json!({
+                "ok": true,
+                "source": "REAPER .RPP",
+                "file": "session.RPP",
+                "tracks": 2,
+                "regions": 1,
+                "markers": 1,
+                "skipped_items": 1,
+                "missing_files": ["missing.wav"],
+                "tempo_imported": true,
+            })
+            .to_string(),
+        );
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1440,
+                height: 900,
+            },
+        )
+        .unwrap();
+        let dismiss = harness
+            .find_button_by_action("migration.dismiss")
+            .expect("migration report Dismiss must paint");
+        assert!(harness.click_button(dismiss).unwrap());
+        assert!(harness.app().migration_report.get().is_empty());
+
+        harness.app().migration_report.set(
+            serde_json::json!({
+                "ok": true,
+                "source": "REAPER .RPP",
+                "file": "session.RPP",
+                "tracks": 2,
+                "regions": 1,
+                "markers": 1,
+                "missing_files": [],
+                "tempo_imported": false,
+            })
+            .to_string(),
+        );
+        harness.refresh().unwrap();
+        let open = harness
+            .find_button_by_action("migration.open_arrange")
+            .expect("migration report Open Arrangement must paint");
+        assert!(harness.click_button(open).unwrap());
+        assert_eq!(harness.app().workspace_screen.get(), "ARRANGE");
+        assert!(harness.app().migration_report.get().is_empty());
     }
 }

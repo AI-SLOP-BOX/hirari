@@ -1731,6 +1731,12 @@ pub struct HirariAmeApp {
     /// MusicXML import path; a .musicxml/.xml/.mxl pick-file dialog
     /// drops its path here and the poll runs the engine import.
     pending_musicxml_import: DialogSlot,
+    /// REAPER migration import path; a .rpp pick-file dialog drops its
+    /// path here and the poll runs the core import + report overlay.
+    pending_daw_import: DialogSlot,
+    /// JSON report of the latest migration import shown in the
+    /// completion overlay (empty when no report is open).
+    migration_report: State<String>,
     /// Archive destination folder; a folder-pick dialog drops its path
     /// here and the poll runs the engine project archive into it.
     pending_archive: DialogSlot,
@@ -2357,6 +2363,8 @@ pub fn create_app(
         pending_midi: new_dialog_slot(),
         pending_midi_import: new_dialog_slot(),
         pending_musicxml_import: new_dialog_slot(),
+        pending_daw_import: new_dialog_slot(),
+        migration_report: context.state(String::new()),
         pending_archive: new_dialog_slot(),
         audio_export_request: RefCell::new(None),
         render_in_place: RefCell::new(None),
