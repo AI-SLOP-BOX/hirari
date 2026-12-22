@@ -771,7 +771,7 @@ impl HirariAmeApp {
                     .frame(Some(43), None),
                 View::from(volume)
                     .with_accessibility_name("Track volume")
-                    .frame(Some(mutating_slider_width), Some(24)),
+                    .frame(Some(mutating_slider_width), Some(32)),
                 value_field(volume_db),
             ]),
             row(vec![
@@ -780,7 +780,7 @@ impl HirariAmeApp {
                     .frame(Some(43), None),
                 View::from(pan)
                     .with_accessibility_name("Track pan")
-                    .frame(Some(mutating_slider_width), Some(24)),
+                    .frame(Some(mutating_slider_width), Some(32)),
                 value_field(pan_label),
             ]),
             row(vec![
@@ -1081,7 +1081,7 @@ impl HirariAmeApp {
             // exceeds a 28px frame; the heading row then overflows
             // the inspector width and pushes this button partially
             // off-window (harness click at its center misses).
-            Some(View::from(button).frame(Some(52), Some(26)))
+            Some(View::from(button).frame(Some(52), Some(28)))
         } else {
             None
         };
@@ -1149,7 +1149,7 @@ impl HirariAmeApp {
         };
         // 52px wide beside the 52px Freeze button, for the same
         // min-content reason Freeze documents at its own frame.
-        let deactivate_control = View::from(deactivate_button).frame(Some(52), Some(26));
+        let deactivate_control = View::from(deactivate_button).frame(Some(52), Some(28));
         // Track-name field in the header, prefilled with the selected
         // track's name. Like the piano lyric field, change + submit
         // share the text buffer so Enter commits the typed value —
@@ -1234,7 +1234,7 @@ impl HirariAmeApp {
             axis: ame_ui::view::StackAxis::Vertical,
             spacing: 4,
             children: vec![
-                row(heading).frame(Some(width), Some(28)),
+                row(heading).frame(Some(width), Some(36)),
                 tabs,
                 input_output,
                 monitor,

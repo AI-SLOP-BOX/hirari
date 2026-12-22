@@ -297,7 +297,7 @@ impl HirariAmeApp {
                 });
             let mut row_views: Vec<View> = vec![
                 View::Caption(beat_caption),
-                View::from(label_field).frame(Some(150), Some(28)),
+                View::from(label_field).frame(Some(150), Some(36)),
                 rename_button.into(),
                 View::Spacer,
             ];

@@ -413,10 +413,10 @@ impl HirariAmeApp {
                 View::Caption("TEMPO".to_owned()).font_size(9),
                 View::from(tempo_slider)
                     .with_accessibility_name("Tempo")
-                    .frame(Some(if compact { 42 } else { 58 }), Some(32)),
+                    .frame(Some(if compact { 48 } else { 58 }), Some(32)),
             ],
         }
-        .frame(Some(if compact { 42 } else { 58 }), Some(48));
+        .frame(Some(if compact { 48 } else { 58 }), Some(48));
         let signature = View::Stack {
             axis: ame_ui::view::StackAxis::Vertical,
             spacing: 0,

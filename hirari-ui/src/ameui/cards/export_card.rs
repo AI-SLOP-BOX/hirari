@@ -437,7 +437,7 @@ impl HirariAmeApp {
 
 fn export_action(label: &str, glyph: &str) -> View {
     View::HStack(vec![
-        icon(glyph).frame(Some(14), Some(14)),
+        icons::sized_icon(glyph, 14),
         View::Text(label.to_owned()),
     ])
     .padding(7)

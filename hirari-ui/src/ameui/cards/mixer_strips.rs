@@ -243,7 +243,7 @@ impl HirariAmeApp {
         let focus_mode = self.focus_mode.clone();
         let focus_status = self.status.clone();
         let expand_eq = ButtonView::new("Expand EQ workspace")
-            .content(icon("focus").frame(Some(14), Some(14)))
+            .content(icons::sized_icon("focus", 14))
             .small()
             .ghost()
             .tooltip("Expand EQ workspace")

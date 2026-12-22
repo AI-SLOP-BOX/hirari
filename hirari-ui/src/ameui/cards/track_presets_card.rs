@@ -172,7 +172,7 @@ const TRACK_PRESET_VISIBLE_ROWS: usize = 4;
 
 /// Fixed slot-row height, identical for entry and pad slots (see the
 /// slot-count note on [`TRACK_PRESET_VISIBLE_ROWS`]).
-const TRACK_PRESET_ROW_HEIGHT: u32 = 28;
+const TRACK_PRESET_ROW_HEIGHT: u32 = 36;
 
 // In-progress preset-name editor text. The card has no app-owned state
 // slot, so the draft lives in a thread-local side table (the

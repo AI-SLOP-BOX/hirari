@@ -136,7 +136,7 @@ impl HirariAmeApp {
         let scan_caption = self.recovery_caption.clone();
         let scan = ButtonView::new("Find recordings")
             .content(View::HStack(vec![
-                icon("search").frame(Some(14), Some(14)),
+                icons::sized_icon("search", 14),
                 View::Caption("Find recordings".to_owned()),
             ]))
             .action_id("recording.recovery.scan")
@@ -310,7 +310,7 @@ impl HirariAmeApp {
         let add_track = ButtonView::new("Add audio track")
             .content(
                 View::HStack(vec![
-                    icon("new").frame(Some(14), Some(14)),
+                    icons::sized_icon("new", 14),
                     View::Caption("Add audio track".to_owned()),
                 ])
                 .frame(Some(136), None),

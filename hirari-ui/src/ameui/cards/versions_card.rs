@@ -387,7 +387,7 @@ fn versions_page_caption(page_start: usize, page_end: usize, total: usize) -> St
 
 /// Fixed slot-row height, identical for entry and pad slots (see the
 /// slot-count note on [`VERSION_VISIBLE_ROWS`]).
-const VERSION_ROW_HEIGHT: u32 = 28;
+const VERSION_ROW_HEIGHT: u32 = 36;
 
 impl HirariAmeApp {
     pub(crate) fn versions_card_view(&self) -> View {

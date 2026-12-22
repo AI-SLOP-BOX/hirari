@@ -1511,7 +1511,7 @@ impl HirariAmeApp {
         })
         .frame(None, Some(58));
         let project_frame =
-            frosted_frame(vec![project_bar], "#1B1728E8", "#45405D", 14.0, 5, 8, 18)
+            frosted_frame(vec![project_bar], "#1B1728E8", "#45405D", 14.0, 2, 8, 18)
                 .frame(None, Some(40));
         let mut shell_views = vec![
             project_frame,
@@ -1529,7 +1529,7 @@ impl HirariAmeApp {
             )
             .on_press(move |_| feedback.set(None));
         let notice = View::HStack(vec![
-            icon("waveform").frame(Some(16), Some(16)),
+            icons::sized_icon("waveform", 16),
             View::Caption(transport_feedback.unwrap_or_default()).font_size(12),
             View::Spacer,
             View::from(dismiss)
@@ -1697,11 +1697,11 @@ impl HirariAmeApp {
                     View::Spacer,
                 ],
             }
-            .frame(Some(add_track_header_width), Some(23)),
+            .frame(Some(add_track_header_width), Some(28)),
             View::Spacer,
         ])
-        .frame(None, Some(23));
-        let lane_view_height = upper_height.saturating_sub(113).max(100);
+        .frame(None, Some(28));
+        let lane_view_height = upper_height.saturating_sub(116).max(100);
         let lane_count = self.tracks.with(|tracks| {
             tracks
                 .iter()
@@ -3723,7 +3723,7 @@ impl HirariAmeApp {
                 let page = self.workspace_screen.clone();
                 let button = ButtonView::new(label)
                     .content(View::HStack(vec![
-                        icon(glyph).frame(Some(16), Some(16)),
+                        icons::sized_icon(glyph, 16),
                         View::Text(label.to_owned()),
                     ]))
                     .small()
@@ -3752,7 +3752,7 @@ impl HirariAmeApp {
                 } else {
                     button.into()
                 };
-                button.frame(None, Some(24))
+                button.frame(None, Some(30))
             };
             let browser_search_state = self.library_query.clone();
             let browser_search = TextFieldView::new(
@@ -3773,10 +3773,10 @@ impl HirariAmeApp {
                     right: None,
                     bottom: None,
                     left: Some(8),
-                    child: Box::new(icon("search").frame(Some(15), Some(15))),
+                    child: Box::new(icons::sized_icon("search", 15)),
                 });
             }
-            let browser_search_row = View::ZStack(search_layers).frame(None, Some(30));
+            let browser_search_row = View::ZStack(search_layers).frame(None, Some(36));
             // Favorites/Recent are removed, not faked: the catalog the
             // AUDIO library reads (`preview_audio_catalog_json` ->
             // `parse_preview_catalog`) carries only
@@ -3837,7 +3837,7 @@ impl HirariAmeApp {
                 let button: View = ButtonView::new(term.clone())
                     .content(View::HStack(vec![
                         View::Spacer.frame(Some(indent_width), None),
-                        icon(glyph).frame(Some(16), Some(16)),
+                        icons::sized_icon(glyph, 16),
                         View::Text(term.clone())
                             .font_size(12)
                             .max_lines(1)
@@ -3849,11 +3849,11 @@ impl HirariAmeApp {
                     .ghost()
                     .on_press(move |_| query_state.set(term.clone()))
                     .into();
-                button.frame(None, Some(21))
+                button.frame(None, Some(28))
             };
             let browser_group = |label: &str, glyph: &str| {
                 View::HStack(vec![
-                    icon(glyph).frame(Some(15), Some(15)),
+                    icons::sized_icon(glyph, 15),
                     View::Text(label.to_owned()).font_size(10),
                     View::Spacer,
                     View::Text("⌄".to_owned()).font_size(12),

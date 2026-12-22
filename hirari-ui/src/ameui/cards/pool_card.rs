@@ -461,7 +461,7 @@ fn set_pool_orphan_page_start(page_start: usize) {
 }
 
 /// Fixed slot height, identical for entry and pad slots.
-const POOL_ROW_HEIGHT: u32 = 28;
+const POOL_ROW_HEIGHT: u32 = 36;
 
 impl HirariAmeApp {
     pub(crate) fn media_pool_card_view(&self) -> View {

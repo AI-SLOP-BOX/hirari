@@ -1774,7 +1774,7 @@ const BLOCKLIST_VISIBLE_ROWS: usize = 4;
 
 /// Fixed slot-row height, identical for entry and pad slots (see the
 /// slot-count note on [`MISSING_VISIBLE_ROWS`]).
-const PLUGIN_MANAGER_ROW_HEIGHT: u32 = 28;
+const PLUGIN_MANAGER_ROW_HEIGHT: u32 = 36;
 
 impl HirariAmeApp {
     pub(crate) fn plugin_manager_card_view(&self) -> View {

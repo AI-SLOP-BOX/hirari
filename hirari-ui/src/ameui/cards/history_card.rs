@@ -159,7 +159,7 @@ const HISTORY_VISIBLE_ROWS: usize = 16;
 
 /// Fixed slot-row height, identical for entry and pad slots (see the
 /// slot-count note on [`HISTORY_VISIBLE_ROWS`]).
-const HISTORY_ROW_HEIGHT: u32 = 28;
+const HISTORY_ROW_HEIGHT: u32 = 36;
 
 /// Page start for the NEXT STEPS button: one slot window after the
 /// currently painted start, or `None` when the painted window already
