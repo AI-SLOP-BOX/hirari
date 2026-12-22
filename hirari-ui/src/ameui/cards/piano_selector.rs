@@ -38,7 +38,24 @@ impl HirariAmeApp {
         for track in &tracks {
             let selector_track = self.piano_track.clone();
             let track_id = track.id;
-            let button = ButtonView::new(format!("T{}", track.id))
+            let name = track.name.trim();
+            let display = if name.chars().count() > 14 {
+                format!("{}…", name.chars().take(13).collect::<String>())
+            } else {
+                name.to_owned()
+            };
+            let label = if display.is_empty() {
+                format!("T{}", track.id)
+            } else {
+                format!("{display} T{}", track.id)
+            };
+            let tooltip = if name.is_empty() {
+                format!("Edit track {} — untitled", track.id)
+            } else {
+                format!("Edit track {} — {}", track.id, name)
+            };
+            let button = ButtonView::new(label)
+                .tooltip(tooltip)
                 .action_id(format!("piano.track.{}", track.id))
                 .on_press(move |_| selector_track.set(track_id));
             let button = if track_id == piano_track {
@@ -2579,29 +2596,25 @@ impl HirariAmeApp {
         // groove row. At or above 1315px everything stays inline at
         // its original position on two rows, pixel-identical to before.
         let compact = self.viewport_width.get() < 1315;
-        let tool_row_count = piano_tool_row_count(self.viewport_width.get());
         let mut tool_rows: Vec<View> = Vec::new();
         if compact {
-            tool_rows.extend(
-                tool_row_chunks(piano_tool_buttons, tool_row_count)
-                    .into_iter()
-                    .map(View::HStack),
-            );
+            // Natural-width flow instead of fixed equal chunks: every
+            // tool keeps its full label and wraps onto the next line
+            // when the window narrows, instead of ellipsizing to
+            // "E…"/"CC T…"/"GROO…". Text fields and the groove group
+            // stay on their own wrapped rows as before.
+            tool_rows.push(View::wrap(6, 6, piano_tool_buttons));
             if !text_field_buttons.is_empty() {
-                tool_rows.push(View::HStack(text_field_buttons));
+                tool_rows.push(View::wrap(6, 6, text_field_buttons));
             }
             if !groove_tool_buttons.is_empty() {
-                tool_rows.push(View::HStack(groove_tool_buttons));
+                tool_rows.push(View::wrap(6, 6, groove_tool_buttons));
             }
         } else {
             for (offset, button) in groove_tool_buttons.into_iter().enumerate() {
                 piano_tool_buttons.insert(groove_insert_at + offset, button);
             }
-            tool_rows.extend(
-                tool_row_chunks(piano_tool_buttons, tool_row_count)
-                    .into_iter()
-                    .map(View::HStack),
-            );
+            tool_rows.push(View::wrap(6, 6, piano_tool_buttons));
         }
         let mut piano_rows = vec![View::HorizontalScrollView {
             width: picker_width,

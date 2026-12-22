@@ -9277,3 +9277,80 @@ mod migration_ui_tests {
         assert!(harness.app().migration_report.get().is_empty());
     }
 }
+
+#[cfg(test)]
+mod screen_preview_tests {
+    use super::*;
+
+    fn preview_wav(path: &std::path::Path, frequency: f64, frames: u32) {
+        let sample_rate = 48_000.0_f64;
+        let mut wav = Vec::with_capacity(44 + frames as usize * 2);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + frames * 2).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&96_000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(frames * 2).to_le_bytes());
+        for frame in 0..frames {
+            let time = f64::from(frame) / sample_rate;
+            let sample = (2.0 * std::f64::consts::PI * frequency * time).sin() * 0.5;
+            wav.extend_from_slice(&((sample * 32_767.0) as i16).to_le_bytes());
+        }
+        std::fs::write(path, wav).expect("preview wav must write");
+    }
+
+    #[test]
+    fn previews_workspace_screens() {
+        let Ok(dir) = std::env::var("HIRARI_SCREEN_DIR") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("preview dir must create");
+        let base =
+            std::env::temp_dir().join(format!("hirari-screen-preview-{}", std::process::id()));
+        std::fs::create_dir_all(&base).expect("preview temp dir must create");
+        for (screen, name) in [
+            ("ARRANGE", "arrange"),
+            ("MIDI", "midi"),
+            ("MIXER", "mixer"),
+            ("AUDIO", "audio"),
+            ("PROJECT", "project"),
+            ("PLUGINS", "plugins"),
+        ] {
+            let context = ame_ui::app::StateContext::default();
+            let app = create_app(&context, None, None);
+            let core = app.core.clone().expect("headless core must exist");
+            assert!(core.apply_audio_config(48_000, 512));
+            let drums = core.add_audio_track();
+            let synth = core.add_midi_track();
+            let _ = core.set_track_name(drums, "DRUMS");
+            let _ = core.set_track_name(synth, "SYNTH");
+            let wav = base.join(format!("{name}-kick.wav"));
+            preview_wav(&wav, 220.0, 24_000);
+            let _ = core.add_region_at_beat(drums, wav.to_str().expect("path"), 4.0);
+            let _ = core.upsert_marker(1, "Chorus", 8.0, "#646496");
+            app.refresh_arrange_state(&core);
+            app.markers.set(parse_markers(&core.markers_json()));
+            app.show_genesis.set(false);
+            app.workspace_screen.set(screen.to_owned());
+            let mut harness = ame_ui::testing::UiTestHarness::new(
+                app,
+                ame_ui::app::Viewport {
+                    width: 1440,
+                    height: 900,
+                },
+            )
+            .unwrap();
+            harness
+                .render_frame_png(&dir.join(format!("{name}.png")))
+                .unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
