@@ -398,23 +398,35 @@ impl HirariAmeApp {
         if let Some(loudness_row) = loudness_row {
             rows.push(loudness_row);
         }
+        // Three purpose-built rows instead of one long row with a
+        // 700px dead gap: bounce actions flow at natural width, then
+        // delivery (MIDI/MusicXML), then the queue and playback
+        // controls with the queue readout on the left.
+        rows.push(View::wrap(
+            6,
+            6,
+            vec![
+                render_button.into(),
+                cycle_button.into(),
+                stems_button.into(),
+                separate_button.into(),
+                auto_button.into(),
+            ],
+        ));
         rows.push(View::HStack(vec![
-            render_button.into(),
-            cycle_button.into(),
-            stems_button.into(),
-            separate_button.into(),
-            auto_button.into(),
-            View::Spacer,
+            View::Caption("DELIVER".to_owned()),
             midi_button.into(),
             musicxml_button.into(),
-            pause_button.into(),
-            resume_button.into(),
-            cancel_button.into(),
-        ]));
-        rows.push(View::HStack(vec![
+            View::Spacer,
             queue_button.into(),
             queue_run_button.into(),
             View::Caption(self.export_queue_readout.get()),
+        ]));
+        rows.push(View::HStack(vec![
+            View::Caption("PLAYBACK".to_owned()),
+            pause_button.into(),
+            resume_button.into(),
+            cancel_button.into(),
         ]));
         // Idle state has neither a render caption nor a destination:
         // omit both rows instead of spending two caption heights (and

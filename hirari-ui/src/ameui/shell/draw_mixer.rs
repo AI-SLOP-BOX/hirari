@@ -675,6 +675,18 @@ impl HirariAmeApp {
         let theme = context.theme();
         let panel = Color::from_rgb8(23, 22, 34);
         let border = Color::from_rgb8(47, 44, 66);
+        // Full-width desk surface behind the strips: with only a few
+        // channels the Mix page used to show a narrow strip panel and a
+        // large blank page to its right. Painting the desk across the
+        // whole canvas makes the empty area read as mixer space.
+        let desk = RoundedRect::new(x0 + 2.0, y0 + 1.0, x0 + width - 2.0, y0 + height - 2.0, 9.0);
+        scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::from_rgb8(19, 18, 30),
+            None,
+            &desk,
+        );
         let text = theme.text;
         let secondary = theme.secondary_text;
         let columns = tracks.len() + aux_tracks.len();
