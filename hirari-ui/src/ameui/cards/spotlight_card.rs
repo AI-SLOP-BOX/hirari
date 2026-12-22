@@ -562,6 +562,10 @@ impl HirariAmeApp {
 
         let mut result_rows: Vec<View> = Vec::new();
         let mut result_count = 0usize;
+        // Only the first row matching the Enter target gets the primary
+        // highlight, so a recent command that also appears under Quick
+        // Actions is lit once instead of twice.
+        let mut top_highlighted = false;
         if filter.trim().is_empty() && !recent_keys.is_empty() {
             let mut rows: Vec<View> = Vec::new();
             for key in recent_keys.iter().take(SPOTLIGHT_RECENT_LIMIT) {
@@ -572,8 +576,9 @@ impl HirariAmeApp {
                             .find(|(_, candidate)| *candidate == command)
                             .map(|(label, _)| *label)
                             .unwrap_or("COMMAND");
-                        let is_top =
-                            top_key.as_deref() == spotlight_special_key(command).as_deref();
+                        let is_top = !top_highlighted
+                            && top_key.as_deref() == spotlight_special_key(command).as_deref();
+                        top_highlighted |= is_top;
                         rows.push(special_button(label, command, is_top));
                     }
                     Some(SpotlightEnterMatch::MenuAction(action_id)) => {
@@ -581,8 +586,10 @@ impl HirariAmeApp {
                             .iter()
                             .find(|entry| entry.action_id == action_id)
                         {
-                            let is_top = top_key.as_deref()
-                                == Some(spotlight_menu_key(&entry.action_id).as_str());
+                            let is_top = !top_highlighted
+                                && top_key.as_deref()
+                                    == Some(spotlight_menu_key(&entry.action_id).as_str());
+                            top_highlighted |= is_top;
                             rows.push(menu_button(entry, is_top));
                         }
                     }
@@ -608,7 +615,9 @@ impl HirariAmeApp {
                 View::Caption("QUICK ACTIONS".to_owned()),
             ]));
             for (label, command) in special_matches {
-                let is_top = top_key.as_deref() == spotlight_special_key(command).as_deref();
+                let is_top = !top_highlighted
+                    && top_key.as_deref() == spotlight_special_key(command).as_deref();
+                top_highlighted |= is_top;
                 result_rows.push(special_button(label, command, is_top));
                 result_count += 1;
             }
@@ -636,8 +645,9 @@ impl HirariAmeApp {
                 View::Caption(section.to_uppercase()),
             ]));
             for entry in &entries {
-                let is_top =
-                    top_key.as_deref() == Some(spotlight_menu_key(&entry.action_id).as_str());
+                let is_top = !top_highlighted
+                    && top_key.as_deref() == Some(spotlight_menu_key(&entry.action_id).as_str());
+                top_highlighted |= is_top;
                 result_rows.push(menu_button(entry, is_top));
                 result_count += 1;
             }
@@ -1194,5 +1204,33 @@ mod tests {
             "empty Enter must repeat the recent loop toggle"
         );
         assert_eq!(harness.app().loop_enabled.get(), core.is_loop_enabled());
+    }
+
+    #[test]
+    fn previews_spotlight_palette() {
+        let Ok(output) = std::env::var("HIRARI_SPOTLIGHT_SHOT") else {
+            return;
+        };
+        let context = ame_ui::app::StateContext::default();
+        let app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("MASTER".to_owned());
+        app.show_spotlight.set(true);
+        app.spotlight_query.set(String::new());
+        app.spotlight_recent.set(vec![
+            "special:1".to_owned(),
+            "menu:project.import_midi".to_owned(),
+        ]);
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1440,
+                height: 900,
+            },
+        )
+        .unwrap();
+        harness
+            .render_frame_png(std::path::Path::new(&output))
+            .unwrap();
     }
 }

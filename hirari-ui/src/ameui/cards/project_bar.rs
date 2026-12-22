@@ -23,24 +23,28 @@ impl HirariAmeApp {
             .content(icons::centered_button_icon("open", 32, 28))
             .tooltip("Open project")
             .action_id("project.open")
+            .press_scale(0.94)
             .small()
             .ghost();
         let save_button = ButtonView::new("Save")
             .content(icons::centered_button_icon("save", 32, 28))
             .tooltip("Save project")
             .action_id("project.save")
+            .press_scale(0.94)
             .small()
             .ghost();
         let new_button = ButtonView::new("New")
             .content(icons::centered_button_icon("new", 32, 28))
             .tooltip("New project")
             .action_id("project.new")
+            .press_scale(0.94)
             .small()
             .ghost();
         let recover_button = ButtonView::new("Recover")
             .content(icons::centered_button_icon("import", 32, 28))
             .tooltip("Recover autosaved project")
             .action_id("project.recover")
+            .press_scale(0.94)
             .small()
             .ghost();
         let spotlight_state = self.show_spotlight.clone();
@@ -49,6 +53,7 @@ impl HirariAmeApp {
             .content(icons::centered_button_icon("command", 32, 28))
             .tooltip("Quick actions · Command K")
             .action_id("spotlight.toggle")
+            .press_scale(0.94)
             .small()
             .ghost()
             .press_handling(ame_ui::view::ButtonPressHandling::LocalOnly)
@@ -63,18 +68,21 @@ impl HirariAmeApp {
             .content(icons::centered_button_icon("close", 32, 28))
             .tooltip("Close Hirari")
             .action_id("window.close")
+            .press_scale(0.94)
             .small()
             .ghost();
         let undo_button = ButtonView::new("Undo")
             .content(icons::centered_button_icon("undo", 32, 28))
             .tooltip("Undo the last edit")
             .action_id("project.undo")
+            .press_scale(0.94)
             .small()
             .ghost();
         let redo_button = ButtonView::new("Redo")
             .content(icons::centered_button_icon("redo", 32, 28))
             .tooltip("Redo the last undone edit")
             .action_id("project.redo")
+            .press_scale(0.94)
             .small()
             .ghost();
         let focus_button = ButtonView::new(if self.focus_mode.get() {
@@ -85,6 +93,7 @@ impl HirariAmeApp {
         .content(icons::centered_button_icon("focus", 32, 28))
         .tooltip("Toggle focus mode")
         .action_id("focus.toggle")
+        .press_scale(0.94)
         .small()
         .ghost();
         let mut action_buttons: Vec<View> = vec![open_button.into()];
@@ -158,6 +167,7 @@ impl HirariAmeApp {
                     icons::sized_icon("chevron_down", 10).frame(Some(10), Some(10)),
                 ],
             )))
+            .press_scale(0.94)
             .small()
             .ghost()
             .tooltip(format!("{project_name}\nOpen project details"))
@@ -204,7 +214,11 @@ impl HirariAmeApp {
                 .into_iter()
                 .map(|(label, items)| ame_ui::view::ContextMenuItem::submenu(label, items))
                 .collect();
-            let button = ButtonView::new("•••").small().secondary().tooltip("Menu");
+            let button = ButtonView::new("•••")
+                .press_scale(0.94)
+                .small()
+                .secondary()
+                .tooltip("Menu");
             header_items.push(
                 row(
                     12,

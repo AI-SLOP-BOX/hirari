@@ -96,6 +96,7 @@ fn panel_toggle(label: &str, glyph: &str, action: &str, active: bool, state: Sta
         .content(ame_kit::button_glyph(content))
         .tooltip(label)
         .action_id(action)
+        .press_scale(0.96)
         .on_press(move |_| state.set(!state.get()));
     if active {
         button.primary().into()
@@ -989,48 +990,65 @@ impl HirariAmeApp {
             // edge on wide windows: cap at 880 (never wider than the
             // clamped viewport) and center on the cross axis.
             let genesis_card_width = viewport_width.min(880);
-            let mut template_buttons = Vec::new();
-            for label in [
-                "ELECTRONIC",
-                "CINEMATIC SCORE",
-                "ATMOS MASTERING",
-                "VOICE-OVER PRO",
-                "BLANK",
-            ] {
-                template_buttons.push(
-                    ButtonView::new(label)
-                        .action_id(format!("genesis.template.{label}"))
-                        .secondary()
-                        .into(),
-                );
+            let tile_width = (genesis_card_width.saturating_sub(48 + 4 * 10) / 5).clamp(120, 160);
+            let templates: [(&str, &str, &str); 5] = [
+                ("ELECTRONIC", "synth", "Beats & synths"),
+                ("CINEMATIC SCORE", "piano", "Scores & cues"),
+                ("ATMOS MASTERING", "meter", "Atmos mastering"),
+                ("VOICE-OVER PRO", "vocal", "Dialogue & VO"),
+                ("BLANK", "new", "Empty session"),
+            ];
+            let mut template_tiles: Vec<View> = Vec::new();
+            for (label, glyph, blurb) in templates {
+                let content = View::Center(vec![View::VStack(vec![
+                    icons::sized_icon(glyph, 22),
+                    View::Text(label.to_owned())
+                        .font_size(12)
+                        .weight(ame_ui::view::TextWeight::Bold),
+                    View::Caption(blurb.to_owned()),
+                ])])
+                .frame(Some(tile_width), Some(78));
+                let tile = ButtonView::new(label)
+                    .content(content)
+                    .action_id(format!("genesis.template.{label}"))
+                    .secondary()
+                    .press_scale(0.96)
+                    .tooltip(format!("Start a new {label} project"));
+                template_tiles.push(tile.into());
             }
             // User templates saved under the user templates directory
             // ride the same genesis.template dispatch as the built-ins,
             // carrying their file path as the template string (the
             // loader resolves `.hirari` paths). Labelled by file stem,
-            // chunked like the built-in row. An empty or missing
-            // directory adds no rows at all — the start page keeps
-            // today's exact built-ins-only UI.
+            // rendered as the same tiles. An empty or missing directory
+            // adds no rows at all.
             let mut user_template_rows: Vec<View> = Vec::new();
             let user_templates = crate::ui_shared::template_starter::list_user_templates();
             if !user_templates.is_empty() {
-                let mut user_buttons: Vec<View> = user_templates
+                let user_tiles: Vec<View> = user_templates
                     .iter()
                     .map(|template| {
+                        let content = View::Center(vec![View::VStack(vec![
+                            icons::sized_icon("folder", 22),
+                            View::Text(template.label.clone())
+                                .font_size(12)
+                                .weight(ame_ui::view::TextWeight::Bold),
+                            View::Caption("Saved template".to_owned()),
+                        ])])
+                        .frame(Some(tile_width), Some(78));
                         ButtonView::new(template.label.clone())
+                            .content(content)
                             .action_id(format!("genesis.template.{}", template.path.display()))
                             .secondary()
+                            .press_scale(0.96)
+                            .tooltip(format!("Start from {}", template.label))
                             .into()
                     })
                     .collect();
                 user_template_rows.push(View::Caption("YOUR TEMPLATES".to_owned()));
-                while !user_buttons.is_empty() {
-                    let take = user_buttons.len().min(5);
-                    let chunk: Vec<View> = user_buttons.drain(..take).collect();
-                    user_template_rows.push(View::HStack(chunk));
-                }
+                user_template_rows.push(View::wrap(10, 10, user_tiles));
             }
-            let mut recent_buttons: Vec<View> = Vec::new();
+            let mut recent_rows: Vec<View> = Vec::new();
             for project in crate::ui_shared::recent_projects::load_recent_projects() {
                 let open_pending = self.pending_open.clone();
                 let path = project.path.to_string();
@@ -1039,35 +1057,88 @@ impl HirariAmeApp {
                     .and_then(|value| value.to_str())
                     .unwrap_or("Project")
                     .to_owned();
+                let row = View::AlignedStack {
+                    axis: ame_ui::view::StackAxis::Horizontal,
+                    spacing: 10,
+                    align_items: ame_ui::view::CrossAlignment::Center,
+                    children: vec![
+                        icons::sized_icon("recent", 16),
+                        View::Text(file_name.clone()).font_size(13),
+                        View::Spacer,
+                        View::Caption(elide_browser_label(&path, 48)),
+                    ],
+                }
+                .frame(Some(genesis_card_width.saturating_sub(96)), Some(32));
                 let button = ButtonView::new(file_name)
+                    .content(row)
                     .action_id("genesis.recent")
-                    .secondary()
+                    .ghost()
+                    .press_scale(0.99)
+                    .tooltip(path.clone())
                     .on_press(move |_| {
                         push_dialog_outcome(
                             &open_pending,
                             DialogOutcome::Picked(std::path::PathBuf::from(path.clone())),
                         );
                     });
-                recent_buttons.push(button.into());
+                recent_rows.push(button.into());
             }
+            let genesis_spotlight = self.show_spotlight.clone();
+            let genesis_query = self.spotlight_query.clone();
+            let command_button = ButtonView::new("Search commands")
+                .content(
+                    View::AlignedStack {
+                        axis: ame_ui::view::StackAxis::Horizontal,
+                        spacing: 6,
+                        align_items: ame_ui::view::CrossAlignment::Center,
+                        children: vec![
+                            icons::sized_icon("command", 14),
+                            View::Text("Search commands".to_owned()).font_size(12),
+                            View::Spacer,
+                            View::Caption("CTRL+K".to_owned()),
+                        ],
+                    }
+                    .frame(Some(210), Some(28)),
+                )
+                .action_id("genesis.command_palette")
+                .secondary()
+                .press_scale(0.97)
+                .press_handling(ame_ui::view::ButtonPressHandling::LocalOnly)
+                .tooltip("Open the command palette (Ctrl+K)")
+                .on_press(move |_| {
+                    genesis_spotlight.set(true);
+                    genesis_query.set(String::new());
+                });
             let mut genesis_rows = vec![
                 View::HStack(vec![
                     brand_mark(),
                     View::VStack(vec![
-                        View::Text("HIRARI".to_owned()),
+                        View::Text("HIRARI".to_owned())
+                            .font_size(24)
+                            .weight(ame_ui::view::TextWeight::Bold),
                         View::Caption("AUDIO · MIDI · VIDEO · PRODUCTION".to_owned()),
                     ]),
+                    View::Spacer,
+                    command_button.into(),
                 ]),
                 View::Caption("Pick a starting point or open a recent project".to_owned()),
-                View::HStack(template_buttons),
+                View::Caption("TEMPLATES".to_owned()),
+                View::wrap(10, 10, template_tiles),
             ];
             genesis_rows.extend(user_template_rows);
             genesis_rows.push(View::Caption("RECENT PROJECTS".to_owned()));
-            genesis_rows.push(View::HStack(recent_buttons));
-            let genesis = View::Card(genesis_rows)
+            if recent_rows.is_empty() {
+                genesis_rows.push(View::Caption(
+                    "No recent projects yet — pick a template above to begin.".to_owned(),
+                ));
+            } else {
+                genesis_rows.push(View::VStack(recent_rows));
+            }
+            let genesis = frosted_frame(genesis_rows, "#161322F0", "#5C517A", 18.0, 24, 14, 24)
                 // Exact frame (not just a cap) so both cards share one
                 // width and flush-align instead of intrinsic 604/500px.
                 .frame(Some(genesis_card_width), None)
+                .pointer_lighting(true)
                 .align(ame_ui::view::CrossAlignment::Center);
             let recovery = self
                 .recording_recovery_card()
@@ -1172,6 +1243,7 @@ impl HirariAmeApp {
             let button = ButtonView::new(label)
                 .content(ame_kit::button_glyph(content))
                 .small()
+                .press_scale(0.97)
                 .tooltip(label)
                 .action_id(format!("workspace.{}", screen.to_ascii_lowercase()));
             let button = if is_active {
@@ -8957,5 +9029,31 @@ mod menu_table_tests {
         );
         invoke(harness.app_mut(), "about.dismiss");
         assert!(!harness.app().about_open.get());
+    }
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+
+    #[test]
+    fn previews_genesis_start_page() {
+        let Ok(output) = std::env::var("HIRARI_GENESIS_SHOT") else {
+            return;
+        };
+        let context = ame_ui::app::StateContext::default();
+        let app = create_app(&context, None, None);
+        app.show_genesis.set(true);
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1440,
+                height: 900,
+            },
+        )
+        .unwrap();
+        harness
+            .render_frame_png(std::path::Path::new(&output))
+            .unwrap();
     }
 }
