@@ -560,6 +560,9 @@ fn spotlight_menu_keywords(action_id: &str) -> Option<&'static str> {
         "track.delete_selected" => Some("remove track"),
         "track.rename_selected" => Some("name rename"),
         "track.hide_selected" => Some("hide show visibility"),
+        "track.strip_copy_selected" => Some("copy strip fx settings"),
+        "track.strip_paste_selected" => Some("paste strip fx settings"),
+        "track.strip_paste_all_selected" => Some("paste strip fx settings all other tracks"),
         "arrange.zoom_in" | "arrange.zoom_out" => Some("timeline zoom"),
         "arrange.fit" => Some("zoom all overview"),
         "arrange.zoom_selection" => Some("selected clip zoom"),
@@ -1673,6 +1676,8 @@ mod tests {
         assert!(hint("menu:track.delete_selected").contains("remove"));
         assert!(hint("menu:track.rename_selected").contains("Ctrl+Alt+R"));
         assert!(hint("menu:track.hide_selected").contains("hide"));
+        assert!(hint("menu:track.strip_copy_selected").contains("strip"));
+        assert!(hint("menu:track.strip_paste_selected").contains("paste"));
         let delete = entries
             .iter()
             .find(|entry| entry.id == "menu:edit.delete")

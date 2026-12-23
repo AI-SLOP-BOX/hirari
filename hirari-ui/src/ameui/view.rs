@@ -174,6 +174,7 @@ pub(crate) struct MenuSnapshot {
     pub(crate) selected_track: u32,
     pub(crate) selected_track_hidden: bool,
     pub(crate) selected_track_color: Option<[u8; 3]>,
+    pub(crate) strip_clipboard_empty: bool,
     pub(crate) selected_track_freezable: bool,
     pub(crate) selected_track_frozen: bool,
     /// At least one freezable track is still live (unfrozen), so a
@@ -465,6 +466,7 @@ impl HirariAmeApp {
             selected_track,
             selected_track_hidden: selected.as_ref().is_some_and(|track| track.hidden),
             selected_track_color: selected.as_ref().and_then(|track| track.visual_color),
+            strip_clipboard_empty: self.strip_settings_clipboard.get().is_none(),
             selected_track_freezable,
             selected_track_frozen,
             can_freeze_all,
@@ -568,6 +570,15 @@ impl HirariAmeApp {
                     })
                     .collect(),
             ),
+            item("track.strip_copy_selected", "Copy Strip Settings")
+                .disabled(snapshot.selected_track == 0),
+            item("track.strip_paste_selected", "Paste Strip Settings")
+                .disabled(locked || snapshot.strip_clipboard_empty || snapshot.selected_track == 0),
+            item(
+                "track.strip_paste_all_selected",
+                "Paste Strip Settings to All Other Tracks",
+            )
+            .disabled(locked || snapshot.strip_clipboard_empty || snapshot.selected_track == 0),
             item("track.delete_selected", "Delete Selected Track")
                 .disabled(locked || snapshot.selected_track == 0),
             Item::separator(),
@@ -5121,10 +5132,31 @@ impl HirariAmeApp {
         ));
     }
 
-    /// Arrow-key track selection in ARRANGE: Up/Down moves the selected
-    /// track to the previous/next row without wrapping and clears any
-    /// clip selection so the next edit targets what the inspector shows.
-    fn select_adjacent_track_keyboard(&self, direction: i32) -> bool {
+    /// Track-menu / context-menu Paste Strip Settings to All Other
+    /// Tracks: every mirrored track except the clipboard source, with
+    /// the helper naming the empty-clipboard / no-other-tracks cases.
+    fn paste_strip_settings_to_all_other_tracks(&self) {
+        let source = self
+            .strip_settings_clipboard
+            .get()
+            .map(|snapshot| snapshot.source_track_id);
+        let targets: Vec<u32> = self.tracks.with(|tracks| {
+            tracks
+                .iter()
+                .map(|track| track.id)
+                .filter(|id| Some(*id) != source)
+                .collect()
+        });
+        self.paste_ctx_track_strip_settings(&targets);
+    }
+
+    /// Arrow-key track selection in ARRANGE/MIXER: Up/Down moves the
+    /// selected track to the previous/next row without wrapping and
+    /// clears any clip selection so the next edit targets what the
+    /// inspector shows. On the Mixer page the selected strip is also
+    /// centered in the horizontal strip viewport so keyboard navigation
+    /// follows the highlighted channel.
+    fn select_adjacent_track_keyboard(&mut self, direction: i32) -> bool {
         let tracks = self.tracks.get();
         if tracks.is_empty() {
             self.status.set("No tracks".to_owned());
@@ -5152,11 +5184,17 @@ impl HirariAmeApp {
             return true;
         }
         let track = &tracks[next];
-        self.piano_track.set(track.id);
+        let track_id = track.id;
+        let track_name = track.name.trim().to_owned();
+        self.piano_track.set(track_id);
         self.selected_clip.set(None);
         self.selected_clips.set(Vec::new());
-        self.status
-            .set(format!("TRACK {} SELECTED", track.name.trim()));
+        if self.workspace_screen.get() == "MIXER" {
+            self.on_mixer_header_action(
+                crate::ameui::shell::draw_mixer::MixerHeaderAction::CenterSelected,
+            );
+        }
+        self.status.set(format!("TRACK {track_name} SELECTED"));
         true
     }
 
@@ -6225,6 +6263,21 @@ impl App for HirariAmeApp {
                 }
                 "track.rename.apply" | "track.rename.submit" => self.apply_track_rename(),
                 "track.rename.cancel" => self.track_rename_target.set(0),
+                "track.strip_copy_selected" => {
+                    let selected = self.piano_track.get();
+                    if selected != 0 {
+                        self.copy_ctx_track_strip_settings(selected);
+                    }
+                }
+                "track.strip_paste_selected" => {
+                    let selected = self.piano_track.get();
+                    if selected != 0 {
+                        self.paste_ctx_track_strip_settings(&[selected]);
+                    }
+                }
+                "track.strip_paste_all_selected" => {
+                    self.paste_strip_settings_to_all_other_tracks();
+                }
                 "track.delete_selected" => {
                     let selected = self.piano_track.get();
                     if selected != 0 {
@@ -6415,21 +6468,7 @@ impl App for HirariAmeApp {
                                 self.paste_ctx_track_strip_settings(&[track_id])
                             }
                             CtxMenuAction::TrackStripPasteAll(_) => {
-                                // Every mirrored track except the copied
-                                // source; the helper names the empty
-                                // clipboard / no-other-tracks cases.
-                                let source = self
-                                    .strip_settings_clipboard
-                                    .get()
-                                    .map(|snapshot| snapshot.source_track_id);
-                                let targets: Vec<u32> = self.tracks.with(|tracks| {
-                                    tracks
-                                        .iter()
-                                        .map(|track| track.id)
-                                        .filter(|id| Some(*id) != source)
-                                        .collect()
-                                });
-                                self.paste_ctx_track_strip_settings(&targets);
+                                self.paste_strip_settings_to_all_other_tracks();
                             }
                         }
                     }
@@ -11127,6 +11166,9 @@ mod shell_ux_tests {
         assert!(has("Track", "track.mute_selected"));
         assert!(has("Track", "track.solo_selected"));
         assert!(has("Track", "track.hide_selected"));
+        assert!(has("Track", "track.strip_copy_selected"));
+        assert!(has("Track", "track.strip_paste_selected"));
+        assert!(has("Track", "track.strip_paste_all_selected"));
         assert!(has("Track", "track.delete_selected"));
         let color_submenu = table
             .iter()
@@ -11233,6 +11275,11 @@ mod shell_ux_tests {
             .with(|tracks| tracks.iter().find(|t| t.id == track).map(|t| t.solo));
         assert_eq!(solo, Some(true), "Track menu solos the selected track");
         invoke(&mut app, "track.solo_selected");
+        invoke(&mut app, "track.strip_copy_selected");
+        assert!(
+            app.strip_settings_clipboard.get().is_some(),
+            "Track menu copies the selected track strip settings"
+        );
         invoke(&mut app, "track.delete_selected");
         assert!(
             app.tracks
@@ -11456,6 +11503,39 @@ mod shell_ux_tests {
         app.piano_track.set(0);
         assert!(press(&mut app, "Named(Up)", alt));
         assert_eq!(app.status.get(), "No track selected");
+    }
+
+    #[test]
+    fn mixer_keyboard_selection_centers_the_strip_in_a_large_session() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.apply_audio_config(48_000, 512));
+        let mut ids = Vec::new();
+        for _ in 0..24 {
+            let id = core.add_audio_track();
+            assert_ne!(id, 0);
+            ids.push(id);
+        }
+        app.refresh_arrange_state(&core);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("MIXER".to_owned());
+        app.viewport_width.set(1024);
+        app.mixer_canvas_scale_x = 1.0;
+        app.mixer_scroll_offset.set(0.0);
+        app.piano_track.set(ids[19]);
+        assert!(press(&mut app, "Named(Down)", KeyModifiers::default()));
+        assert_eq!(app.piano_track.get(), ids[20]);
+        assert!(
+            app.mixer_scroll_offset.get() > 0.0,
+            "arrow selection must center the off-screen strip: {}",
+            app.mixer_scroll_offset.get()
+        );
+        assert!(
+            app.status.get().starts_with("TRACK "),
+            "selection status must still name the track: {}",
+            app.status.get()
+        );
     }
 
     #[test]
