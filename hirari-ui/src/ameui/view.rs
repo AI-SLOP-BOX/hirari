@@ -216,6 +216,7 @@ enum CtxMenuAction {
         clip_id: i32,
     },
     TrackDelete(u32),
+    TrackDuplicate(u32),
     TrackMute(u32),
     TrackSolo(u32),
     TrackArm(u32),
@@ -255,6 +256,9 @@ fn parse_ctx_menu_action(action_id: &str) -> Option<CtxMenuAction> {
             clip_id: clip.parse().ok()?,
         }),
         ["ctx", "track", "delete", track] => Some(CtxMenuAction::TrackDelete(track.parse().ok()?)),
+        ["ctx", "track", "duplicate", track] => {
+            Some(CtxMenuAction::TrackDuplicate(track.parse().ok()?))
+        }
         ["ctx", "track", "mute", track] => Some(CtxMenuAction::TrackMute(track.parse().ok()?)),
         ["ctx", "track", "solo", track] => Some(CtxMenuAction::TrackSolo(track.parse().ok()?)),
         ["ctx", "track", "arm", track] => Some(CtxMenuAction::TrackArm(track.parse().ok()?)),
@@ -538,6 +542,7 @@ impl HirariAmeApp {
                 &menu_history_label("Redo", &snapshot.redo_name, "Ctrl+Shift+Z"),
             )
             .disabled(snapshot.redo_depth == 0),
+            item("edit.undo_history", "Undo History…  Ctrl+Alt+H"),
             Item::separator(),
             item("edit.select_all", "Select All  Ctrl+A"),
             item("edit.duplicate", "Duplicate  Ctrl+D"),
@@ -561,6 +566,11 @@ impl HirariAmeApp {
             Item::separator(),
             item("track.rename_selected", "Rename Selected Track  Ctrl+Alt+R")
                 .disabled(locked || snapshot.selected_track == 0),
+            item(
+                "track.duplicate_selected",
+                "Duplicate Selected Track  Ctrl+Alt+D",
+            )
+            .disabled(locked || snapshot.selected_track == 0),
             item("track.mute_selected", "Mute Selected Track  M")
                 .disabled(snapshot.selected_track == 0),
             item("track.solo_selected", "Solo Selected Track  S")
@@ -633,7 +643,12 @@ impl HirariAmeApp {
         let mix = vec![
             item("workspace.mixer", "Show Mixer").checked(snapshot.workspace_screen == "MIXER"),
             Item::separator(),
-            item("mix.center_selected", "Center Selected Strip"),
+            item("mix.center_selected", "Center Selected Strip")
+                .disabled(snapshot.selected_track == 0),
+            item("mix.reset_volume_selected", "Reset Selected Volume to 0 dB")
+                .disabled(snapshot.selected_track == 0),
+            item("mix.reset_pan_selected", "Center Selected Pan")
+                .disabled(snapshot.selected_track == 0),
             item("mix.show_hidden", "Show Hidden Tracks").checked(snapshot.mixer_show_hidden),
             item("mix.strip_width_minus", "Narrower Strips"),
             item("mix.strip_width_plus", "Wider Strips"),
@@ -1270,7 +1285,7 @@ impl HirariAmeApp {
                     .frame(Some(112), None),
                 View::Text(label.to_owned()).font_size(12),
             ])
-            .frame(None, Some(22))
+            .frame(None, Some(18))
         };
         let section = |title: &str, rows: Vec<View>| {
             let mut children = vec![View::Caption(title.to_owned()).font_size(10)];
@@ -1297,6 +1312,8 @@ impl HirariAmeApp {
                     row("Ctrl+Alt+B", "Toggle vertical workspaces"),
                     row("Ctrl+Alt+F", "Toggle Focus Mode"),
                     row("Ctrl+Alt+R", "Rename selected track"),
+                    row("Ctrl+Alt+D", "Duplicate selected track"),
+                    row("Ctrl+Alt+H", "Undo history"),
                 ],
             ),
             section(
@@ -5186,6 +5203,80 @@ impl HirariAmeApp {
         self.paste_ctx_track_strip_settings(&targets);
     }
 
+    /// Duplicates one track through Core (one Duplicate Track undo
+    /// entry), refreshes the mirror and selects the copy with its clip
+    /// selection cleared. Shared by the Track menu, context menu and
+    /// Ctrl/Cmd+Alt+D.
+    fn duplicate_track_by_id(&self, track_id: u32) {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return;
+        }
+        let Some(core) = &self.core else { return };
+        let new_id = core.duplicate_track(track_id);
+        if new_id == 0 {
+            self.set_transport_feedback("Could not duplicate track".to_owned());
+            return;
+        }
+        self.refresh_arrange_state(core);
+        self.piano_track.set(new_id);
+        self.selected_clip.set(None);
+        self.selected_clips.set(Vec::new());
+        let name = self.tracks.with(|tracks| {
+            tracks
+                .iter()
+                .find(|track| track.id == new_id)
+                .map(|track| track.name.clone())
+                .unwrap_or_default()
+        });
+        self.status.set(if name.trim().is_empty() {
+            "TRACK DUPLICATED".to_owned()
+        } else {
+            format!("TRACK DUPLICATED · {}", name.trim())
+        });
+    }
+
+    /// Mix menu reset: selected track volume to unity (0 dB).
+    fn reset_selected_mixer_volume(&self) {
+        let selected = self.piano_track.get();
+        if selected == 0 {
+            self.status.set("No track selected".to_owned());
+            return;
+        }
+        let Some(core) = &self.core else { return };
+        if core.set_volume(selected, 1.0) {
+            self.refresh_arrange_state(core);
+            self.status.set("TRACK VOLUME 1.00".to_owned());
+        } else {
+            self.set_transport_feedback("Could not set track volume".to_owned());
+        }
+    }
+
+    /// Mix menu reset: selected track pan centered.
+    fn reset_selected_mixer_pan(&self) {
+        let selected = self.piano_track.get();
+        if selected == 0 {
+            self.status.set("No track selected".to_owned());
+            return;
+        }
+        let Some(core) = &self.core else { return };
+        if core.set_pan(selected, 0.0) {
+            self.refresh_arrange_state(core);
+            self.status.set("TRACK PAN +0.00".to_owned());
+        } else {
+            self.set_transport_feedback("Could not set track pan".to_owned());
+        }
+    }
+
+    /// Undo History command: opens the PROJECT workspace where the
+    /// live UNDO HISTORY card paints, keeping the current selection and
+    /// reporting on the status line.
+    fn open_undo_history_action(&self) {
+        self.workspace_screen.set("PROJECT".to_owned());
+        self.show_spotlight.set(false);
+        self.status.set("UNDO HISTORY".to_owned());
+    }
+
     /// Record-arm toggle for the selected track (A key / Track menu),
     /// using the same Core setter as the context menu and mirroring
     /// the applied state in the status line.
@@ -6383,6 +6474,17 @@ impl App for HirariAmeApp {
                 "track.strip_paste_all_selected" => {
                     self.paste_strip_settings_to_all_other_tracks();
                 }
+                "edit.undo_history" => self.open_undo_history_action(),
+                "track.duplicate_selected" => {
+                    let selected = self.piano_track.get();
+                    if selected != 0 {
+                        self.duplicate_track_by_id(selected);
+                    } else {
+                        self.status.set("No track selected".to_owned());
+                    }
+                }
+                "mix.reset_volume_selected" => self.reset_selected_mixer_volume(),
+                "mix.reset_pan_selected" => self.reset_selected_mixer_pan(),
                 "track.arm_selected" => self.toggle_selected_track_arm(),
                 "track.phase_selected" => self.toggle_selected_track_phase(),
                 "mix.center_selected" => self.on_mixer_header_action(
@@ -6598,6 +6700,9 @@ impl App for HirariAmeApp {
                             CtxMenuAction::TrackDelete(track_id) => {
                                 self.delete_track_by_id(track_id)
                             }
+                            CtxMenuAction::TrackDuplicate(track_id) => {
+                                self.duplicate_track_by_id(track_id)
+                            }
                             CtxMenuAction::TrackRename(track_id) => {
                                 self.open_track_rename_dialog(track_id);
                             }
@@ -6739,6 +6844,19 @@ impl App for HirariAmeApp {
                 } else {
                     self.status.set("No track selected".to_owned());
                 }
+                return true;
+            }
+            if matches!(key, "d" | "D") {
+                let selected = self.piano_track.get();
+                if selected != 0 {
+                    self.duplicate_track_by_id(selected);
+                } else {
+                    self.status.set("No track selected".to_owned());
+                }
+                return true;
+            }
+            if matches!(key, "h" | "H") {
+                self.open_undo_history_action();
                 return true;
             }
         }
@@ -7834,6 +7952,10 @@ impl App for HirariAmeApp {
                 .checked(track.hidden),
             );
             items.push(Item::separator());
+            items.push(
+                Item::new(format!("ctx.track.duplicate.{track_id}"), "Duplicate track")
+                    .disabled(locked),
+            );
             items.push(
                 Item::new(format!("ctx.track.delete.{track_id}"), "Delete track").disabled(locked),
             );
@@ -11182,6 +11304,8 @@ mod shell_ux_tests {
             "Track volume ±0.05",
             "Track pan ±0.05",
             "Arm / disarm selected track",
+            "Duplicate selected track",
+            "Undo history",
         ] {
             assert!(
                 texts.iter().any(|text| text == expected),
@@ -11323,10 +11447,12 @@ mod shell_ux_tests {
             "edit.cut",
             "edit.copy",
             "edit.paste",
+            "edit.undo_history",
         ] {
             assert!(has("Edit", id), "Edit menu must carry {id}");
         }
         assert!(has("Track", "track.rename_selected"));
+        assert!(has("Track", "track.duplicate_selected"));
         assert!(has("Track", "track.mute_selected"));
         assert!(has("Track", "track.solo_selected"));
         assert!(has("Track", "track.arm_selected"));
@@ -11334,6 +11460,8 @@ mod shell_ux_tests {
         assert!(has("Track", "track.hide_selected"));
         for id in [
             "mix.center_selected",
+            "mix.reset_volume_selected",
+            "mix.reset_pan_selected",
             "mix.show_hidden",
             "mix.strip_width_minus",
             "mix.strip_width_plus",
@@ -11701,6 +11829,75 @@ mod shell_ux_tests {
         app.piano_track.set(0);
         assert!(press(&mut app, "Named(Up)", alt));
         assert_eq!(app.status.get(), "No track selected");
+    }
+
+    #[test]
+    fn track_duplicate_mixer_reset_and_undo_history_actions() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.apply_audio_config(48_000, 512));
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        assert!(core.set_track_name(track, "ALPHA"));
+        assert!(core.set_volume(track, 0.5));
+        assert!(core.set_pan(track, -0.5));
+        app.refresh_arrange_state(&core);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        app.piano_track.set(track);
+        let before_tracks = app.tracks.get().len();
+        let alt_ctrl = KeyModifiers {
+            control: true,
+            alt: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "d", alt_ctrl));
+        assert_eq!(
+            app.tracks.get().len(),
+            before_tracks + 1,
+            "Ctrl+Alt+D duplicates the selected track"
+        );
+        let copy = app.piano_track.get();
+        assert_ne!(copy, track, "the duplicate becomes selected");
+        let copy_name = app
+            .tracks
+            .with(|tracks| tracks.iter().find(|t| t.id == copy).map(|t| t.name.clone()))
+            .unwrap_or_default();
+        assert!(
+            copy_name.contains("ALPHA"),
+            "duplicate keeps the source name with a copy suffix: {copy_name}"
+        );
+        assert!(core.undo_depth() > 0, "duplicate records one undo step");
+
+        invoke(&mut app, "mix.reset_volume_selected");
+        assert_eq!(
+            app.tracks
+                .with(|tracks| tracks.iter().find(|t| t.id == copy).map(|t| t.volume)),
+            Some(1.0),
+            "Mix menu reset returns the selected fader to unity"
+        );
+        invoke(&mut app, "mix.reset_pan_selected");
+        assert_eq!(
+            app.tracks
+                .with(|tracks| tracks.iter().find(|t| t.id == copy).map(|t| t.pan)),
+            Some(0.0),
+            "Mix menu reset centers the selected pan"
+        );
+        assert!(press(&mut app, "h", alt_ctrl));
+        assert_eq!(
+            app.workspace_screen.get(),
+            "PROJECT",
+            "Ctrl+Alt+H opens the project page's Undo History"
+        );
+        assert_eq!(app.status.get(), "UNDO HISTORY");
+        app.workspace_screen.set("ARRANGE".to_owned());
+        invoke(&mut app, "edit.undo_history");
+        assert_eq!(app.workspace_screen.get(), "PROJECT");
+        assert_eq!(
+            parse_ctx_menu_action("ctx.track.duplicate.4"),
+            Some(CtxMenuAction::TrackDuplicate(4))
+        );
     }
 
     #[test]

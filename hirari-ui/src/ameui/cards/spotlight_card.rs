@@ -519,6 +519,8 @@ fn spotlight_shortcut_for(action_id: &str) -> Option<&'static str> {
         "arrange.zoom_out" => Some("-"),
         "arrange.fit" => Some("Shift+Z"),
         "arrange.zoom_selection" => Some("Z"),
+        "track.duplicate_selected" => Some("Ctrl+Alt+D"),
+        "edit.undo_history" => Some("Ctrl+Alt+H"),
         _ => None,
     }
 }
@@ -560,6 +562,10 @@ fn spotlight_menu_keywords(action_id: &str) -> Option<&'static str> {
         "workspace.project" => Some("session export settings"),
         "track.delete_selected" => Some("remove track"),
         "track.rename_selected" => Some("name rename"),
+        "track.duplicate_selected" => Some("clone copy duplicate track"),
+        "edit.undo_history" => Some("history undo redo steps"),
+        "mix.reset_volume_selected" => Some("reset unity 0db fader"),
+        "mix.reset_pan_selected" => Some("center pan"),
         "track.hide_selected" => Some("hide show visibility"),
         "track.arm_selected" => Some("record arm input monitor"),
         "track.phase_selected" => Some("polarity invert phase"),
@@ -1687,6 +1693,9 @@ mod tests {
         assert!(hint("menu:track.arm_selected").contains("A"));
         assert!(hint("menu:track.phase_selected").contains("phase"));
         assert!(hint("menu:mix.show_hidden").contains("hidden"));
+        assert!(hint("menu:track.duplicate_selected").contains("Ctrl+Alt+D"));
+        assert!(hint("menu:edit.undo_history").contains("Ctrl+Alt+H"));
+        assert!(hint("menu:mix.reset_volume_selected").contains("unity"));
         let delete = entries
             .iter()
             .find(|entry| entry.id == "menu:edit.delete")
