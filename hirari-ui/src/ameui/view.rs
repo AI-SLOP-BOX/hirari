@@ -199,6 +199,10 @@ enum CtxMenuAction {
         track_id: u32,
         clip_id: i32,
     },
+    ClipDuplicate {
+        track_id: u32,
+        clip_id: i32,
+    },
     TrackDelete(u32),
     TrackMute(u32),
     TrackSolo(u32),
@@ -223,6 +227,10 @@ fn parse_ctx_menu_action(action_id: &str) -> Option<CtxMenuAction> {
             beat_milli: beat_milli.parse().ok()?,
         }),
         ["ctx", "clip", "delete", track, clip] => Some(CtxMenuAction::ClipDelete {
+            track_id: track.parse().ok()?,
+            clip_id: clip.parse().ok()?,
+        }),
+        ["ctx", "clip", "duplicate", track, clip] => Some(CtxMenuAction::ClipDuplicate {
             track_id: track.parse().ok()?,
             clip_id: clip.parse().ok()?,
         }),
@@ -1216,7 +1224,7 @@ impl HirariAmeApp {
                     .frame(Some(112), None),
                 View::Text(label.to_owned()).font_size(12),
             ])
-            .frame(None, Some(24))
+            .frame(None, Some(22))
         };
         let section = |title: &str, rows: Vec<View>| {
             let mut children = vec![View::Caption(title.to_owned()).font_size(10)];
@@ -1284,6 +1292,14 @@ impl HirariAmeApp {
                 vec![
                     row("↑ / ↓", "Transpose note (Shift: octave)"),
                     row("Alt+← / →", "Resize selected notes"),
+                ],
+            ),
+            section(
+                "MIXER",
+                vec![
+                    row("↑ / ↓", "Select previous / next channel"),
+                    row("Alt+↑ / ↓", "Track volume ±0.05"),
+                    row("Alt+← / →", "Track pan ±0.05"),
                 ],
             ),
             section("LIBRARY", vec![row("Esc", "Clear library search")]),
@@ -5257,6 +5273,72 @@ impl HirariAmeApp {
         self.status.set(format!("TRACK RENAMED · {name}"));
     }
 
+    /// Alt+Up/Down and Alt+Left/Right on the Mixer page: nudge the
+    /// selected track's volume (0..=2) or pan (-1..=1) by 0.05 through
+    /// Core, refresh the mirror and report the applied value. Clamps
+    /// at the limits and reports instead of failing silently.
+    fn adjust_selected_mixer_track(&self, pan_delta: f32, volume_delta: f32) {
+        let selected = self.piano_track.get();
+        if selected == 0 {
+            self.status.set("No track selected".to_owned());
+            return;
+        }
+        let Some(track) = self
+            .tracks
+            .get()
+            .into_iter()
+            .find(|track| track.id == selected)
+        else {
+            self.status.set("No track selected".to_owned());
+            return;
+        };
+        let Some(core) = &self.core else {
+            return;
+        };
+        if volume_delta != 0.0 {
+            let target = (track.volume + volume_delta).clamp(0.0, 2.0);
+            if (target - track.volume).abs() < 1.0e-5 {
+                self.status.set(
+                    if volume_delta > 0.0 {
+                        "VOLUME AT MAXIMUM"
+                    } else {
+                        "VOLUME AT MINIMUM"
+                    }
+                    .to_owned(),
+                );
+                return;
+            }
+            if core.set_volume(selected, target) {
+                self.tracks.set(HirariAmeApp::read_arrange_tracks(core));
+                let applied = core.track_volume(selected).unwrap_or(target);
+                self.status.set(format!("TRACK VOLUME {applied:.2}"));
+            } else {
+                self.set_transport_feedback("Could not set track volume".to_owned());
+            }
+            return;
+        }
+        if pan_delta != 0.0 {
+            let target = (track.pan + pan_delta).clamp(-1.0, 1.0);
+            if (target - track.pan).abs() < 1.0e-5 {
+                self.status.set(
+                    if pan_delta > 0.0 {
+                        "PAN AT RIGHT"
+                    } else {
+                        "PAN AT LEFT"
+                    }
+                    .to_owned(),
+                );
+                return;
+            }
+            if core.set_pan(selected, target) {
+                self.tracks.set(HirariAmeApp::read_arrange_tracks(core));
+                self.status.set(format!("TRACK PAN {target:+.2}"));
+            } else {
+                self.set_transport_feedback("Could not set track pan".to_owned());
+            }
+        }
+    }
+
     /// Fit the arrangement: reset the zoom to 1.0 and scroll to the start.
     fn fit_arrange_zoom_action(&self) {
         self.arrange_zoom.set(1.0);
@@ -6287,6 +6369,24 @@ impl App for HirariAmeApp {
                                 self.piano_track.set(track_id);
                                 self.delete_arrange_clip();
                             }
+                            CtxMenuAction::ClipDuplicate { track_id, clip_id } => {
+                                let onsets = self.tracks.with(|tracks| {
+                                    tracks.iter().find(|track| track.id == track_id).and_then(
+                                        |track| {
+                                            track
+                                                .clips
+                                                .iter()
+                                                .find(|clip| clip.id == clip_id)
+                                                .and_then(|clip| clip.midi_onsets)
+                                        },
+                                    )
+                                });
+                                self.selected_clips.set(Vec::new());
+                                self.selected_clip.set(Some((track_id, clip_id)));
+                                self.selected_midi_onsets.set(onsets);
+                                self.piano_track.set(track_id);
+                                self.duplicate_selected_clip_keyboard();
+                            }
                             CtxMenuAction::TrackDelete(track_id) => {
                                 self.delete_track_by_id(track_id)
                             }
@@ -6395,6 +6495,12 @@ impl App for HirariAmeApp {
         if self.track_rename_target.get() != 0 {
             if key == "Named(Escape)" {
                 self.track_rename_target.set(0);
+            }
+            return true;
+        }
+        if self.about_open.get() {
+            if key == "Named(Escape)" {
+                self.about_open.set(false);
             }
             return true;
         }
@@ -6624,17 +6730,34 @@ impl App for HirariAmeApp {
             && !self.show_spotlight.get()
             && !self.close_confirm.get()
             && (self.workspace_screen.get() == "MIDI"
+                || self.workspace_screen.get() == "MIXER"
                 || (self.workspace_screen.get() == "ARRANGE" && !self.auto_mode.get()))
         {
             if self.recording_active.get() {
                 return true;
             }
             let delta = if key == "Named(Right)" { 1.0 } else { -1.0 };
-            if self.workspace_screen.get() == "MIDI" {
-                self.resize_selected_notes_keyboard(delta);
-            } else {
-                self.nudge_selected_clip_keyboard(delta);
+            match self.workspace_screen.get().as_str() {
+                "MIDI" => self.resize_selected_notes_keyboard(delta),
+                "MIXER" => self.adjust_selected_mixer_track(0.05 * delta, 0.0),
+                _ => self.nudge_selected_clip_keyboard(delta),
             }
+            return true;
+        }
+        // Alt+Up/Down on the Mixer page nudges the selected track volume.
+        if modifiers.alt
+            && !modifiers.control
+            && !modifiers.super_key
+            && matches!(key, "Named(Up)" | "Named(Down)")
+            && self.workspace_screen.get() == "MIXER"
+            && !self.show_spotlight.get()
+            && !self.close_confirm.get()
+        {
+            if self.recording_active.get() {
+                return true;
+            }
+            let delta = if key == "Named(Up)" { 0.05 } else { -0.05 };
+            self.adjust_selected_mixer_track(0.0, delta);
             return true;
         }
         if modifiers.control || modifiers.alt || modifiers.super_key {
@@ -7544,6 +7667,11 @@ impl App for HirariAmeApp {
             )
             .disabled(split_disabled),
             Item::separator(),
+            Item::new(
+                format!("ctx.clip.duplicate.{track_id}.{clip_id}"),
+                "Duplicate clip",
+            )
+            .disabled(locked || clip.locked),
             Item::new(
                 format!("ctx.clip.delete.{track_id}.{clip_id}"),
                 "Delete clip",
@@ -10849,6 +10977,8 @@ mod shell_ux_tests {
             "Duplicate selection",
             "Select previous / next track",
             "Zoom to clip / fit arrangement",
+            "Track volume ±0.05",
+            "Track pan ±0.05",
         ] {
             assert!(
                 texts.iter().any(|text| text == expected),
@@ -11259,6 +11389,133 @@ mod shell_ux_tests {
             KeyModifiers::default()
         ));
         assert_eq!(harness.app().track_rename_target.get(), 0);
+    }
+
+    #[test]
+    fn mixer_shortcuts_adjust_selected_track_volume_and_pan() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.apply_audio_config(48_000, 512));
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        assert!(core.set_volume(track, 1.0));
+        assert!(core.set_pan(track, 0.0));
+        app.refresh_arrange_state(&core);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("MIXER".to_owned());
+        app.piano_track.set(track);
+        let alt = KeyModifiers {
+            alt: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "Named(Up)", alt));
+        let volume = app
+            .tracks
+            .with(|tracks| tracks.iter().find(|t| t.id == track).map(|t| t.volume))
+            .unwrap();
+        assert!(
+            volume > 1.0,
+            "Alt+Up raises the selected track volume: {volume}"
+        );
+        assert!(
+            app.status.get().starts_with("TRACK VOLUME"),
+            "volume nudge must report: {}",
+            app.status.get()
+        );
+        assert!(press(&mut app, "Named(Down)", alt));
+        let volume = app
+            .tracks
+            .with(|tracks| tracks.iter().find(|t| t.id == track).map(|t| t.volume))
+            .unwrap();
+        assert!(
+            (volume - 1.0).abs() < 0.001,
+            "Alt+Down lowers it back: {volume}"
+        );
+        assert!(press(&mut app, "Named(Right)", alt));
+        let pan = app
+            .tracks
+            .with(|tracks| tracks.iter().find(|t| t.id == track).map(|t| t.pan))
+            .unwrap();
+        assert!(pan > 0.0, "Alt+Right pans right: {pan}");
+        assert!(
+            app.status.get().starts_with("TRACK PAN"),
+            "pan nudge must report: {}",
+            app.status.get()
+        );
+        assert!(press(&mut app, "Named(Left)", alt));
+        let pan = app
+            .tracks
+            .with(|tracks| tracks.iter().find(|t| t.id == track).map(|t| t.pan))
+            .unwrap();
+        assert!((pan - 0.0).abs() < 0.001, "Alt+Left pans back: {pan}");
+        assert!(core.set_volume(track, 2.0));
+        app.refresh_arrange_state(&core);
+        assert!(press(&mut app, "Named(Up)", alt));
+        assert_eq!(app.status.get(), "VOLUME AT MAXIMUM");
+        app.piano_track.set(0);
+        assert!(press(&mut app, "Named(Up)", alt));
+        assert_eq!(app.status.get(), "No track selected");
+    }
+
+    #[test]
+    fn context_menu_duplicates_the_clicked_clip() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.apply_audio_config(48_000, 512));
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        let path = std::env::temp_dir().join(format!(
+            "hirari-ctx-dup-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        write_sine_wav(&path, 330.0, 4_800);
+        assert!(core.add_region(track, path.to_str().expect("path"), 4.0));
+        app.refresh_arrange_state(&core);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        let clip_id = app
+            .tracks
+            .with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|t| t.id == track)
+                    .and_then(|t| t.clips.first())
+                    .map(|clip| clip.id)
+            })
+            .expect("seeded region publishes a clip");
+        invoke(&mut app, &format!("ctx.clip.duplicate.{track}.{clip_id}"));
+        let clips = app.tracks.with(|tracks| {
+            tracks
+                .iter()
+                .find(|t| t.id == track)
+                .map_or(0, |t| t.clips.len())
+        });
+        assert_eq!(clips, 2, "context Duplicate clip adds one region");
+        assert!(app.selected_clip.get().is_some());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn about_modal_esc_closes_and_blocks_shortcuts() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        app.about_open.set(true);
+        let tool = app.arrange_tool.get();
+        assert!(press(&mut app, "2", KeyModifiers::default()));
+        assert_eq!(
+            app.arrange_tool.get(),
+            tool,
+            "About modal must swallow global shortcuts"
+        );
+        assert!(press(&mut app, "Named(Escape)", KeyModifiers::default()));
+        assert!(!app.about_open.get(), "Escape closes the About modal");
     }
 
     #[test]
