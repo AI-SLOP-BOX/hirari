@@ -645,6 +645,7 @@ impl HirariAmeApp {
             )
             .disabled(!snapshot.has_selected_clip),
             Item::separator(),
+            item("arrange.add_marker", "Add Marker at Playhead  Shift+M"),
             item("arrange.prev_marker", "Previous Marker  Ctrl+Left"),
             item("arrange.next_marker", "Next Marker  Ctrl+Right"),
             Item::separator(),
@@ -1339,6 +1340,7 @@ impl HirariAmeApp {
                     row("Z / Shift+Z", "Zoom to clip / fit arrangement"),
                     row("← / →", "Nudge playhead"),
                     row("Ctrl+← / →", "Previous / next marker"),
+                    row("Shift+M", "Add marker at playhead"),
                     row("Shift+L", "Set cycle from selected clip"),
                     row("Esc", "Close overlay / cancel drag"),
                 ],
@@ -5219,6 +5221,35 @@ impl HirariAmeApp {
         self.paste_ctx_track_strip_settings(&targets);
     }
 
+    /// Adds a marker at the current playhead with the next free id and
+    /// a default name/color (Shift+M / Arrange menu), then republishes
+    /// the marker mirror and reports the new marker.
+    fn add_marker_at_playhead_action(&self) -> bool {
+        let Some(core) = &self.core else {
+            self.set_transport_feedback("Add marker FAILED".to_owned());
+            return false;
+        };
+        let next_id = self
+            .markers
+            .get()
+            .iter()
+            .map(|marker| marker.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let beat = self.playhead_beats.get();
+        let name = format!("Marker {next_id}");
+        if core.upsert_marker(next_id, &name, f64::from(beat), "#646496") {
+            self.markers.set(parse_markers(&core.markers_json()));
+            self.status
+                .set(format!("MARKER ADDED · {name} @ {beat:.2}"));
+            true
+        } else {
+            self.set_transport_feedback("Add marker FAILED".to_owned());
+            false
+        }
+    }
+
     /// Marker navigation (Ctrl/Cmd+Left/Right, Arrange menu): moves the
     /// playhead to the previous/next marker strictly before/after the
     /// current beat, sorted by beat. Reports when no marker lies that
@@ -6656,6 +6687,9 @@ impl App for HirariAmeApp {
                 "arrange.zoom_selection" => {
                     let _ = self.zoom_arrange_to_selection_action();
                 }
+                "arrange.add_marker" => {
+                    let _ = self.add_marker_at_playhead_action();
+                }
                 "arrange.prev_marker" => {
                     let _ = self.jump_to_adjacent_marker_action(-1);
                 }
@@ -7442,7 +7476,15 @@ impl App for HirariAmeApp {
                 true
             }
             "m" | "M" => {
-                self.toggle_selected_track_flag(false);
+                if modifiers.shift
+                    && self.workspace_screen.get() == "ARRANGE"
+                    && !self.show_spotlight.get()
+                    && !self.close_confirm.get()
+                {
+                    let _ = self.add_marker_at_playhead_action();
+                } else {
+                    self.toggle_selected_track_flag(false);
+                }
                 true
             }
             "s" | "S" => {
@@ -11496,6 +11538,7 @@ mod shell_ux_tests {
             "Duplicate selected track",
             "Undo history",
             "Previous / next marker",
+            "Add marker at playhead",
             "Set cycle from selected clip",
             "Quantize selected track",
         ] {
@@ -12042,6 +12085,7 @@ mod shell_ux_tests {
             })
         };
         for id in [
+            "arrange.add_marker",
             "arrange.prev_marker",
             "arrange.next_marker",
             "arrange.cycle_from_selection",
@@ -12070,6 +12114,20 @@ mod shell_ux_tests {
         assert!((app.playhead_beats.get() - 8.0).abs() < 0.001);
         invoke(&mut app, "arrange.prev_marker");
         assert!((app.playhead_beats.get() - 4.0).abs() < 0.001);
+        app.playhead_beats.set(3.0);
+        let shift_m = KeyModifiers {
+            shift: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "m", shift_m));
+        assert_eq!(app.markers.get().len(), 3, "Shift+M adds a marker");
+        assert!(
+            app.markers.get().iter().any(|marker| marker.beat == 3.0),
+            "the new marker lands on the playhead beat"
+        );
+        assert!(app.status.get().contains("MARKER ADDED"));
+        invoke(&mut app, "arrange.add_marker");
+        assert_eq!(app.markers.get().len(), 4, "Arrange menu adds a marker too");
 
         let track = core.add_audio_track();
         assert_ne!(track, 0);
