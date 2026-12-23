@@ -1883,6 +1883,8 @@ pub struct HirariAmeApp {
     close_confirm: State<bool>,
     /// Keyboard shortcut cheatsheet overlay (`help.shortcuts`, Ctrl/Cmd+/).
     show_shortcut_help: State<bool>,
+    /// Undo History overlay visibility (Edit menu / Ctrl+Alt+H).
+    show_undo_history_overlay: State<bool>,
     /// Track rename overlay: target track id (0 = closed) and draft name.
     track_rename_target: State<u32>,
     track_rename_text: State<String>,
@@ -2463,6 +2465,7 @@ pub fn create_app(
         project_transition: RefCell::new(None),
         close_confirm: context.state(false),
         show_shortcut_help: context.state(false),
+        show_undo_history_overlay: context.state(false),
         track_rename_target: context.state(0u32),
         track_rename_text: context.state(String::new()),
         about_open: context.state(false),

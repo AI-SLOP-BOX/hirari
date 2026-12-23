@@ -178,6 +178,7 @@ pub(crate) struct MenuSnapshot {
     pub(crate) selected_track_armed: bool,
     pub(crate) selected_track_phase_inverted: bool,
     pub(crate) mixer_show_hidden: bool,
+    pub(crate) hidden_track_count: u32,
     pub(crate) strip_clipboard_empty: bool,
     pub(crate) selected_track_freezable: bool,
     pub(crate) selected_track_frozen: bool,
@@ -496,6 +497,9 @@ impl HirariAmeApp {
                 .as_ref()
                 .is_some_and(|track| track.phase_inverted),
             mixer_show_hidden: self.mixer_show_hidden.get(),
+            hidden_track_count: self
+                .tracks
+                .with(|tracks| tracks.iter().filter(|track| track.hidden).count() as u32),
             strip_clipboard_empty: self.strip_settings_clipboard.get().is_none(),
             selected_track_freezable,
             selected_track_frozen,
@@ -621,6 +625,8 @@ impl HirariAmeApp {
                 "Paste Strip Settings to All Other Tracks",
             )
             .disabled(locked || snapshot.strip_clipboard_empty || snapshot.selected_track == 0),
+            item("track.show_all_hidden", "Show All Hidden Tracks")
+                .disabled(locked || snapshot.hidden_track_count == 0),
             item("track.delete_selected", "Delete Selected Track")
                 .disabled(locked || snapshot.selected_track == 0),
             Item::separator(),
@@ -644,6 +650,11 @@ impl HirariAmeApp {
                 "Set Cycle from Selection  Shift+L",
             )
             .disabled(!snapshot.has_selected_clip),
+            item(
+                "arrange.split_at_playhead",
+                "Split Clip at Playhead  Ctrl+E",
+            )
+            .disabled(!snapshot.has_selected_clip || snapshot.arrange_locked),
             Item::separator(),
             item("arrange.add_marker", "Add Marker at Playhead  Shift+M"),
             item("arrange.prev_marker", "Previous Marker  Ctrl+Left"),
@@ -1342,6 +1353,7 @@ impl HirariAmeApp {
                     row("Ctrl+← / →", "Previous / next marker"),
                     row("Shift+M", "Add marker at playhead"),
                     row("Shift+L", "Set cycle from selected clip"),
+                    row("Ctrl+E", "Split clip at playhead"),
                     row("Esc", "Close overlay / cancel drag"),
                 ],
             ),
@@ -4704,6 +4716,7 @@ impl HirariAmeApp {
         let shell = self.with_project_confirmation(shell);
         let shell = self.with_about_overlay(shell);
         let shell = self.with_shortcut_help_overlay(shell);
+        let shell = self.with_undo_history_overlay(shell);
         self.with_track_rename_overlay(shell)
     }
 }
@@ -5442,9 +5455,93 @@ impl HirariAmeApp {
     /// live UNDO HISTORY card paints, keeping the current selection and
     /// reporting on the status line.
     fn open_undo_history_action(&self) {
-        self.workspace_screen.set("PROJECT".to_owned());
+        self.show_undo_history_overlay.set(true);
         self.show_spotlight.set(false);
         self.status.set("UNDO HISTORY".to_owned());
+    }
+
+    /// Show All Hidden Tracks (Track menu): clears the hidden flag on
+    /// every hidden track via the Core diagnostic setter and republishes
+    /// the arrangement mirror. Reports when there is nothing hidden.
+    fn show_all_hidden_tracks_action(&self) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let Some(core) = &self.core else { return false };
+        let hidden: Vec<u32> = self.tracks.with(|tracks| {
+            tracks
+                .iter()
+                .filter(|track| track.hidden)
+                .map(|track| track.id)
+                .collect()
+        });
+        if hidden.is_empty() {
+            self.status.set("NO HIDDEN TRACKS".to_owned());
+            return true;
+        }
+        let mut ok = true;
+        for track_id in &hidden {
+            ok &= diagnostic_ok(&core.set_track_hidden_diagnostic_json(*track_id, false));
+        }
+        self.refresh_arrange_state(core);
+        if ok {
+            self.status.set(format!("{} TRACKS SHOWN", hidden.len()));
+        } else {
+            self.set_transport_feedback("Could not show every hidden track".to_owned());
+        }
+        ok
+    }
+
+    /// Splits the selected audio clip at the playhead beat (Ctrl+E /
+    /// Arrange menu) when the playhead lies strictly inside the clip,
+    /// using the same Core split_region call as the context menu.
+    fn split_selected_clip_at_playhead_action(&self) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let Some((track_id, clip_id)) = self.selected_clip.get() else {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return false;
+        };
+        let clip = self.tracks.with(|tracks| {
+            tracks
+                .iter()
+                .find(|track| track.id == track_id)
+                .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
+                .map(|clip| {
+                    (
+                        clip.midi,
+                        f64::from(clip.start_beat),
+                        f64::from(clip.start_beat + clip.length_beats),
+                    )
+                })
+        });
+        let Some((midi, start, end)) = clip else {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return false;
+        };
+        if midi || clip_id <= 0 {
+            self.set_transport_feedback("Split clip supports audio clips".to_owned());
+            return false;
+        }
+        let beat = f64::from(self.playhead_beats.get());
+        if beat <= start + 1.0e-4 || beat >= end - 1.0e-4 {
+            self.set_transport_feedback("Playhead must be inside the selected clip".to_owned());
+            return false;
+        }
+        let Some(core) = &self.core else {
+            self.set_transport_feedback("CLIP SPLIT FAILED".to_owned());
+            return false;
+        };
+        if !core.split_region(track_id, clip_id as u32, beat) {
+            self.set_transport_feedback("CLIP SPLIT FAILED".to_owned());
+            return false;
+        }
+        self.refresh_arrange_state(core);
+        self.status.set(format!("CLIP SPLIT AT {beat:.2} BEATS"));
+        true
     }
 
     /// Record-arm toggle for the selected track (A key / Track menu),
@@ -6687,6 +6784,13 @@ impl App for HirariAmeApp {
                 "arrange.zoom_selection" => {
                     let _ = self.zoom_arrange_to_selection_action();
                 }
+                "arrange.split_at_playhead" => {
+                    let _ = self.split_selected_clip_at_playhead_action();
+                }
+                "track.show_all_hidden" => {
+                    let _ = self.show_all_hidden_tracks_action();
+                }
+                "history.overlay.dismiss" => self.show_undo_history_overlay.set(false),
                 "arrange.add_marker" => {
                     let _ = self.add_marker_at_playhead_action();
                 }
@@ -6979,6 +7083,12 @@ impl App for HirariAmeApp {
             }
             return true;
         }
+        if self.show_undo_history_overlay.get() {
+            if key == "Named(Escape)" {
+                self.show_undo_history_overlay.set(false);
+            }
+            return true;
+        }
         if self.about_open.get() {
             if key == "Named(Escape)" {
                 self.about_open.set(false);
@@ -7043,6 +7153,17 @@ impl App for HirariAmeApp {
             }
         }
         // Ctrl/Cmd+/ toggles the shortcut cheatsheet.
+        // Ctrl/Cmd+E splits the selected audio clip at the playhead.
+        if (modifiers.control || modifiers.super_key)
+            && matches!(key, "e" | "E")
+            && !modifiers.alt
+            && self.workspace_screen.get() == "ARRANGE"
+            && !self.show_spotlight.get()
+            && !self.close_confirm.get()
+        {
+            let _ = self.split_selected_clip_at_playhead_action();
+            return true;
+        }
         if (modifiers.control || modifiers.super_key) && matches!(key, "/" | "?") {
             let next = !self.show_shortcut_help.get();
             self.show_shortcut_help.set(next);
@@ -11540,6 +11661,7 @@ mod shell_ux_tests {
             "Previous / next marker",
             "Add marker at playhead",
             "Set cycle from selected clip",
+            "Split clip at playhead",
             "Quantize selected track",
         ] {
             assert!(
@@ -11688,6 +11810,7 @@ mod shell_ux_tests {
         }
         assert!(has("Track", "track.rename_selected"));
         assert!(has("Track", "track.duplicate_selected"));
+        assert!(has("Track", "track.show_all_hidden"));
         assert!(has("Track", "track.mute_selected"));
         assert!(has("Track", "track.solo_selected"));
         assert!(has("Track", "track.arm_selected"));
@@ -11843,6 +11966,19 @@ mod shell_ux_tests {
         assert!(
             app.strip_settings_clipboard.get().is_some(),
             "Track menu copies the selected track strip settings"
+        );
+        invoke(&mut app, "track.hide_selected");
+        assert!(
+            app.tracks.with(|tracks| tracks
+                .iter()
+                .find(|t| t.id == track)
+                .is_some_and(|t| t.hidden)),
+            "Track menu hides the selected track"
+        );
+        invoke(&mut app, "track.show_all_hidden");
+        assert!(
+            app.tracks.with(|tracks| tracks.iter().all(|t| !t.hidden)),
+            "Show All Hidden Tracks restores every hidden track"
         );
         invoke(&mut app, "track.delete_selected");
         assert!(
@@ -12089,6 +12225,7 @@ mod shell_ux_tests {
             "arrange.prev_marker",
             "arrange.next_marker",
             "arrange.cycle_from_selection",
+            "arrange.split_at_playhead",
         ] {
             assert!(arrange_has(id), "Arrange menu must carry {id}");
         }
@@ -12166,6 +12303,28 @@ mod shell_ux_tests {
             "cycle from selection must report: {}",
             app.status.get()
         );
+        app.playhead_beats.set(f64::from(clip.1 + clip.2 * 0.5));
+        assert!(press(&mut app, "e", ctrl));
+        let split_count = app.tracks.with(|tracks| {
+            tracks
+                .iter()
+                .find(|t| t.id == track)
+                .map_or(0, |t| t.clips.len())
+        });
+        assert_eq!(split_count, 2, "Ctrl+E splits the selected clip");
+        assert!(
+            app.status.get().starts_with("CLIP SPLIT"),
+            "split must report: {}",
+            app.status.get()
+        );
+        invoke(&mut app, "arrange.split_at_playhead");
+        assert!(
+            app.transport_feedback
+                .get()
+                .as_deref()
+                .is_some_and(|msg| msg.contains("Playhead must be inside")),
+            "menu split outside the clip reports the playhead rule"
+        );
         app.selected_clip.set(None);
         app.transport_feedback.set(None);
         assert!(press(&mut app, "l", shift));
@@ -12230,15 +12389,47 @@ mod shell_ux_tests {
             "Mix menu reset centers the selected pan"
         );
         assert!(press(&mut app, "h", alt_ctrl));
-        assert_eq!(
-            app.workspace_screen.get(),
-            "PROJECT",
-            "Ctrl+Alt+H opens the project page's Undo History"
+        assert!(
+            app.show_undo_history_overlay.get(),
+            "Ctrl+Alt+H opens the Undo History overlay"
         );
         assert_eq!(app.status.get(), "UNDO HISTORY");
-        app.workspace_screen.set("ARRANGE".to_owned());
+        assert_eq!(
+            app.workspace_screen.get(),
+            "ARRANGE",
+            "Undo History no longer leaves the current workspace"
+        );
+        invoke(&mut app, "history.overlay.dismiss");
+        assert!(!app.show_undo_history_overlay.get());
+        invoke(&mut app, "edit.undo_history");
+        assert!(app.show_undo_history_overlay.get());
+        app.workspace_screen.set("PROJECT".to_owned());
         invoke(&mut app, "edit.undo_history");
         assert_eq!(app.workspace_screen.get(), "PROJECT");
+        let viewport = ame_ui::app::Viewport {
+            width: 1440,
+            height: 900,
+        };
+        let mut harness = ame_ui::testing::UiTestHarness::new(app, viewport).unwrap();
+        harness.set_full_bleed(true).unwrap();
+        harness.resize(viewport).unwrap();
+        assert!(
+            harness
+                .find_button_by_action("history.overlay.dismiss")
+                .is_some(),
+            "Undo History overlay must paint a Close button"
+        );
+        assert!(
+            harness.layout_overflows().is_empty(),
+            "Undo History overlay must fit the window: {:?}",
+            harness.layout_overflows()
+        );
+        assert!(press(
+            harness.app_mut(),
+            "Named(Escape)",
+            KeyModifiers::default()
+        ));
+        assert!(!harness.app().show_undo_history_overlay.get());
         assert_eq!(
             parse_ctx_menu_action("ctx.track.duplicate.4"),
             Some(CtxMenuAction::TrackDuplicate(4))

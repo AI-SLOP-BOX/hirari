@@ -525,6 +525,7 @@ fn spotlight_shortcut_for(action_id: &str) -> Option<&'static str> {
         "arrange.prev_marker" => Some("Ctrl+Left"),
         "arrange.next_marker" => Some("Ctrl+Right"),
         "arrange.cycle_from_selection" => Some("Shift+L"),
+        "arrange.split_at_playhead" => Some("Ctrl+E"),
         _ => None,
     }
 }
@@ -585,6 +586,8 @@ fn spotlight_menu_keywords(action_id: &str) -> Option<&'static str> {
         "arrange.add_marker" => Some("marker add insert locator"),
         "arrange.prev_marker" | "arrange.next_marker" => Some("marker jump locator key"),
         "arrange.cycle_from_selection" => Some("loop cycle range selection"),
+        "arrange.split_at_playhead" => Some("split cut scissors playhead"),
+        "track.show_all_hidden" => Some("show hidden unhide all tracks"),
         _ => None,
     }
 }
@@ -1706,6 +1709,7 @@ mod tests {
         assert!(hint("menu:arrange.add_marker").contains("Shift+M"));
         assert!(hint("menu:arrange.prev_marker").contains("Ctrl+Left"));
         assert!(hint("menu:arrange.cycle_from_selection").contains("Shift+L"));
+        assert!(hint("menu:arrange.split_at_playhead").contains("Ctrl+E"));
         let delete = entries
             .iter()
             .find(|entry| entry.id == "menu:edit.delete")

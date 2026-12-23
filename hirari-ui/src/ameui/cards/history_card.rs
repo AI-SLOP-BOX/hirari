@@ -232,6 +232,134 @@ fn history_visible_window(
 }
 
 impl HirariAmeApp {
+    /// Undo History overlay (Edit menu / Ctrl+Alt+H): the live history
+    /// card in a centered frosted modal that closes on Dismiss, Esc or a
+    /// backdrop click. Jump buttons keep their existing on_press path so
+    /// the cursor moves while the overlay stays open for stepping.
+    pub(in crate::ameui) fn with_undo_history_overlay(&self, base: View) -> View {
+        if !self.show_undo_history_overlay.get() {
+            return base;
+        }
+        let history = self
+            .core
+            .as_ref()
+            .and_then(|core| parse_undo_history(&core.undo_history_json()));
+        let mut rows: Vec<View> = Vec::new();
+        const OVERLAY_ROWS: usize = 10;
+        match &history {
+            None => rows.push(View::Caption(
+                "Undo history unavailable — engine not ready.".to_owned(),
+            )),
+            Some(history) if history.entries.is_empty() => rows.push(View::Caption(
+                "No undo history yet — edits will appear here.".to_owned(),
+            )),
+            Some(history) => {
+                let cursor = usize::try_from(history.current_index).unwrap_or(0);
+                let start = cursor
+                    .saturating_sub(OVERLAY_ROWS / 2)
+                    .min(history.entries.len().saturating_sub(OVERLAY_ROWS));
+                let end = (start + OVERLAY_ROWS).min(history.entries.len());
+                for entry in &history.entries[start..end] {
+                    let is_current = entry.index == history.current_index;
+                    let is_future = entry.index > history.current_index;
+                    let display_name = if entry.name.trim().is_empty() {
+                        "(unnamed step)".to_owned()
+                    } else {
+                        entry.name.clone()
+                    };
+                    let label = format!("#{} {display_name}", entry.index);
+                    let jump_core = self.core.clone();
+                    let jump_status = self.status.clone();
+                    let jump_feedback = self.transport_feedback.clone();
+                    let target_index = entry.index;
+                    let jump_button = ButtonView::new(label.clone())
+                        .action_id(format!("history.overlay.jump.{target_index}"))
+                        .tooltip(format!("Jump history cursor to {label}"))
+                        .disabled(history.transaction_active)
+                        .on_press(move |_| {
+                            let Some(core) = &jump_core else { return };
+                            match jump_to_history_index(core, target_index) {
+                                Ok(name) => {
+                                    let name = name.trim();
+                                    jump_status.set(if name.is_empty() {
+                                        "UNDO HISTORY".to_owned()
+                                    } else {
+                                        format!("UNDO HISTORY · {name}")
+                                    });
+                                }
+                                Err(_) => {
+                                    let report = jump_feedback.clone();
+                                    engine_checked(false, "Undo history jump", move |msg| {
+                                        report.set(Some(msg))
+                                    });
+                                }
+                            }
+                        });
+                    let jump_button: View = if is_current {
+                        jump_button.primary().into()
+                    } else if is_future {
+                        jump_button.ghost().into()
+                    } else {
+                        jump_button.secondary().into()
+                    };
+                    let tag = if is_current {
+                        "CURRENT"
+                    } else if is_future {
+                        "REDO"
+                    } else {
+                        ""
+                    };
+                    rows.push(
+                        View::HStack(vec![jump_button, View::Caption(tag.to_owned())])
+                            .frame(None, Some(36)),
+                    );
+                }
+            }
+        }
+        let footer_text = match &history {
+            None => "Engine not ready.".to_owned(),
+            Some(history) if history.entries.is_empty() => "No steps yet.".to_owned(),
+            Some(history) => {
+                let mut text = format!("{} steps", history.entries.len());
+                if history.transaction_active {
+                    text.push_str(" · Finish the current edit before jumping.");
+                }
+                text
+            }
+        };
+        let close: View = ButtonView::new("Close")
+            .content(View::Center(vec![View::Text("Close".to_owned())]).frame(Some(62), Some(22)))
+            .action_id("history.overlay.dismiss")
+            .secondary()
+            .into();
+        let dialog = crate::ameui::view::frosted_frame(
+            vec![
+                View::HStack(vec![
+                    icons::sized_icon("undo", 18),
+                    View::Text("Undo History".to_owned())
+                        .font_size(16)
+                        .weight(ame_ui::view::TextWeight::Bold),
+                    View::Spacer,
+                    View::Caption("ESC TO CLOSE".to_owned()),
+                ]),
+                View::VStack(rows),
+                View::HStack(vec![View::Caption(footer_text), View::Spacer, close]),
+            ],
+            "#1B1728F5",
+            "#5C517A",
+            16.0,
+            14,
+            8,
+            12,
+        )
+        .frame(Some(580), None);
+        View::Overlay {
+            base: Box::new(base),
+            foreground: Box::new(View::Center(vec![dialog])),
+            dismiss_action_id: Some("history.overlay.dismiss".to_owned()),
+        }
+    }
+
     pub(crate) fn history_card_view(&self) -> View {
         // UNDO HISTORY card (PROJECT page): the committed history read
         // live from the core at paint — the same re-read-at-paint
