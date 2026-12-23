@@ -488,8 +488,94 @@ fn spotlight_shortcut_for(action_id: &str) -> Option<&'static str> {
         "project.save_as" => Some("Ctrl+Shift+S"),
         "project.undo" => Some("Ctrl+Z"),
         "project.redo" => Some("Ctrl+Shift+Z"),
+        "focus.toggle" => Some("Ctrl+Alt+F"),
+        "view.vertical_rail" => Some("Ctrl+Alt+B"),
+        "help.shortcuts" => Some("Ctrl+/"),
         _ => None,
     }
+}
+
+/// Search keywords for menu actions whose label alone misses the word
+/// a user types for them ("bounce" for Export Mixdown, "zen" for Focus
+/// Mode, "cheatsheet" for Keyboard Shortcuts). The AmeUI palette
+/// matches id, label, category and hint text, so these ride in the hint.
+fn spotlight_menu_keywords(action_id: &str) -> Option<&'static str> {
+    match action_id {
+        "project.new" => Some("create blank"),
+        "project.open" => Some("load file"),
+        "project.import_midi" => Some("smf"),
+        "project.import_musicxml" => Some("score xml"),
+        "project.import_reaper" => Some("rpp migrate"),
+        "project.save" => Some("write"),
+        "project.save_as" => Some("write copy"),
+        "project.save_as_template" => Some("starter"),
+        "project.archive" => Some("zip backup"),
+        "export.render" => Some("bounce mixdown master"),
+        "project.undo" => Some("revert"),
+        "project.redo" => Some("repeat"),
+        "transport.loop_toggle" => Some("cycle repeat"),
+        "focus.toggle" => Some("zen distraction free"),
+        "view.vertical_rail" => Some("sidebar spaces"),
+        "help.shortcuts" => Some("cheatsheet keys"),
+        "help.about" => Some("version info"),
+        "track.freeze_all" => Some("render track"),
+        "arrange.delete_clip" => Some("remove"),
+        _ => None,
+    }
+}
+
+/// Extra search keywords for palette specials (words the label lacks).
+fn spotlight_special_keywords(command: SpotlightCommand) -> Option<&'static str> {
+    match command {
+        SpotlightCommand::TogglePlay => Some("transport start stop"),
+        SpotlightCommand::ToggleLoop => Some("cycle repeat"),
+        SpotlightCommand::ToggleMetronome => Some("click"),
+        SpotlightCommand::Save => Some("write"),
+        SpotlightCommand::New => Some("create blank"),
+        SpotlightCommand::SnapCycle => Some("grid"),
+        SpotlightCommand::Fit => Some("overview"),
+        SpotlightCommand::RenderMaster => Some("bounce mixdown export"),
+        SpotlightCommand::ExportMidi => Some("smf"),
+        SpotlightCommand::LockToggle => Some("automation"),
+        SpotlightCommand::Undo => Some("revert"),
+        SpotlightCommand::ZoomIn | SpotlightCommand::ZoomOut => Some("timeline"),
+    }
+}
+
+/// Search keywords for one tool panel, so typing "drum", "harmony" or
+/// "remote" reaches the matching tool by what it does, not just its name.
+fn spotlight_tool_keywords(tool: SpotlightTool) -> &'static str {
+    match tool {
+        SpotlightTool::Chords => "harmony progression",
+        SpotlightTool::StepSeq => "drum pattern sequencer",
+        SpotlightTool::MidiLearn => "cc mapping",
+        SpotlightTool::Notation => "score sheet",
+        SpotlightTool::Mpe => "expression voices",
+        SpotlightTool::NoteExpr => "articulation curves",
+        SpotlightTool::Modifiers => "transpose velocity",
+        SpotlightTool::ChordPads => "progressions",
+        SpotlightTool::Arpeggiator => "arp pattern",
+        SpotlightTool::Sampler => "pads",
+        SpotlightTool::Sends => "routing sidechain",
+        SpotlightTool::ControlRoom => "monitor cue",
+        SpotlightTool::Vca => "group fader",
+        SpotlightTool::Snapshots => "mix recall",
+        SpotlightTool::NativeMixerControls => "channel strip",
+        SpotlightTool::Diagnostics => "system logs",
+        SpotlightTool::MoufuHub => "remote",
+        SpotlightTool::Video => "video sync",
+    }
+}
+
+fn join_hint_parts(parts: &[Option<&str>]) -> Option<String> {
+    let joined = parts
+        .iter()
+        .flatten()
+        .map(|part| part.trim())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
+    (!joined.is_empty()).then_some(joined)
 }
 
 /// Shortcut hints for palette specials whose global keys are wired in
@@ -926,9 +1012,9 @@ impl HirariAmeApp {
             let (title, suffix) = split_spotlight_label(label);
             let mut entry =
                 CommandEntry::new(format!("special:{index}"), title).with_category("Quick Actions");
-            if let Some(hint) =
-                suffix.or_else(|| spotlight_special_shortcut(command).map(str::to_owned))
-            {
+            let shortcut = spotlight_special_shortcut(command);
+            let keywords = spotlight_special_keywords(command);
+            if let Some(hint) = join_hint_parts(&[suffix.as_deref(), shortcut, keywords]) {
                 entry = entry.with_hint(hint);
             }
             entries.push(entry);
@@ -972,7 +1058,11 @@ impl HirariAmeApp {
                     format!("tool:{}", tool.label().to_lowercase()),
                     spotlight_tool_title(tool),
                 )
-                .with_hint(tool.workspace())
+                .with_hint(format!(
+                    "{} · {}",
+                    tool.workspace(),
+                    spotlight_tool_keywords(tool)
+                ))
                 .with_category("Tools"),
             );
         }
@@ -995,9 +1085,9 @@ impl HirariAmeApp {
             let (title, suffix) = split_spotlight_label(&entry.label);
             let mut command = CommandEntry::new(format!("menu:{}", entry.action_id), title)
                 .with_category(entry.section);
-            if let Some(hint) =
-                suffix.or_else(|| spotlight_shortcut_for(&entry.action_id).map(str::to_owned))
-            {
+            let shortcut = spotlight_shortcut_for(&entry.action_id);
+            let keywords = spotlight_menu_keywords(&entry.action_id);
+            if let Some(hint) = join_hint_parts(&[suffix.as_deref(), shortcut, keywords]) {
                 command = command.with_hint(hint);
             }
             if entry.disabled {
@@ -1469,6 +1559,67 @@ mod tests {
             "empty Enter must repeat the recent loop toggle"
         );
         assert_eq!(harness.app().loop_enabled.get(), core.is_loop_enabled());
+    }
+
+    #[test]
+    fn palette_hints_carry_shortcuts_and_search_keywords() {
+        let context = ame_ui::app::StateContext::default();
+        let app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        let entries = app.spotlight_command_entries();
+        let hint = |id: &str| {
+            entries
+                .iter()
+                .find(|entry| entry.id == id)
+                .and_then(|entry| entry.hint.clone())
+                .unwrap_or_default()
+        };
+        assert!(
+            hint("menu:help.shortcuts").contains("Ctrl+/"),
+            "shortcut cheatsheet command must show Ctrl+/"
+        );
+        assert!(
+            hint("menu:help.shortcuts").contains("cheatsheet"),
+            "cheatsheet keyword must ride the hint"
+        );
+        assert!(
+            hint("menu:view.vertical_rail").contains("Ctrl+Alt+B"),
+            "vertical rail command must show its shortcut"
+        );
+        assert!(
+            hint("menu:view.vertical_rail").contains("sidebar"),
+            "sidebar keyword must ride the hint"
+        );
+        assert!(
+            hint("menu:focus.toggle").contains("Ctrl+Alt+F"),
+            "Focus Mode must show its shortcut"
+        );
+        assert!(
+            hint("menu:focus.toggle").contains("zen"),
+            "zen keyword must reach Focus Mode"
+        );
+        assert!(
+            hint("special:9").contains("bounce"),
+            "bounce keyword must reach Export Mixdown"
+        );
+        assert!(
+            hint("special:9").contains("mixdown"),
+            "render special must carry mixdown keywords"
+        );
+        assert!(
+            hint("tool:step seq").contains("drum"),
+            "tool hints must describe what the tool does"
+        );
+        assert!(
+            hint("tool:moufu hub").contains("remote"),
+            "Moufu Hub hint must keep its remote keyword"
+        );
+        assert!(entries
+            .iter()
+            .any(|entry| entry.id == "menu:help.shortcuts"));
+        assert!(entries
+            .iter()
+            .any(|entry| entry.id == "menu:view.vertical_rail"));
     }
 
     #[test]

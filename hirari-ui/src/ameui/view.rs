@@ -167,6 +167,7 @@ pub(crate) struct MenuSnapshot {
     /// Recorded name of the step redo would replay (empty when none).
     pub(crate) redo_name: String,
     pub(crate) focus_mode: bool,
+    pub(crate) vertical_rail: bool,
     pub(crate) loop_enabled: bool,
     pub(crate) arrange_locked: bool,
     pub(crate) can_delete_clip: bool,
@@ -391,6 +392,11 @@ impl HirariAmeApp {
 
     pub(in crate::ameui) fn arrange_desk_widths(&self) -> (u32, u32, u32) {
         let width = self.viewport_width.get();
+        let width = if self.vertical_rail.get() {
+            width.saturating_sub(64)
+        } else {
+            width
+        };
         let browser = (width * 143 / 1000).clamp(132, 224);
         let inspector = (width * 16 / 100).clamp(174, 228);
         let center = width.saturating_sub(browser + inspector + 16);
@@ -442,6 +448,7 @@ impl HirariAmeApp {
             undo_name,
             redo_name,
             focus_mode: self.focus_mode.get(),
+            vertical_rail: self.vertical_rail.get(),
             loop_enabled: self.loop_enabled.get(),
             arrange_locked: self.arrange_locked.get(),
             can_delete_clip: self.can_delete_arrange_clip(),
@@ -527,6 +534,7 @@ impl HirariAmeApp {
         };
         let view = vec![
             item("focus.toggle", "Focus Mode").checked(snapshot.focus_mode),
+            item("view.vertical_rail", "Vertical Workspaces").checked(snapshot.vertical_rail),
             Item::separator(),
             workspace_item("workspace.arrange", "Arrange", "ARRANGE"),
             workspace_item("workspace.mixer", "Mix", "MIXER"),
@@ -534,7 +542,10 @@ impl HirariAmeApp {
             workspace_item("workspace.audio", "Sound", "AUDIO"),
             workspace_item("workspace.plugins", "Browse", "PLUGINS"),
         ];
-        let help = vec![item("help.about", "About Hirari")];
+        let help = vec![
+            item("help.shortcuts", "Keyboard Shortcuts…"),
+            item("help.about", "About Hirari"),
+        ];
         vec![
             ("File".to_owned(), file),
             ("Edit".to_owned(), edit),
@@ -985,6 +996,169 @@ impl HirariAmeApp {
     /// text and save/discard/cancel wiring), so About gets this sibling
     /// here instead of reusing `close_confirm`; the only shared state
     /// choice is the dedicated `about_open` cell in `mod.rs`.
+    /// Workspace rail: the seven workspaces as icon buttons in a slim
+    /// left column, shown instead of the horizontal tab strip while
+    /// `vertical_rail` is on. Each button keeps the workspace.<screen>
+    /// action id and tooltip, so the menu, shortcuts and palette paths
+    /// stay the same; the active workspace is the primary button.
+    pub(in crate::ameui) fn workspace_rail_view(&self, height: u32) -> View {
+        let active_screen = self.workspace_screen.get();
+        let mut buttons = Vec::new();
+        for (screen, label, glyph) in [
+            ("ARRANGE", "Arrange", "arrangement"),
+            ("MIXER", "Mix", "mixer"),
+            ("MIDI", "Edit", "piano"),
+            ("AUDIO", "Sound", "waveform"),
+            ("PLUGINS", "Browse", "library"),
+            ("MASTER", "Master", "meter"),
+            ("PROJECT", "Session", "project"),
+        ] {
+            let button = ButtonView::new(label)
+                .content(icons::sized_icon(glyph, 18))
+                .small()
+                .press_scale(0.96)
+                .tooltip(label)
+                .action_id(format!("workspace.{}", screen.to_ascii_lowercase()));
+            let button = if active_screen == screen {
+                button.primary()
+            } else {
+                let page = self.workspace_screen.clone();
+                let screen = screen.to_owned();
+                button
+                    .secondary()
+                    .on_press(move |_| page.set(screen.clone()))
+            };
+            let button: View = button.into();
+            buttons.push(button.frame(Some(40), Some(40)));
+        }
+        let column = View::Stack {
+            axis: ame_ui::view::StackAxis::Vertical,
+            spacing: 4,
+            children: buttons,
+        };
+        frosted_frame(vec![column], "#211D30F2", "#49415F", 14.0, 6, 4, 12)
+            .frame(Some(56), Some(height))
+    }
+
+    /// Keyboard shortcut cheatsheet: every app-wide key binding in one
+    /// frosted modal, grouped by transport, workspaces, navigation,
+    /// editing, MIDI and library. Ctrl/Cmd+/ opens it, Esc or the
+    /// Dismiss button closes it, and the overlay backdrop dismisses too.
+    pub(in crate::ameui) fn with_shortcut_help_overlay(&self, base: View) -> View {
+        if !self.show_shortcut_help.get() {
+            return base;
+        }
+        let row = |keys: &str, label: &str| {
+            View::HStack(vec![
+                View::Caption(keys.to_owned())
+                    .font_size(11)
+                    .frame(Some(112), None),
+                View::Text(label.to_owned()).font_size(12),
+            ])
+            .frame(None, Some(24))
+        };
+        let section = |title: &str, rows: Vec<View>| {
+            let mut children = vec![View::Caption(title.to_owned()).font_size(10)];
+            children.extend(rows);
+            View::VStack(children)
+        };
+        let left = View::VStack(vec![
+            section(
+                "TRANSPORT",
+                vec![
+                    row("Space", "Play / Stop"),
+                    row("L", "Cycle / Loop"),
+                    row("C", "Click / Metronome"),
+                    row("Home", "Go to Start"),
+                    row("End", "Go to End"),
+                    row("M / S", "Mute / Solo selected track"),
+                ],
+            ),
+            section(
+                "WORKSPACES",
+                vec![
+                    row("Ctrl+Alt+1…7", "Switch workspace"),
+                    row("Ctrl+Alt+B", "Toggle vertical workspaces"),
+                    row("Ctrl+Alt+F", "Toggle Focus Mode"),
+                ],
+            ),
+            section(
+                "NAVIGATION",
+                vec![
+                    row("Ctrl+K", "Command palette"),
+                    row("Ctrl+/", "Keyboard shortcuts"),
+                    row("1…9", "Arrange tools"),
+                    row("+ / -", "Zoom timeline"),
+                    row("← / →", "Nudge playhead"),
+                    row("Esc", "Close overlay / cancel drag"),
+                ],
+            ),
+        ])
+        .frame(Some(320), None);
+        let right = View::VStack(vec![
+            section(
+                "EDITING",
+                vec![
+                    row("Ctrl+Z", "Undo"),
+                    row("Ctrl+Shift+Z", "Redo"),
+                    row("Ctrl+A", "Select all clips or notes"),
+                    row("Ctrl+D", "Duplicate selection"),
+                    row("Ctrl+C / X / V", "Copy / Cut / Paste"),
+                    row("Delete", "Delete selection"),
+                    row("Ctrl+S", "Save project"),
+                    row("Ctrl+Shift+S", "Save project as"),
+                ],
+            ),
+            section(
+                "MIDI EDITOR",
+                vec![
+                    row("↑ / ↓", "Transpose note (Shift: octave)"),
+                    row("Alt+← / →", "Resize selected notes"),
+                ],
+            ),
+            section("LIBRARY", vec![row("Esc", "Clear library search")]),
+        ])
+        .frame(Some(320), None);
+        let header = View::HStack(vec![
+            icons::sized_icon("command", 18),
+            View::Text("Keyboard Shortcuts".to_owned())
+                .font_size(16)
+                .weight(ame_ui::view::TextWeight::Bold),
+            View::Spacer,
+            View::Caption("CTRL+/ · ESC".to_owned()),
+        ]);
+        let columns = View::HStack(vec![left, right]);
+        let footer = View::HStack(vec![
+            View::Caption(
+                "Ctrl is Cmd on macOS · shortcuts fire when no text field owns the keyboard"
+                    .to_owned(),
+            ),
+            View::Spacer,
+            ButtonView::new("Dismiss")
+                .content(
+                    View::Center(vec![View::Text("Dismiss".to_owned())]).frame(Some(62), Some(22)),
+                )
+                .action_id("shortcuts.dismiss")
+                .secondary()
+                .into(),
+        ]);
+        let dialog = frosted_frame(
+            vec![header, columns, footer],
+            "#1B1728F5",
+            "#5C517A",
+            16.0,
+            16,
+            10,
+            12,
+        )
+        .frame(Some(700), None);
+        View::Overlay {
+            base: Box::new(base),
+            foreground: Box::new(View::Center(vec![dialog])),
+            dismiss_action_id: Some("shortcuts.dismiss".to_owned()),
+        }
+    }
+
     pub(in crate::ameui) fn with_about_overlay(&self, base: View) -> View {
         if !self.about_open.get() {
             return base;
@@ -1358,6 +1532,14 @@ impl HirariAmeApp {
         let upper_height = arrange_page_height.saturating_sub(mixer_dock_height + 8);
         let mixer_card_height = mixer_dock_height.saturating_sub(12);
         let viewport_width = self.viewport_width.get();
+        let vertical_rail = self.vertical_rail.get();
+        // The vertical rail takes 56px plus the 8px page gap out of the
+        // page area; the top transport gets the tab width back instead.
+        let content_width = if vertical_rail {
+            viewport_width.saturating_sub(64)
+        } else {
+            viewport_width
+        };
         // Keep the labeled workspace tabs only once the transport has enough
         // room for its full set of controls and readouts.
         let compact_header = viewport_width < 1_315;
@@ -1440,7 +1622,9 @@ impl HirariAmeApp {
                 "arrangement",
             ),
         };
-        let nav_width = if compact_header {
+        let nav_width = if vertical_rail {
+            0
+        } else if compact_header {
             174
         } else {
             (viewport_width * 26 / 100).clamp(344, 416)
@@ -1518,16 +1702,20 @@ impl HirariAmeApp {
             ],
         }
         .frame(Some(output_width), Some(44));
+        let mut top_children = Vec::new();
+        if !vertical_rail {
+            top_children.push(workspace_frame);
+        }
+        top_children.extend([
+            transport_frame,
+            transport_accessories,
+            View::Spacer,
+            output_meter,
+        ]);
         let top_controls = View::Stack {
             axis: ame_ui::view::StackAxis::Horizontal,
             spacing: 8,
-            children: vec![
-                workspace_frame,
-                transport_frame,
-                transport_accessories,
-                View::Spacer,
-                output_meter,
-            ],
+            children: top_children,
         }
         .padding_insets(ame_ui::view::EdgeInsets {
             top: 0,
@@ -1908,7 +2096,7 @@ impl HirariAmeApp {
                             .saturating_sub(MIXER_ABOVE_DESK_HEIGHT + MIXER_SCROLLBAR_HEIGHT)
                             .max(240),
                     );
-                    page_views.push(self.mixer_desk_view(viewport_width, mixer_height));
+                    page_views.push(self.mixer_desk_view(content_width, mixer_height));
                 }
                 if self.show_sends.get() {
                     page_views.push(sends_card);
@@ -3251,7 +3439,7 @@ impl HirariAmeApp {
                 if self.show_spectrum.get() {
                     let panel_height = viewport_height.saturating_sub(360).max(280);
                     let chart_height = panel_height.saturating_sub(82).max(180);
-                    let chart_width = self.viewport_width.get().saturating_sub(40).max(640);
+                    let chart_width = content_width.saturating_sub(40).max(640);
                     let grid = View::Svg {
                         source: include_str!("../../resources/mixer/spectrum_grid.svg").to_owned(),
                         width: chart_width,
@@ -3285,7 +3473,11 @@ impl HirariAmeApp {
                                 View::Text("SPECTRUM ANALYZER".to_owned()),
                             ]),
                             chart,
-                            View::HStack(frequency_labels),
+                            View::Stack {
+                                axis: ame_ui::view::StackAxis::Horizontal,
+                                spacing: 0,
+                                children: frequency_labels,
+                            },
                         ])],
                         "#171522E8",
                         "#4B4465",
@@ -3729,13 +3921,33 @@ impl HirariAmeApp {
                 ]),
             ));
         }
+        let library_clear: Option<View> = if library_filter.trim().is_empty() {
+            None
+        } else {
+            let clear_state = self.library_query.clone();
+            let clear_status = self.status.clone();
+            Some(
+                ButtonView::new("CLEAR")
+                    .action_id("library.clear")
+                    .secondary()
+                    .on_press(move |_| {
+                        clear_state.set(String::new());
+                        clear_status.set("LIBRARY SEARCH CLEARED".to_owned());
+                    })
+                    .into(),
+            )
+        };
+        let mut library_header = vec![
+            icon("library"),
+            View::Text("AUDIO LIBRARY".to_owned()),
+            scan_button.into(),
+            library_search.into(),
+        ];
+        if let Some(clear) = library_clear {
+            library_header.push(clear);
+        }
         let library_card = View::Card(vec![
-            View::HStack(vec![
-                icon("library"),
-                View::Text("AUDIO LIBRARY".to_owned()),
-                scan_button.into(),
-                library_search.into(),
-            ]),
+            View::HStack(library_header),
             // Variable-height virtual list: large sound folders stay
             // scrollable without laying out every row up front.
             View::virtual_list_variable_height(140, 32, 4, library_rows)
@@ -3801,6 +4013,30 @@ impl HirariAmeApp {
                     left: Some(8),
                     child: Box::new(icons::sized_icon("search", 15)),
                 });
+            } else {
+                let clear_query = self.library_query.clone();
+                let clear_status = self.status.clone();
+                let clear: View = ButtonView::new("Clear search")
+                    .content(
+                        View::Center(vec![View::Text("×".to_owned()).font_size(16)])
+                            .frame(Some(24), Some(24)),
+                    )
+                    .action_id("browser.search.clear")
+                    .small()
+                    .ghost()
+                    .tooltip("Clear search")
+                    .on_press(move |_| {
+                        clear_query.set(String::new());
+                        clear_status.set("LIBRARY SEARCH CLEARED".to_owned());
+                    })
+                    .into();
+                search_layers.push(View::Positioned {
+                    top: Some(4),
+                    right: Some(4),
+                    bottom: None,
+                    left: None,
+                    child: Box::new(clear),
+                });
             }
             let browser_search_row = View::ZStack(search_layers).frame(None, Some(36));
             // Favorites/Recent are removed, not faked: the catalog the
@@ -3839,7 +4075,7 @@ impl HirariAmeApp {
             // window instead of just hiding the command palette.
             let focus = self.focus_mode.get();
             let (browser_width, center_width, inspector_width) = if focus {
-                (0, viewport_width, 0)
+                (0, content_width, 0)
             } else {
                 self.arrange_desk_widths()
             };
@@ -4152,16 +4388,28 @@ impl HirariAmeApp {
             )),
             child: Box::new(page),
         };
-        shell_views.push(View::keyed_zstack(vec![(
-            ame_ui::view::StableKey::from(page_key),
-            page,
-        )]));
-        self.with_about_overlay(self.with_project_confirmation(self.with_spotlight_overlay(
-            self.with_migration_overlay(View::Stack {
+        let page_panel = View::keyed_zstack(vec![(ame_ui::view::StableKey::from(page_key), page)]);
+        if vertical_rail {
+            shell_views.push(
+                View::Stack {
+                    axis: ame_ui::view::StackAxis::Horizontal,
+                    spacing: 8,
+                    children: vec![
+                        self.workspace_rail_view(page_height),
+                        page_panel.frame(Some(content_width), Some(page_height)),
+                    ],
+                }
+                .frame(Some(viewport_width), Some(page_height)),
+            );
+        } else {
+            shell_views.push(page_panel);
+        }
+        self.with_shortcut_help_overlay(self.with_about_overlay(self.with_project_confirmation(
+            self.with_spotlight_overlay(self.with_migration_overlay(View::Stack {
                 axis: ame_ui::view::StackAxis::Vertical,
                 spacing: 0,
                 children: shell_views,
-            }),
+            })),
         )))
     }
 }
@@ -5313,6 +5561,24 @@ impl App for HirariAmeApp {
                     }
                 }
                 "focus.toggle" => self.toggle_focus_mode_action(),
+                "view.vertical_rail" => {
+                    let next = !self.vertical_rail.get();
+                    self.vertical_rail.set(next);
+                    self.status.set(
+                        if next {
+                            "VERTICAL WORKSPACES ON"
+                        } else {
+                            "VERTICAL WORKSPACES OFF"
+                        }
+                        .to_owned(),
+                    );
+                }
+                "help.shortcuts" => self.show_shortcut_help.set(true),
+                "shortcuts.dismiss" => self.show_shortcut_help.set(false),
+                "browser.search.clear" | "library.clear" => {
+                    self.library_query.set(String::new());
+                    self.status.set("LIBRARY SEARCH CLEARED".to_owned());
+                }
                 // Distinct from the transport bar's `transport.loop`
                 // button (an `on_press` closure in a non-owned file):
                 // adding an arm for that id would double-toggle it.
@@ -5370,6 +5636,8 @@ impl App for HirariAmeApp {
                             "midi" => "MIDI",
                             "audio" => "AUDIO",
                             "plugins" => "PLUGINS",
+                            "master" => "MASTER",
+                            "project" => "PROJECT",
                             _ => "",
                         };
                         if !screen.is_empty() {
@@ -5551,6 +5819,12 @@ impl App for HirariAmeApp {
             }
             return true;
         }
+        if self.show_shortcut_help.get() {
+            if key == "Named(Escape)" {
+                self.show_shortcut_help.set(false);
+            }
+            return true;
+        }
         // Ctrl/Cmd+Alt+1..7 jumps between the main workspaces without
         // taking the plain 1..9 arrange-tool keys or Ctrl/Cmd+Z/K/S.
         if (modifiers.control || modifiers.super_key) && modifiers.alt && !modifiers.shift {
@@ -5560,11 +5834,54 @@ impl App for HirariAmeApp {
                 self.status.set(format!("WORKSPACE {screen}"));
                 return true;
             }
+            if matches!(key, "b" | "B") {
+                let next = !self.vertical_rail.get();
+                self.vertical_rail.set(next);
+                self.status.set(
+                    if next {
+                        "VERTICAL WORKSPACES ON"
+                    } else {
+                        "VERTICAL WORKSPACES OFF"
+                    }
+                    .to_owned(),
+                );
+                return true;
+            }
+            if matches!(key, "f" | "F") {
+                self.toggle_focus_mode_action();
+                self.status.set(
+                    if self.focus_mode.get() {
+                        "FOCUS MODE ON"
+                    } else {
+                        "FOCUS MODE OFF"
+                    }
+                    .to_owned(),
+                );
+                return true;
+            }
         }
-        // Escape cancels a live canvas drag when one is active; with
-        // no drag it stays unhandled, as before.
+        // Ctrl/Cmd+/ toggles the shortcut cheatsheet.
+        if (modifiers.control || modifiers.super_key) && matches!(key, "/" | "?") {
+            let next = !self.show_shortcut_help.get();
+            self.show_shortcut_help.set(next);
+            self.show_spotlight.set(false);
+            return true;
+        }
+        // Escape cancels a live canvas drag when one is active, otherwise
+        // clears an active library/browser search.
         if key == "Named(Escape)" {
-            return self.cancel_active_canvas_drag_keyboard();
+            if self.cancel_active_canvas_drag_keyboard() {
+                return true;
+            }
+            if !self.library_query.get().trim().is_empty()
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                self.library_query.set(String::new());
+                self.status.set("LIBRARY SEARCH CLEARED".to_owned());
+                return true;
+            }
+            return false;
         }
         if (modifiers.control || modifiers.super_key) && matches!(key, "s" | "S") {
             if modifiers.shift {
@@ -9695,6 +10012,227 @@ impl HirariAmeApp {
         for key in pending {
             self.run_spotlight_selection_key(&key);
         }
+    }
+}
+
+#[cfg(test)]
+mod shell_ux_tests {
+    use super::*;
+
+    fn press(app: &mut HirariAmeApp, key: &str, modifiers: KeyModifiers) -> bool {
+        <HirariAmeApp as ame_ui::app::App>::on_shortcut(app, key, modifiers)
+    }
+
+    fn invoke(app: &mut HirariAmeApp, action_id: &str) {
+        app.on_event(&ame_ui::event::AmeEvent::ActionInvoked {
+            target: ame_ui::view::ViewId(0),
+            action_id: action_id.to_owned(),
+            value: None,
+        });
+    }
+
+    #[test]
+    fn vertical_rail_toggles_from_keyboard_and_reaches_all_workspaces() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        let alt_ctrl = KeyModifiers {
+            control: true,
+            alt: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "b", alt_ctrl));
+        assert!(app.vertical_rail.get());
+        let viewport = ame_ui::app::Viewport {
+            width: 1440,
+            height: 900,
+        };
+        let mut harness = ame_ui::testing::UiTestHarness::new(app, viewport).unwrap();
+        harness.set_full_bleed(true).unwrap();
+        harness.resize(viewport).unwrap();
+        let mut placed = Vec::new();
+        for id in [
+            "workspace.arrange",
+            "workspace.mixer",
+            "workspace.midi",
+            "workspace.audio",
+            "workspace.plugins",
+            "workspace.master",
+            "workspace.project",
+        ] {
+            let button = harness
+                .find_button_by_action(id)
+                .unwrap_or_else(|| panic!("rail must carry {id}"));
+            let bounds = harness.layout_metrics(button).unwrap().bounds;
+            placed.push((id, f64::from(bounds[0]), f64::from(bounds[1])));
+        }
+        assert!(
+            placed.iter().all(|(_, x, _)| (x - placed[0].1).abs() < 0.5),
+            "rail buttons must share one column: {placed:?}"
+        );
+        assert!(
+            placed.windows(2).all(|pair| pair[1].2 > pair[0].2),
+            "rail buttons must stack downward: {placed:?}"
+        );
+        assert!(
+            harness.layout_overflows().is_empty(),
+            "the rail desk must fit the window: {:?}",
+            harness.layout_overflows()
+        );
+        if let Ok(path) = std::env::var("HIRARI_RAIL_SHOT") {
+            let _ = harness.render_frame_png(std::path::Path::new(&path));
+        }
+        for (id, screen) in [
+            ("workspace.mixer", "MIXER"),
+            ("workspace.midi", "MIDI"),
+            ("workspace.audio", "AUDIO"),
+            ("workspace.plugins", "PLUGINS"),
+            ("workspace.master", "MASTER"),
+            ("workspace.project", "PROJECT"),
+            ("workspace.arrange", "ARRANGE"),
+        ] {
+            invoke(harness.app_mut(), id);
+            harness.refresh().unwrap();
+            assert_eq!(harness.app().workspace_screen.get(), screen, "{id}");
+            let overflows = harness.layout_overflows();
+            assert!(
+                overflows.is_empty(),
+                "the rail {screen} page must fit the window: {overflows:?}"
+            );
+            let a11y = harness.audit_accessibility();
+            assert_eq!(
+                a11y.unlabeled_interactive_count, 0,
+                "the rail {screen} page must keep its controls labeled: {:?}",
+                a11y.unlabeled_roles
+            );
+        }
+
+        assert!(press(harness.app_mut(), "b", alt_ctrl));
+        harness.refresh().unwrap();
+        assert!(!harness.app().vertical_rail.get());
+        let arrange = harness.find_button_by_action("workspace.arrange").unwrap();
+        let mixer = harness.find_button_by_action("workspace.mixer").unwrap();
+        let arrange_x = harness.layout_metrics(arrange).unwrap().bounds[0];
+        let mixer_x = harness.layout_metrics(mixer).unwrap().bounds[0];
+        assert!(
+            mixer_x > arrange_x,
+            "leaving the rail restores side-by-side tabs: {arrange_x} {mixer_x}"
+        );
+    }
+
+    #[test]
+    fn shortcut_help_opens_with_ctrl_slash_lists_bindings_and_closes() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        let ctrl = KeyModifiers {
+            control: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "/", ctrl));
+        assert!(app.show_shortcut_help.get());
+        let viewport = ame_ui::app::Viewport {
+            width: 1440,
+            height: 900,
+        };
+        let mut harness = ame_ui::testing::UiTestHarness::new(app, viewport).unwrap();
+        harness.set_full_bleed(true).unwrap();
+        harness.resize(viewport).unwrap();
+        assert!(
+            harness.find_button_by_action("shortcuts.dismiss").is_some(),
+            "the cheatsheet must paint a Dismiss button"
+        );
+        let texts = harness.texts();
+        for expected in [
+            "Keyboard Shortcuts",
+            "Play / Stop",
+            "Toggle vertical workspaces",
+            "Command palette",
+            "Duplicate selection",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "the cheatsheet must list {expected}: {texts:?}"
+            );
+        }
+        assert!(
+            harness.layout_overflows().is_empty(),
+            "the cheatsheet must fit the window: {:?}",
+            harness.layout_overflows()
+        );
+        if let Ok(path) = std::env::var("HIRARI_SHORTCUTS_SHOT") {
+            let _ = harness.render_frame_png(std::path::Path::new(&path));
+        }
+        invoke(harness.app_mut(), "shortcuts.dismiss");
+        assert!(!harness.app().show_shortcut_help.get());
+        assert!(press(harness.app_mut(), "/", ctrl));
+        assert!(press(
+            harness.app_mut(),
+            "Named(Escape)",
+            KeyModifiers::default()
+        ));
+        assert!(
+            !harness.app().show_shortcut_help.get(),
+            "Escape closes the cheatsheet"
+        );
+    }
+
+    #[test]
+    fn focus_shortcut_and_search_clear_are_wired() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        let before = app.focus_mode.get();
+        let alt_ctrl = KeyModifiers {
+            control: true,
+            alt: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "f", alt_ctrl));
+        assert_eq!(app.focus_mode.get(), !before);
+        assert!(press(&mut app, "f", alt_ctrl));
+        assert_eq!(
+            app.focus_mode.get(),
+            before,
+            "Ctrl+Alt+F toggles Focus Mode"
+        );
+
+        app.workspace_screen.set("ARRANGE".to_owned());
+        app.library_query.set("Drums".to_owned());
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1440,
+                height: 900,
+            },
+        )
+        .unwrap();
+        assert!(
+            harness
+                .find_button_by_action("browser.search.clear")
+                .is_some(),
+            "a non-empty browser query paints the clear button"
+        );
+        assert!(press(
+            harness.app_mut(),
+            "Named(Escape)",
+            KeyModifiers::default()
+        ));
+        assert!(
+            harness.app().library_query.get().is_empty(),
+            "Escape clears the browser search"
+        );
+        harness.app_mut().library_query.set("Synths".to_owned());
+        harness.refresh().unwrap();
+        assert!(harness
+            .find_button_by_action("browser.search.clear")
+            .is_some());
+        invoke(harness.app_mut(), "browser.search.clear");
+        assert!(
+            harness.app().library_query.get().is_empty(),
+            "the clear button clears the browser search"
+        );
     }
 }
 

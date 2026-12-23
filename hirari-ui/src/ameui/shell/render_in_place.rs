@@ -1558,6 +1558,9 @@ mod tests {
     #[test]
     fn freeze_wet_defaults_to_dry_and_cycles() {
         let key = 977_002usize;
+        // The fallback reads the persisted preference; normalize it so a
+        // prior run or another test leaving WET on cannot poison this one.
+        let _ = crate::ui_shared::preferences::store_freeze_wet(false);
         clear_freeze_wet();
         // Default is DRY: the historical pre-strip capture semantics.
         assert!(!freeze_wet_for(key));
@@ -1570,6 +1573,7 @@ mod tests {
         // A different core key does not inherit this selection.
         assert!(!freeze_wet_for(key.wrapping_add(1)));
         // Leave no residue for later tests on this thread.
+        let _ = crate::ui_shared::preferences::store_freeze_wet(false);
         clear_freeze_wet();
     }
 

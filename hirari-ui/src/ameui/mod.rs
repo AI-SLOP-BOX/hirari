@@ -1325,6 +1325,9 @@ pub struct HirariAmeApp {
     /// is cleared at the next capture or LK toggle; until then the
     /// paint may still light the chips (the paint reads the raw set).
     mixer_linked_generation: Cell<u64>,
+    /// Arc-style vertical workspace rail: swaps the horizontal
+    /// workspace tab strip for a slim left icon column.
+    vertical_rail: State<bool>,
     /// Compact workspace sizing for shorter viewports.
     compact_layout: State<bool>,
     /// Narrow workspace sizing for transport/master controls.
@@ -1878,6 +1881,8 @@ pub struct HirariAmeApp {
     dirty_baseline: Cell<Option<u64>>,
     project_transition: RefCell<Option<ProjectTransition>>,
     close_confirm: State<bool>,
+    /// Keyboard shortcut cheatsheet overlay (`help.shortcuts`, Ctrl/Cmd+/).
+    show_shortcut_help: State<bool>,
     /// About modal visibility (`help.about`). Separate from
     /// `close_confirm`: that cell's overlay is the close-specific
     /// save/discard prompt, so it cannot generalize to About.
@@ -2136,6 +2141,7 @@ pub fn create_app(
             .state(crate::ui_shared::preferences::load_mixer_strip_width_percent()),
         mixer_linked_tracks: context.state(Vec::new()),
         mixer_linked_generation: Cell::new(0),
+        vertical_rail: context.state(false),
         compact_layout: context.state(false),
         narrow_layout: context.state(false),
         openutau_scoop: context.state(0.35f32),
@@ -2453,6 +2459,7 @@ pub fn create_app(
         dirty_baseline: Cell::new(None),
         project_transition: RefCell::new(None),
         close_confirm: context.state(false),
+        show_shortcut_help: context.state(false),
         about_open: context.state(false),
     };
     // The initial project state is clean by definition; every later durable

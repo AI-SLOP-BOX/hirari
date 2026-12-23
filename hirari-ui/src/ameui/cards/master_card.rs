@@ -516,7 +516,7 @@ impl HirariAmeApp {
                 });
             preset_buttons.push(preset_button.into());
         }
-        let preset_row = View::HStack(preset_buttons).frame(None, Some(28));
+        let preset_row = View::HStack(preset_buttons).frame(None, Some(36));
         let target_row = View::HStack(vec![View::Caption(loudness_target_label(
             selected_loudness_preset(),
             measured_integrated,
