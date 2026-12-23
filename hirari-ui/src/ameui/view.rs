@@ -172,6 +172,7 @@ pub(crate) struct MenuSnapshot {
     pub(crate) arrange_locked: bool,
     pub(crate) can_delete_clip: bool,
     pub(crate) has_selected_clip: bool,
+    pub(crate) selected_clip_muted: bool,
     pub(crate) selected_track: u32,
     pub(crate) selected_track_hidden: bool,
     pub(crate) selected_track_color: Option<[u8; 3]>,
@@ -217,6 +218,10 @@ enum CtxMenuAction {
         track_id: u32,
         clip_id: i32,
     },
+    ClipMute {
+        track_id: u32,
+        clip_id: i32,
+    },
     TrackDelete(u32),
     TrackDuplicate(u32),
     TrackMute(u32),
@@ -254,6 +259,10 @@ fn parse_ctx_menu_action(action_id: &str) -> Option<CtxMenuAction> {
             clip_id: clip.parse().ok()?,
         }),
         ["ctx", "clip", "cut", track, clip] => Some(CtxMenuAction::ClipCut {
+            track_id: track.parse().ok()?,
+            clip_id: clip.parse().ok()?,
+        }),
+        ["ctx", "clip", "mute", track, clip] => Some(CtxMenuAction::ClipMute {
             track_id: track.parse().ok()?,
             clip_id: clip.parse().ok()?,
         }),
@@ -489,6 +498,15 @@ impl HirariAmeApp {
             arrange_locked: self.arrange_locked.get(),
             can_delete_clip: self.can_delete_arrange_clip(),
             has_selected_clip: self.selected_clip.get().is_some(),
+            selected_clip_muted: self.selected_clip.get().is_some_and(|(track_id, clip_id)| {
+                self.tracks.with(|tracks| {
+                    tracks
+                        .iter()
+                        .find(|track| track.id == track_id)
+                        .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
+                        .is_some_and(|clip| clip.muted)
+                })
+            }),
             selected_track,
             selected_track_hidden: selected.as_ref().is_some_and(|track| track.hidden),
             selected_track_color: selected.as_ref().and_then(|track| track.visual_color),
@@ -654,6 +672,12 @@ impl HirariAmeApp {
                 "arrange.split_at_playhead",
                 "Split Clip at Playhead  Ctrl+E",
             )
+            .disabled(!snapshot.has_selected_clip || snapshot.arrange_locked),
+            item(
+                "arrange.mute_selected_clip",
+                "Mute Selected Clip  Ctrl+Shift+M",
+            )
+            .checked(snapshot.selected_clip_muted)
             .disabled(!snapshot.has_selected_clip || snapshot.arrange_locked),
             Item::separator(),
             item("arrange.add_marker", "Add Marker at Playhead  Shift+M"),
@@ -1354,6 +1378,7 @@ impl HirariAmeApp {
                     row("Shift+M", "Add marker at playhead"),
                     row("Shift+L", "Set cycle from selected clip"),
                     row("Ctrl+E", "Split clip at playhead"),
+                    row("Ctrl+Shift+M", "Mute / unmute selected clip"),
                     row("Esc", "Close overlay / cancel drag"),
                 ],
             ),
@@ -1363,6 +1388,7 @@ impl HirariAmeApp {
                     row("↑ / ↓", "Transpose note (Shift: octave)"),
                     row("Alt+← / →", "Resize selected notes"),
                     row("Q", "Quantize selected track"),
+                    row("Ctrl+↑ / ↓", "Adjust note velocity ±1"),
                 ],
             ),
         ])
@@ -5493,6 +5519,94 @@ impl HirariAmeApp {
         ok
     }
 
+    /// Toggles one clip's mute flag through Core set_region_muted,
+    /// refreshes the arrangement mirror and reports MUTED/UNMUTED.
+    fn toggle_ctx_clip_mute(&self, track_id: u32, clip_id: i32) {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return;
+        }
+        let Some(clip) = self.tracks.with(|tracks| {
+            tracks
+                .iter()
+                .find(|track| track.id == track_id)
+                .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
+                .map(|clip| clip.muted)
+        }) else {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return;
+        };
+        let Some(core) = &self.core else { return };
+        let next = !clip;
+        if core.set_region_muted(track_id, clip_id as u32, next) {
+            self.refresh_arrange_state(core);
+            self.status
+                .set(if next { "CLIP MUTED" } else { "CLIP UNMUTED" }.to_owned());
+        } else {
+            self.set_transport_feedback("Could not mute clip".to_owned());
+        }
+    }
+
+    /// Mute toggle for the primary selected clip (Ctrl+Shift+M /
+    /// Arrange menu), sharing toggle_ctx_clip_mute.
+    fn toggle_selected_clip_mute_action(&self) -> bool {
+        let Some((track_id, clip_id)) = self.selected_clip.get() else {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return false;
+        };
+        self.toggle_ctx_clip_mute(track_id, clip_id);
+        true
+    }
+
+    /// Ctrl+Up/Down in the MIDI editor: raises/lowers the primary
+    /// selected note velocity by 1 (1..=127), one undo entry through
+    /// keyboard_replace_notes, with a status readout.
+    fn adjust_selected_note_velocity_keyboard(&self, delta: i32) {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return;
+        }
+        if self.core.is_none() {
+            self.set_transport_feedback("MIDI edit FAILED".to_owned());
+            return;
+        }
+        let Some(index) = self.selected_note.get() else {
+            self.set_transport_feedback("No note selected".to_owned());
+            return;
+        };
+        let track_id = self.piano_track.get();
+        if track_id == 0 {
+            self.set_transport_feedback("No note selected".to_owned());
+            return;
+        }
+        let mut notes = self.piano_notes.get();
+        let Some(note) = notes.get_mut(index) else {
+            self.set_transport_feedback("No note selected".to_owned());
+            return;
+        };
+        if note.track_id != track_id {
+            self.set_transport_feedback("No note selected".to_owned());
+            return;
+        }
+        let before = i32::from(note.velocity);
+        let next = (before + delta).clamp(1, 127);
+        if next == before {
+            self.status.set(
+                if delta > 0 {
+                    "VELOCITY AT MAXIMUM"
+                } else {
+                    "VELOCITY AT MINIMUM"
+                }
+                .to_owned(),
+            );
+            return;
+        }
+        note.velocity = next as u8;
+        if self.keyboard_replace_notes(notes) {
+            self.status.set(format!("NOTE VELOCITY {next}"));
+        }
+    }
+
     /// Splits the selected audio clip at the playhead beat (Ctrl+E /
     /// Arrange menu) when the playhead lies strictly inside the clip,
     /// using the same Core split_region call as the context menu.
@@ -6787,6 +6901,9 @@ impl App for HirariAmeApp {
                 "arrange.split_at_playhead" => {
                     let _ = self.split_selected_clip_at_playhead_action();
                 }
+                "arrange.mute_selected_clip" => {
+                    let _ = self.toggle_selected_clip_mute_action();
+                }
                 "track.show_all_hidden" => {
                     let _ = self.show_all_hidden_tracks_action();
                 }
@@ -6946,6 +7063,9 @@ impl App for HirariAmeApp {
                                 self.selected_midi_onsets.set(onsets);
                                 self.piano_track.set(track_id);
                                 self.copy_selected_clip_keyboard();
+                            }
+                            CtxMenuAction::ClipMute { track_id, clip_id } => {
+                                self.toggle_ctx_clip_mute(track_id, clip_id);
                             }
                             CtxMenuAction::ClipCut { track_id, clip_id } => {
                                 let onsets = self.tracks.with(|tracks| {
@@ -7237,6 +7357,29 @@ impl App for HirariAmeApp {
                     });
                 }
             }
+            return true;
+        }
+        // Ctrl/Cmd+Shift+M mutes/unmutes the selected clip.
+        if (modifiers.control || modifiers.super_key)
+            && modifiers.shift
+            && matches!(key, "m" | "M")
+            && !modifiers.alt
+            && self.workspace_screen.get() == "ARRANGE"
+            && !self.show_spotlight.get()
+            && !self.close_confirm.get()
+        {
+            let _ = self.toggle_selected_clip_mute_action();
+            return true;
+        }
+        // Ctrl/Cmd+Up/Down adjusts the selected MIDI note velocity by 1.
+        if (modifiers.control || modifiers.super_key)
+            && !modifiers.alt
+            && matches!(key, "Named(Up)" | "Named(Down)")
+            && self.workspace_screen.get() == "MIDI"
+            && !self.show_spotlight.get()
+            && !self.close_confirm.get()
+        {
+            self.adjust_selected_note_velocity_keyboard(if key == "Named(Up)" { 1 } else { -1 });
             return true;
         }
         // Ctrl/Cmd+Left/Right jumps the playhead between markers.
@@ -8333,6 +8476,16 @@ impl App for HirariAmeApp {
             Item::new(format!("ctx.clip.cut.{track_id}.{clip_id}"), "Cut clip")
                 .disabled(locked || clip.locked),
             Item::new(
+                format!("ctx.clip.mute.{track_id}.{clip_id}"),
+                if clip.muted {
+                    "Unmute clip"
+                } else {
+                    "Mute clip"
+                },
+            )
+            .checked(clip.muted)
+            .disabled(locked),
+            Item::new(
                 format!("ctx.clip.duplicate.{track_id}.{clip_id}"),
                 "Duplicate clip",
             )
@@ -8722,6 +8875,26 @@ mod keyboard_shortcut_tests {
 
         assert!(press(&mut app, "Named(Down)", KeyModifiers::default()));
         assert_eq!(engine_pitches(&core), vec![64, 72]);
+    }
+
+    #[test]
+    fn ctrl_up_down_adjust_selected_note_velocity() {
+        let (mut app, _core, _track) = app_with_notes(&[60]);
+        let index = note_index(&app, 60);
+        app.selected_note.set(Some(index));
+        let before = app.piano_notes.get()[index].velocity;
+        let ctrl = KeyModifiers {
+            control: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "Named(Up)", ctrl));
+        assert_eq!(
+            i32::from(app.piano_notes.get()[index].velocity),
+            i32::from(before) + 1.0_f32.ceil() as i32
+        );
+        assert!(app.status.get().starts_with("NOTE VELOCITY"));
+        assert!(press(&mut app, "Named(Down)", ctrl));
+        assert_eq!(app.piano_notes.get()[index].velocity, before);
     }
 
     #[test]
@@ -11662,6 +11835,8 @@ mod shell_ux_tests {
             "Add marker at playhead",
             "Set cycle from selected clip",
             "Split clip at playhead",
+            "Mute / unmute selected clip",
+            "Adjust note velocity ±1",
             "Quantize selected track",
         ] {
             assert!(
@@ -12226,6 +12401,7 @@ mod shell_ux_tests {
             "arrange.next_marker",
             "arrange.cycle_from_selection",
             "arrange.split_at_playhead",
+            "arrange.mute_selected_clip",
         ] {
             assert!(arrange_has(id), "Arrange menu must carry {id}");
         }
@@ -12530,6 +12706,53 @@ mod shell_ux_tests {
                 .map_or(0, |t| t.clips.len())
         });
         assert_eq!(clips, 1, "context Cut clip removes the cut clip");
+        let remaining = app
+            .tracks
+            .with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|t| t.id == track)
+                    .and_then(|t| t.clips.first())
+                    .map(|clip| clip.id)
+            })
+            .unwrap();
+        invoke(&mut app, &format!("ctx.clip.mute.{track}.{remaining}"));
+        assert!(
+            app.tracks.with(|tracks| tracks
+                .iter()
+                .find(|t| t.id == track)
+                .and_then(|t| t.clips.first())
+                .is_some_and(|clip| clip.muted)),
+            "context Mute clip mutes the clip"
+        );
+        assert_eq!(app.status.get(), "CLIP MUTED");
+        app.selected_clip.set(Some((track, remaining)));
+        assert!(press(
+            &mut app,
+            "m",
+            KeyModifiers {
+                control: true,
+                shift: true,
+                ..Default::default()
+            }
+        ));
+        assert!(
+            app.tracks.with(|tracks| tracks
+                .iter()
+                .find(|t| t.id == track)
+                .and_then(|t| t.clips.first())
+                .is_some_and(|clip| !clip.muted)),
+            "Ctrl+Shift+M unmutes the selected clip"
+        );
+        invoke(&mut app, "arrange.mute_selected_clip");
+        assert!(
+            app.tracks.with(|tracks| tracks
+                .iter()
+                .find(|t| t.id == track)
+                .and_then(|t| t.clips.first())
+                .is_some_and(|clip| clip.muted)),
+            "Arrange menu mutes the selected clip"
+        );
         let _ = std::fs::remove_file(&path);
     }
 
