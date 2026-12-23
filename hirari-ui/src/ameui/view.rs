@@ -525,6 +525,8 @@ impl HirariAmeApp {
                 .disabled(snapshot.selected_track == 0),
             item("track.solo_selected", "Solo Selected Track  S")
                 .disabled(snapshot.selected_track == 0),
+            item("track.delete_selected", "Delete Selected Track")
+                .disabled(locked || snapshot.selected_track == 0),
             Item::separator(),
             Item::new(
                 format!("inspector.freeze.{}", snapshot.selected_track),
@@ -537,6 +539,11 @@ impl HirariAmeApp {
         let arrange = vec![
             item("arrange.delete_clip", "Delete Clip").disabled(!snapshot.can_delete_clip),
             Item::separator(),
+            item("arrange.zoom_in", "Zoom In  +"),
+            item("arrange.zoom_out", "Zoom Out  -"),
+            item("arrange.fit", "Fit Arrangement  Shift+Z"),
+            item("arrange.zoom_selection", "Zoom to Selection  Z"),
+            Item::separator(),
             item("transport.loop_toggle", "Cycle").checked(snapshot.loop_enabled),
         ];
         let mix = vec![
@@ -546,16 +553,17 @@ impl HirariAmeApp {
             item(id, label).checked(snapshot.workspace_screen == screen)
         };
         let view = vec![
-            item("focus.toggle", "Focus Mode").checked(snapshot.focus_mode),
-            item("view.vertical_rail", "Vertical Workspaces").checked(snapshot.vertical_rail),
+            item("focus.toggle", "Focus Mode  Ctrl+Alt+F").checked(snapshot.focus_mode),
+            item("view.vertical_rail", "Vertical Workspaces  Ctrl+Alt+B")
+                .checked(snapshot.vertical_rail),
             Item::separator(),
-            workspace_item("workspace.arrange", "Arrange", "ARRANGE"),
-            workspace_item("workspace.mixer", "Mix", "MIXER"),
-            workspace_item("workspace.midi", "Edit", "MIDI"),
-            workspace_item("workspace.audio", "Sound", "AUDIO"),
-            workspace_item("workspace.plugins", "Browse", "PLUGINS"),
-            workspace_item("workspace.master", "Master", "MASTER"),
-            workspace_item("workspace.project", "Session", "PROJECT"),
+            workspace_item("workspace.arrange", "Arrange  Ctrl+Alt+1", "ARRANGE"),
+            workspace_item("workspace.mixer", "Mix  Ctrl+Alt+2", "MIXER"),
+            workspace_item("workspace.midi", "Edit  Ctrl+Alt+3", "MIDI"),
+            workspace_item("workspace.audio", "Sound  Ctrl+Alt+4", "AUDIO"),
+            workspace_item("workspace.plugins", "Browse  Ctrl+Alt+5", "PLUGINS"),
+            workspace_item("workspace.master", "Master  Ctrl+Alt+6", "MASTER"),
+            workspace_item("workspace.project", "Session  Ctrl+Alt+7", "PROJECT"),
         ];
         let help = vec![
             item("help.shortcuts", "Keyboard Shortcuts…"),
@@ -1107,6 +1115,7 @@ impl HirariAmeApp {
                     row("Ctrl+/", "Keyboard shortcuts"),
                     row("1…9", "Arrange tools"),
                     row("+ / -", "Zoom timeline"),
+                    row("Z / Shift+Z", "Zoom to clip / fit arrangement"),
                     row("← / →", "Nudge playhead"),
                     row("Esc", "Close overlay / cancel drag"),
                 ],
@@ -5052,6 +5061,49 @@ impl HirariAmeApp {
         }
     }
 
+    /// Fit the arrangement: reset the zoom to 1.0 and scroll to the start.
+    fn fit_arrange_zoom_action(&self) {
+        self.arrange_zoom.set(1.0);
+        self.arrange_scroll_beats.set(0.0);
+        self.status.set("FIT ARRANGEMENT".to_owned());
+    }
+
+    /// Zoom the arrangement to the selected clip with 50% context around
+    /// it, centered horizontally inside the scroll clamp. Reports on the
+    /// feedback line when no clip is selected.
+    fn zoom_arrange_to_selection_action(&self) -> bool {
+        let Some((track_id, clip_id)) = self.selected_clip.get() else {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return false;
+        };
+        let clip = self.tracks.with(|tracks| {
+            tracks
+                .iter()
+                .find(|track| track.id == track_id)
+                .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
+                .map(|clip| (clip.start_beat, clip.length_beats))
+        });
+        let Some((start, length)) = clip else {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return false;
+        };
+        let timeline_end = f64::from(self.timeline_end_beats.get().max(1.0));
+        let start = f64::from(start).max(0.0);
+        let length = f64::from(length).max(0.25);
+        let visible = (length * 1.5).max(1.0).min(timeline_end);
+        let zoom = (timeline_end / visible)
+            .clamp(f64::from(ARRANGE_ZOOM_MIN), f64::from(ARRANGE_ZOOM_MAX))
+            as f32;
+        let visible = timeline_end / f64::from(zoom);
+        let max_scroll = (timeline_end - visible).max(0.0);
+        let centered = start + length * 0.5 - visible * 0.5;
+        self.arrange_zoom.set(zoom);
+        self.arrange_scroll_beats
+            .set(centered.clamp(0.0, max_scroll) as f32);
+        self.status.set(format!("ZOOM TO CLIP · {length:.2} BEATS"));
+        true
+    }
+
     fn duplicate_selected_clip_keyboard(&self) {
         if self.arrange_locked.get() {
             self.set_transport_feedback("Arrange is locked".to_owned());
@@ -5879,6 +5931,24 @@ impl App for HirariAmeApp {
                 }
                 "track.mute_selected" => self.toggle_selected_track_flag(false),
                 "track.solo_selected" => self.toggle_selected_track_flag(true),
+                "track.delete_selected" => {
+                    let selected = self.piano_track.get();
+                    if selected != 0 {
+                        self.delete_track_by_id(selected);
+                    }
+                }
+                "arrange.zoom_in" => {
+                    self.arrange_zoom
+                        .set((self.arrange_zoom.get() * 1.25).min(ARRANGE_ZOOM_MAX));
+                }
+                "arrange.zoom_out" => {
+                    self.arrange_zoom
+                        .set((self.arrange_zoom.get() / 1.25).max(ARRANGE_ZOOM_MIN));
+                }
+                "arrange.fit" => self.fit_arrange_zoom_action(),
+                "arrange.zoom_selection" => {
+                    let _ = self.zoom_arrange_to_selection_action();
+                }
                 "browser.search.clear" | "library.clear" => {
                     self.library_query.set(String::new());
                     self.status.set("LIBRARY SEARCH CLEARED".to_owned());
@@ -6210,12 +6280,33 @@ impl App for HirariAmeApp {
         // redo. Only fires when no text field owns the keyboard.
         if (modifiers.control || modifiers.super_key) && matches!(key, "z" | "Z") {
             if let Some(core) = &self.core {
-                if modifiers.shift {
-                    core.redo();
+                let verb = if modifiers.shift { "REDO" } else { "UNDO" };
+                let depth = if modifiers.shift {
+                    core.redo_depth()
                 } else {
-                    core.undo();
+                    core.undo_depth()
+                };
+                if depth == 0 {
+                    self.status.set(format!("NOTHING TO {verb}"));
+                } else {
+                    let name = if modifiers.shift {
+                        core.redo_top_name()
+                    } else {
+                        core.undo_top_name()
+                    };
+                    if modifiers.shift {
+                        core.redo();
+                    } else {
+                        core.undo();
+                    }
+                    self.refresh_arrange_state(core);
+                    let name = name.trim();
+                    self.status.set(if name.is_empty() {
+                        verb.to_owned()
+                    } else {
+                        format!("{verb} {}", elide_browser_label(name, 48))
+                    });
                 }
-                self.refresh_arrange_state(core);
             }
             return true;
         }
@@ -6481,7 +6572,9 @@ impl App for HirariAmeApp {
                     let delta = if key == "Named(Up)" { step } else { -step };
                     self.transpose_selected_note_keyboard(delta);
                     true
-                } else if self.workspace_screen.get() == "ARRANGE" && !modifiers.shift {
+                } else if matches!(self.workspace_screen.get().as_str(), "ARRANGE" | "MIXER")
+                    && !modifiers.shift
+                {
                     self.select_adjacent_track_keyboard(if key == "Named(Up)" { -1 } else { 1 });
                     true
                 } else {
@@ -6490,6 +6583,23 @@ impl App for HirariAmeApp {
             }
             // Cubase-standard transport edits: Home rewinds to the project
             // start, End jumps to the timeline end.
+            // Z zooms the arrangement to the selected clip (one clip
+            // span with context); Shift+Z fits the whole arrangement.
+            "z" | "Z" => {
+                if self.workspace_screen.get() == "ARRANGE"
+                    && !self.show_spotlight.get()
+                    && !self.close_confirm.get()
+                {
+                    if modifiers.shift {
+                        self.fit_arrange_zoom_action();
+                    } else {
+                        let _ = self.zoom_arrange_to_selection_action();
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
             "Named(Home)" => {
                 if let Some(core) = &self.core {
                     core.set_playhead(0);
@@ -10520,6 +10630,7 @@ mod shell_ux_tests {
             "Command palette",
             "Duplicate selection",
             "Select previous / next track",
+            "Zoom to clip / fit arrangement",
         ] {
             assert!(
                 texts.iter().any(|text| text == expected),
@@ -10585,6 +10696,16 @@ mod shell_ux_tests {
         );
         assert!(press(&mut app, "Named(Up)", KeyModifiers::default()));
         assert_eq!(app.piano_track.get(), first, "Up clamps at the first track");
+        app.workspace_screen.set("MIXER".to_owned());
+        assert!(press(&mut app, "Named(Down)", KeyModifiers::default()));
+        assert_eq!(
+            app.piano_track.get(),
+            second,
+            "Down selects the next track on the Mixer page too"
+        );
+        assert!(press(&mut app, "Named(Up)", KeyModifiers::default()));
+        assert_eq!(app.piano_track.get(), first);
+        app.workspace_screen.set("ARRANGE".to_owned());
 
         let clip_id = app
             .tracks
@@ -10609,8 +10730,16 @@ mod shell_ux_tests {
             "Alt+Right nudges the clip right: {before} -> {after}"
         );
         assert!(core.undo_depth() > 0, "the nudge is one undo step");
-        core.undo();
-        app.refresh_arrange_state(&core);
+        let ctrl = KeyModifiers {
+            control: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "z", ctrl));
+        assert!(
+            app.status.get().starts_with("UNDO"),
+            "Ctrl+Z reports the undo on the status line: {}",
+            app.status.get()
+        );
         let undone = clip_start(&app, first, clip_id).expect("clip exists after undo");
         assert!(
             (undone - before).abs() < 0.001,
@@ -10648,8 +10777,17 @@ mod shell_ux_tests {
         }
         assert!(has("Track", "track.mute_selected"));
         assert!(has("Track", "track.solo_selected"));
+        assert!(has("Track", "track.delete_selected"));
         assert!(has("View", "workspace.master"));
         assert!(has("View", "workspace.project"));
+        for id in [
+            "arrange.zoom_in",
+            "arrange.zoom_out",
+            "arrange.fit",
+            "arrange.zoom_selection",
+        ] {
+            assert!(has("Arrange", id), "Arrange menu must carry {id}");
+        }
 
         let core = app.core.clone().expect("headless core must exist");
         assert!(core.apply_audio_config(48_000, 512));
@@ -10735,6 +10873,74 @@ mod shell_ux_tests {
             .with(|tracks| tracks.iter().find(|t| t.id == track).map(|t| t.solo));
         assert_eq!(solo, Some(true), "Track menu solos the selected track");
         invoke(&mut app, "track.solo_selected");
+        invoke(&mut app, "track.delete_selected");
+        assert!(
+            app.tracks
+                .with(|tracks| tracks.iter().all(|t| t.id != track)),
+            "Track menu deletes the selected track"
+        );
+        assert_eq!(app.piano_track.get(), 0, "deleting clears the selection");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn arrange_zoom_frames_the_selected_clip_and_fit_restores_the_desk() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.apply_audio_config(48_000, 512));
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        let path = std::env::temp_dir().join(format!(
+            "hirari-zoom-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        write_sine_wav(&path, 440.0, 96_000);
+        assert!(core.add_region(track, path.to_str().expect("path"), 8.0));
+        app.refresh_arrange_state(&core);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        app.timeline_end_beats.set(32.0);
+        let clip = app
+            .tracks
+            .with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|t| t.id == track)
+                    .and_then(|t| t.clips.first())
+                    .map(|clip| (clip.id, clip.start_beat, clip.length_beats))
+            })
+            .expect("seeded region publishes a clip");
+        app.selected_clip.set(Some((track, clip.0)));
+        assert!(press(&mut app, "z", KeyModifiers::default()));
+        let zoom = app.arrange_zoom.get();
+        let scroll = app.arrange_scroll_beats.get();
+        assert!(zoom > 1.0, "Z zooms past the fit view: {zoom}");
+        let visible = 32.0 / f64::from(zoom);
+        let start = f64::from(clip.1);
+        let end = start + f64::from(clip.2);
+        assert!(
+            f64::from(scroll) <= start + 0.001 && f64::from(scroll) + visible >= end - 0.001,
+            "the zoomed viewport must show the clip: scroll {scroll} visible {visible} clip {start}..{end}"
+        );
+        let shift = KeyModifiers {
+            shift: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "Z", shift));
+        assert_eq!(app.arrange_zoom.get(), 1.0, "Shift+Z fits the timeline");
+        assert_eq!(app.arrange_scroll_beats.get(), 0.0);
+        app.selected_clip.set(None);
+        app.transport_feedback.set(None);
+        assert!(press(&mut app, "z", KeyModifiers::default()));
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("No clip selected")
+        );
         let _ = std::fs::remove_file(&path);
     }
 

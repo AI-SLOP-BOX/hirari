@@ -473,7 +473,14 @@ fn push_spotlight_recent(recent: &ame_ui::app::State<Vec<String>>, key: String) 
 fn split_spotlight_label(label: &str) -> (String, Option<String>) {
     if let Some((name, shortcut)) = label.rsplit_once("  ") {
         let shortcut = shortcut.trim();
-        if !shortcut.is_empty() && (shortcut.contains('+') || shortcut.starts_with('⌘')) {
+        let looks_like_shortcut = shortcut.contains('+')
+            || shortcut.starts_with('⌘')
+            || (shortcut.chars().count() == 1 && shortcut.chars().all(|c| c.is_ascii_uppercase()))
+            || matches!(
+                shortcut,
+                "Del" | "Esc" | "Space" | "Tab" | "Enter" | "Backspace"
+            );
+        if !shortcut.is_empty() && looks_like_shortcut {
             return (name.trim().to_owned(), Some(shortcut.to_owned()));
         }
     }
@@ -506,6 +513,10 @@ fn spotlight_shortcut_for(action_id: &str) -> Option<&'static str> {
         "workspace.plugins" => Some("Ctrl+Alt+5"),
         "workspace.master" => Some("Ctrl+Alt+6"),
         "workspace.project" => Some("Ctrl+Alt+7"),
+        "arrange.zoom_in" => Some("+"),
+        "arrange.zoom_out" => Some("-"),
+        "arrange.fit" => Some("Shift+Z"),
+        "arrange.zoom_selection" => Some("Z"),
         _ => None,
     }
 }
@@ -545,6 +556,10 @@ fn spotlight_menu_keywords(action_id: &str) -> Option<&'static str> {
         "track.solo_selected" => Some("isolate"),
         "workspace.master" => Some("loudness monitoring"),
         "workspace.project" => Some("session export settings"),
+        "track.delete_selected" => Some("remove track"),
+        "arrange.zoom_in" | "arrange.zoom_out" => Some("timeline zoom"),
+        "arrange.fit" => Some("zoom all overview"),
+        "arrange.zoom_selection" => Some("selected clip zoom"),
         _ => None,
     }
 }
@@ -1650,6 +1665,25 @@ mod tests {
         assert!(hint("menu:track.mute_selected").contains("M"));
         assert!(hint("menu:workspace.master").contains("Ctrl+Alt+6"));
         assert!(hint("menu:workspace.project").contains("Ctrl+Alt+7"));
+        assert!(hint("menu:arrange.zoom_selection").contains("Z"));
+        assert!(hint("menu:arrange.fit").contains("Shift+Z"));
+        assert!(hint("menu:track.delete_selected").contains("remove"));
+        let delete = entries
+            .iter()
+            .find(|entry| entry.id == "menu:edit.delete")
+            .expect("Delete menu entry");
+        assert_eq!(
+            delete.label, "Delete",
+            "shortcut suffix stays out of the label"
+        );
+        assert!(
+            delete
+                .hint
+                .as_deref()
+                .is_some_and(|hint| hint.contains("Del") && hint.contains("remove")),
+            "Delete hint must combine shortcut and keyword exactly once: {:?}",
+            delete.hint
+        );
     }
 
     #[test]
