@@ -9422,6 +9422,9 @@ mod screen_preview_tests {
             app.markers.set(parse_markers(&core.markers_json()));
             app.show_genesis.set(false);
             app.workspace_screen.set(screen.to_owned());
+            // Previews capture a settled screen, not a mid-fade frame.
+            app.screen_fade_from.set(screen.to_owned());
+            app.screen_fade.set(1.0);
             let mut harness = ame_ui::testing::UiTestHarness::new(
                 app,
                 ame_ui::app::Viewport {
@@ -9454,6 +9457,8 @@ mod screen_preview_tests {
             app.refresh_arrange_state(&core);
             app.show_genesis.set(false);
             app.workspace_screen.set(screen.to_owned());
+            app.screen_fade_from.set(screen.to_owned());
+            app.screen_fade.set(1.0);
             let mut harness = ame_ui::testing::UiTestHarness::new(
                 app,
                 ame_ui::app::Viewport {
@@ -9551,6 +9556,8 @@ mod overflow_regression_tests {
             app.refresh_arrange_state(&core);
             app.show_genesis.set(false);
             app.workspace_screen.set(screen.to_owned());
+            app.screen_fade_from.set(screen.to_owned());
+            app.screen_fade.set(1.0);
             let mut harness = ame_ui::testing::UiTestHarness::new(
                 app,
                 ame_ui::app::Viewport {
