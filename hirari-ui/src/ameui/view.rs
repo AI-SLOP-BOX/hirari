@@ -174,6 +174,9 @@ pub(crate) struct MenuSnapshot {
     pub(crate) selected_track: u32,
     pub(crate) selected_track_hidden: bool,
     pub(crate) selected_track_color: Option<[u8; 3]>,
+    pub(crate) selected_track_armed: bool,
+    pub(crate) selected_track_phase_inverted: bool,
+    pub(crate) mixer_show_hidden: bool,
     pub(crate) strip_clipboard_empty: bool,
     pub(crate) selected_track_freezable: bool,
     pub(crate) selected_track_frozen: bool,
@@ -201,6 +204,14 @@ enum CtxMenuAction {
         clip_id: i32,
     },
     ClipDuplicate {
+        track_id: u32,
+        clip_id: i32,
+    },
+    ClipCopy {
+        track_id: u32,
+        clip_id: i32,
+    },
+    ClipCut {
         track_id: u32,
         clip_id: i32,
     },
@@ -232,6 +243,14 @@ fn parse_ctx_menu_action(action_id: &str) -> Option<CtxMenuAction> {
             clip_id: clip.parse().ok()?,
         }),
         ["ctx", "clip", "duplicate", track, clip] => Some(CtxMenuAction::ClipDuplicate {
+            track_id: track.parse().ok()?,
+            clip_id: clip.parse().ok()?,
+        }),
+        ["ctx", "clip", "copy", track, clip] => Some(CtxMenuAction::ClipCopy {
+            track_id: track.parse().ok()?,
+            clip_id: clip.parse().ok()?,
+        }),
+        ["ctx", "clip", "cut", track, clip] => Some(CtxMenuAction::ClipCut {
             track_id: track.parse().ok()?,
             clip_id: clip.parse().ok()?,
         }),
@@ -466,6 +485,11 @@ impl HirariAmeApp {
             selected_track,
             selected_track_hidden: selected.as_ref().is_some_and(|track| track.hidden),
             selected_track_color: selected.as_ref().and_then(|track| track.visual_color),
+            selected_track_armed: selected.as_ref().is_some_and(|track| track.record_armed),
+            selected_track_phase_inverted: selected
+                .as_ref()
+                .is_some_and(|track| track.phase_inverted),
+            mixer_show_hidden: self.mixer_show_hidden.get(),
             strip_clipboard_empty: self.strip_settings_clipboard.get().is_none(),
             selected_track_freezable,
             selected_track_frozen,
@@ -541,6 +565,12 @@ impl HirariAmeApp {
                 .disabled(snapshot.selected_track == 0),
             item("track.solo_selected", "Solo Selected Track  S")
                 .disabled(snapshot.selected_track == 0),
+            item("track.arm_selected", "Record Arm Selected Track  A")
+                .checked(snapshot.selected_track_armed)
+                .disabled(snapshot.selected_track == 0),
+            item("track.phase_selected", "Phase Invert Selected Track")
+                .checked(snapshot.selected_track_phase_inverted)
+                .disabled(snapshot.selected_track == 0),
             item(
                 "track.hide_selected",
                 if snapshot.selected_track_hidden {
@@ -601,7 +631,12 @@ impl HirariAmeApp {
             item("transport.loop_toggle", "Cycle").checked(snapshot.loop_enabled),
         ];
         let mix = vec![
-            item("workspace.mixer", "Show Mixer").checked(snapshot.workspace_screen == "MIXER")
+            item("workspace.mixer", "Show Mixer").checked(snapshot.workspace_screen == "MIXER"),
+            Item::separator(),
+            item("mix.center_selected", "Center Selected Strip"),
+            item("mix.show_hidden", "Show Hidden Tracks").checked(snapshot.mixer_show_hidden),
+            item("mix.strip_width_minus", "Narrower Strips"),
+            item("mix.strip_width_plus", "Wider Strips"),
         ];
         let workspace_item = |id: &str, label: &str, screen: &str| {
             item(id, label).checked(snapshot.workspace_screen == screen)
@@ -1252,6 +1287,7 @@ impl HirariAmeApp {
                     row("Home", "Go to Start"),
                     row("End", "Go to End"),
                     row("M / S", "Mute / Solo selected track"),
+                    row("A", "Arm / disarm selected track"),
                 ],
             ),
             section(
@@ -5150,6 +5186,75 @@ impl HirariAmeApp {
         self.paste_ctx_track_strip_settings(&targets);
     }
 
+    /// Record-arm toggle for the selected track (A key / Track menu),
+    /// using the same Core setter as the context menu and mirroring
+    /// the applied state in the status line.
+    fn toggle_selected_track_arm(&self) {
+        let selected = self.piano_track.get();
+        if selected == 0 {
+            self.status.set("No track selected".to_owned());
+            return;
+        }
+        let Some(track) = self
+            .tracks
+            .get()
+            .into_iter()
+            .find(|track| track.id == selected)
+        else {
+            self.status.set("No track selected".to_owned());
+            return;
+        };
+        let Some(core) = &self.core else { return };
+        let next = !track.record_armed;
+        if core.set_track_armed(selected, next) {
+            self.refresh_arrange_state(core);
+            self.status.set(
+                if next {
+                    "TRACK ARMED"
+                } else {
+                    "TRACK DISARMED"
+                }
+                .to_owned(),
+            );
+        } else {
+            self.set_transport_feedback("Could not arm track".to_owned());
+        }
+    }
+
+    /// Phase-invert toggle for the selected track (Track menu),
+    /// mirroring the Core polarity flag and reporting ON/OFF.
+    fn toggle_selected_track_phase(&self) {
+        let selected = self.piano_track.get();
+        if selected == 0 {
+            self.status.set("No track selected".to_owned());
+            return;
+        }
+        let Some(track) = self
+            .tracks
+            .get()
+            .into_iter()
+            .find(|track| track.id == selected)
+        else {
+            self.status.set("No track selected".to_owned());
+            return;
+        };
+        let Some(core) = &self.core else { return };
+        let next = !track.phase_inverted;
+        if core.set_phase_invert(selected, next) {
+            self.refresh_arrange_state(core);
+            self.status.set(
+                if next {
+                    "TRACK PHASE INVERTED ON"
+                } else {
+                    "TRACK PHASE INVERTED OFF"
+                }
+                .to_owned(),
+            );
+        } else {
+            self.set_transport_feedback("Could not set track phase".to_owned());
+        }
+    }
+
     /// Arrow-key track selection in ARRANGE/MIXER: Up/Down moves the
     /// selected track to the previous/next row without wrapping and
     /// clears any clip selection so the next edit targets what the
@@ -6278,6 +6383,20 @@ impl App for HirariAmeApp {
                 "track.strip_paste_all_selected" => {
                     self.paste_strip_settings_to_all_other_tracks();
                 }
+                "track.arm_selected" => self.toggle_selected_track_arm(),
+                "track.phase_selected" => self.toggle_selected_track_phase(),
+                "mix.center_selected" => self.on_mixer_header_action(
+                    crate::ameui::shell::draw_mixer::MixerHeaderAction::CenterSelected,
+                ),
+                "mix.show_hidden" => self.on_mixer_header_action(
+                    crate::ameui::shell::draw_mixer::MixerHeaderAction::ToggleShowHidden,
+                ),
+                "mix.strip_width_minus" => self.on_mixer_header_action(
+                    crate::ameui::shell::draw_mixer::MixerHeaderAction::StripWidthMinus,
+                ),
+                "mix.strip_width_plus" => self.on_mixer_header_action(
+                    crate::ameui::shell::draw_mixer::MixerHeaderAction::StripWidthPlus,
+                ),
                 "track.delete_selected" => {
                     let selected = self.piano_track.get();
                     if selected != 0 {
@@ -6421,6 +6540,42 @@ impl App for HirariAmeApp {
                                 self.selected_midi_onsets.set(onsets);
                                 self.piano_track.set(track_id);
                                 self.delete_arrange_clip();
+                            }
+                            CtxMenuAction::ClipCopy { track_id, clip_id } => {
+                                let onsets = self.tracks.with(|tracks| {
+                                    tracks.iter().find(|track| track.id == track_id).and_then(
+                                        |track| {
+                                            track
+                                                .clips
+                                                .iter()
+                                                .find(|clip| clip.id == clip_id)
+                                                .and_then(|clip| clip.midi_onsets)
+                                        },
+                                    )
+                                });
+                                self.selected_clips.set(Vec::new());
+                                self.selected_clip.set(Some((track_id, clip_id)));
+                                self.selected_midi_onsets.set(onsets);
+                                self.piano_track.set(track_id);
+                                self.copy_selected_clip_keyboard();
+                            }
+                            CtxMenuAction::ClipCut { track_id, clip_id } => {
+                                let onsets = self.tracks.with(|tracks| {
+                                    tracks.iter().find(|track| track.id == track_id).and_then(
+                                        |track| {
+                                            track
+                                                .clips
+                                                .iter()
+                                                .find(|clip| clip.id == clip_id)
+                                                .and_then(|clip| clip.midi_onsets)
+                                        },
+                                    )
+                                });
+                                self.selected_clips.set(Vec::new());
+                                self.selected_clip.set(Some((track_id, clip_id)));
+                                self.selected_midi_onsets.set(onsets);
+                                self.piano_track.set(track_id);
+                                self.cut_selected_clip_keyboard();
                             }
                             CtxMenuAction::ClipDuplicate { track_id, clip_id } => {
                                 let onsets = self.tracks.with(|tracks| {
@@ -6986,6 +7141,10 @@ impl App for HirariAmeApp {
                 true
             }
             // The selected channel's mute/solo, as on a Cubase desk.
+            "a" | "A" => {
+                self.toggle_selected_track_arm();
+                true
+            }
             "m" | "M" => {
                 self.toggle_selected_track_flag(false);
                 true
@@ -7706,6 +7865,10 @@ impl App for HirariAmeApp {
             )
             .disabled(split_disabled),
             Item::separator(),
+            Item::new(format!("ctx.clip.copy.{track_id}.{clip_id}"), "Copy clip")
+                .disabled(locked || clip.locked),
+            Item::new(format!("ctx.clip.cut.{track_id}.{clip_id}"), "Cut clip")
+                .disabled(locked || clip.locked),
             Item::new(
                 format!("ctx.clip.duplicate.{track_id}.{clip_id}"),
                 "Duplicate clip",
@@ -11018,6 +11181,7 @@ mod shell_ux_tests {
             "Zoom to clip / fit arrangement",
             "Track volume ±0.05",
             "Track pan ±0.05",
+            "Arm / disarm selected track",
         ] {
             assert!(
                 texts.iter().any(|text| text == expected),
@@ -11165,7 +11329,17 @@ mod shell_ux_tests {
         assert!(has("Track", "track.rename_selected"));
         assert!(has("Track", "track.mute_selected"));
         assert!(has("Track", "track.solo_selected"));
+        assert!(has("Track", "track.arm_selected"));
+        assert!(has("Track", "track.phase_selected"));
         assert!(has("Track", "track.hide_selected"));
+        for id in [
+            "mix.center_selected",
+            "mix.show_hidden",
+            "mix.strip_width_minus",
+            "mix.strip_width_plus",
+        ] {
+            assert!(has("Mix", id), "Mix menu must carry {id}");
+        }
         assert!(has("Track", "track.strip_copy_selected"));
         assert!(has("Track", "track.strip_paste_selected"));
         assert!(has("Track", "track.strip_paste_all_selected"));
@@ -11275,6 +11449,30 @@ mod shell_ux_tests {
             .with(|tracks| tracks.iter().find(|t| t.id == track).map(|t| t.solo));
         assert_eq!(solo, Some(true), "Track menu solos the selected track");
         invoke(&mut app, "track.solo_selected");
+        invoke(&mut app, "track.arm_selected");
+        let armed = app.tracks.with(|tracks| {
+            tracks
+                .iter()
+                .find(|t| t.id == track)
+                .map(|t| t.record_armed)
+        });
+        assert_eq!(armed, Some(true), "Track menu arms the selected track");
+        invoke(&mut app, "track.phase_selected");
+        let phase = app.tracks.with(|tracks| {
+            tracks
+                .iter()
+                .find(|t| t.id == track)
+                .map(|t| t.phase_inverted)
+        });
+        assert_eq!(phase, Some(true), "Track menu inverts the selected phase");
+        assert!(press(&mut app, "a", KeyModifiers::default()));
+        let armed = app.tracks.with(|tracks| {
+            tracks
+                .iter()
+                .find(|t| t.id == track)
+                .map(|t| t.record_armed)
+        });
+        assert_eq!(armed, Some(false), "A key toggles record arm");
         invoke(&mut app, "track.strip_copy_selected");
         assert!(
             app.strip_settings_clipboard.get().is_some(),
@@ -11577,7 +11775,28 @@ mod shell_ux_tests {
                 .map_or(0, |t| t.clips.len())
         });
         assert_eq!(clips, 2, "context Duplicate clip adds one region");
-        assert!(app.selected_clip.get().is_some());
+        let selected = app.selected_clip.get().expect("duplicate selects its copy");
+        invoke(&mut app, "ctx.clip.copy.placeholder");
+        assert!(app.arrange_clip_clipboard.get().is_none());
+        invoke(
+            &mut app,
+            &format!("ctx.clip.copy.{}.{}", selected.0, selected.1),
+        );
+        assert!(
+            app.arrange_clip_clipboard.get().is_some(),
+            "context Copy clip fills the clip clipboard"
+        );
+        invoke(
+            &mut app,
+            &format!("ctx.clip.cut.{}.{}", selected.0, selected.1),
+        );
+        let clips = app.tracks.with(|tracks| {
+            tracks
+                .iter()
+                .find(|t| t.id == track)
+                .map_or(0, |t| t.clips.len())
+        });
+        assert_eq!(clips, 1, "context Cut clip removes the cut clip");
         let _ = std::fs::remove_file(&path);
     }
 

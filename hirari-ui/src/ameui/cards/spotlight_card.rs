@@ -507,6 +507,7 @@ fn spotlight_shortcut_for(action_id: &str) -> Option<&'static str> {
         "track.rename_selected" => Some("Ctrl+Alt+R"),
         "track.mute_selected" => Some("M"),
         "track.solo_selected" => Some("S"),
+        "track.arm_selected" => Some("A"),
         "workspace.arrange" => Some("Ctrl+Alt+1"),
         "workspace.mixer" => Some("Ctrl+Alt+2"),
         "workspace.midi" => Some("Ctrl+Alt+3"),
@@ -560,6 +561,11 @@ fn spotlight_menu_keywords(action_id: &str) -> Option<&'static str> {
         "track.delete_selected" => Some("remove track"),
         "track.rename_selected" => Some("name rename"),
         "track.hide_selected" => Some("hide show visibility"),
+        "track.arm_selected" => Some("record arm input monitor"),
+        "track.phase_selected" => Some("polarity invert phase"),
+        "mix.center_selected" => Some("center selected strip scroll"),
+        "mix.show_hidden" => Some("hidden tracks visibility"),
+        "mix.strip_width_minus" | "mix.strip_width_plus" => Some("strip width narrow wide"),
         "track.strip_copy_selected" => Some("copy strip fx settings"),
         "track.strip_paste_selected" => Some("paste strip fx settings"),
         "track.strip_paste_all_selected" => Some("paste strip fx settings all other tracks"),
@@ -1678,6 +1684,9 @@ mod tests {
         assert!(hint("menu:track.hide_selected").contains("hide"));
         assert!(hint("menu:track.strip_copy_selected").contains("strip"));
         assert!(hint("menu:track.strip_paste_selected").contains("paste"));
+        assert!(hint("menu:track.arm_selected").contains("A"));
+        assert!(hint("menu:track.phase_selected").contains("phase"));
+        assert!(hint("menu:mix.show_hidden").contains("hidden"));
         let delete = entries
             .iter()
             .find(|entry| entry.id == "menu:edit.delete")
