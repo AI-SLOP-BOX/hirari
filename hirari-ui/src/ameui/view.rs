@@ -3808,7 +3808,15 @@ impl HirariAmeApp {
                 .collect::<Vec<_>>();
             // Widths are resolved before the rows below so each label can be
             // elided to the space the (clamped) browser column actually has.
-            let (browser_width, center_width, inspector_width) = self.arrange_desk_widths();
+            // Focus mode is a real distraction-free desk: no browser, no
+            // inspector and no bottom dock, so the timeline gets the whole
+            // window instead of just hiding the command palette.
+            let focus = self.focus_mode.get();
+            let (browser_width, center_width, inspector_width) = if focus {
+                (0, viewport_width, 0)
+            } else {
+                self.arrange_desk_widths()
+            };
             // Category/device rows are search shortcuts, not a separate
             // catalog tier: per asset the preview catalog carries only
             // id/name/path/size/sample_rate/frames/loaded/content_hash
@@ -3999,22 +4007,28 @@ impl HirariAmeApp {
                 spacing: 4,
                 children: vec![browser_scroll, browser_footer],
             };
-            let browser =
+            let browser = if focus {
+                View::Spacer
+            } else {
                 frosted_frame(vec![browser_layout], "#1B1828E6", "#49435F", 16.0, 6, 4, 22)
-                    .frame(Some(browser_width), Some(arrange_page_height));
-            let inspector_panel = inspector
-                .take()
-                .unwrap_or_else(|| self.arrange_track_inspector_view(upper_height));
-            let inspector_panel = frosted_frame(
-                vec![inspector_panel],
-                "#151522E8",
-                "#45405D",
-                16.0,
-                7,
-                4,
-                18,
-            )
-            .frame(Some(inspector_width), Some(upper_height));
+                    .frame(Some(browser_width), Some(arrange_page_height))
+                    .into()
+            };
+            let inspector_panel = if focus {
+                View::Spacer
+            } else {
+                let panel = inspector
+                    .take()
+                    .unwrap_or_else(|| self.arrange_track_inspector_view(upper_height));
+                frosted_frame(vec![panel], "#151522E8", "#45405D", 16.0, 7, 4, 18)
+                    .frame(Some(inspector_width), Some(upper_height))
+                    .into()
+            };
+            let center_height = if focus {
+                arrange_page_height
+            } else {
+                upper_height
+            };
             let center = frosted_frame(
                 vec![View::Stack {
                     axis: ame_ui::view::StackAxis::Vertical,
@@ -4028,14 +4042,27 @@ impl HirariAmeApp {
                 0,
                 12,
             )
-            .frame(Some(center_width), Some(upper_height));
-            let upper_desk = View::Stack {
-                axis: ame_ui::view::StackAxis::Horizontal,
-                spacing: 8,
-                children: vec![center, inspector_panel],
-            }
-            .frame(None, Some(upper_height));
-            let mixer_width = center_width + inspector_width + 8;
+            .frame(Some(center_width), Some(center_height));
+            let upper_desk = if focus {
+                View::Stack {
+                    axis: ame_ui::view::StackAxis::Vertical,
+                    spacing: 0,
+                    children: vec![center],
+                }
+                .frame(None, Some(center_height))
+            } else {
+                View::Stack {
+                    axis: ame_ui::view::StackAxis::Horizontal,
+                    spacing: 8,
+                    children: vec![center, inspector_panel],
+                }
+                .frame(None, Some(upper_height))
+            };
+            let mixer_width = if focus {
+                center_width
+            } else {
+                center_width + inspector_width + 8
+            };
             let (eq_width, mixer_channel_width) = Self::mixer_dock_split(mixer_width);
             let mixer_body = View::Stack {
                 axis: ame_ui::view::StackAxis::Horizontal,
@@ -4051,15 +4078,23 @@ impl HirariAmeApp {
                     .frame(Some(mixer_width), Some(mixer_dock_height));
             let right_desk = View::Stack {
                 axis: ame_ui::view::StackAxis::Vertical,
-                spacing: 8,
-                children: vec![upper_desk, mixer_dock],
+                spacing: if focus { 0 } else { 8 },
+                children: if focus {
+                    vec![upper_desk]
+                } else {
+                    vec![upper_desk, mixer_dock]
+                },
             }
             .frame(Some(mixer_width), Some(arrange_page_height));
-            page_views = vec![View::Stack {
-                axis: ame_ui::view::StackAxis::Horizontal,
-                spacing: 8,
-                children: vec![browser, right_desk],
-            }];
+            page_views = if focus {
+                vec![right_desk]
+            } else {
+                vec![View::Stack {
+                    axis: ame_ui::view::StackAxis::Horizontal,
+                    spacing: 8,
+                    children: vec![browser, right_desk],
+                }]
+            };
         }
         // The page scroller starts below the actual top chrome, so
         // its height is the viewport minus that chrome (not a flat
@@ -9490,6 +9525,59 @@ mod overflow_regression_tests {
                 a11y.unlabeled_interactive_count, 0,
                 "{screen} interactive controls must be labeled: {:?}",
                 a11y.unlabeled_roles
+            );
+        }
+    }
+
+    #[cfg(test)]
+    mod focus_mode_layout_tests {
+        use super::*;
+
+        #[test]
+        fn focus_mode_hides_the_side_panels_and_bottom_dock() {
+            let context = StateContext::default();
+            let app = create_app(&context, None, None);
+            let core = app.core.clone().expect("headless core must exist");
+            let _ = core.apply_audio_config(48_000, 512);
+            let track = core.add_audio_track();
+            let _ = core.set_track_name(track, "DRUMS");
+            app.refresh_arrange_state(&core);
+            app.show_genesis.set(false);
+            app.workspace_screen.set("ARRANGE".to_owned());
+            app.focus_mode.set(true);
+            let mut harness = ame_ui::testing::UiTestHarness::new(
+                app,
+                ame_ui::app::Viewport {
+                    width: 1440,
+                    height: 900,
+                },
+            )
+            .unwrap();
+            assert!(
+                harness.find_button("Library").is_none(),
+                "focus mode must hide the browser column"
+            );
+            assert!(
+                harness.find_button("Hide track").is_none(),
+                "focus mode must hide the track inspector"
+            );
+            assert!(
+                harness
+                    .find_button_by_action("arrange.lock_toggle")
+                    .is_some(),
+                "the timeline toolbar must still paint"
+            );
+            assert!(
+                harness.layout_overflows().is_empty(),
+                "the focused desk must fit the window: {:?}",
+                harness.layout_overflows()
+            );
+
+            harness.app_mut().focus_mode.set(false);
+            harness.refresh().unwrap();
+            assert!(
+                harness.find_button("Library").is_some(),
+                "leaving focus mode restores the browser"
             );
         }
     }
