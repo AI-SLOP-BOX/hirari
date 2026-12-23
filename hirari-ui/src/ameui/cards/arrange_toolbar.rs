@@ -664,12 +664,12 @@ impl HirariAmeApp {
 
         toolbar_items.extend([
             View::Spacer.frame(Some(4), None),
-            View::from(snap).frame(Some(71), Some(30)),
+            View::from(snap).frame(Some(144), Some(30)),
             View::from(grid_button).frame(Some(27), Some(32)),
             View::from(lock_button).frame(Some(27), Some(32)),
         ]);
         if width >= 620 || !auto_on {
-            toolbar_items.push(View::from(section).frame(Some(94), Some(30)));
+            toolbar_items.push(View::from(section).frame(Some(144), Some(30)));
         }
         if width >= 620 || auto_on {
             toolbar_items
@@ -730,7 +730,10 @@ impl HirariAmeApp {
             toolbar_items.push(auto_scale_down.frame(Some(27), Some(32)));
         }
         toolbar_items.push(View::from(delete).frame(Some(27), Some(32)));
-        let overview_width = width.saturating_sub(608).min(280);
+        // Reserve the full select widths (snap 144 + section 144) and
+        // the fixed toolbar buttons; the overview takes what remains
+        // instead of overflowing the row (audit: 73px past the chart).
+        let overview_width = width.saturating_sub(834).min(280);
         if overview_width >= 100 {
             toolbar_items.push(View::Spacer);
             toolbar_items

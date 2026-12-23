@@ -9453,3 +9453,44 @@ mod screen_preview_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod overflow_regression_tests {
+    use super::*;
+
+    #[test]
+    fn all_workspace_screens_fit_with_no_overflows_or_unlabeled_controls() {
+        let context = ame_ui::app::StateContext::default();
+        for screen in ["ARRANGE", "MIDI", "MIXER", "AUDIO", "PROJECT", "PLUGINS"] {
+            let app = create_app(&context, None, None);
+            let core = app.core.clone().expect("headless core must exist");
+            let _ = core.apply_audio_config(48_000, 512);
+            let drums = core.add_audio_track();
+            let synth = core.add_midi_track();
+            let _ = core.set_track_name(drums, "DRUMS");
+            let _ = core.set_track_name(synth, "SYNTH");
+            app.refresh_arrange_state(&core);
+            app.show_genesis.set(false);
+            app.workspace_screen.set(screen.to_owned());
+            let mut harness = ame_ui::testing::UiTestHarness::new(
+                app,
+                ame_ui::app::Viewport {
+                    width: 1440,
+                    height: 900,
+                },
+            )
+            .unwrap();
+            let overflows = harness.layout_overflows();
+            assert!(
+                overflows.is_empty(),
+                "{screen} must have no layout overflows: {overflows:?}"
+            );
+            let a11y = harness.audit_accessibility();
+            assert_eq!(
+                a11y.unlabeled_interactive_count, 0,
+                "{screen} interactive controls must be labeled: {:?}",
+                a11y.unlabeled_roles
+            );
+        }
+    }
+}
