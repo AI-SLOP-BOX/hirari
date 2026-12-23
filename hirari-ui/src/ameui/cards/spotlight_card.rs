@@ -521,6 +521,9 @@ fn spotlight_shortcut_for(action_id: &str) -> Option<&'static str> {
         "arrange.zoom_selection" => Some("Z"),
         "track.duplicate_selected" => Some("Ctrl+Alt+D"),
         "edit.undo_history" => Some("Ctrl+Alt+H"),
+        "arrange.prev_marker" => Some("Ctrl+Left"),
+        "arrange.next_marker" => Some("Ctrl+Right"),
+        "arrange.cycle_from_selection" => Some("Shift+L"),
         _ => None,
     }
 }
@@ -578,6 +581,8 @@ fn spotlight_menu_keywords(action_id: &str) -> Option<&'static str> {
         "arrange.zoom_in" | "arrange.zoom_out" => Some("timeline zoom"),
         "arrange.fit" => Some("zoom all overview"),
         "arrange.zoom_selection" => Some("selected clip zoom"),
+        "arrange.prev_marker" | "arrange.next_marker" => Some("marker jump locator key"),
+        "arrange.cycle_from_selection" => Some("loop cycle range selection"),
         _ => None,
     }
 }
@@ -1696,6 +1701,8 @@ mod tests {
         assert!(hint("menu:track.duplicate_selected").contains("Ctrl+Alt+D"));
         assert!(hint("menu:edit.undo_history").contains("Ctrl+Alt+H"));
         assert!(hint("menu:mix.reset_volume_selected").contains("unity"));
+        assert!(hint("menu:arrange.prev_marker").contains("Ctrl+Left"));
+        assert!(hint("menu:arrange.cycle_from_selection").contains("Shift+L"));
         let delete = entries
             .iter()
             .find(|entry| entry.id == "menu:edit.delete")

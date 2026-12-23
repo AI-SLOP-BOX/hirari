@@ -171,6 +171,7 @@ pub(crate) struct MenuSnapshot {
     pub(crate) loop_enabled: bool,
     pub(crate) arrange_locked: bool,
     pub(crate) can_delete_clip: bool,
+    pub(crate) has_selected_clip: bool,
     pub(crate) selected_track: u32,
     pub(crate) selected_track_hidden: bool,
     pub(crate) selected_track_color: Option<[u8; 3]>,
@@ -486,6 +487,7 @@ impl HirariAmeApp {
             loop_enabled: self.loop_enabled.get(),
             arrange_locked: self.arrange_locked.get(),
             can_delete_clip: self.can_delete_arrange_clip(),
+            has_selected_clip: self.selected_clip.get().is_some(),
             selected_track,
             selected_track_hidden: selected.as_ref().is_some_and(|track| track.hidden),
             selected_track_color: selected.as_ref().and_then(|track| track.visual_color),
@@ -637,6 +639,14 @@ impl HirariAmeApp {
             item("arrange.zoom_out", "Zoom Out  -"),
             item("arrange.fit", "Fit Arrangement  Shift+Z"),
             item("arrange.zoom_selection", "Zoom to Selection  Z"),
+            item(
+                "arrange.cycle_from_selection",
+                "Set Cycle from Selection  Shift+L",
+            )
+            .disabled(!snapshot.has_selected_clip),
+            Item::separator(),
+            item("arrange.prev_marker", "Previous Marker  Ctrl+Left"),
+            item("arrange.next_marker", "Next Marker  Ctrl+Right"),
             Item::separator(),
             item("transport.loop_toggle", "Cycle").checked(snapshot.loop_enabled),
         ];
@@ -1316,6 +1326,9 @@ impl HirariAmeApp {
                     row("Ctrl+Alt+H", "Undo history"),
                 ],
             ),
+        ])
+        .frame(Some(320), None);
+        let middle = View::VStack(vec![
             section(
                 "NAVIGATION",
                 vec![
@@ -1325,7 +1338,17 @@ impl HirariAmeApp {
                     row("+ / -", "Zoom timeline"),
                     row("Z / Shift+Z", "Zoom to clip / fit arrangement"),
                     row("← / →", "Nudge playhead"),
+                    row("Ctrl+← / →", "Previous / next marker"),
+                    row("Shift+L", "Set cycle from selected clip"),
                     row("Esc", "Close overlay / cancel drag"),
+                ],
+            ),
+            section(
+                "MIDI EDITOR",
+                vec![
+                    row("↑ / ↓", "Transpose note (Shift: octave)"),
+                    row("Alt+← / →", "Resize selected notes"),
+                    row("Q", "Quantize selected track"),
                 ],
             ),
         ])
@@ -1352,13 +1375,6 @@ impl HirariAmeApp {
                 ],
             ),
             section(
-                "MIDI EDITOR",
-                vec![
-                    row("↑ / ↓", "Transpose note (Shift: octave)"),
-                    row("Alt+← / →", "Resize selected notes"),
-                ],
-            ),
-            section(
                 "MIXER",
                 vec![
                     row("↑ / ↓", "Select previous / next channel"),
@@ -1377,7 +1393,7 @@ impl HirariAmeApp {
             View::Spacer,
             View::Caption("CTRL+/ · ESC".to_owned()),
         ]);
-        let columns = View::HStack(vec![left, right]);
+        let columns = View::HStack(vec![left, middle, right]);
         let footer = View::HStack(vec![
             View::Caption(
                 "Ctrl is Cmd on macOS · shortcuts fire when no text field owns the keyboard"
@@ -1401,7 +1417,7 @@ impl HirariAmeApp {
             10,
             12,
         )
-        .frame(Some(700), None);
+        .frame(Some(1012), None);
         View::Overlay {
             base: Box::new(base),
             foreground: Box::new(View::Center(vec![dialog])),
@@ -5203,6 +5219,129 @@ impl HirariAmeApp {
         self.paste_ctx_track_strip_settings(&targets);
     }
 
+    /// Marker navigation (Ctrl/Cmd+Left/Right, Arrange menu): moves the
+    /// playhead to the previous/next marker strictly before/after the
+    /// current beat, sorted by beat. Reports when no marker lies that
+    /// way instead of moving silently.
+    fn jump_to_adjacent_marker_action(&self, direction: i32) -> bool {
+        let markers = self.markers.get();
+        let Some(core) = &self.core else { return false };
+        let current = f64::from(self.playhead_beats.get());
+        let mut sorted: Vec<_> = markers.iter().collect();
+        sorted.sort_by(|a, b| {
+            a.beat
+                .partial_cmp(&b.beat)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let target = if direction > 0 {
+            sorted
+                .iter()
+                .find(|marker| f64::from(marker.beat) > current + 1.0e-4)
+        } else {
+            sorted
+                .iter()
+                .rev()
+                .find(|marker| f64::from(marker.beat) < current - 1.0e-4)
+        };
+        match target {
+            Some(marker) => {
+                let beat = f64::from(marker.beat);
+                core.set_playhead(core.beats_to_samples(beat));
+                self.playhead_beats.set(marker.beat);
+                self.status.set(format!("MARKER {}", marker.label.trim()));
+                true
+            }
+            None => {
+                self.status.set(
+                    if direction > 0 {
+                        "NO NEXT MARKER"
+                    } else {
+                        "NO PREVIOUS MARKER"
+                    }
+                    .to_owned(),
+                );
+                false
+            }
+        }
+    }
+
+    /// Sets the cycle range to the selected clip's span and enables the
+    /// loop (Shift+L / Arrange menu), using the Core cycle range setter
+    /// so the transport loop brace follows the clip exactly.
+    fn set_cycle_from_selection_action(&self) -> bool {
+        let Some((track_id, clip_id)) = self.selected_clip.get() else {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return false;
+        };
+        let clip = self.tracks.with(|tracks| {
+            tracks
+                .iter()
+                .find(|track| track.id == track_id)
+                .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
+                .map(|clip| (clip.start_beat, clip.length_beats))
+        });
+        let Some((start, length)) = clip else {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return false;
+        };
+        let end = start + length;
+        if !(start.is_finite() && end.is_finite()) || end <= start {
+            self.set_transport_feedback("Set loop range FAILED".to_owned());
+            return false;
+        }
+        let Some(core) = &self.core else {
+            self.set_transport_feedback("Set loop range FAILED".to_owned());
+            return false;
+        };
+        if !core.set_cycle_range(
+            core.beats_to_samples(f64::from(start)),
+            core.beats_to_samples(f64::from(end)),
+            true,
+        ) {
+            self.set_transport_feedback("Set loop range FAILED".to_owned());
+            return false;
+        }
+        self.loop_enabled.set(true);
+        self.cycle_start_beats.set(start);
+        self.cycle_end_beats.set(end);
+        self.status.set(format!("CYCLE RANGE {start:.2}–{end:.2}"));
+        true
+    }
+
+    /// Q in the MIDI editor: quantize the current track at the cycled
+    /// strength with the same Core call and engine republish as the Q
+    /// toolbar button, then bump the piano dirty/revision pair so the
+    /// roll repaints.
+    fn quantize_piano_track_keyboard(&self) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let track = self.piano_track.get();
+        if track == 0 {
+            self.status.set("No track selected".to_owned());
+            return false;
+        }
+        let Some(core) = &self.core else { return false };
+        const QUANTIZE_STRENGTHS: [f32; 4] = [1.0, 0.75, 0.5, 0.25];
+        let step = 4.0 / self.arrange_snap_division.get().max(1.0);
+        let strength = QUANTIZE_STRENGTHS[(self.quantize_strength.get() as usize).min(3)];
+        if core.quantize_track_midi(track, step, strength) {
+            republish_notes_from_engine(core, &self.piano_notes);
+            self.dirty_piano
+                .set((track, self.dirty_piano.get().1.wrapping_add(1)));
+            self.piano_scene_revision
+                .set(self.piano_scene_revision.get().wrapping_add(1));
+            self.status
+                .set(format!("QUANTIZED · {}%", (strength * 100.0) as u32));
+            true
+        } else {
+            self.set_transport_feedback("Quantize FAILED".to_owned());
+            false
+        }
+    }
+
     /// Duplicates one track through Core (one Duplicate Track undo
     /// entry), refreshes the mirror and selects the copy with its clip
     /// selection cleared. Shared by the Track menu, context menu and
@@ -6517,6 +6656,15 @@ impl App for HirariAmeApp {
                 "arrange.zoom_selection" => {
                     let _ = self.zoom_arrange_to_selection_action();
                 }
+                "arrange.prev_marker" => {
+                    let _ = self.jump_to_adjacent_marker_action(-1);
+                }
+                "arrange.next_marker" => {
+                    let _ = self.jump_to_adjacent_marker_action(1);
+                }
+                "arrange.cycle_from_selection" => {
+                    let _ = self.set_cycle_from_selection_action();
+                }
                 "browser.search.clear" | "library.clear" => {
                     self.library_query.set(String::new());
                     self.status.set("LIBRARY SEARCH CLEARED".to_owned());
@@ -6936,6 +7084,16 @@ impl App for HirariAmeApp {
             }
             return true;
         }
+        // Ctrl/Cmd+Left/Right jumps the playhead between markers.
+        if (modifiers.control || modifiers.super_key)
+            && !modifiers.alt
+            && matches!(key, "Named(Left)" | "Named(Right)")
+            && !self.show_spotlight.get()
+            && !self.close_confirm.get()
+        {
+            self.jump_to_adjacent_marker_action(if key == "Named(Right)" { 1 } else { -1 });
+            return true;
+        }
         // Ctrl/Cmd+A selects every note in the piano roll (indexes
         // into `piano_notes`) or every clip in the arrangement.
         // Selection stays available under the edit lock, as clip
@@ -7173,12 +7331,32 @@ impl App for HirariAmeApp {
                 true
             }
             "l" | "L" => {
+                if modifiers.shift
+                    && self.workspace_screen.get() == "ARRANGE"
+                    && !self.show_spotlight.get()
+                    && !self.close_confirm.get()
+                {
+                    let _ = self.set_cycle_from_selection_action();
+                    return true;
+                }
                 if let Some(core) = &self.core {
                     let loop_on = !self.loop_enabled.get();
                     core.set_loop(loop_on);
                     self.loop_enabled.set(loop_on);
                 }
                 true
+            }
+            // Q quantizes the current MIDI track at the cycled strength.
+            "q" | "Q" => {
+                if self.workspace_screen.get() == "MIDI"
+                    && !self.show_spotlight.get()
+                    && !self.close_confirm.get()
+                {
+                    self.quantize_piano_track_keyboard();
+                    true
+                } else {
+                    false
+                }
             }
             // Arrow nudge moves the playhead one grid step, as Cubase's
             // Left/Right; the grid step follows the ruler's beat step.
@@ -8381,6 +8559,17 @@ mod keyboard_shortcut_tests {
 
         assert!(press(&mut app, "Named(Down)", KeyModifiers::default()));
         assert_eq!(engine_pitches(&core), vec![64, 72]);
+    }
+
+    #[test]
+    fn q_quantizes_the_piano_track_and_reports() {
+        let (mut app, _core, _track) = app_with_notes(&[60, 64]);
+        assert!(press(&mut app, "q", KeyModifiers::default()));
+        assert!(
+            app.status.get().starts_with("QUANTIZED"),
+            "Q must report the quantize strength: {}",
+            app.status.get()
+        );
     }
 
     #[test]
@@ -11306,6 +11495,9 @@ mod shell_ux_tests {
             "Arm / disarm selected track",
             "Duplicate selected track",
             "Undo history",
+            "Previous / next marker",
+            "Set cycle from selected clip",
+            "Quantize selected track",
         ] {
             assert!(
                 texts.iter().any(|text| text == expected),
@@ -11489,6 +11681,9 @@ mod shell_ux_tests {
             "arrange.zoom_out",
             "arrange.fit",
             "arrange.zoom_selection",
+            "arrange.prev_marker",
+            "arrange.next_marker",
+            "arrange.cycle_from_selection",
         ] {
             assert!(has("Arrange", id), "Arrange menu must carry {id}");
         }
@@ -11829,6 +12024,98 @@ mod shell_ux_tests {
         app.piano_track.set(0);
         assert!(press(&mut app, "Named(Up)", alt));
         assert_eq!(app.status.get(), "No track selected");
+    }
+
+    #[test]
+    fn marker_navigation_and_cycle_from_selection_shortcuts() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.apply_audio_config(48_000, 512));
+        assert!(core.upsert_marker(1, "Intro", 4.0, "#646496"));
+        assert!(core.upsert_marker(2, "Chorus", 8.0, "#646496"));
+        let snapshot = app.menu_snapshot();
+        let table = HirariAmeApp::build_menu_table(&snapshot);
+        let arrange_has = |id: &str| {
+            table.iter().any(|(name, items)| {
+                name == "Arrange" && items.iter().any(|item| item.action_id == id)
+            })
+        };
+        for id in [
+            "arrange.prev_marker",
+            "arrange.next_marker",
+            "arrange.cycle_from_selection",
+        ] {
+            assert!(arrange_has(id), "Arrange menu must carry {id}");
+        }
+        app.refresh_arrange_state(&core);
+        app.markers.set(parse_markers(&core.markers_json()));
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        app.playhead_beats.set(0.0);
+        let ctrl = KeyModifiers {
+            control: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "Named(Right)", ctrl));
+        assert!((app.playhead_beats.get() - 4.0).abs() < 0.001);
+        assert!(app.status.get().contains("Intro"));
+        assert!(press(&mut app, "Named(Right)", ctrl));
+        assert!((app.playhead_beats.get() - 8.0).abs() < 0.001);
+        assert!(press(&mut app, "Named(Right)", ctrl));
+        assert_eq!(app.status.get(), "NO NEXT MARKER");
+        assert!(press(&mut app, "Named(Left)", ctrl));
+        assert!((app.playhead_beats.get() - 4.0).abs() < 0.001);
+        invoke(&mut app, "arrange.next_marker");
+        assert!((app.playhead_beats.get() - 8.0).abs() < 0.001);
+        invoke(&mut app, "arrange.prev_marker");
+        assert!((app.playhead_beats.get() - 4.0).abs() < 0.001);
+
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        let path = std::env::temp_dir().join(format!(
+            "hirari-cycle-sel-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        write_sine_wav(&path, 330.0, 4_800);
+        assert!(core.add_region(track, path.to_str().expect("path"), 4.0));
+        app.refresh_arrange_state(&core);
+        let clip = app
+            .tracks
+            .with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|t| t.id == track)
+                    .and_then(|t| t.clips.first())
+                    .map(|clip| (clip.id, clip.start_beat, clip.length_beats))
+            })
+            .expect("seeded region publishes a clip");
+        app.selected_clip.set(Some((track, clip.0)));
+        let shift = KeyModifiers {
+            shift: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "l", shift));
+        assert!(app.loop_enabled.get(), "Shift+L enables the cycle");
+        assert!((app.cycle_start_beats.get() - clip.1).abs() < 0.001);
+        assert!((app.cycle_end_beats.get() - (clip.1 + clip.2)).abs() < 0.001);
+        assert!(
+            app.status.get().starts_with("CYCLE RANGE"),
+            "cycle from selection must report: {}",
+            app.status.get()
+        );
+        app.selected_clip.set(None);
+        app.transport_feedback.set(None);
+        assert!(press(&mut app, "l", shift));
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("No clip selected")
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
