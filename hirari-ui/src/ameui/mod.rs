@@ -1256,6 +1256,17 @@ pub struct HirariAmeApp {
     show_spotlight: State<bool>,
     spotlight_query: State<String>,
     spotlight_recent: State<Vec<String>>,
+    /// Keys chosen in the AmeUI command palette, drained at the next
+    /// describe so the host dispatch runs after the palette's callback.
+    spotlight_pending: State<Vec<String>>,
+    /// Bumped after every chosen palette command so the next open mounts a
+    /// fresh AmeUI palette node with an empty query instead of appending to
+    /// the previous search text.
+    spotlight_generation: State<u32>,
+    /// Workspace transition fade: a page switch fades the new page in from
+    /// 0 to 1 over 160ms while the tick drive is active.
+    screen_fade: State<f32>,
+    screen_fade_from: State<String>,
     /// Active workspace page shown below the global transport.
     workspace_screen: State<String>,
     /// Current logical window height used to size the page scroller.
@@ -2108,6 +2119,10 @@ pub fn create_app(
         show_spotlight: context.state(false),
         spotlight_query: context.state(String::new()),
         spotlight_recent: context.state(Vec::new()),
+        spotlight_pending: context.state(Vec::new()),
+        spotlight_generation: context.state(0u32),
+        screen_fade: context.state(1.0f32),
+        screen_fade_from: context.state("ARRANGE".to_owned()),
         workspace_screen: context.state(preview_screen.clone()),
         viewport_height: context.state(800u32),
         viewport_width: context.state(1440u32),

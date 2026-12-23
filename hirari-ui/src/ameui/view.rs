@@ -1105,6 +1105,16 @@ impl HirariAmeApp {
     }
 
     fn describe(&mut self) -> View {
+        self.drain_spotlight_pending();
+        const SCREEN_FADE_STEPS: f32 = 12.0;
+        let current_screen = self.workspace_screen.get();
+        if self.screen_fade_from.get() != current_screen {
+            self.screen_fade_from.set(current_screen);
+            self.screen_fade.set(1.0 / SCREEN_FADE_STEPS);
+        } else if self.screen_fade.get() < 1.0 {
+            self.screen_fade
+                .set((self.screen_fade.get() + 1.0 / SCREEN_FADE_STEPS).min(1.0));
+        }
         let project_bar = self.project_bar_view();
         if self.show_genesis.get() {
             let viewport_height = self.viewport_height.get().max(480);
@@ -4133,6 +4143,14 @@ impl HirariAmeApp {
             "hirari.workspace.MIXER.controls".to_owned()
         } else {
             format!("hirari.workspace.{active_screen}")
+        };
+        let page = View::Opacity {
+            opacity: self.screen_fade.get(),
+            animation: Some(ame_ui::view::AnimationSpec::new(
+                160,
+                ame_ui::view::Easing::EaseOutCubic,
+            )),
+            child: Box::new(page),
         };
         shell_views.push(View::keyed_zstack(vec![(
             ame_ui::view::StableKey::from(page_key),
@@ -9657,5 +9675,50 @@ mod workspace_shortcut_tests {
 
     fn press(app: &mut HirariAmeApp, key: &str, modifiers: KeyModifiers) -> bool {
         <HirariAmeApp as ame_ui::app::App>::on_shortcut(app, key, modifiers)
+    }
+}
+
+impl HirariAmeApp {
+    fn drain_spotlight_pending(&mut self) {
+        let pending = self.spotlight_pending.get();
+        if pending.is_empty() {
+            return;
+        }
+        self.spotlight_pending.set(Vec::new());
+        for key in pending {
+            self.run_spotlight_selection_key(&key);
+        }
+    }
+}
+
+#[cfg(test)]
+mod screen_transition_tests {
+    use super::*;
+
+    #[test]
+    fn workspace_switch_starts_a_fade_that_finishes_over_subsequent_frames() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        let _ = app.describe();
+        assert_eq!(app.screen_fade.get(), 1.0);
+        app.workspace_screen.set("MIDI".to_owned());
+        let _ = app.describe();
+        let first = app.screen_fade.get();
+        assert!(
+            first > 0.0 && first < 1.0,
+            "the new page starts partially faded in, not blank: {first}"
+        );
+        for _ in 0..11 {
+            let _ = app.describe();
+        }
+        assert!(
+            app.screen_fade.get() >= 0.999,
+            "twelve described frames complete the fade: {}",
+            app.screen_fade.get()
+        );
+        let _ = app.describe();
+        assert_eq!(app.screen_fade.get(), 1.0);
     }
 }

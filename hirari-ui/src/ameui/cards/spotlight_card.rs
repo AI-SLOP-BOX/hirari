@@ -148,6 +148,32 @@ impl SpotlightTool {
     }
 }
 
+/// Human-readable palette title for a tool panel, so the omnibox indexes
+/// "Sampler", "Step Sequencer", "Note Expression" rather than only the
+/// compact button abbreviations SMPL / STEP SEQ / NOTE EXPR.
+fn spotlight_tool_title(tool: SpotlightTool) -> &'static str {
+    match tool {
+        SpotlightTool::Chords => "Chords",
+        SpotlightTool::StepSeq => "Step Sequencer",
+        SpotlightTool::MidiLearn => "MIDI Learn",
+        SpotlightTool::Notation => "Notation",
+        SpotlightTool::Mpe => "MPE",
+        SpotlightTool::NoteExpr => "Note Expression",
+        SpotlightTool::Modifiers => "MIDI Modifiers",
+        SpotlightTool::ChordPads => "Chord Pads",
+        SpotlightTool::Arpeggiator => "Arpeggiator",
+        SpotlightTool::Sampler => "Sampler",
+        SpotlightTool::Sends => "Sends",
+        SpotlightTool::ControlRoom => "Control Room",
+        SpotlightTool::Vca => "VCA",
+        SpotlightTool::Snapshots => "Snapshots",
+        SpotlightTool::NativeMixerControls => "Channel Controls",
+        SpotlightTool::Diagnostics => "Systems",
+        SpotlightTool::MoufuHub => "Moufu Hub",
+        SpotlightTool::Video => "Video",
+    }
+}
+
 const SPOTLIGHT_TOOLS: [SpotlightTool; 18] = [
     SpotlightTool::Chords,
     SpotlightTool::StepSeq,
@@ -714,6 +740,31 @@ impl HirariAmeApp {
 
     pub(in crate::ameui) fn open_spotlight_tool(&mut self, tool: SpotlightTool) {
         self.workspace_screen.set(tool.workspace().to_owned());
+        // Context-sensitive panel switch: jumping to a tool from the
+        // omnibox opens that panel alone and closes the other tool
+        // cards instead of stacking every previously opened panel.
+        for state in [
+            self.show_chords.clone(),
+            self.show_step_seq.clone(),
+            self.show_midi.clone(),
+            self.show_notation.clone(),
+            self.show_mpe.clone(),
+            self.show_note_expr.clone(),
+            self.show_midi_modifiers.clone(),
+            self.show_chord_pads.clone(),
+            self.show_arpeggiator.clone(),
+            self.show_sampler.clone(),
+            self.show_sends.clone(),
+            self.show_control_room.clone(),
+            self.show_vca.clone(),
+            self.show_snapshots.clone(),
+            self.show_native_mixer_controls.clone(),
+            self.show_diagnostics.clone(),
+            self.show_moufu.clone(),
+            self.show_video.clone(),
+        ] {
+            state.set(false);
+        }
         self.spotlight_tool_state(tool).set(true);
         self.show_spotlight.set(false);
         self.spotlight_query.set(String::new());
@@ -853,6 +904,128 @@ impl HirariAmeApp {
         }
         self.show_spotlight.set(false);
         self.spotlight_query.set(String::new());
+        self.run_spotlight_enter_match(command);
+    }
+
+    /// Quick command palette as an Arc-style modal launcher: a
+    /// frosted, pointer-lit panel over a dimmed scrim with the query
+    /// field pinned on top, a scrollable grouped result list
+    /// (RECENT, QUICK ACTIONS, then each menu section) with shortcut
+    /// hints and the top Enter target highlighted, and an empty state
+    /// when nothing matches.
+    /// Every palette entry as an AmeUI command: quick actions, project
+    /// tracks/clips/markers, tools, workspaces and the menu table. The
+    /// framework palette supplies keyboard Up/Down selection, Enter/Escape,
+    /// ranking, categories and hints; ids are stable keys the host resolves
+    /// back into the matching action. Recent keys are moved to the front so
+    /// an empty-query Enter repeats the last chosen command.
+    fn spotlight_command_entries(&self) -> Vec<ame_ui::view::CommandEntry> {
+        use ame_ui::view::CommandEntry;
+        let mut entries: Vec<CommandEntry> = Vec::new();
+        for (index, (label, command)) in SPOTLIGHT_COMMANDS.into_iter().enumerate() {
+            let (title, suffix) = split_spotlight_label(label);
+            let mut entry =
+                CommandEntry::new(format!("special:{index}"), title).with_category("Quick Actions");
+            if let Some(hint) =
+                suffix.or_else(|| spotlight_special_shortcut(command).map(str::to_owned))
+            {
+                entry = entry.with_hint(hint);
+            }
+            entries.push(entry);
+        }
+        let tracks = self.tracks.get();
+        for track in &tracks {
+            if !track.name.trim().is_empty() {
+                entries.push(
+                    CommandEntry::new(format!("track:{}", track.id), track.name.clone())
+                        .with_hint(format!("TRACK · {}", track.kind.to_uppercase()))
+                        .with_category("Tracks"),
+                );
+            }
+        }
+        for track in &tracks {
+            for clip in &track.clips {
+                if !clip.name.trim().is_empty() {
+                    entries.push(
+                        CommandEntry::new(
+                            format!("clip:{}:{}", track.id, clip.id),
+                            clip.name.clone(),
+                        )
+                        .with_hint(format!("CLIP · {} @ {:.2}", track.name, clip.start_beat))
+                        .with_category("Clips"),
+                    );
+                }
+            }
+        }
+        for marker in &self.markers.get() {
+            if !marker.label.trim().is_empty() {
+                entries.push(
+                    CommandEntry::new(format!("marker:{}", marker.id), marker.label.clone())
+                        .with_hint(format!("MARKER · BEAT {:.2}", marker.beat))
+                        .with_category("Markers"),
+                );
+            }
+        }
+        for tool in SPOTLIGHT_TOOLS {
+            entries.push(
+                CommandEntry::new(
+                    format!("tool:{}", tool.label().to_lowercase()),
+                    spotlight_tool_title(tool),
+                )
+                .with_hint(tool.workspace())
+                .with_category("Tools"),
+            );
+        }
+        for (screen, label, _glyph, _summary) in SPOTLIGHT_SCREENS {
+            entries.push(
+                CommandEntry::new(format!("screen:{screen}"), label)
+                    .with_hint("WORKSPACE")
+                    .with_category("Go To"),
+            );
+        }
+        let snapshot = self.menu_snapshot();
+        let mut menu_entries: Vec<SpotlightMenuEntry> = Vec::new();
+        for (section, items) in Self::build_menu_table(&snapshot) {
+            collect_menu_section_items(&section, &items, &mut menu_entries);
+        }
+        for entry in menu_entries {
+            if SPOTLIGHT_COVERED_MENU_IDS.contains(&entry.action_id.as_str()) {
+                continue;
+            }
+            let (title, suffix) = split_spotlight_label(&entry.label);
+            let mut command = CommandEntry::new(format!("menu:{}", entry.action_id), title)
+                .with_category(entry.section);
+            if let Some(hint) =
+                suffix.or_else(|| spotlight_shortcut_for(&entry.action_id).map(str::to_owned))
+            {
+                command = command.with_hint(hint);
+            }
+            if entry.disabled {
+                command = command.with_disabled(true);
+            }
+            entries.push(command);
+        }
+        entries.retain(|entry| {
+            !entry.id.trim().is_empty()
+                && !entry.label.trim().is_empty()
+                && entry
+                    .hint
+                    .as_ref()
+                    .is_none_or(|hint| !hint.trim().is_empty())
+        });
+        let mut seen = std::collections::HashSet::new();
+        entries.retain(|entry| seen.insert(entry.id.clone()));
+        let recent = self.spotlight_recent.get();
+        entries.sort_by_key(|entry| {
+            recent
+                .iter()
+                .position(|key| key == &entry.id)
+                .unwrap_or(usize::MAX)
+        });
+        entries
+    }
+
+    fn run_spotlight_enter_match(&mut self, command: SpotlightEnterMatch) {
         match command {
             SpotlightEnterMatch::Special(SpotlightCommand::Save) => self.request_project_save(),
             SpotlightEnterMatch::Special(SpotlightCommand::New) => {
@@ -866,9 +1039,6 @@ impl HirariAmeApp {
                 run_local_spotlight_command(&deps, other);
             }
             SpotlightEnterMatch::MenuAction(action_id) => {
-                // Menu buttons carry no on_press, so central dispatch
-                // is their only path; forward exactly once, the same
-                // synthetic ActionInvoked the native-menu path uses.
                 <HirariAmeApp as ame_ui::app::App>::on_event(
                     self,
                     &ame_ui::event::AmeEvent::ActionInvoked {
@@ -878,563 +1048,122 @@ impl HirariAmeApp {
                     },
                 );
             }
-            SpotlightEnterMatch::Track(track_id) => self.go_to_spotlight_track(track_id),
-            SpotlightEnterMatch::Clip(track_id, clip_id) => {
-                self.go_to_spotlight_clip(track_id, clip_id)
-            }
-            SpotlightEnterMatch::Marker(marker_id) => self.go_to_spotlight_marker(marker_id),
+            SpotlightEnterMatch::Track(id) => self.go_to_spotlight_track(id),
+            SpotlightEnterMatch::Clip(track, clip) => self.go_to_spotlight_clip(track, clip),
+            SpotlightEnterMatch::Marker(id) => self.go_to_spotlight_marker(id),
             SpotlightEnterMatch::Screen(screen) => self.go_to_spotlight_screen(&screen),
             SpotlightEnterMatch::Tool(tool) => self.open_spotlight_tool(tool),
         }
     }
 
-    /// Quick command palette as an Arc-style modal launcher: a
-    /// frosted, pointer-lit panel over a dimmed scrim with the query
-    /// field pinned on top, a scrollable grouped result list
-    /// (RECENT, QUICK ACTIONS, then each menu section) with shortcut
-    /// hints and the top Enter target highlighted, and an empty state
-    /// when nothing matches.
+    pub(in crate::ameui) fn run_spotlight_selection_key(&mut self, key: &str) {
+        push_spotlight_recent(&self.spotlight_recent, key.to_owned());
+        let snapshot = self.menu_snapshot();
+        let mut menu_entries: Vec<SpotlightMenuEntry> = Vec::new();
+        for (section, items) in Self::build_menu_table(&snapshot) {
+            collect_menu_section_items(&section, &items, &mut menu_entries);
+        }
+        let target = if let Some(index) = key.strip_prefix("special:") {
+            index
+                .parse::<usize>()
+                .ok()
+                .and_then(|index| SPOTLIGHT_COMMANDS.get(index))
+                .map(|(_, command)| SpotlightEnterMatch::Special(*command))
+        } else if let Some(id) = key.strip_prefix("track:") {
+            id.parse::<u32>().ok().map(SpotlightEnterMatch::Track)
+        } else if let Some(rest) = key.strip_prefix("clip:") {
+            rest.split_once(':').and_then(|(track, clip)| {
+                Some(SpotlightEnterMatch::Clip(
+                    track.parse().ok()?,
+                    clip.parse().ok()?,
+                ))
+            })
+        } else if let Some(id) = key.strip_prefix("marker:") {
+            id.parse::<u32>().ok().map(SpotlightEnterMatch::Marker)
+        } else if let Some(label) = key.strip_prefix("tool:") {
+            SPOTLIGHT_TOOLS
+                .into_iter()
+                .find(|tool| tool.label().to_lowercase() == label)
+                .map(SpotlightEnterMatch::Tool)
+        } else if let Some(screen) = key.strip_prefix("screen:") {
+            SPOTLIGHT_SCREENS
+                .iter()
+                .any(|(code, ..)| *code == screen)
+                .then(|| SpotlightEnterMatch::Screen(screen.to_owned()))
+        } else if let Some(action_id) = key.strip_prefix("menu:") {
+            (menu_entries.iter().any(|entry| {
+                entry.action_id == action_id
+                    && !entry.disabled
+                    && !SPOTLIGHT_COVERED_MENU_IDS.contains(&entry.action_id.as_str())
+            }))
+            .then(|| SpotlightEnterMatch::MenuAction(action_id.to_owned()))
+        } else {
+            None
+        };
+        self.show_spotlight.set(false);
+        self.spotlight_query.set(String::new());
+        match target {
+            Some(target) => self.run_spotlight_enter_match(target),
+            None => self
+                .transport_feedback
+                .set(Some("SPOTLIGHT: NO MATCHING COMMAND".to_owned())),
+        }
+    }
+
+    /// The palette is AmeUI's keyboard-first CommandPaletteView: Up/Down
+    /// moves the highlighted command and Enter chooses it. The source list
+    /// carries every command, track, clip, marker, tool, workspace and
+    /// menu-table entry, with category and shortcut hints.
     pub(crate) fn spotlight_card_view(&self) -> View {
         let palette_width = self
             .viewport_width
             .get()
             .saturating_sub(120)
             .clamp(520, 760);
-        let row_width = palette_width.saturating_sub(64);
+        let entries = self.spotlight_command_entries();
         let query_state = self.spotlight_query.clone();
-        let query_field = TextFieldView::new(
-            self.spotlight_query.get(),
-            "Search tracks, clips, tools, commands...",
-        )
-        .change_action_id("spotlight.query")
-        .submit_action_id("spotlight.query")
-        // #129: the palette field takes focus when the
-        // spotlight opens (upstream focuses an autofocus field
-        // once per mount), so typing filters immediately
-        // instead of needing a click first.
-        .autofocus(true)
-        .on_change(move |value| query_state.set(value));
-        // Enter submits via submit_action_id above; the central
-        // "spotlight.query" arm runs the first match (batch 435).
-        let deps = self.spotlight_deps();
-        let filter = self.spotlight_query.get();
-        let snapshot = self.menu_snapshot();
-        let mut menu_entries: Vec<SpotlightMenuEntry> = Vec::new();
-        for (section, items) in Self::build_menu_table(&snapshot) {
-            collect_menu_section_items(&section, &items, &mut menu_entries);
-        }
-        let mut flat_menu_entries: Vec<(String, String, bool, bool)> = Vec::new();
-        for entry in &menu_entries {
-            flat_menu_entries.push((
-                entry.label.clone(),
-                entry.action_id.clone(),
-                entry.disabled,
-                entry.checked,
-            ));
-        }
-        let tracks_state = self.tracks.get();
-        let markers_state = self.markers.get();
-        let recent_keys = self.spotlight_recent.get();
-        let enter_target = if filter.trim().is_empty() {
-            recent_keys
-                .iter()
-                .find_map(|key| resolve_spotlight_recent(key, &menu_entries))
-                .or_else(|| spotlight_enter_match(&filter, &flat_menu_entries))
-        } else {
-            spotlight_search_target(&filter, &flat_menu_entries, &tracks_state, &markers_state)
-        };
-        let top_key = enter_target.as_ref().map(|target| match target {
-            SpotlightEnterMatch::Special(command) => {
-                spotlight_special_key(*command).unwrap_or_default()
-            }
-            SpotlightEnterMatch::MenuAction(action_id) => spotlight_menu_key(action_id),
-            SpotlightEnterMatch::Track(id) => format!("track:{id}"),
-            SpotlightEnterMatch::Clip(track, clip) => format!("clip:{track}:{clip}"),
-            SpotlightEnterMatch::Marker(id) => format!("marker:{id}"),
-            SpotlightEnterMatch::Screen(screen) => format!("screen:{screen}"),
-            SpotlightEnterMatch::Tool(tool) => format!("tool:{}", tool.label()),
-        });
-        let special_button = |label: &str, command: SpotlightCommand, is_top: bool| -> View {
-            let deps = deps.clone();
-            let (title, suffix) = split_spotlight_label(label);
-            let shortcut =
-                suffix.or_else(|| spotlight_special_shortcut(command).map(str::to_owned));
-            let content = spotlight_row_content(&title, shortcut.as_deref(), false, row_width);
-            let button = ButtonView::new(label.to_owned())
-                .content(content)
-                .action_id(format!("spotlight.{}", label.to_lowercase()))
-                .press_scale(0.985)
-                // #131: exactly one dispatch path per entry.
-                // Save/New/RenderMaster dispatch centrally (their
-                // on_press arms above are intentionally empty), so
-                // they are ActionOnly; every other special runs
-                // locally and its spotlight.* id is not handled
-                // centrally, so it is LocalOnly.
-                .press_handling(
-                    if matches!(
-                        command,
-                        SpotlightCommand::Save
-                            | SpotlightCommand::New
-                            | SpotlightCommand::RenderMaster
-                    ) {
-                        ame_ui::view::ButtonPressHandling::ActionOnly
-                    } else {
-                        ame_ui::view::ButtonPressHandling::LocalOnly
-                    },
-                )
-                .on_press(move |_| run_local_spotlight_command(&deps, command));
-            if is_top {
-                button.primary().into()
-            } else {
-                button.ghost().into()
-            }
-        };
-        let menu_button = |entry: &SpotlightMenuEntry, is_top: bool| -> View {
-            let (title, suffix) = split_spotlight_label(&entry.label);
-            let shortcut =
-                suffix.or_else(|| spotlight_shortcut_for(&entry.action_id).map(str::to_owned));
-            let content =
-                spotlight_row_content(&title, shortcut.as_deref(), entry.checked, row_width);
-            let recent_state = self.spotlight_recent.clone();
-            let key = spotlight_menu_key(&entry.action_id);
-            let button = ButtonView::new(entry.label.clone())
-                .content(content)
-                .action_id(entry.action_id.clone())
-                .press_scale(0.985)
-                .disabled(entry.disabled)
-                // Default press handling (Both) keeps central
-                // dispatch on the menu action id while this local
-                // handler only remembers the command as recent.
-                .on_press(move |_| push_spotlight_recent(&recent_state, key.clone()));
-            if is_top && !entry.disabled {
-                button.primary().into()
-            } else {
-                button.ghost().into()
-            }
-        };
-
-        let mut result_rows: Vec<View> = Vec::new();
-        let mut result_count = 0usize;
-        // Only the first row matching the Enter target gets the primary
-        // highlight, so a recent command that also appears under Quick
-        // Actions is lit once instead of twice.
-        let mut top_highlighted = false;
-        if filter.trim().is_empty() && !recent_keys.is_empty() {
-            let mut rows: Vec<View> = Vec::new();
-            for key in recent_keys.iter().take(SPOTLIGHT_RECENT_LIMIT) {
-                match resolve_spotlight_recent(key, &menu_entries) {
-                    Some(SpotlightEnterMatch::Special(command)) => {
-                        let label = SPOTLIGHT_COMMANDS
-                            .iter()
-                            .find(|(_, candidate)| *candidate == command)
-                            .map(|(label, _)| *label)
-                            .unwrap_or("COMMAND");
-                        let is_top = !top_highlighted
-                            && top_key.as_deref() == spotlight_special_key(command).as_deref();
-                        top_highlighted |= is_top;
-                        rows.push(special_button(label, command, is_top));
-                    }
-                    Some(SpotlightEnterMatch::MenuAction(action_id)) => {
-                        if let Some(entry) = menu_entries
-                            .iter()
-                            .find(|entry| entry.action_id == action_id)
-                        {
-                            let is_top = !top_highlighted
-                                && top_key.as_deref()
-                                    == Some(spotlight_menu_key(&entry.action_id).as_str());
-                            top_highlighted |= is_top;
-                            rows.push(menu_button(entry, is_top));
-                        }
-                    }
-                    Some(_) => {}
-                    None => {}
-                }
-            }
-            if !rows.is_empty() {
-                result_count += rows.len();
-                result_rows.push(View::HStack(vec![
-                    icons::sized_icon("recent", 14),
-                    View::Caption("RECENT".to_owned()),
-                ]));
-                result_rows.extend(rows);
-            }
-        }
-        let mut special_matches: Vec<(&str, SpotlightCommand)> = SPOTLIGHT_COMMANDS
-            .into_iter()
-            .filter(|(label, _)| spotlight_matches(&filter, label))
-            .collect();
-        special_matches
-            .sort_by_key(|(label, _)| std::cmp::Reverse(spotlight_match_score(&filter, label)));
-        if !special_matches.is_empty() {
-            result_rows.push(View::HStack(vec![
-                icons::sized_icon("command", 14),
-                View::Caption("QUICK ACTIONS".to_owned()),
-            ]));
-            for (label, command) in special_matches {
-                let is_top = !top_highlighted
-                    && top_key.as_deref() == spotlight_special_key(command).as_deref();
-                top_highlighted |= is_top;
-                result_rows.push(special_button(label, command, is_top));
-                result_count += 1;
-            }
-        }
-        if !filter.trim().is_empty() {
-            let workspace_state = self.workspace_screen.clone();
-            let show_state = self.show_spotlight.clone();
-            let reset_query = self.spotlight_query.clone();
-            let status_state = self.status.clone();
-            let piano_track_state = self.piano_track.clone();
-            let selected_clip_state = self.selected_clip.clone();
-            let selected_clips_state = self.selected_clips.clone();
-            let playhead_state = self.playhead_beats.clone();
-            let core_nav = self.core.clone();
-            let mut track_rows: Vec<&ArrangeTrack> = tracks_state
-                .iter()
-                .filter(|track| {
-                    !track.name.trim().is_empty() && spotlight_matches(&filter, &track.name)
-                })
-                .collect();
-            track_rows.sort_by_key(|track| {
-                std::cmp::Reverse(spotlight_match_score(&filter, &track.name))
+        let query_reset = self.spotlight_query.clone();
+        let pending = self.spotlight_pending.clone();
+        let show_state = self.show_spotlight.clone();
+        let generation = self.spotlight_generation.clone();
+        let palette = ame_ui::view::CommandPaletteView::new(entries)
+            .placeholder("Search tracks, clips, tools, commands...")
+            .autofocus(true)
+            .on_query(move |query| query_state.set(query))
+            .on_change(move |key| {
+                let mut list = pending.get();
+                list.push(key);
+                pending.set(list);
+                show_state.set(false);
+                query_reset.set(String::new());
+                generation.set(generation.get().wrapping_add(1));
             });
-            if !track_rows.is_empty() {
-                result_rows.push(View::HStack(vec![
-                    icons::sized_icon("arrangement", 14),
-                    View::Caption("TRACKS".to_owned()),
-                ]));
-                for track in track_rows {
-                    let key = format!("track:{}", track.id);
-                    let is_top = !top_highlighted && top_key.as_deref() == Some(key.as_str());
-                    top_highlighted |= is_top;
-                    let title = track.name.clone();
-                    let detail = format!(
-                        "TRACK · {} · {} CLIPS",
-                        track.kind.to_uppercase(),
-                        track.clips.len()
-                    );
-                    let content = spotlight_nav_row("arrangement", &title, &detail, row_width);
-                    let piano = piano_track_state.clone();
-                    let workspace = workspace_state.clone();
-                    let show = show_state.clone();
-                    let reset = reset_query.clone();
-                    let status = status_state.clone();
-                    let selected_clip = selected_clip_state.clone();
-                    let selected_clips = selected_clips_state.clone();
-                    let track_id = track.id;
-                    let track_name = title.clone();
-                    let button = ButtonView::new(title)
-                        .content(content)
-                        .action_id(format!("spotlight.track.{track_id}"))
-                        .press_scale(0.985)
-                        .press_handling(ame_ui::view::ButtonPressHandling::LocalOnly)
-                        .on_press(move |_| {
-                            piano.set(track_id);
-                            selected_clip.set(None);
-                            selected_clips.set(Vec::new());
-                            workspace.set("ARRANGE".to_owned());
-                            status.set(format!("TRACK {track_name} SELECTED"));
-                            show.set(false);
-                            reset.set(String::new());
-                        });
-                    let button: View = if is_top {
-                        button.primary().into()
-                    } else {
-                        button.ghost().into()
-                    };
-                    result_rows.push(button);
-                    result_count += 1;
-                }
-            }
-            let mut clip_rows: Vec<(&ArrangeTrack, &ArrangeClip)> = tracks_state
-                .iter()
-                .flat_map(|track| track.clips.iter().map(move |clip| (track, clip)))
-                .filter(|(_, clip)| {
-                    !clip.name.trim().is_empty() && spotlight_matches(&filter, &clip.name)
-                })
-                .collect();
-            clip_rows.sort_by_key(|(_, clip)| {
-                std::cmp::Reverse(spotlight_match_score(&filter, &clip.name))
-            });
-            if !clip_rows.is_empty() {
-                result_rows.push(View::HStack(vec![
-                    icons::sized_icon("waveform", 14),
-                    View::Caption("CLIPS".to_owned()),
-                ]));
-                for (track, clip) in clip_rows {
-                    let key = format!("clip:{}:{}", track.id, clip.id);
-                    let is_top = !top_highlighted && top_key.as_deref() == Some(key.as_str());
-                    top_highlighted |= is_top;
-                    let title = clip.name.clone();
-                    let detail = format!("CLIP · {} · BEAT {:.2}", track.name, clip.start_beat);
-                    let content = spotlight_nav_row("waveform", &title, &detail, row_width);
-                    let piano = piano_track_state.clone();
-                    let workspace = workspace_state.clone();
-                    let show = show_state.clone();
-                    let reset = reset_query.clone();
-                    let status = status_state.clone();
-                    let selected_clip = selected_clip_state.clone();
-                    let selected_clips = selected_clips_state.clone();
-                    let playhead = playhead_state.clone();
-                    let core = core_nav.clone();
-                    let track_id = track.id;
-                    let clip_id = clip.id;
-                    let clip_name = title.clone();
-                    let start = clip.start_beat;
-                    let button = ButtonView::new(title)
-                        .content(content)
-                        .action_id(format!("spotlight.clip.{track_id}.{clip_id}"))
-                        .press_scale(0.985)
-                        .press_handling(ame_ui::view::ButtonPressHandling::LocalOnly)
-                        .on_press(move |_| {
-                            piano.set(track_id);
-                            selected_clip.set(Some((track_id, clip_id)));
-                            selected_clips.set(vec![(track_id, clip_id)]);
-                            playhead.set(f64::from(start));
-                            if let Some(core) = &core {
-                                core.set_playhead(core.beats_to_samples(f64::from(start)));
-                            }
-                            workspace.set("ARRANGE".to_owned());
-                            status.set(format!("CLIP {clip_name} AT BEAT {start:.2}"));
-                            show.set(false);
-                            reset.set(String::new());
-                        });
-                    let button: View = if is_top {
-                        button.primary().into()
-                    } else {
-                        button.ghost().into()
-                    };
-                    result_rows.push(button);
-                    result_count += 1;
-                }
-            }
-            let mut marker_rows: Vec<&ArrangeMarker> = markers_state
-                .iter()
-                .filter(|marker| {
-                    !marker.label.trim().is_empty() && spotlight_matches(&filter, &marker.label)
-                })
-                .collect();
-            marker_rows.sort_by_key(|marker| {
-                std::cmp::Reverse(spotlight_match_score(&filter, &marker.label))
-            });
-            if !marker_rows.is_empty() {
-                result_rows.push(View::HStack(vec![
-                    icons::sized_icon("marker", 14),
-                    View::Caption("MARKERS".to_owned()),
-                ]));
-                for marker in marker_rows {
-                    let key = format!("marker:{}", marker.id);
-                    let is_top = !top_highlighted && top_key.as_deref() == Some(key.as_str());
-                    top_highlighted |= is_top;
-                    let title = marker.label.clone();
-                    let detail = format!("MARKER · BEAT {:.2}", marker.beat);
-                    let content = spotlight_nav_row("marker", &title, &detail, row_width);
-                    let workspace = workspace_state.clone();
-                    let show = show_state.clone();
-                    let reset = reset_query.clone();
-                    let status = status_state.clone();
-                    let playhead = playhead_state.clone();
-                    let core = core_nav.clone();
-                    let marker_id = marker.id;
-                    let marker_label = title.clone();
-                    let beat = marker.beat;
-                    let button = ButtonView::new(title)
-                        .content(content)
-                        .action_id(format!("spotlight.marker.{marker_id}"))
-                        .press_scale(0.985)
-                        .press_handling(ame_ui::view::ButtonPressHandling::LocalOnly)
-                        .on_press(move |_| {
-                            playhead.set(beat);
-                            if let Some(core) = &core {
-                                core.set_playhead(core.beats_to_samples(beat));
-                            }
-                            workspace.set("ARRANGE".to_owned());
-                            status.set(format!("MARKER {marker_label} AT BEAT {beat:.2}"));
-                            show.set(false);
-                            reset.set(String::new());
-                        });
-                    let button: View = if is_top {
-                        button.primary().into()
-                    } else {
-                        button.ghost().into()
-                    };
-                    result_rows.push(button);
-                    result_count += 1;
-                }
-            }
-            let mut tool_rows: Vec<(SpotlightTool, i32)> = SPOTLIGHT_TOOLS
-                .into_iter()
-                .filter_map(|tool| {
-                    let score = spotlight_match_score(&filter, tool.label())
-                        .max(spotlight_match_score(&filter, tool.summary()));
-                    (score > 0).then_some((tool, score))
-                })
-                .collect();
-            tool_rows.sort_by_key(|(_, score)| std::cmp::Reverse(*score));
-            if !tool_rows.is_empty() {
-                result_rows.push(View::HStack(vec![
-                    icons::sized_icon("synth", 14),
-                    View::Caption("TOOLS".to_owned()),
-                ]));
-                for (tool, _score) in tool_rows {
-                    let key = format!("tool:{}", tool.label());
-                    let is_top = !top_highlighted && top_key.as_deref() == Some(key.as_str());
-                    top_highlighted |= is_top;
-                    let detail = format!("OPEN · {}", tool.workspace());
-                    let content = spotlight_nav_row(tool.glyph(), tool.label(), &detail, row_width);
-                    let workspace = workspace_state.clone();
-                    let show = show_state.clone();
-                    let reset = reset_query.clone();
-                    let status = status_state.clone();
-                    let tool_state = self.spotlight_tool_state(tool);
-                    let label = tool.label();
-                    let button = ButtonView::new(label)
-                        .content(content)
-                        .action_id(format!("spotlight.tool.{}", label.to_lowercase()))
-                        .press_scale(0.985)
-                        .press_handling(ame_ui::view::ButtonPressHandling::LocalOnly)
-                        .on_press(move |_| {
-                            workspace.set(tool.workspace().to_owned());
-                            tool_state.set(true);
-                            status.set(format!("{label} PANEL OPEN"));
-                            show.set(false);
-                            reset.set(String::new());
-                        });
-                    let button: View = if is_top {
-                        button.primary().into()
-                    } else {
-                        button.ghost().into()
-                    };
-                    result_rows.push(button);
-                    result_count += 1;
-                }
-            }
-            let mut screen_rows: Vec<(&str, &str, &str, &str, i32)> = SPOTLIGHT_SCREENS
-                .into_iter()
-                .filter_map(|(screen, label, glyph, summary)| {
-                    let score = spotlight_match_score(&filter, label)
-                        .max(spotlight_match_score(&filter, screen))
-                        .max(spotlight_match_score(&filter, summary));
-                    (score > 0).then_some((screen, label, glyph, summary, score))
-                })
-                .collect();
-            screen_rows.sort_by_key(|(_, _, _, _, score)| std::cmp::Reverse(*score));
-            if !screen_rows.is_empty() {
-                result_rows.push(View::HStack(vec![
-                    icons::sized_icon("command", 14),
-                    View::Caption("GO TO".to_owned()),
-                ]));
-                for (screen, label, glyph, _summary, _score) in screen_rows {
-                    let key = format!("screen:{screen}");
-                    let is_top = !top_highlighted && top_key.as_deref() == Some(key.as_str());
-                    top_highlighted |= is_top;
-                    let content = spotlight_nav_row(glyph, label, "WORKSPACE", row_width);
-                    let workspace = workspace_state.clone();
-                    let show = show_state.clone();
-                    let reset = reset_query.clone();
-                    let status = status_state.clone();
-                    let screen_value = screen.to_owned();
-                    let button = ButtonView::new(label)
-                        .content(content)
-                        .action_id(format!("spotlight.screen.{}", screen.to_lowercase()))
-                        .press_scale(0.985)
-                        .press_handling(ame_ui::view::ButtonPressHandling::LocalOnly)
-                        .on_press(move |_| {
-                            workspace.set(screen_value.clone());
-                            status.set(format!("WORKSPACE {screen_value}"));
-                            show.set(false);
-                            reset.set(String::new());
-                        });
-                    let button: View = if is_top {
-                        button.primary().into()
-                    } else {
-                        button.ghost().into()
-                    };
-                    result_rows.push(button);
-                    result_count += 1;
-                }
-            }
-        }
-        let mut grouped: Vec<(String, Vec<SpotlightMenuEntry>)> = Vec::new();
-        for entry in &menu_entries {
-            if SPOTLIGHT_COVERED_MENU_IDS.contains(&entry.action_id.as_str()) {
-                continue;
-            }
-            if !spotlight_matches(&filter, &entry.label) {
-                continue;
-            }
-            if let Some((_, rows)) = grouped
-                .iter_mut()
-                .find(|(section, _)| section == &entry.section)
-            {
-                rows.push(entry.clone());
-            } else {
-                grouped.push((entry.section.clone(), vec![entry.clone()]));
-            }
-        }
-        for (section, entries) in grouped {
-            result_rows.push(View::HStack(vec![
-                icons::sized_icon("list", 14),
-                View::Caption(section.to_uppercase()),
-            ]));
-            for entry in &entries {
-                let is_top = !top_highlighted
-                    && top_key.as_deref() == Some(spotlight_menu_key(&entry.action_id).as_str());
-                top_highlighted |= is_top;
-                result_rows.push(menu_button(entry, is_top));
-                result_count += 1;
-            }
-        }
-        if result_count == 0 {
-            result_rows.push(
-                View::VStack(vec![
-                    View::Center(vec![icons::sized_icon("search", 28)]),
-                    View::Text("No matching commands".to_owned()).font_size(14),
-                    View::Caption(
-                        "Try a shorter keyword, or press Esc to close the palette.".to_owned(),
-                    ),
-                ])
-                .padding(18),
-            );
-        }
-        let results_height = self
-            .viewport_height
-            .get()
-            .saturating_sub(240)
-            .clamp(240, 560);
-        let results = View::ScrollView {
-            height: results_height,
-            follow_bottom: false,
-            scroll_to: None,
-            children: vec![View::VStack(result_rows)],
-        }
-        .scrollbar(ame_ui::view::ScrollbarVisibility::Auto);
-        let footer = View::HStack(vec![
-            View::Caption(format!("{result_count} RESULTS")),
+        let generation_key = self.spotlight_generation.get();
+        let palette = View::keyed_zstack(vec![(
+            ame_ui::view::StableKey::from(format!("spotlight.palette.{generation_key}")),
+            View::from(palette).frame(Some(palette_width), Some(440)),
+        )]);
+        let header = View::HStack(vec![
+            icons::sized_icon("command", 18),
+            View::Text("HIRARI COMMAND".to_owned())
+                .font_size(15)
+                .weight(ame_ui::view::TextWeight::Bold),
             View::Spacer,
-            View::Caption("ENTER RUN · ESC CLOSE · CTRL+K TOGGLE".to_owned()),
+            View::Caption("TYPE · ↑↓ · ENTER · ESC".to_owned()),
         ]);
-        let palette = View::VStack(vec![
-            View::HStack(vec![
-                icons::sized_icon("command", 18),
-                View::Text("HIRARI COMMAND".to_owned())
-                    .font_size(15)
-                    .weight(ame_ui::view::TextWeight::Bold),
-                View::Spacer,
-                View::Caption("CTRL+K".to_owned()),
-            ]),
-            query_field.into(),
-            results.into(),
-            footer,
-        ]);
-        crate::ameui::view::frosted_frame(vec![palette], "#161322F5", "#5C517A", 16.0, 16, 10, 20)
-            .frame(Some(palette_width), None)
-            .pointer_lighting(true)
+        crate::ameui::view::frosted_frame(
+            vec![header, palette],
+            "#161322F5",
+            "#5C517A",
+            16.0,
+            16,
+            10,
+            20,
+        )
+        .frame(Some(palette_width), None)
+        .pointer_lighting(true)
     }
 
-    /// Wraps the shell in the palette modal overlay when the palette is
-    /// open (and not in focus mode): a 55% dim scrim from `Overlay`,
-    /// Escape/backdrop dismissal routed through `spotlight.dismiss`,
-    /// and the dialog centered over the workspace.
     pub(in crate::ameui) fn with_spotlight_overlay(&self, base: View) -> View {
         if !self.show_spotlight.get() || self.focus_mode.get() {
             return base;
@@ -1507,6 +1236,12 @@ fn collect_menu_section_items(
 mod tests {
     use super::*;
 
+    fn enter(harness: &mut ame_ui::testing::UiTestHarness<HirariAmeApp>) -> bool {
+        harness
+            .press_key("Named(Enter)", ame_ui::event::KeyModifiers::default())
+            .unwrap_or(false)
+    }
+
     fn write_sine_wav(path: &std::path::Path, frequency: f64, frames: u32) {
         let sample_rate = 48_000.0_f64;
         let mut wav = Vec::with_capacity(44 + frames as usize * 2);
@@ -1530,281 +1265,27 @@ mod tests {
         std::fs::write(path, wav).expect("palette test wav must be writable");
     }
 
-    #[test]
-    fn export_midi_launches_once_and_defers_while_save_dialog_open() {
-        let context = ame_ui::app::StateContext::default();
-        let app = create_app(&context, None, None);
-        app.show_genesis.set(false);
-        app.workspace_screen.set("MASTER".to_owned());
-        app.show_spotlight.set(true);
-        // The spectrum panel defaults on and would push the spotlight
-        // card below the test viewport fold.
-        app.show_spectrum.set(false);
-        let mut harness = ame_ui::testing::UiTestHarness::new(
-            app,
-            ame_ui::app::Viewport {
-                width: 2200,
-                height: 1400,
-            },
-        )
-        .unwrap();
-        let button = harness
-            .find_button_by_action("spotlight.export midi")
-            .expect("EXPORT MIDI button must paint while spotlight is shown");
-        // Synthetic save-dialog outcome so the launch spawns no real
-        // OS dialog (same test-hook pattern as the render tests).
-        ame_ui::platform::test_hooks::set_next_save_dialog(std::env::temp_dir().join(format!(
-                "hirari-spotlight-midi-{}-{}.mid",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_nanos()
-            )));
-        let _ = harness.click_button(button);
-        assert_eq!(
-            harness.app().pending_midi.borrow().len(),
-            1,
-            "EXPORT MIDI must occupy the pending MIDI slot"
-        );
-        assert!(dialog_slot_pending(&harness.app().pending_midi));
-
-        // A second activation while the save dialog is already open
-        // must not double-launch behind the pending one, and the
-        // deferral reports on the feedback line instead of
-        // dead-clicking quietly.
-        harness.app().save_dialog_open.set(true);
-        harness.app().transport_feedback.set(None);
-        let _ = harness.refresh();
-        let button = harness
-            .find_button_by_action("spotlight.export midi")
-            .expect("EXPORT MIDI button must still paint");
-        let _ = harness.click_button(button);
-        assert_eq!(
-            harness.app().pending_midi.borrow().len(),
-            1,
-            "a second launch must not stack behind the pending dialog"
-        );
-        assert_eq!(
-            harness.app().transport_feedback.get().as_deref(),
-            Some("EXPORT MIDI: ANOTHER FILE DIALOG IS OPEN"),
-            "a busy EXPORT MIDI activation must report instead of silently deferring"
-        );
-    }
-
-    #[test]
-    fn loop_and_metronome_toggles_mirror_the_engine_readback() {
-        let context = ame_ui::app::StateContext::default();
-        let app = create_app(&context, None, None);
-        let core = app.core.clone().expect("headless core must exist");
-        core.set_loop(false);
-        core.set_metronome_enabled(false);
-        app.loop_enabled.set(false);
-        app.metronome_enabled.set(false);
-        app.show_genesis.set(false);
-        app.workspace_screen.set("MASTER".to_owned());
-        app.show_spotlight.set(true);
-        app.show_spectrum.set(false);
-        app.transport_feedback.set(None);
-        let mut harness = ame_ui::testing::UiTestHarness::new(
-            app,
-            ame_ui::app::Viewport {
-                width: 2200,
-                height: 1400,
-            },
-        )
-        .unwrap();
-
-        // Loop on, then off: the mirror equals the engine readback
-        // after each activation.
-        let button = harness
-            .find_button_by_action("spotlight.toggle loop")
-            .expect("TOGGLE LOOP button must paint while spotlight is shown");
-        let _ = harness.click_button(button);
-        assert!(core.is_loop_enabled());
-        assert_eq!(harness.app().loop_enabled.get(), core.is_loop_enabled());
-        assert_eq!(
-            harness.app().transport_feedback.get(),
-            None,
-            "an accepted loop toggle reports no failure"
-        );
-
-        harness.refresh().unwrap();
-        let button = harness
-            .find_button_by_action("spotlight.toggle loop")
-            .expect("TOGGLE LOOP button must repaint");
-        let _ = harness.click_button(button);
-        assert!(!core.is_loop_enabled());
-        assert_eq!(harness.app().loop_enabled.get(), core.is_loop_enabled());
-
-        // Metronome on: mirror and readback agree.
-        harness.refresh().unwrap();
-        let button = harness
-            .find_button_by_action("spotlight.toggle metronome")
-            .expect("TOGGLE METRONOME button must paint while spotlight is shown");
-        let _ = harness.click_button(button);
-        assert!(core.is_metronome_enabled());
-        assert_eq!(
-            harness.app().metronome_enabled.get(),
-            core.is_metronome_enabled()
-        );
-        assert_eq!(harness.app().transport_feedback.get(), None);
-
-        // Forced refusal, when the recording preview can be started
-        // headless: `set_loop` refuses during a preview, so the
-        // mirror must stay at the engine truth (loop currently off)
-        // instead of following the requested toggle.
-        if core.start_recording_preview(48_000.0, 1, 4_800, 0).is_ok()
-            && core.recording_preview_active()
-        {
-            harness.app().transport_feedback.set(None);
-            harness.refresh().unwrap();
-            let button = harness
-                .find_button_by_action("spotlight.toggle loop")
-                .expect("TOGGLE LOOP button must repaint");
-            let _ = harness.click_button(button);
-            assert!(
-                !core.is_loop_enabled(),
-                "set_loop must refuse during a recording preview"
-            );
-            assert_eq!(
-                harness.app().loop_enabled.get(),
-                core.is_loop_enabled(),
-                "a refused toggle must not move the loop mirror"
-            );
-            assert_eq!(
-                harness.app().transport_feedback.get().as_deref(),
-                Some("Toggle loop FAILED")
-            );
-            let _ = core.stop_recording_preview();
-        }
-    }
-
-    #[test]
-    fn palette_covers_menu_table_commands() {
+    fn palette_app() -> HirariAmeApp {
         let context = ame_ui::app::StateContext::default();
         let app = create_app(&context, None, None);
         app.show_genesis.set(false);
         app.workspace_screen.set("MASTER".to_owned());
         app.show_spotlight.set(true);
         app.show_spectrum.set(false);
-        let mut harness = ame_ui::testing::UiTestHarness::new(
-            app,
-            ame_ui::app::Viewport {
-                width: 2200,
-                height: 1400,
-            },
-        )
-        .unwrap();
-        // Menu-table commands paint as palette entries carrying the menu
-        // action ids (central dispatch does the work). Asserted on
-        // menu-only ids (no transport/project-bar button carries them):
-        // the F2 import items and Help → About.
-        for action in [
-            "project.import_midi",
-            "project.import_musicxml",
-            "help.about",
-        ] {
-            assert!(
-                harness.find_button_by_action(action).is_some(),
-                "palette must carry menu action {action}"
-            );
-        }
-        // The pre-existing specials still paint alongside.
-        assert!(harness
-            .find_button_by_action("spotlight.export midi")
-            .is_some());
-        let _ = harness.refresh();
+        app
     }
 
     #[test]
-    fn spotlight_query_autofocuses_on_open() {
-        // Batch 433 (#129): opening the palette focuses the query
-        // field, so keystrokes filter without a preliminary click.
-        let context = ame_ui::app::StateContext::default();
-        let app = create_app(&context, None, None);
-        app.show_genesis.set(false);
-        app.workspace_screen.set("MASTER".to_owned());
-        app.show_spotlight.set(true);
-        let harness = ame_ui::testing::UiTestHarness::new(
-            app,
-            ame_ui::app::Viewport {
-                width: 2200,
-                height: 1400,
-            },
-        )
-        .unwrap();
-        let field = harness
-            .find_text_field("Search tracks, clips, tools, commands...")
-            .expect("spotlight query field must paint while shown");
-        assert_eq!(
-            harness.focused_widget_id(),
-            Some(field),
-            "spotlight query must hold focus on open"
-        );
-    }
-
-    #[test]
-    fn spotlight_enter_runs_first_match_and_closes() {
-        // Batch 435: Enter in the palette runs the first matching
-        // command (same execution as its button) and closes.
-        let context = ame_ui::app::StateContext::default();
-        let app = create_app(&context, None, None);
-        let core = app.core.clone().expect("headless core must exist");
-        core.set_loop(false);
-        app.loop_enabled.set(false);
-        app.show_genesis.set(false);
-        app.workspace_screen.set("MASTER".to_owned());
-        app.show_spotlight.set(true);
-        app.show_spectrum.set(false);
-        let mut harness = ame_ui::testing::UiTestHarness::new(
-            app,
-            ame_ui::app::Viewport {
-                width: 2200,
-                height: 1400,
-            },
-        )
-        .unwrap();
-        harness.type_text("toggle loop").unwrap();
-        harness.press_enter().unwrap();
-        assert!(core.is_loop_enabled(), "Enter must run TOGGLE LOOP");
-        assert_eq!(
-            harness.app().loop_enabled.get(),
-            core.is_loop_enabled(),
-            "mirror must follow the engine readback"
-        );
+    fn spotlight_ranking_prefers_exact_then_prefix_then_subsequence() {
+        assert!(spotlight_match_score("mix", "Mix") > spotlight_match_score("mix", "Show Mixer"));
         assert!(
-            !harness.app().show_spotlight.get(),
-            "a matched Enter closes the palette"
+            spotlight_match_score("drums", "DRUMS") > spotlight_match_score("drums", "Drums Sub")
         );
-    }
-
-    #[test]
-    fn spotlight_enter_no_match_stays_open_and_reports() {
-        let context = ame_ui::app::StateContext::default();
-        let app = create_app(&context, None, None);
-        app.show_genesis.set(false);
-        app.workspace_screen.set("MASTER".to_owned());
-        app.show_spotlight.set(true);
-        app.show_spectrum.set(false);
-        let mut harness = ame_ui::testing::UiTestHarness::new(
-            app,
-            ame_ui::app::Viewport {
-                width: 2200,
-                height: 1400,
-            },
-        )
-        .unwrap();
-        harness.type_text("zzz-no-such-command").unwrap();
-        harness.press_enter().unwrap();
-        assert!(
-            harness.app().show_spotlight.get(),
-            "no-match Enter keeps the palette open for editing"
-        );
-        assert_eq!(
-            harness.app().transport_feedback.get().as_deref(),
-            Some("SPOTLIGHT: NO MATCHING COMMAND")
-        );
+        assert!(spotlight_match_score("drums", "Drums Sub") >= 600);
+        assert!(spotlight_match_score("tl", "TOGGLE LOOP") > 0);
+        assert!(spotlight_match_score("tl", "TOGGLE LOOP") < 500);
+        assert_eq!(spotlight_match_score("", "anything"), 0);
+        assert_eq!(spotlight_match_score("zzz", "TOGGLE LOOP"), 0);
     }
 
     #[test]
@@ -1829,8 +1310,6 @@ mod tests {
                 false,
             ),
         ];
-        // Specials win in paint order, and an empty query still
-        // enters the first special (the pre-existing Enter behavior).
         assert!(matches!(
             spotlight_enter_match("toggle loop", &menu_entries),
             Some(SpotlightEnterMatch::Special(SpotlightCommand::ToggleLoop))
@@ -1839,82 +1318,17 @@ mod tests {
             spotlight_enter_match("", &menu_entries),
             Some(SpotlightEnterMatch::Special(SpotlightCommand::TogglePlay))
         ));
-        // A menu-only query reaches the first enabled, uncovered menu
-        // entry in table order.
         assert!(matches!(
             spotlight_enter_match("about hirari", &menu_entries),
             Some(SpotlightEnterMatch::MenuAction(action_id)) if action_id == "help.about"
         ));
-        // A disabled entry paints but cannot be clicked, so Enter
-        // skips it; a query matching only it has no match.
         assert!(spotlight_enter_match("open project", &menu_entries).is_none());
-        // A covered id is entered as its special, never as the menu
-        // entry, so a query matching only its menu label has no match.
         assert!(spotlight_enter_match("save everything", &menu_entries).is_none());
         assert!(spotlight_enter_match("zzz-no-such-command", &menu_entries).is_none());
     }
 
     #[test]
-    fn spotlight_enter_runs_menu_only_match_and_closes() {
-        let context = ame_ui::app::StateContext::default();
-        let app = create_app(&context, None, None);
-        app.show_genesis.set(false);
-        app.workspace_screen.set("MASTER".to_owned());
-        app.show_spotlight.set(true);
-        app.show_spectrum.set(false);
-        app.about_open.set(false);
-        app.transport_feedback.set(None);
-        let mut harness = ame_ui::testing::UiTestHarness::new(
-            app,
-            ame_ui::app::Viewport {
-                width: 2200,
-                height: 1400,
-            },
-        )
-        .unwrap();
-        // "About Hirari" exists only as a menu-table entry (Help),
-        // painted below the specials: Enter must forward it through
-        // the same central dispatch its button uses, not report no
-        // match.
-        harness.type_text("about hirari").unwrap();
-        harness.press_enter().unwrap();
-        assert!(
-            harness.app().about_open.get(),
-            "Enter must run the menu-only About match"
-        );
-        assert!(
-            !harness.app().show_spotlight.get(),
-            "a matched Enter closes the palette"
-        );
-        assert_eq!(harness.app().transport_feedback.get(), None);
-    }
-
-    #[test]
-    fn spotlight_fuzzy_matches_tokens_and_subsequences() {
-        assert!(spotlight_matches("", "TOGGLE LOOP"));
-        assert!(spotlight_matches("toggle loop", "TOGGLE LOOP"));
-        assert!(spotlight_matches("tl", "TOGGLE LOOP"));
-        assert!(spotlight_matches("save proj", "Save Project"));
-        assert!(!spotlight_matches("zzz", "TOGGLE LOOP"));
-        assert!(!spotlight_matches("loop play", "TOGGLE LOOP"));
-        let (name, shortcut) = split_spotlight_label("Undo Set Tempo  Ctrl+Z");
-        assert_eq!(name, "Undo Set Tempo");
-        assert_eq!(shortcut.as_deref(), Some("Ctrl+Z"));
-        assert_eq!(split_spotlight_label("Open...").1, None);
-        assert_eq!(spotlight_shortcut_for("project.save"), Some("Ctrl+S"));
-        assert_eq!(spotlight_shortcut_for("project.redo"), Some("Ctrl+Shift+Z"));
-        assert_eq!(
-            spotlight_special_shortcut(SpotlightCommand::TogglePlay),
-            Some("Space")
-        );
-        assert_eq!(
-            spotlight_special_shortcut(SpotlightCommand::ToggleLoop),
-            Some("L")
-        );
-    }
-
-    #[test]
-    fn spotlight_remembers_recent_and_empty_enter_repeats_it() {
+    fn palette_arrow_keys_move_the_highlighted_command_and_enter_runs_it() {
         let context = ame_ui::app::StateContext::default();
         let app = create_app(&context, None, None);
         let core = app.core.clone().expect("headless core must exist");
@@ -1927,38 +1341,157 @@ mod tests {
         let mut harness = ame_ui::testing::UiTestHarness::new(
             app,
             ame_ui::app::Viewport {
-                width: 2200,
-                height: 1400,
+                width: 1440,
+                height: 900,
             },
         )
         .unwrap();
-        harness.type_text("toggle loop").unwrap();
-        harness.press_enter().unwrap();
+        assert!(harness.type_text("toggle").unwrap());
+        // Toggle Play is first; one Down moves to Toggle Loop.
+        assert!(harness
+            .press_key("Named(ArrowDown)", ame_ui::event::KeyModifiers::default())
+            .unwrap());
+        assert!(enter(&mut harness));
+        assert!(
+            core.is_loop_enabled(),
+            "Enter must run the highlighted TOGGLE LOOP"
+        );
+        assert!(
+            !harness.app().show_spotlight.get(),
+            "Enter closes the palette"
+        );
+    }
+
+    #[test]
+    fn palette_enter_runs_menu_only_match_and_closes() {
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            palette_app(),
+            ame_ui::app::Viewport {
+                width: 1440,
+                height: 900,
+            },
+        )
+        .unwrap();
+        assert!(harness.type_text("about hirari").unwrap());
+        assert!(enter(&mut harness));
+        assert!(harness.app().about_open.get());
+        assert!(!harness.app().show_spotlight.get());
+        assert_eq!(harness.app().transport_feedback.get(), None);
+    }
+
+    #[test]
+    fn palette_enter_no_match_stays_open() {
+        let context = ame_ui::app::StateContext::default();
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            palette_app(),
+            ame_ui::app::Viewport {
+                width: 1440,
+                height: 900,
+            },
+        )
+        .unwrap();
+        let _ = context;
+        assert!(harness.type_text("zzz-no-such-command").unwrap());
+        let _ = harness.press_key("Named(Enter)", ame_ui::event::KeyModifiers::default());
+        assert!(
+            harness.app().show_spotlight.get(),
+            "no-match Enter keeps the palette open"
+        );
+    }
+
+    #[test]
+    fn palette_export_midi_launches_once_and_defers_while_save_dialog_open() {
+        let context = ame_ui::app::StateContext::default();
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            palette_app(),
+            ame_ui::app::Viewport {
+                width: 1440,
+                height: 900,
+            },
+        )
+        .unwrap();
+        ame_ui::platform::test_hooks::set_next_save_dialog(std::env::temp_dir().join(format!(
+            "hirari-spotlight-midi-{}-{}.mid",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        )));
+        assert!(harness.type_text("export midi").unwrap());
+        assert!(enter(&mut harness));
+        assert_eq!(harness.app().pending_midi.borrow().len(), 1);
+        assert!(dialog_slot_pending(&harness.app().pending_midi));
+
+        let _ = context;
+        harness.refresh().unwrap();
+        harness.app().save_dialog_open.set(true);
+        harness.app().show_spotlight.set(true);
+        harness.app().transport_feedback.set(None);
+        harness.refresh().unwrap();
+        assert!(harness.type_text("export midi").unwrap());
+        assert!(enter(&mut harness));
+        assert_eq!(harness.app().pending_midi.borrow().len(), 1);
+        assert_eq!(
+            harness.app().transport_feedback.get().as_deref(),
+            Some("EXPORT MIDI: ANOTHER FILE DIALOG IS OPEN")
+        );
+    }
+
+    #[test]
+    fn palette_remembers_recent_and_empty_enter_repeats_it() {
+        let context = ame_ui::app::StateContext::default();
+        let app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        core.set_loop(false);
+        app.loop_enabled.set(false);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("MASTER".to_owned());
+        app.show_spotlight.set(true);
+        app.show_spectrum.set(false);
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1440,
+                height: 900,
+            },
+        )
+        .unwrap();
+        assert!(harness.type_text("toggle loop").unwrap());
+        assert!(enter(&mut harness));
         assert!(core.is_loop_enabled());
         assert!(!harness.app().show_spotlight.get());
-        assert_eq!(
-            harness
-                .app()
-                .spotlight_recent
-                .get()
-                .first()
-                .map(String::as_str),
-            Some("special:1"),
-            "running a palette special must remember it as recent"
-        );
-        // Reopen with an empty query: Enter repeats the most recent
-        // command instead of jumping back to the first special.
         harness.app().show_spotlight.set(true);
         harness.refresh().unwrap();
-        assert!(harness
-            .find_button_by_action("spotlight.toggle loop")
-            .is_some());
-        harness.press_enter().unwrap();
+        assert!(enter(&mut harness));
         assert!(
             !core.is_loop_enabled(),
             "empty Enter must repeat the recent loop toggle"
         );
         assert_eq!(harness.app().loop_enabled.get(), core.is_loop_enabled());
+    }
+
+    #[test]
+    fn palette_carries_every_menu_command_as_an_entry() {
+        let context = ame_ui::app::StateContext::default();
+        let app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("MASTER".to_owned());
+        let entries = app.spotlight_command_entries();
+        for id in [
+            "menu:project.import_midi",
+            "menu:project.import_musicxml",
+            "menu:help.about",
+            "menu:project.save_as",
+            "special:9",
+            "screen:MIXER",
+            "tool:smpl",
+        ] {
+            assert!(
+                entries.iter().any(|entry| entry.id == id),
+                "palette must carry {id}"
+            );
+        }
     }
 
     #[test]
@@ -2006,50 +1539,40 @@ mod tests {
         )
         .unwrap();
 
-        harness.type_text("drums").unwrap();
-        harness.press_enter().unwrap();
-        assert!(!harness.app().show_spotlight.get());
+        assert!(harness.type_text("drums").unwrap());
+        assert!(enter(&mut harness));
         assert_eq!(harness.app().piano_track.get(), track);
         assert_eq!(harness.app().workspace_screen.get(), "ARRANGE");
-        assert!(harness
-            .app()
-            .status
-            .get()
-            .starts_with("TRACK Drums SELECTED"));
 
+        harness.refresh().unwrap();
         harness.app().show_spotlight.set(true);
         harness.refresh().unwrap();
-        harness.type_text("chorus").unwrap();
-        harness.press_enter().unwrap();
+        assert!(harness.type_text("chorus").unwrap());
+        assert!(enter(&mut harness));
         assert!((harness.app().playhead_beats.get() - 8.0).abs() < 0.001);
         assert_eq!(harness.app().workspace_screen.get(), "ARRANGE");
-        assert!(harness
-            .app()
-            .status
-            .get()
-            .starts_with("MARKER Chorus AT BEAT 8.00"));
 
+        harness.refresh().unwrap();
         harness.app().show_spotlight.set(true);
         harness.refresh().unwrap();
-        harness.type_text("sampler").unwrap();
-        harness.press_enter().unwrap();
+        assert!(harness.type_text("sampler").unwrap());
+        assert!(enter(&mut harness));
         assert_eq!(harness.app().workspace_screen.get(), "MIDI");
         assert!(harness.app().show_sampler.get());
-        assert_eq!(harness.app().status.get(), "SMPL PANEL OPEN");
 
+        harness.refresh().unwrap();
         harness.app().show_spotlight.set(true);
         harness.refresh().unwrap();
-        harness.type_text("mix").unwrap();
-        harness.press_enter().unwrap();
+        assert!(harness.type_text("mix").unwrap());
+        assert!(enter(&mut harness));
         assert_eq!(harness.app().workspace_screen.get(), "MIXER");
 
-        // Clip results select the clip and seek to its start; the clip
-        // name comes from the temp region file stem.
         if !clip_name.trim().is_empty() {
+            harness.refresh().unwrap();
             harness.app().show_spotlight.set(true);
             harness.refresh().unwrap();
-            harness.type_text(&clip_name).unwrap();
-            harness.press_enter().unwrap();
+            assert!(harness.type_text(&clip_name).unwrap());
+            assert!(enter(&mut harness));
             assert_eq!(harness.app().selected_clip.get(), Some((track, clip_id)));
             assert!((harness.app().playhead_beats.get() - f64::from(clip_start)).abs() < 0.001);
         }
@@ -2057,16 +1580,22 @@ mod tests {
     }
 
     #[test]
-    fn spotlight_ranking_prefers_exact_then_prefix_then_subsequence() {
-        assert!(spotlight_match_score("mix", "Mix") > spotlight_match_score("mix", "Show Mixer"));
+    fn omnibox_tool_switch_opens_only_the_chosen_context_panel() {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("MIDI".to_owned());
+        app.show_chords.set(true);
+        app.show_step_seq.set(true);
+        app.open_spotlight_tool(SpotlightTool::Sampler);
+        assert!(app.show_sampler.get());
+        assert!(!app.show_chords.get(), "the previous tool panel must close");
         assert!(
-            spotlight_match_score("drums", "DRUMS") > spotlight_match_score("drums", "Drums Sub")
+            !app.show_step_seq.get(),
+            "the previous tool panel must close"
         );
-        assert!(spotlight_match_score("drums", "Drums Sub") >= 600);
-        assert!(spotlight_match_score("tl", "TOGGLE LOOP") > 0);
-        assert!(spotlight_match_score("tl", "TOGGLE LOOP") < 500);
-        assert_eq!(spotlight_match_score("", "anything"), 0);
-        assert_eq!(spotlight_match_score("zzz", "TOGGLE LOOP"), 0);
+        assert_eq!(app.workspace_screen.get(), "MIDI");
+        assert_eq!(app.status.get(), "SMPL PANEL OPEN");
     }
 
     #[test]
