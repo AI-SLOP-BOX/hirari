@@ -491,6 +491,21 @@ fn spotlight_shortcut_for(action_id: &str) -> Option<&'static str> {
         "focus.toggle" => Some("Ctrl+Alt+F"),
         "view.vertical_rail" => Some("Ctrl+Alt+B"),
         "help.shortcuts" => Some("Ctrl+/"),
+        "edit.select_all" => Some("Ctrl+A"),
+        "edit.duplicate" => Some("Ctrl+D"),
+        "edit.delete" => Some("Del"),
+        "edit.cut" => Some("Ctrl+X"),
+        "edit.copy" => Some("Ctrl+C"),
+        "edit.paste" => Some("Ctrl+V"),
+        "track.mute_selected" => Some("M"),
+        "track.solo_selected" => Some("S"),
+        "workspace.arrange" => Some("Ctrl+Alt+1"),
+        "workspace.mixer" => Some("Ctrl+Alt+2"),
+        "workspace.midi" => Some("Ctrl+Alt+3"),
+        "workspace.audio" => Some("Ctrl+Alt+4"),
+        "workspace.plugins" => Some("Ctrl+Alt+5"),
+        "workspace.master" => Some("Ctrl+Alt+6"),
+        "workspace.project" => Some("Ctrl+Alt+7"),
         _ => None,
     }
 }
@@ -520,6 +535,16 @@ fn spotlight_menu_keywords(action_id: &str) -> Option<&'static str> {
         "help.about" => Some("version info"),
         "track.freeze_all" => Some("render track"),
         "arrange.delete_clip" => Some("remove"),
+        "edit.select_all" => Some("all"),
+        "edit.duplicate" => Some("clone copy"),
+        "edit.delete" => Some("remove"),
+        "edit.cut" => Some("clipboard"),
+        "edit.copy" => Some("clipboard"),
+        "edit.paste" => Some("clipboard"),
+        "track.mute_selected" => Some("silence"),
+        "track.solo_selected" => Some("isolate"),
+        "workspace.master" => Some("loudness monitoring"),
+        "workspace.project" => Some("session export settings"),
         _ => None,
     }
 }
@@ -568,14 +593,13 @@ fn spotlight_tool_keywords(tool: SpotlightTool) -> &'static str {
 }
 
 fn join_hint_parts(parts: &[Option<&str>]) -> Option<String> {
-    let joined = parts
-        .iter()
-        .flatten()
-        .map(|part| part.trim())
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join(" · ");
-    (!joined.is_empty()).then_some(joined)
+    let mut kept: Vec<&str> = Vec::new();
+    for part in parts.iter().flatten().map(|part| part.trim()) {
+        if !part.is_empty() && !kept.iter().any(|seen| seen.eq_ignore_ascii_case(part)) {
+            kept.push(part);
+        }
+    }
+    (!kept.is_empty()).then(|| kept.join(" · "))
 }
 
 /// Shortcut hints for palette specials whose global keys are wired in
@@ -1620,6 +1644,12 @@ mod tests {
         assert!(entries
             .iter()
             .any(|entry| entry.id == "menu:view.vertical_rail"));
+        assert!(hint("menu:edit.select_all").contains("Ctrl+A"));
+        assert!(hint("menu:edit.duplicate").contains("Ctrl+D"));
+        assert!(hint("menu:edit.delete").contains("Del"));
+        assert!(hint("menu:track.mute_selected").contains("M"));
+        assert!(hint("menu:workspace.master").contains("Ctrl+Alt+6"));
+        assert!(hint("menu:workspace.project").contains("Ctrl+Alt+7"));
     }
 
     #[test]

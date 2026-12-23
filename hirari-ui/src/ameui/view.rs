@@ -500,6 +500,14 @@ impl HirariAmeApp {
                 &menu_history_label("Redo", &snapshot.redo_name, "Ctrl+Shift+Z"),
             )
             .disabled(snapshot.redo_depth == 0),
+            Item::separator(),
+            item("edit.select_all", "Select All  Ctrl+A"),
+            item("edit.duplicate", "Duplicate  Ctrl+D"),
+            item("edit.delete", "Delete  Del"),
+            Item::separator(),
+            item("edit.cut", "Cut  Ctrl+X"),
+            item("edit.copy", "Copy  Ctrl+C"),
+            item("edit.paste", "Paste  Ctrl+V"),
         ];
         let freeze_label = if snapshot.selected_track_frozen {
             "Unfreeze selected track"
@@ -512,6 +520,11 @@ impl HirariAmeApp {
             item("track.add.instrument", "Add Instrument Track").disabled(locked),
             item("track.add.bus", "Add Bus Track").disabled(locked),
             item("track.add.aux", "Add Aux Track").disabled(locked),
+            Item::separator(),
+            item("track.mute_selected", "Mute Selected Track  M")
+                .disabled(snapshot.selected_track == 0),
+            item("track.solo_selected", "Solo Selected Track  S")
+                .disabled(snapshot.selected_track == 0),
             Item::separator(),
             Item::new(
                 format!("inspector.freeze.{}", snapshot.selected_track),
@@ -541,6 +554,8 @@ impl HirariAmeApp {
             workspace_item("workspace.midi", "Edit", "MIDI"),
             workspace_item("workspace.audio", "Sound", "AUDIO"),
             workspace_item("workspace.plugins", "Browse", "PLUGINS"),
+            workspace_item("workspace.master", "Master", "MASTER"),
+            workspace_item("workspace.project", "Session", "PROJECT"),
         ];
         let help = vec![
             item("help.shortcuts", "Keyboard Shortcuts…"),
@@ -1013,6 +1028,9 @@ impl HirariAmeApp {
             ("MASTER", "Master", "meter"),
             ("PROJECT", "Session", "project"),
         ] {
+            if screen == "MASTER" {
+                buttons.push(ame_ui::view::Divider().frame(Some(28), Some(1)));
+            }
             let button = ButtonView::new(label)
                 .content(icons::sized_icon(glyph, 18))
                 .small()
@@ -1107,6 +1125,13 @@ impl HirariAmeApp {
                     row("Delete", "Delete selection"),
                     row("Ctrl+S", "Save project"),
                     row("Ctrl+Shift+S", "Save project as"),
+                ],
+            ),
+            section(
+                "ARRANGE",
+                vec![
+                    row("↑ / ↓", "Select previous / next track"),
+                    row("Alt+← / →", "Nudge selected clip by snap step"),
                 ],
             ),
             section(
@@ -3856,9 +3881,11 @@ impl HirariAmeApp {
                 search_state.set(value);
             });
         let mut library_rows: Vec<(ame_ui::view::StableKey, View)> = Vec::new();
+        let mut visible_library_assets = 0usize;
         for asset in library_assets.iter().filter(|asset| {
             library_filter.is_empty() || asset.name.to_lowercase().contains(&library_filter)
         }) {
+            visible_library_assets += 1;
             let play_core = self.core.clone();
             let play_path = asset.path.clone();
             let play_status = self.status.clone();
@@ -3946,13 +3973,24 @@ impl HirariAmeApp {
         if let Some(clear) = library_clear {
             library_header.push(clear);
         }
-        let library_card = View::Card(vec![
-            View::HStack(library_header),
-            // Variable-height virtual list: large sound folders stay
-            // scrollable without laying out every row up front.
+        let mut library_children = vec![View::HStack(library_header)];
+        if visible_library_assets == 0 {
+            library_children.push(View::Caption(if library_filter.trim().is_empty() {
+                "No sounds yet — SCAN a folder to fill the library".to_owned()
+            } else {
+                format!(
+                    "No sounds match \"{}\" — CLEAR to reset",
+                    self.library_query.get().trim()
+                )
+            }));
+        }
+        // Variable-height virtual list: large sound folders stay
+        // scrollable without laying out every row up front.
+        library_children.push(
             View::virtual_list_variable_height(140, 32, 4, library_rows)
                 .scrollbar(ame_ui::view::ScrollbarVisibility::Always),
-        ]);
+        );
+        let library_card = View::Card(library_children);
         if active_screen == "AUDIO" {
             page_views.push(library_card);
         }
@@ -4130,6 +4168,7 @@ impl HirariAmeApp {
                 ])
                 .frame(None, Some(23))
             };
+            let mut browser_any_match = !browser_nav.is_empty();
             let mut browser_items = vec![
                 browser_search_row,
                 View::Stack {
@@ -4157,6 +4196,7 @@ impl HirariAmeApp {
             ] {
                 if library_filter.is_empty() || label.to_ascii_lowercase().contains(&library_filter)
                 {
+                    browser_any_match = true;
                     browser_items.push(browser_row(label, "folder", true));
                 }
             }
@@ -4171,8 +4211,15 @@ impl HirariAmeApp {
             ] {
                 if library_filter.is_empty() || label.to_ascii_lowercase().contains(&library_filter)
                 {
+                    browser_any_match = true;
                     browser_items.push(browser_row(label, glyph, false));
                 }
+            }
+            if !browser_any_match && !library_filter.trim().is_empty() {
+                browser_items.push(View::Caption(format!(
+                    "No categories match \"{}\"",
+                    self.library_query.get().trim()
+                )));
             }
             browser_items.push(ame_ui::view::Divider());
             browser_items.push(browser_group("Packs", "library"));
@@ -4780,6 +4827,231 @@ impl HirariAmeApp {
     /// clip right after itself (the canvas duplicate tool's core
     /// paths: `duplicate_midi_clip` for MIDI groups,
     /// `duplicate_region` for audio regions).
+    /// Edit-menu Select All: the same selection as Ctrl/Cmd+A, shared
+    /// by the menu and palette dispatch. Returns false off ARRANGE/MIDI.
+    fn edit_select_all_action(&self) -> bool {
+        if self.workspace_screen.get() == "MIDI" {
+            let count = self.piano_notes.get().len();
+            self.selected_notes.set((0..count).collect());
+            self.status.set(format!("{count} NOTES SELECTED"));
+            return true;
+        }
+        if self.workspace_screen.get() == "ARRANGE" {
+            let tracks = self.tracks.get();
+            let all: Vec<(u32, i32)> = tracks
+                .iter()
+                .flat_map(|track| track.clips.iter().map(|clip| (track.id, clip.id)))
+                .collect();
+            let count = all.len();
+            self.selected_clips.set(all);
+            self.status.set(format!("{count} CLIPS SELECTED"));
+            return true;
+        }
+        false
+    }
+
+    /// Edit-menu Duplicate: Ctrl/Cmd+D's target (selected notes in the
+    /// piano roll, the selected clip in ARRANGE outside AUTO).
+    fn edit_duplicate_action(&self) -> bool {
+        if self.workspace_screen.get() == "MIDI" {
+            self.duplicate_selected_notes_keyboard();
+            return true;
+        }
+        if self.workspace_screen.get() == "ARRANGE" && !self.auto_mode.get() {
+            self.duplicate_selected_clip_keyboard();
+            return true;
+        }
+        false
+    }
+
+    /// Edit-menu Delete: notes in MIDI, the selected automation point
+    /// in AUTO, or the effective clip selection under the edit lock.
+    fn edit_delete_action(&self) -> bool {
+        if self.workspace_screen.get() == "MIDI" {
+            self.delete_selected_notes_keyboard();
+            return true;
+        }
+        if self.workspace_screen.get() == "ARRANGE" {
+            if self.auto_mode.get() {
+                self.delete_selected_auto_point_keyboard();
+                return true;
+            }
+            if self.can_delete_arrange_clip() {
+                self.delete_arrange_clip();
+            } else {
+                self.set_transport_feedback("No clip selected".to_owned());
+            }
+            return true;
+        }
+        false
+    }
+
+    fn edit_copy_action(&self) -> bool {
+        if self.workspace_screen.get() == "MIDI" {
+            self.copy_selected_notes_keyboard();
+            return true;
+        }
+        if self.workspace_screen.get() == "ARRANGE" && !self.auto_mode.get() {
+            self.copy_selected_clip_keyboard();
+            return true;
+        }
+        false
+    }
+
+    fn edit_cut_action(&self) -> bool {
+        if self.workspace_screen.get() == "MIDI" {
+            self.cut_selected_notes_keyboard();
+            return true;
+        }
+        if self.workspace_screen.get() == "ARRANGE" && !self.auto_mode.get() {
+            self.cut_selected_clip_keyboard();
+            return true;
+        }
+        false
+    }
+
+    fn edit_paste_action(&self) -> bool {
+        if self.workspace_screen.get() == "MIDI" {
+            self.paste_notes_clipboard_keyboard();
+            return true;
+        }
+        if self.workspace_screen.get() == "ARRANGE" && !self.auto_mode.get() {
+            self.paste_clip_clipboard_keyboard();
+            return true;
+        }
+        false
+    }
+
+    /// Upgrade 883: shared selected-track mute/solo toggle behind the M/S
+    /// keys and the Track menu's Mute/Solo Selected Track items.
+    fn toggle_selected_track_flag(&self, solo: bool) {
+        let selected = self.piano_track.get();
+        if selected == 0 {
+            self.status.set("No track selected".to_owned());
+            return;
+        }
+        let Some(track) = self
+            .tracks
+            .get()
+            .into_iter()
+            .find(|track| track.id == selected)
+        else {
+            self.status.set("No track selected".to_owned());
+            return;
+        };
+        let Some(core) = &self.core else {
+            return;
+        };
+        let next = if solo { !track.solo } else { !track.muted };
+        if solo {
+            core.set_solo(selected, next);
+        } else {
+            core.set_mute(selected, next);
+        }
+        self.tracks.set(HirariAmeApp::read_arrange_tracks(core));
+        self.status.set(format!(
+            "{} {}",
+            if solo { "SOLO" } else { "MUTE" },
+            if next { "ON" } else { "OFF" }
+        ));
+    }
+
+    /// Arrow-key track selection in ARRANGE: Up/Down moves the selected
+    /// track to the previous/next row without wrapping and clears any
+    /// clip selection so the next edit targets what the inspector shows.
+    fn select_adjacent_track_keyboard(&self, direction: i32) -> bool {
+        let tracks = self.tracks.get();
+        if tracks.is_empty() {
+            self.status.set("No tracks".to_owned());
+            return true;
+        }
+        let current = self.piano_track.get();
+        let index = tracks.iter().position(|track| track.id == current);
+        let direction = direction.signum();
+        let next = match (index, direction) {
+            (Some(index), 1) => (index + 1).min(tracks.len() - 1),
+            (Some(index), -1) => index.saturating_sub(1),
+            (None, 1) => 0,
+            (None, -1) => tracks.len() - 1,
+            _ => 0,
+        };
+        if index == Some(next) {
+            self.status.set(
+                if direction < 0 {
+                    "FIRST TRACK"
+                } else {
+                    "LAST TRACK"
+                }
+                .to_owned(),
+            );
+            return true;
+        }
+        let track = &tracks[next];
+        self.piano_track.set(track.id);
+        self.selected_clip.set(None);
+        self.selected_clips.set(Vec::new());
+        self.status
+            .set(format!("TRACK {} SELECTED", track.name.trim()));
+        true
+    }
+
+    /// Alt+Left/Right in ARRANGE: nudge the selected clip by one snap
+    /// step, clamped at beat 0. Audio regions move through core
+    /// `move_region` (one undo entry); unassigned MIDI groups shift
+    /// through `reposition_midi_notes` with the same one-step delta.
+    fn nudge_selected_clip_keyboard(&self, direction: f32) {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return;
+        }
+        let Some(core) = self.core.clone() else {
+            self.set_transport_feedback("Clip nudge FAILED".to_owned());
+            return;
+        };
+        let Some((track_id, clip_id)) = self.selected_clip.get() else {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return;
+        };
+        let tracks = self.tracks.get();
+        let Some(clip) = tracks
+            .iter()
+            .find(|track| track.id == track_id)
+            .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
+            .cloned()
+        else {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return;
+        };
+        if clip.locked {
+            self.set_transport_feedback("Selected clip is locked".to_owned());
+            return;
+        }
+        let step = f64::from(self.clipboard_snap_step());
+        let current = f64::from(clip.start_beat);
+        let target = (current + f64::from(direction) * step).max(0.0);
+        let delta = target - current;
+        if delta.abs() < 1.0e-6 {
+            self.set_transport_feedback("Clip is at the start".to_owned());
+            return;
+        }
+        let moved = if clip.midi {
+            if let Some((first, after)) = clip.midi_onsets {
+                core.reposition_midi_notes(track_id, first..after, delta, false)
+                    .is_some()
+            } else {
+                false
+            }
+        } else {
+            core.move_region(track_id, clip_id as u32, target)
+        };
+        if moved {
+            self.refresh_arrange_state(&core);
+            self.status.set(format!("CLIP MOVED TO {target:.2} BEATS"));
+        } else {
+            self.set_transport_feedback("CLIP NUDGE FAILED".to_owned());
+        }
+    }
+
     fn duplicate_selected_clip_keyboard(&self) {
         if self.arrange_locked.get() {
             self.set_transport_feedback("Arrange is locked".to_owned());
@@ -5575,6 +5847,38 @@ impl App for HirariAmeApp {
                 }
                 "help.shortcuts" => self.show_shortcut_help.set(true),
                 "shortcuts.dismiss" => self.show_shortcut_help.set(false),
+                "edit.select_all" => {
+                    if !self.edit_select_all_action() {
+                        self.status.set("SELECT ALL: NOTHING TO SELECT".to_owned());
+                    }
+                }
+                "edit.duplicate" => {
+                    if !self.edit_duplicate_action() {
+                        self.status.set("NOTHING TO DUPLICATE".to_owned());
+                    }
+                }
+                "edit.delete" => {
+                    if !self.edit_delete_action() {
+                        self.status.set("NOTHING TO DELETE".to_owned());
+                    }
+                }
+                "edit.copy" => {
+                    if !self.edit_copy_action() {
+                        self.status.set("NOTHING TO COPY".to_owned());
+                    }
+                }
+                "edit.cut" => {
+                    if !self.edit_cut_action() {
+                        self.status.set("NOTHING TO CUT".to_owned());
+                    }
+                }
+                "edit.paste" => {
+                    if !self.edit_paste_action() {
+                        self.status.set("NOTHING TO PASTE".to_owned());
+                    }
+                }
+                "track.mute_selected" => self.toggle_selected_track_flag(false),
+                "track.solo_selected" => self.toggle_selected_track_flag(true),
                 "browser.search.clear" | "library.clear" => {
                     self.library_query.set(String::new());
                     self.status.set("LIBRARY SEARCH CLEARED".to_owned());
@@ -6018,14 +6322,20 @@ impl App for HirariAmeApp {
             && !modifiers.control
             && !modifiers.super_key
             && matches!(key, "Named(Left)" | "Named(Right)")
-            && self.workspace_screen.get() == "MIDI"
             && !self.show_spotlight.get()
             && !self.close_confirm.get()
+            && (self.workspace_screen.get() == "MIDI"
+                || (self.workspace_screen.get() == "ARRANGE" && !self.auto_mode.get()))
         {
             if self.recording_active.get() {
                 return true;
             }
-            self.resize_selected_notes_keyboard(if key == "Named(Right)" { 1.0 } else { -1.0 });
+            let delta = if key == "Named(Right)" { 1.0 } else { -1.0 };
+            if self.workspace_screen.get() == "MIDI" {
+                self.resize_selected_notes_keyboard(delta);
+            } else {
+                self.nudge_selected_clip_keyboard(delta);
+            }
             return true;
         }
         if modifiers.control || modifiers.alt || modifiers.super_key {
@@ -6163,13 +6473,16 @@ impl App for HirariAmeApp {
             // Up/Down nudge the selected piano note by a semitone
             // (Shift: an octave), as the roll's TR-/TR+ buttons do.
             "Named(Up)" | "Named(Down)" => {
-                if self.workspace_screen.get() == "MIDI"
-                    && !self.show_spotlight.get()
-                    && !self.close_confirm.get()
-                {
+                if self.show_spotlight.get() || self.close_confirm.get() {
+                    return false;
+                }
+                if self.workspace_screen.get() == "MIDI" {
                     let step = if modifiers.shift { 12 } else { 1 };
                     let delta = if key == "Named(Up)" { step } else { -step };
                     self.transpose_selected_note_keyboard(delta);
+                    true
+                } else if self.workspace_screen.get() == "ARRANGE" && !modifiers.shift {
+                    self.select_adjacent_track_keyboard(if key == "Named(Up)" { -1 } else { 1 });
                     true
                 } else {
                     false
@@ -6194,27 +6507,11 @@ impl App for HirariAmeApp {
             }
             // The selected channel's mute/solo, as on a Cubase desk.
             "m" | "M" => {
-                let selected = self.piano_track.get();
-                if selected != 0 {
-                    if let Some(track) = self.tracks.get().iter().find(|t| t.id == selected) {
-                        if let Some(core) = &self.core {
-                            core.set_mute(selected, !track.muted);
-                            self.tracks.set(HirariAmeApp::read_arrange_tracks(&core));
-                        }
-                    }
-                }
+                self.toggle_selected_track_flag(false);
                 true
             }
             "s" | "S" => {
-                let selected = self.piano_track.get();
-                if selected != 0 {
-                    if let Some(track) = self.tracks.get().iter().find(|t| t.id == selected) {
-                        if let Some(core) = &self.core {
-                            core.set_solo(selected, !track.solo);
-                            self.tracks.set(HirariAmeApp::read_arrange_tracks(&core));
-                        }
-                    }
-                }
+                self.toggle_selected_track_flag(true);
                 true
             }
             _ => false,
@@ -7504,11 +7801,17 @@ mod keyboard_shortcut_tests {
         );
         assert_length(&core, 60, 0.5);
 
-        // The binding is piano-roll only: in the arrangement the
-        // Alt+arrow press stays unhandled (plain Left/Right still
-        // move the playhead there).
+        // In the arrangement the same Alt+arrow press nudges the
+        // selected clip via the shared binding: with nothing selected
+        // it is handled and reports the missing clip (plain Left/Right
+        // still move the playhead there).
         app.workspace_screen.set("ARRANGE".to_owned());
-        assert!(!press(&mut app, "Named(Right)", alt()));
+        app.transport_feedback.set(None);
+        assert!(press(&mut app, "Named(Right)", alt()));
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("No clip selected")
+        );
         assert_length(&core, 60, 0.5);
     }
 
@@ -9598,6 +9901,39 @@ mod migration_ui_tests {
         });
     }
 
+    fn write_sine_wav(path: &std::path::Path, frequency: f64, frames: u32) {
+        let sample_rate = 48_000.0_f64;
+        let mut wav = Vec::with_capacity(44 + frames as usize * 2);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + frames * 2).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&96_000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(frames * 2).to_le_bytes());
+        for frame in 0..frames {
+            let time = f64::from(frame) / sample_rate;
+            let sample = (2.0 * std::f64::consts::PI * frequency * time).sin() * 0.6;
+            wav.extend_from_slice(&((sample * 32_767.0) as i16).to_le_bytes());
+        }
+        std::fs::write(path, wav).expect("arrange test wav must be writable");
+    }
+
+    fn clip_start(app: &HirariAmeApp, track_id: u32, clip_id: i32) -> Option<f32> {
+        app.tracks.with(|tracks| {
+            tracks
+                .iter()
+                .find(|track| track.id == track_id)
+                .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
+                .map(|clip| clip.start_beat)
+        })
+    }
+
     #[test]
     fn reaper_import_dialog_reports_and_overlay_opens_arrangement() {
         let context = StateContext::default();
@@ -10031,6 +10367,39 @@ mod shell_ux_tests {
         });
     }
 
+    fn write_sine_wav(path: &std::path::Path, frequency: f64, frames: u32) {
+        let sample_rate = 48_000.0_f64;
+        let mut wav = Vec::with_capacity(44 + frames as usize * 2);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + frames * 2).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&96_000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(frames * 2).to_le_bytes());
+        for frame in 0..frames {
+            let time = f64::from(frame) / sample_rate;
+            let sample = (2.0 * std::f64::consts::PI * frequency * time).sin() * 0.6;
+            wav.extend_from_slice(&((sample * 32_767.0) as i16).to_le_bytes());
+        }
+        std::fs::write(path, wav).expect("arrange test wav must be writable");
+    }
+
+    fn clip_start(app: &HirariAmeApp, track_id: u32, clip_id: i32) -> Option<f32> {
+        app.tracks.with(|tracks| {
+            tracks
+                .iter()
+                .find(|track| track.id == track_id)
+                .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
+                .map(|clip| clip.start_beat)
+        })
+    }
+
     #[test]
     fn vertical_rail_toggles_from_keyboard_and_reaches_all_workspaces() {
         let context = StateContext::default();
@@ -10150,6 +10519,7 @@ mod shell_ux_tests {
             "Toggle vertical workspaces",
             "Command palette",
             "Duplicate selection",
+            "Select previous / next track",
         ] {
             assert!(
                 texts.iter().any(|text| text == expected),
@@ -10175,6 +10545,251 @@ mod shell_ux_tests {
         assert!(
             !harness.app().show_shortcut_help.get(),
             "Escape closes the cheatsheet"
+        );
+    }
+
+    #[test]
+    fn arrange_keyboard_selects_tracks_and_nudges_clips() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.apply_audio_config(48_000, 512));
+        let first = core.add_audio_track();
+        let second = core.add_audio_track();
+        assert_ne!(first, 0);
+        assert_ne!(second, 0);
+        assert!(core.set_track_name(first, "ALPHA"));
+        assert!(core.set_track_name(second, "BETA"));
+        let path = std::env::temp_dir().join(format!(
+            "hirari-arrange-key-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        write_sine_wav(&path, 440.0, 4_800);
+        assert!(core.add_region(first, path.to_str().expect("path"), 4.0));
+        app.refresh_arrange_state(&core);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        app.piano_track.set(first);
+
+        assert!(press(&mut app, "Named(Down)", KeyModifiers::default()));
+        assert_eq!(app.piano_track.get(), second, "Down selects the next track");
+        assert!(press(&mut app, "Named(Up)", KeyModifiers::default()));
+        assert_eq!(
+            app.piano_track.get(),
+            first,
+            "Up selects the previous track"
+        );
+        assert!(press(&mut app, "Named(Up)", KeyModifiers::default()));
+        assert_eq!(app.piano_track.get(), first, "Up clamps at the first track");
+
+        let clip_id = app
+            .tracks
+            .with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|track| track.id == first)
+                    .and_then(|track| track.clips.first())
+                    .map(|clip| clip.id)
+            })
+            .expect("seeded region publishes a clip");
+        app.selected_clip.set(Some((first, clip_id)));
+        let before = clip_start(&app, first, clip_id).expect("clip exists");
+        let alt = KeyModifiers {
+            alt: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "Named(Right)", alt));
+        let after = clip_start(&app, first, clip_id).expect("clip exists");
+        assert!(
+            after > before,
+            "Alt+Right nudges the clip right: {before} -> {after}"
+        );
+        assert!(core.undo_depth() > 0, "the nudge is one undo step");
+        core.undo();
+        app.refresh_arrange_state(&core);
+        let undone = clip_start(&app, first, clip_id).expect("clip exists after undo");
+        assert!(
+            (undone - before).abs() < 0.001,
+            "undo restores the clip start: {undone} vs {before}"
+        );
+        assert!(press(&mut app, "Named(Left)", alt));
+        let left = clip_start(&app, first, clip_id).expect("clip exists");
+        assert!(
+            left < before,
+            "Alt+Left nudges the clip left: {before} -> {left}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn edit_and_track_menu_actions_match_the_keyboard_paths() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let snapshot = app.menu_snapshot();
+        let table = HirariAmeApp::build_menu_table(&snapshot);
+        let has = |section: &str, id: &str| {
+            table.iter().any(|(name, items)| {
+                name == section && items.iter().any(|item| item.action_id == id)
+            })
+        };
+        for id in [
+            "edit.select_all",
+            "edit.duplicate",
+            "edit.delete",
+            "edit.cut",
+            "edit.copy",
+            "edit.paste",
+        ] {
+            assert!(has("Edit", id), "Edit menu must carry {id}");
+        }
+        assert!(has("Track", "track.mute_selected"));
+        assert!(has("Track", "track.solo_selected"));
+        assert!(has("View", "workspace.master"));
+        assert!(has("View", "workspace.project"));
+
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.apply_audio_config(48_000, 512));
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        let path = std::env::temp_dir().join(format!(
+            "hirari-edit-menu-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        write_sine_wav(&path, 220.0, 4_800);
+        assert!(core.add_region(track, path.to_str().expect("path"), 4.0));
+        app.refresh_arrange_state(&core);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        app.piano_track.set(track);
+
+        invoke(&mut app, "edit.select_all");
+        assert_eq!(
+            app.selected_clips.get().len(),
+            1,
+            "Select All grabs the clip"
+        );
+        assert_eq!(app.status.get(), "1 CLIPS SELECTED");
+        let clip_id = app
+            .tracks
+            .with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|t| t.id == track)
+                    .and_then(|t| t.clips.first())
+                    .map(|clip| clip.id)
+            })
+            .expect("seeded region publishes a clip");
+        app.selected_clip.set(Some((track, clip_id)));
+        invoke(&mut app, "edit.copy");
+        assert_eq!(app.status.get(), "CLIP COPIED");
+        assert!(app.arrange_clip_clipboard.get().is_some());
+        invoke(&mut app, "edit.duplicate");
+        let after_duplicate = app.tracks.with(|tracks| {
+            tracks
+                .iter()
+                .find(|t| t.id == track)
+                .map_or(0, |t| t.clips.len())
+        });
+        assert_eq!(after_duplicate, 2, "Duplicate adds a second clip");
+        assert!(
+            app.selected_clip.get().is_some(),
+            "duplicate selects its copy"
+        );
+        invoke(&mut app, "edit.delete");
+        let after_delete = app.tracks.with(|tracks| {
+            tracks
+                .iter()
+                .find(|t| t.id == track)
+                .map_or(0, |t| t.clips.len())
+        });
+        assert_eq!(
+            after_delete, 0,
+            "Delete removes the whole effective selection (Select All plus the duplicate)"
+        );
+        assert!(
+            app.effective_selected_clips().is_empty(),
+            "Delete clears the selection"
+        );
+
+        invoke(&mut app, "track.mute_selected");
+        let muted = app
+            .tracks
+            .with(|tracks| tracks.iter().find(|t| t.id == track).map(|t| t.muted));
+        assert_eq!(muted, Some(true), "Track menu mutes the selected track");
+        invoke(&mut app, "track.mute_selected");
+        let muted = app
+            .tracks
+            .with(|tracks| tracks.iter().find(|t| t.id == track).map(|t| t.muted));
+        assert_eq!(muted, Some(false));
+        invoke(&mut app, "track.solo_selected");
+        let solo = app
+            .tracks
+            .with(|tracks| tracks.iter().find(|t| t.id == track).map(|t| t.solo));
+        assert_eq!(solo, Some(true), "Track menu solos the selected track");
+        invoke(&mut app, "track.solo_selected");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn browser_and_library_empty_search_states_explain() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        app.library_query.set("zzzz".to_owned());
+        let viewport = ame_ui::app::Viewport {
+            width: 1440,
+            height: 900,
+        };
+        let mut harness = ame_ui::testing::UiTestHarness::new(app, viewport).unwrap();
+        harness.set_full_bleed(true).unwrap();
+        harness.resize(viewport).unwrap();
+        let texts = harness.texts();
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "No categories match \"zzzz\""),
+            "the browser must explain an empty search: {texts:?}"
+        );
+        invoke(harness.app_mut(), "browser.search.clear");
+        assert!(harness.app().library_query.get().is_empty());
+
+        harness.app_mut().library_query.set("zzzz".to_owned());
+        harness.app_mut().workspace_screen.set("AUDIO".to_owned());
+        harness.refresh().unwrap();
+        let texts = harness.texts();
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "No sounds match \"zzzz\" — CLEAR to reset"),
+            "the library must explain an empty search: {texts:?}"
+        );
+        assert!(
+            harness.find_button_by_action("library.clear").is_some(),
+            "the library empty state keeps CLEAR reachable"
+        );
+        invoke(harness.app_mut(), "library.clear");
+        harness.refresh().unwrap();
+        assert!(harness.app().library_query.get().is_empty());
+        let texts = harness.texts();
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "No sounds yet — SCAN a folder to fill the library"),
+            "an empty library must point at SCAN: {texts:?}"
+        );
+        assert!(
+            harness.layout_overflows().is_empty(),
+            "the empty library state must fit: {:?}",
+            harness.layout_overflows()
         );
     }
 
