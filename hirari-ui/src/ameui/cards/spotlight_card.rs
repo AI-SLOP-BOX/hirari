@@ -504,6 +504,7 @@ fn spotlight_shortcut_for(action_id: &str) -> Option<&'static str> {
         "edit.cut" => Some("Ctrl+X"),
         "edit.copy" => Some("Ctrl+C"),
         "edit.paste" => Some("Ctrl+V"),
+        "track.rename_selected" => Some("Ctrl+Alt+R"),
         "track.mute_selected" => Some("M"),
         "track.solo_selected" => Some("S"),
         "workspace.arrange" => Some("Ctrl+Alt+1"),
@@ -557,6 +558,8 @@ fn spotlight_menu_keywords(action_id: &str) -> Option<&'static str> {
         "workspace.master" => Some("loudness monitoring"),
         "workspace.project" => Some("session export settings"),
         "track.delete_selected" => Some("remove track"),
+        "track.rename_selected" => Some("name rename"),
+        "track.hide_selected" => Some("hide show visibility"),
         "arrange.zoom_in" | "arrange.zoom_out" => Some("timeline zoom"),
         "arrange.fit" => Some("zoom all overview"),
         "arrange.zoom_selection" => Some("selected clip zoom"),
@@ -1668,6 +1671,8 @@ mod tests {
         assert!(hint("menu:arrange.zoom_selection").contains("Z"));
         assert!(hint("menu:arrange.fit").contains("Shift+Z"));
         assert!(hint("menu:track.delete_selected").contains("remove"));
+        assert!(hint("menu:track.rename_selected").contains("Ctrl+Alt+R"));
+        assert!(hint("menu:track.hide_selected").contains("hide"));
         let delete = entries
             .iter()
             .find(|entry| entry.id == "menu:edit.delete")

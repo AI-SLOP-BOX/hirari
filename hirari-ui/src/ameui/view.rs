@@ -172,6 +172,8 @@ pub(crate) struct MenuSnapshot {
     pub(crate) arrange_locked: bool,
     pub(crate) can_delete_clip: bool,
     pub(crate) selected_track: u32,
+    pub(crate) selected_track_hidden: bool,
+    pub(crate) selected_track_color: Option<[u8; 3]>,
     pub(crate) selected_track_freezable: bool,
     pub(crate) selected_track_frozen: bool,
     /// At least one freezable track is still live (unfrozen), so a
@@ -453,6 +455,8 @@ impl HirariAmeApp {
             arrange_locked: self.arrange_locked.get(),
             can_delete_clip: self.can_delete_arrange_clip(),
             selected_track,
+            selected_track_hidden: selected.as_ref().is_some_and(|track| track.hidden),
+            selected_track_color: selected.as_ref().and_then(|track| track.visual_color),
             selected_track_freezable,
             selected_track_frozen,
             can_freeze_all,
@@ -521,10 +525,41 @@ impl HirariAmeApp {
             item("track.add.bus", "Add Bus Track").disabled(locked),
             item("track.add.aux", "Add Aux Track").disabled(locked),
             Item::separator(),
+            item("track.rename_selected", "Rename Selected Track  Ctrl+Alt+R")
+                .disabled(locked || snapshot.selected_track == 0),
             item("track.mute_selected", "Mute Selected Track  M")
                 .disabled(snapshot.selected_track == 0),
             item("track.solo_selected", "Solo Selected Track  S")
                 .disabled(snapshot.selected_track == 0),
+            item(
+                "track.hide_selected",
+                if snapshot.selected_track_hidden {
+                    "Show Selected Track"
+                } else {
+                    "Hide Selected Track"
+                },
+            )
+            .checked(snapshot.selected_track_hidden)
+            .disabled(locked || snapshot.selected_track == 0),
+            Item::submenu(
+                "Track Color",
+                crate::ui_shared::arrange_model::TRACK_COLOR_PALETTE
+                    .iter()
+                    .map(|(label, color)| {
+                        Item::new(
+                            format!("ctx.track.color.{}.{color:06x}", snapshot.selected_track),
+                            format!("Color: {label}"),
+                        )
+                        .disabled(locked || snapshot.selected_track == 0)
+                        .checked(
+                            snapshot.selected_track_color
+                                == Some(crate::ui_shared::arrange_model::packed_track_color(
+                                    *color,
+                                )),
+                        )
+                    })
+                    .collect(),
+            ),
             item("track.delete_selected", "Delete Selected Track")
                 .disabled(locked || snapshot.selected_track == 0),
             Item::separator(),
@@ -1070,6 +1105,106 @@ impl HirariAmeApp {
     /// frosted modal, grouped by transport, workspaces, navigation,
     /// editing, MIDI and library. Ctrl/Cmd+/ opens it, Esc or the
     /// Dismiss button closes it, and the overlay backdrop dismisses too.
+    /// Track rename modal: a focused text field prefilled with the
+    /// current name, Enter or Rename commits through Core, Cancel/Esc/
+    /// backdrop dismisses. Shown over the shell while the target id is
+    /// non-zero.
+    pub(in crate::ameui) fn with_track_rename_overlay(&self, base: View) -> View {
+        let target = self.track_rename_target.get();
+        if target == 0 {
+            return base;
+        }
+        let current_name = self.tracks.with(|tracks| {
+            tracks
+                .iter()
+                .find(|track| track.id == target)
+                .map(|track| track.name.clone())
+                .unwrap_or_default()
+        });
+        let text_initial = self.track_rename_text.get();
+        let text_state = self.track_rename_text.clone();
+        let submit_core = self.core.clone();
+        let submit_target = self.track_rename_target.clone();
+        let submit_text = self.track_rename_text.clone();
+        let submit_tracks = self.tracks.clone();
+        let submit_status = self.status.clone();
+        let submit_feedback = self.transport_feedback.clone();
+        let field: View = TextFieldView::new(text_initial.clone(), "Track name")
+            .change_action_id("track.rename.text")
+            .submit_action_id("track.rename.submit")
+            .on_change(move |value| text_state.set(value))
+            .on_submit(move || {
+                let id = submit_target.get();
+                if id == 0 {
+                    return;
+                }
+                let name = submit_text.get().trim().to_owned();
+                if name.is_empty() {
+                    submit_feedback.set(Some("Track name cannot be empty".to_owned()));
+                    return;
+                }
+                let Some(core) = &submit_core else {
+                    submit_feedback.set(Some("Rename track FAILED".to_owned()));
+                    return;
+                };
+                if core.set_track_name(id, &name) {
+                    submit_tracks.set(HirariAmeApp::read_arrange_tracks(core));
+                    submit_target.set(0);
+                    submit_status.set(format!("TRACK RENAMED · {name}"));
+                } else {
+                    submit_feedback.set(Some("Could not rename track".to_owned()));
+                }
+            })
+            .into();
+        let can_apply = !text_initial.trim().is_empty() && !self.arrange_locked.get();
+        let dialog = frosted_frame(
+            vec![
+                View::HStack(vec![
+                    icons::sized_icon("arrangement", 18),
+                    View::Text("Rename Track".to_owned())
+                        .font_size(16)
+                        .weight(ame_ui::view::TextWeight::Bold),
+                    View::Spacer,
+                    View::Caption(format!("TRACK {target}")),
+                ]),
+                View::Caption(format!("Current name: {current_name}")),
+                field,
+                View::HStack(vec![
+                    View::Spacer,
+                    ButtonView::new("Cancel")
+                        .content(
+                            View::Center(vec![View::Text("Cancel".to_owned())])
+                                .frame(Some(62), Some(22)),
+                        )
+                        .action_id("track.rename.cancel")
+                        .secondary()
+                        .into(),
+                    ButtonView::new("Rename")
+                        .content(
+                            View::Center(vec![View::Text("Rename".to_owned())])
+                                .frame(Some(62), Some(22)),
+                        )
+                        .action_id("track.rename.apply")
+                        .primary()
+                        .disabled(!can_apply)
+                        .into(),
+                ]),
+            ],
+            "#1B1728F5",
+            "#5C517A",
+            16.0,
+            16,
+            10,
+            12,
+        )
+        .frame(Some(440), None);
+        View::Overlay {
+            base: Box::new(base),
+            foreground: Box::new(View::Center(vec![dialog])),
+            dismiss_action_id: Some("track.rename.cancel".to_owned()),
+        }
+    }
+
     pub(in crate::ameui) fn with_shortcut_help_overlay(&self, base: View) -> View {
         if !self.show_shortcut_help.get() {
             return base;
@@ -1106,6 +1241,7 @@ impl HirariAmeApp {
                     row("Ctrl+Alt+1…7", "Switch workspace"),
                     row("Ctrl+Alt+B", "Toggle vertical workspaces"),
                     row("Ctrl+Alt+F", "Toggle Focus Mode"),
+                    row("Ctrl+Alt+R", "Rename selected track"),
                 ],
             ),
             section(
@@ -4460,13 +4596,17 @@ impl HirariAmeApp {
         } else {
             shell_views.push(page_panel);
         }
-        self.with_shortcut_help_overlay(self.with_about_overlay(self.with_project_confirmation(
-            self.with_spotlight_overlay(self.with_migration_overlay(View::Stack {
-                axis: ame_ui::view::StackAxis::Vertical,
-                spacing: 0,
-                children: shell_views,
-            })),
-        )))
+        let shell = View::Stack {
+            axis: ame_ui::view::StackAxis::Vertical,
+            spacing: 0,
+            children: shell_views,
+        };
+        let shell = self.with_migration_overlay(shell);
+        let shell = self.with_spotlight_overlay(shell);
+        let shell = self.with_project_confirmation(shell);
+        let shell = self.with_about_overlay(shell);
+        let shell = self.with_shortcut_help_overlay(shell);
+        self.with_track_rename_overlay(shell)
     }
 }
 
@@ -5059,6 +5199,62 @@ impl HirariAmeApp {
         } else {
             self.set_transport_feedback("CLIP NUDGE FAILED".to_owned());
         }
+    }
+
+    /// Opens the track rename overlay for `track_id`, selecting the
+    /// track first (clearing the clip selection so the inspector and
+    /// overlay agree on the target) and seeding the draft with the
+    /// current name. Refuses while the arrangement is locked.
+    pub(in crate::ameui) fn open_track_rename_dialog(&self, track_id: u32) {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return;
+        }
+        let name = self.tracks.with(|tracks| {
+            tracks
+                .iter()
+                .find(|track| track.id == track_id)
+                .map(|track| track.name.clone())
+        });
+        let Some(name) = name else {
+            self.status.set("TRACK NOT FOUND".to_owned());
+            return;
+        };
+        self.selected_clip.set(None);
+        self.piano_track.set(track_id);
+        self.track_rename_target.set(track_id);
+        self.track_rename_text.set(name);
+        self.status.set("RENAME TRACK".to_owned());
+    }
+
+    /// Applies the rename overlay draft as one Core rename, refreshes
+    /// the mirror and closes the overlay. Refuses empty names and
+    /// reports failures on the feedback line.
+    fn apply_track_rename(&self) {
+        let target = self.track_rename_target.get();
+        if target == 0 {
+            return;
+        }
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return;
+        }
+        let name = self.track_rename_text.get().trim().to_owned();
+        if name.is_empty() {
+            self.set_transport_feedback("Track name cannot be empty".to_owned());
+            return;
+        }
+        let Some(core) = &self.core else {
+            self.set_transport_feedback("Rename track FAILED".to_owned());
+            return;
+        };
+        if !core.set_track_name(target, &name) {
+            self.set_transport_feedback("Could not rename track".to_owned());
+            return;
+        }
+        self.refresh_arrange_state(core);
+        self.track_rename_target.set(0);
+        self.status.set(format!("TRACK RENAMED · {name}"));
     }
 
     /// Fit the arrangement: reset the zoom to 1.0 and scroll to the start.
@@ -5931,6 +6127,22 @@ impl App for HirariAmeApp {
                 }
                 "track.mute_selected" => self.toggle_selected_track_flag(false),
                 "track.solo_selected" => self.toggle_selected_track_flag(true),
+                "track.rename_selected" => {
+                    let selected = self.piano_track.get();
+                    if selected != 0 {
+                        self.open_track_rename_dialog(selected);
+                    } else {
+                        self.status.set("No track selected".to_owned());
+                    }
+                }
+                "track.hide_selected" => {
+                    let selected = self.piano_track.get();
+                    if selected != 0 {
+                        self.toggle_ctx_track_hidden(selected);
+                    }
+                }
+                "track.rename.apply" | "track.rename.submit" => self.apply_track_rename(),
+                "track.rename.cancel" => self.track_rename_target.set(0),
                 "track.delete_selected" => {
                     let selected = self.piano_track.get();
                     if selected != 0 {
@@ -6079,26 +6291,7 @@ impl App for HirariAmeApp {
                                 self.delete_track_by_id(track_id)
                             }
                             CtxMenuAction::TrackRename(track_id) => {
-                                // No per-field focus/grab API exists
-                                // in-tree (TextFieldView offers no
-                                // autofocus setter), so select the
-                                // track — clearing any clip selection
-                                // so the track inspector header shows —
-                                // and name that header field honestly
-                                // instead of faking a focus move.
-                                if self
-                                    .tracks
-                                    .with(|tracks| tracks.iter().any(|t| t.id == track_id))
-                                {
-                                    self.selected_clip.set(None);
-                                    self.piano_track.set(track_id);
-                                    self.status.set(
-                                        "Rename: type the name in the inspector header field, then press Enter"
-                                            .to_owned(),
-                                    );
-                                } else {
-                                    self.status.set("TRACK NOT FOUND".to_owned());
-                                }
+                                self.open_track_rename_dialog(track_id);
                             }
                             CtxMenuAction::TrackColor { track_id, color } => {
                                 self.set_ctx_track_color(track_id, color)
@@ -6199,6 +6392,12 @@ impl App for HirariAmeApp {
             }
             return true;
         }
+        if self.track_rename_target.get() != 0 {
+            if key == "Named(Escape)" {
+                self.track_rename_target.set(0);
+            }
+            return true;
+        }
         // Ctrl/Cmd+Alt+1..7 jumps between the main workspaces without
         // taking the plain 1..9 arrange-tool keys or Ctrl/Cmd+Z/K/S.
         if (modifiers.control || modifiers.super_key) && modifiers.alt && !modifiers.shift {
@@ -6231,6 +6430,15 @@ impl App for HirariAmeApp {
                     }
                     .to_owned(),
                 );
+                return true;
+            }
+            if matches!(key, "r" | "R") {
+                let selected = self.piano_track.get();
+                if selected != 0 {
+                    self.open_track_rename_dialog(selected);
+                } else {
+                    self.status.set("No track selected".to_owned());
+                }
                 return true;
             }
         }
@@ -9267,15 +9475,25 @@ mod menu_table_tests {
         app.workspace_screen.set("ARRANGE".to_owned());
         app.refresh_arrange_state(&core);
 
-        // Rename arm: selects the track for the inspector header field
-        // and says where that field is (no focus grab exists in-tree).
+        // Rename arm: selects the track and opens the rename overlay
+        // with the current name prefilled.
+        let original_name = app
+            .tracks
+            .with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|item| item.id == track)
+                    .map(|t| t.name.clone())
+            })
+            .expect("track exists");
         invoke(&mut app, &format!("ctx.track.rename.{track}"));
         assert_eq!(app.piano_track.get(), track);
         assert_eq!(app.selected_clip.get(), None);
-        assert_eq!(
-            app.status.get(),
-            "Rename: type the name in the inspector header field, then press Enter"
-        );
+        assert_eq!(app.track_rename_target.get(), track);
+        assert_eq!(app.track_rename_text.get(), original_name);
+        assert_eq!(app.status.get(), "RENAME TRACK");
+        invoke(&mut app, "track.rename.cancel");
+        assert_eq!(app.track_rename_target.get(), 0);
 
         // Color arm: checked diagnostic writes the mirror row and the
         // arrange mirror picks the custom color up.
@@ -10775,9 +10993,21 @@ mod shell_ux_tests {
         ] {
             assert!(has("Edit", id), "Edit menu must carry {id}");
         }
+        assert!(has("Track", "track.rename_selected"));
         assert!(has("Track", "track.mute_selected"));
         assert!(has("Track", "track.solo_selected"));
+        assert!(has("Track", "track.hide_selected"));
         assert!(has("Track", "track.delete_selected"));
+        let color_submenu = table
+            .iter()
+            .find(|(name, _)| name == "Track")
+            .and_then(|(_, items)| items.iter().find(|item| item.label == "Track Color"))
+            .map(|item| item.submenu.len())
+            .unwrap_or(0);
+        assert!(
+            color_submenu == crate::ui_shared::arrange_model::TRACK_COLOR_PALETTE.len(),
+            "Track Color submenu must carry every palette color: {color_submenu}"
+        );
         assert!(has("View", "workspace.master"));
         assert!(has("View", "workspace.project"));
         for id in [
@@ -10942,6 +11172,93 @@ mod shell_ux_tests {
             Some("No clip selected")
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn track_rename_overlay_commits_and_cancels() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.apply_audio_config(48_000, 512));
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        assert!(core.set_track_name(track, "ALPHA"));
+        app.refresh_arrange_state(&core);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        app.piano_track.set(track);
+        let alt_ctrl = KeyModifiers {
+            control: true,
+            alt: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "r", alt_ctrl));
+        assert_eq!(app.track_rename_target.get(), track);
+        assert_eq!(app.track_rename_text.get(), "ALPHA");
+        let viewport = ame_ui::app::Viewport {
+            width: 1440,
+            height: 900,
+        };
+        let mut harness = ame_ui::testing::UiTestHarness::new(app, viewport).unwrap();
+        harness.set_full_bleed(true).unwrap();
+        harness.resize(viewport).unwrap();
+        assert!(
+            harness
+                .find_button_by_action("track.rename.apply")
+                .is_some(),
+            "rename overlay must paint its Apply button"
+        );
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text == "Rename Track"),
+            "rename overlay must paint its title: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "Current name: ALPHA"),
+            "rename overlay must show the current name: {texts:?}"
+        );
+        assert!(
+            harness.layout_overflows().is_empty(),
+            "rename overlay must fit: {:?}",
+            harness.layout_overflows()
+        );
+        if let Ok(path) = std::env::var("HIRARI_RENAME_SHOT") {
+            let _ = harness.render_frame_png(std::path::Path::new(&path));
+        }
+        harness.app_mut().track_rename_text.set("  ".to_owned());
+        invoke(harness.app_mut(), "track.rename.apply");
+        assert_eq!(
+            harness.app().transport_feedback.get().as_deref(),
+            Some("Track name cannot be empty")
+        );
+        assert_eq!(harness.app().track_rename_target.get(), track);
+        harness.app_mut().track_rename_text.set("PADS".to_owned());
+        invoke(harness.app_mut(), "track.rename.apply");
+        assert_eq!(harness.app().track_rename_target.get(), 0);
+        let renamed = harness.app().tracks.with(|tracks| {
+            tracks
+                .iter()
+                .find(|item| item.id == track)
+                .map(|item| item.name.clone())
+        });
+        assert_eq!(renamed.as_deref(), Some("PADS"));
+        assert!(
+            harness.app().status.get().contains("TRACK RENAMED"),
+            "rename must report success: {}",
+            harness.app().status.get()
+        );
+
+        // Menu-selected rename opens the overlay, Esc cancels it.
+        harness.app_mut().piano_track.set(track);
+        invoke(harness.app_mut(), "track.rename_selected");
+        assert_eq!(harness.app().track_rename_target.get(), track);
+        assert_eq!(harness.app().track_rename_text.get(), "PADS");
+        assert!(press(
+            harness.app_mut(),
+            "Named(Escape)",
+            KeyModifiers::default()
+        ));
+        assert_eq!(harness.app().track_rename_target.get(), 0);
     }
 
     #[test]
