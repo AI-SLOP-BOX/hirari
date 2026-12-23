@@ -133,6 +133,22 @@ fn elide_browser_label(label: &str, max_chars: usize) -> String {
 /// with the shortcut suffix kept, the name elided to a menu-sensible
 /// width, and the bare historical label when the top step is nameless
 /// or the stack is empty.
+/// Workspace target for the Ctrl/Cmd+Alt+1..7 shortcuts, so every main
+/// workspace has a keyboard route that does not steal the plain digit
+/// arrange-tool keys or the Ctrl/Cmd+Z/K/S bindings.
+fn workspace_shortcut_target(key: &str) -> Option<&'static str> {
+    match key {
+        "1" => Some("ARRANGE"),
+        "2" => Some("MIXER"),
+        "3" => Some("MIDI"),
+        "4" => Some("AUDIO"),
+        "5" => Some("PLUGINS"),
+        "6" => Some("MASTER"),
+        "7" => Some("PROJECT"),
+        _ => None,
+    }
+}
+
 fn menu_history_label(verb: &str, name: &str, shortcut: &str) -> String {
     let name = name.trim();
     if name.is_empty() {
@@ -5517,6 +5533,16 @@ impl App for HirariAmeApp {
             }
             return true;
         }
+        // Ctrl/Cmd+Alt+1..7 jumps between the main workspaces without
+        // taking the plain 1..9 arrange-tool keys or Ctrl/Cmd+Z/K/S.
+        if (modifiers.control || modifiers.super_key) && modifiers.alt && !modifiers.shift {
+            if let Some(screen) = workspace_shortcut_target(key) {
+                self.workspace_screen.set(screen.to_owned());
+                self.show_spotlight.set(false);
+                self.status.set(format!("WORKSPACE {screen}"));
+                return true;
+            }
+        }
         // Escape cancels a live canvas drag when one is active; with
         // no drag it stays unhandled, as before.
         if key == "Named(Escape)" {
@@ -9580,5 +9606,56 @@ mod overflow_regression_tests {
                 "leaving focus mode restores the browser"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod workspace_shortcut_tests {
+    use super::*;
+
+    #[test]
+    fn workspace_shortcuts_reach_every_main_workspace() {
+        for (key, screen) in [
+            ("1", "ARRANGE"),
+            ("2", "MIXER"),
+            ("3", "MIDI"),
+            ("4", "AUDIO"),
+            ("5", "PLUGINS"),
+            ("6", "MASTER"),
+            ("7", "PROJECT"),
+        ] {
+            assert_eq!(workspace_shortcut_target(key), Some(screen));
+        }
+        assert_eq!(workspace_shortcut_target("8"), None);
+        assert_eq!(workspace_shortcut_target("k"), None);
+    }
+
+    #[test]
+    fn workspace_shortcut_switches_screen_and_keeps_plain_digits_for_tools() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        app.arrange_tool.set(0);
+        let alt_ctrl = KeyModifiers {
+            control: true,
+            alt: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "3", alt_ctrl));
+        assert_eq!(app.workspace_screen.get(), "MIDI");
+        assert_eq!(
+            app.arrange_tool.get(),
+            0,
+            "shortcut must not change the tool"
+        );
+        assert!(press(&mut app, "1", alt_ctrl));
+        assert_eq!(app.workspace_screen.get(), "ARRANGE");
+        assert!(press(&mut app, "2", KeyModifiers::default()));
+        assert_eq!(app.arrange_tool.get(), 1, "plain digit stays the tool key");
+    }
+
+    fn press(app: &mut HirariAmeApp, key: &str, modifiers: KeyModifiers) -> bool {
+        <HirariAmeApp as ame_ui::app::App>::on_shortcut(app, key, modifiers)
     }
 }

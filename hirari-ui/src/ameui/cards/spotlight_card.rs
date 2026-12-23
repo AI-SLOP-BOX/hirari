@@ -290,41 +290,72 @@ fn spotlight_search_target(
     tracks: &[ArrangeTrack],
     markers: &[ArrangeMarker],
 ) -> Option<SpotlightEnterMatch> {
-    for (label, command) in SPOTLIGHT_COMMANDS {
-        if spotlight_matches(query, label) {
-            return Some(SpotlightEnterMatch::Special(command));
-        }
+    let mut specials: Vec<(&str, SpotlightCommand)> = SPOTLIGHT_COMMANDS
+        .into_iter()
+        .filter(|(label, _)| spotlight_matches(query, label))
+        .collect();
+    specials.sort_by_key(|(label, _)| std::cmp::Reverse(spotlight_match_score(query, label)));
+    if let Some((_, command)) = specials.first() {
+        return Some(SpotlightEnterMatch::Special(*command));
     }
     if !query.trim().is_empty() {
-        for track in tracks {
-            if !track.name.trim().is_empty() && spotlight_matches(query, &track.name) {
-                return Some(SpotlightEnterMatch::Track(track.id));
-            }
+        let mut track_hits: Vec<(u32, i32)> = tracks
+            .iter()
+            .filter(|track| !track.name.trim().is_empty() && spotlight_matches(query, &track.name))
+            .map(|track| (track.id, spotlight_match_score(query, &track.name)))
+            .collect();
+        track_hits.sort_by_key(|(_, score)| std::cmp::Reverse(*score));
+        if let Some(&(track_id, _)) = track_hits.first() {
+            return Some(SpotlightEnterMatch::Track(track_id));
         }
-        for track in tracks {
-            for clip in &track.clips {
-                if !clip.name.trim().is_empty() && spotlight_matches(query, &clip.name) {
-                    return Some(SpotlightEnterMatch::Clip(track.id, clip.id));
-                }
-            }
+        let mut clip_hits: Vec<(u32, i32, i32)> = tracks
+            .iter()
+            .flat_map(|track| {
+                track.clips.iter().filter_map(move |clip| {
+                    (!clip.name.trim().is_empty() && spotlight_matches(query, &clip.name))
+                        .then_some((track.id, clip.id, spotlight_match_score(query, &clip.name)))
+                })
+            })
+            .collect();
+        clip_hits.sort_by_key(|(_, _, score)| std::cmp::Reverse(*score));
+        if let Some(&(track_id, clip_id, _)) = clip_hits.first() {
+            return Some(SpotlightEnterMatch::Clip(track_id, clip_id));
         }
-        for marker in markers {
-            if !marker.label.trim().is_empty() && spotlight_matches(query, &marker.label) {
-                return Some(SpotlightEnterMatch::Marker(marker.id));
-            }
+        let mut marker_hits: Vec<(u32, i32)> = markers
+            .iter()
+            .filter(|marker| {
+                !marker.label.trim().is_empty() && spotlight_matches(query, &marker.label)
+            })
+            .map(|marker| (marker.id, spotlight_match_score(query, &marker.label)))
+            .collect();
+        marker_hits.sort_by_key(|(_, score)| std::cmp::Reverse(*score));
+        if let Some(&(marker_id, _)) = marker_hits.first() {
+            return Some(SpotlightEnterMatch::Marker(marker_id));
         }
-        for tool in SPOTLIGHT_TOOLS {
-            if spotlight_matches(query, tool.label()) || spotlight_matches(query, tool.summary()) {
-                return Some(SpotlightEnterMatch::Tool(tool));
-            }
+        let mut tool_hits: Vec<(SpotlightTool, i32)> = SPOTLIGHT_TOOLS
+            .into_iter()
+            .filter_map(|tool| {
+                let score = spotlight_match_score(query, tool.label())
+                    .max(spotlight_match_score(query, tool.summary()));
+                (score > 0).then_some((tool, score))
+            })
+            .collect();
+        tool_hits.sort_by_key(|(_, score)| std::cmp::Reverse(*score));
+        if let Some(&(tool, _)) = tool_hits.first() {
+            return Some(SpotlightEnterMatch::Tool(tool));
         }
-        for (screen, label, _glyph, summary) in SPOTLIGHT_SCREENS {
-            if spotlight_matches(query, label)
-                || spotlight_matches(query, screen)
-                || spotlight_matches(query, summary)
-            {
-                return Some(SpotlightEnterMatch::Screen(screen.to_owned()));
-            }
+        let mut screen_hits: Vec<(&str, i32)> = SPOTLIGHT_SCREENS
+            .into_iter()
+            .filter_map(|(screen, label, _glyph, summary)| {
+                let score = spotlight_match_score(query, label)
+                    .max(spotlight_match_score(query, screen))
+                    .max(spotlight_match_score(query, summary));
+                (score > 0).then_some((screen, score))
+            })
+            .collect();
+        screen_hits.sort_by_key(|(_, score)| std::cmp::Reverse(*score));
+        if let Some(&(screen, _)) = screen_hits.first() {
+            return Some(SpotlightEnterMatch::Screen(screen.to_owned()));
         }
     }
     for (label, action_id, disabled, _checked) in menu_entries {
@@ -336,6 +367,38 @@ fn spotlight_search_target(
         }
     }
     None
+}
+
+/// Relevance score for one palette label: exact match, prefix, word
+/// prefix, substring, word substring and finally the fuzzy subsequence
+/// from `spotlight_matches`. Higher scores paint and Enter first, so
+/// typing "drums" puts the DRUMS track above an incidental subsequence.
+fn spotlight_match_score(query: &str, label: &str) -> i32 {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return 0;
+    }
+    let label = label.to_lowercase();
+    if label == query {
+        1_000
+    } else if label.starts_with(&query) {
+        800
+    } else if label
+        .split_whitespace()
+        .any(|word| word.starts_with(&query))
+    {
+        700
+    } else if label.contains(&query) {
+        600
+    } else if label.split_whitespace().any(|word| word.contains(&query)) {
+        500
+    } else if spotlight_matches(&query, &label) {
+        // Fuzzy fallback: compact matches score higher than scattered
+        // character hits, but always below every literal match.
+        200 - (label.chars().count() as i32 / 4).min(150)
+    } else {
+        0
+    }
 }
 
 fn spotlight_special_key(command: SpotlightCommand) -> Option<String> {
@@ -996,10 +1059,12 @@ impl HirariAmeApp {
                 result_rows.extend(rows);
             }
         }
-        let special_matches: Vec<(&str, SpotlightCommand)> = SPOTLIGHT_COMMANDS
+        let mut special_matches: Vec<(&str, SpotlightCommand)> = SPOTLIGHT_COMMANDS
             .into_iter()
             .filter(|(label, _)| spotlight_matches(&filter, label))
             .collect();
+        special_matches
+            .sort_by_key(|(label, _)| std::cmp::Reverse(spotlight_match_score(&filter, label)));
         if !special_matches.is_empty() {
             result_rows.push(View::HStack(vec![
                 icons::sized_icon("command", 14),
@@ -1023,12 +1088,15 @@ impl HirariAmeApp {
             let selected_clips_state = self.selected_clips.clone();
             let playhead_state = self.playhead_beats.clone();
             let core_nav = self.core.clone();
-            let track_rows: Vec<&ArrangeTrack> = tracks_state
+            let mut track_rows: Vec<&ArrangeTrack> = tracks_state
                 .iter()
                 .filter(|track| {
                     !track.name.trim().is_empty() && spotlight_matches(&filter, &track.name)
                 })
                 .collect();
+            track_rows.sort_by_key(|track| {
+                std::cmp::Reverse(spotlight_match_score(&filter, &track.name))
+            });
             if !track_rows.is_empty() {
                 result_rows.push(View::HStack(vec![
                     icons::sized_icon("arrangement", 14),
@@ -1077,13 +1145,16 @@ impl HirariAmeApp {
                     result_count += 1;
                 }
             }
-            let clip_rows: Vec<(&ArrangeTrack, &ArrangeClip)> = tracks_state
+            let mut clip_rows: Vec<(&ArrangeTrack, &ArrangeClip)> = tracks_state
                 .iter()
                 .flat_map(|track| track.clips.iter().map(move |clip| (track, clip)))
                 .filter(|(_, clip)| {
                     !clip.name.trim().is_empty() && spotlight_matches(&filter, &clip.name)
                 })
                 .collect();
+            clip_rows.sort_by_key(|(_, clip)| {
+                std::cmp::Reverse(spotlight_match_score(&filter, &clip.name))
+            });
             if !clip_rows.is_empty() {
                 result_rows.push(View::HStack(vec![
                     icons::sized_icon("waveform", 14),
@@ -1136,12 +1207,15 @@ impl HirariAmeApp {
                     result_count += 1;
                 }
             }
-            let marker_rows: Vec<&ArrangeMarker> = markers_state
+            let mut marker_rows: Vec<&ArrangeMarker> = markers_state
                 .iter()
                 .filter(|marker| {
                     !marker.label.trim().is_empty() && spotlight_matches(&filter, &marker.label)
                 })
                 .collect();
+            marker_rows.sort_by_key(|marker| {
+                std::cmp::Reverse(spotlight_match_score(&filter, &marker.label))
+            });
             if !marker_rows.is_empty() {
                 result_rows.push(View::HStack(vec![
                     icons::sized_icon("marker", 14),
@@ -1187,19 +1261,21 @@ impl HirariAmeApp {
                     result_count += 1;
                 }
             }
-            let tool_rows: Vec<SpotlightTool> = SPOTLIGHT_TOOLS
+            let mut tool_rows: Vec<(SpotlightTool, i32)> = SPOTLIGHT_TOOLS
                 .into_iter()
-                .filter(|tool| {
-                    spotlight_matches(&filter, tool.label())
-                        || spotlight_matches(&filter, tool.summary())
+                .filter_map(|tool| {
+                    let score = spotlight_match_score(&filter, tool.label())
+                        .max(spotlight_match_score(&filter, tool.summary()));
+                    (score > 0).then_some((tool, score))
                 })
                 .collect();
+            tool_rows.sort_by_key(|(_, score)| std::cmp::Reverse(*score));
             if !tool_rows.is_empty() {
                 result_rows.push(View::HStack(vec![
                     icons::sized_icon("synth", 14),
                     View::Caption("TOOLS".to_owned()),
                 ]));
-                for tool in tool_rows {
+                for (tool, _score) in tool_rows {
                     let key = format!("tool:{}", tool.label());
                     let is_top = !top_highlighted && top_key.as_deref() == Some(key.as_str());
                     top_highlighted |= is_top;
@@ -1232,20 +1308,22 @@ impl HirariAmeApp {
                     result_count += 1;
                 }
             }
-            let screen_rows: Vec<(&str, &str, &str, &str)> = SPOTLIGHT_SCREENS
+            let mut screen_rows: Vec<(&str, &str, &str, &str, i32)> = SPOTLIGHT_SCREENS
                 .into_iter()
-                .filter(|(screen, label, _glyph, summary)| {
-                    spotlight_matches(&filter, label)
-                        || spotlight_matches(&filter, screen)
-                        || spotlight_matches(&filter, summary)
+                .filter_map(|(screen, label, glyph, summary)| {
+                    let score = spotlight_match_score(&filter, label)
+                        .max(spotlight_match_score(&filter, screen))
+                        .max(spotlight_match_score(&filter, summary));
+                    (score > 0).then_some((screen, label, glyph, summary, score))
                 })
                 .collect();
+            screen_rows.sort_by_key(|(_, _, _, _, score)| std::cmp::Reverse(*score));
             if !screen_rows.is_empty() {
                 result_rows.push(View::HStack(vec![
                     icons::sized_icon("command", 14),
                     View::Caption("GO TO".to_owned()),
                 ]));
-                for (screen, label, glyph, _summary) in screen_rows {
+                for (screen, label, glyph, _summary, _score) in screen_rows {
                     let key = format!("screen:{screen}");
                     let is_top = !top_highlighted && top_key.as_deref() == Some(key.as_str());
                     top_highlighted |= is_top;
@@ -1976,6 +2054,19 @@ mod tests {
             assert!((harness.app().playhead_beats.get() - f64::from(clip_start)).abs() < 0.001);
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn spotlight_ranking_prefers_exact_then_prefix_then_subsequence() {
+        assert!(spotlight_match_score("mix", "Mix") > spotlight_match_score("mix", "Show Mixer"));
+        assert!(
+            spotlight_match_score("drums", "DRUMS") > spotlight_match_score("drums", "Drums Sub")
+        );
+        assert!(spotlight_match_score("drums", "Drums Sub") >= 600);
+        assert!(spotlight_match_score("tl", "TOGGLE LOOP") > 0);
+        assert!(spotlight_match_score("tl", "TOGGLE LOOP") < 500);
+        assert_eq!(spotlight_match_score("", "anything"), 0);
+        assert_eq!(spotlight_match_score("zzz", "TOGGLE LOOP"), 0);
     }
 
     #[test]
