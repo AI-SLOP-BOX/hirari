@@ -176,6 +176,7 @@ pub(crate) struct MenuSnapshot {
     pub(crate) selected_clip_muted: bool,
     pub(crate) selected_clip_reversed: bool,
     pub(crate) selected_clip_locked: bool,
+    pub(crate) selected_clip_audio: bool,
     pub(crate) selected_track: u32,
     pub(crate) selected_track_hidden: bool,
     pub(crate) selected_track_color: Option<[u8; 3]>,
@@ -233,6 +234,18 @@ enum CtxMenuAction {
         track_id: u32,
         clip_id: i32,
     },
+    ClipResetGain {
+        track_id: u32,
+        clip_id: i32,
+    },
+    ClipResetFades {
+        track_id: u32,
+        clip_id: i32,
+    },
+    ClipLoopCycle {
+        track_id: u32,
+        clip_id: i32,
+    },
     TrackDelete(u32),
     TrackDuplicate(u32),
     TrackMute(u32),
@@ -282,6 +295,18 @@ fn parse_ctx_menu_action(action_id: &str) -> Option<CtxMenuAction> {
             clip_id: clip.parse().ok()?,
         }),
         ["ctx", "clip", "lock", track, clip] => Some(CtxMenuAction::ClipLock {
+            track_id: track.parse().ok()?,
+            clip_id: clip.parse().ok()?,
+        }),
+        ["ctx", "clip", "gain_reset", track, clip] => Some(CtxMenuAction::ClipResetGain {
+            track_id: track.parse().ok()?,
+            clip_id: clip.parse().ok()?,
+        }),
+        ["ctx", "clip", "fades_reset", track, clip] => Some(CtxMenuAction::ClipResetFades {
+            track_id: track.parse().ok()?,
+            clip_id: clip.parse().ok()?,
+        }),
+        ["ctx", "clip", "loop_cycle", track, clip] => Some(CtxMenuAction::ClipLoopCycle {
             track_id: track.parse().ok()?,
             clip_id: clip.parse().ok()?,
         }),
@@ -545,6 +570,16 @@ impl HirariAmeApp {
                         .is_some_and(|clip| clip.locked)
                 })
             }),
+            selected_clip_audio: self.selected_clip.get().is_some_and(|(track_id, clip_id)| {
+                clip_id > 0
+                    && self.tracks.with(|tracks| {
+                        tracks
+                            .iter()
+                            .find(|track| track.id == track_id)
+                            .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
+                            .is_some_and(|clip| !clip.midi)
+                    })
+            }),
             selected_track,
             selected_track_hidden: selected.as_ref().is_some_and(|track| track.hidden),
             selected_track_color: selected.as_ref().and_then(|track| track.visual_color),
@@ -721,6 +756,18 @@ impl HirariAmeApp {
                 .disabled(!snapshot.has_selected_clip || snapshot.arrange_locked),
             item("arrange.clip_gain_down", "Lower Clip Gain  Alt+Down")
                 .disabled(!snapshot.has_selected_clip || snapshot.arrange_locked),
+            item("arrange.reset_clip_gain", "Reset Clip Gain")
+                .disabled(!snapshot.has_selected_clip || snapshot.arrange_locked),
+            item("arrange.reset_clip_fades", "Reset Clip Fades").disabled(
+                !snapshot.has_selected_clip
+                    || !snapshot.selected_clip_audio
+                    || snapshot.arrange_locked,
+            ),
+            item("arrange.cycle_clip_loop", "Cycle Clip Loop").disabled(
+                !snapshot.has_selected_clip
+                    || !snapshot.selected_clip_audio
+                    || snapshot.arrange_locked,
+            ),
             item("arrange.auto_scroll_toggle", "Auto-Scroll Playhead")
                 .checked(snapshot.arrange_auto_scroll),
             item("arrange.reverse_selected_clip", "Reverse Selected Clip")
@@ -1431,11 +1478,11 @@ impl HirariAmeApp {
                     row("Ctrl+K", "Command palette"),
                     row("Ctrl+/", "Keyboard shortcuts"),
                     row("1…9", "Arrange tools"),
-                    row("+ / -", "Zoom timeline"),
+                    row("+ / -", "Zoom timeline / piano window"),
                     row("Z / Shift+Z", "Zoom to clip / fit arrangement"),
                     row("Shift+S", "Cycle snap division"),
                     row("Ctrl+Alt+Z", "Zoom to cycle"),
-                    row("← / →", "Nudge playhead"),
+                    row("← / → · [ / ]", "Nudge playhead / scroll piano"),
                     row("Ctrl+← / →", "Previous / next marker"),
                     row("Shift+M", "Add marker at playhead"),
                     row("Shift+L", "Set cycle from selected clip"),
@@ -5786,6 +5833,144 @@ impl HirariAmeApp {
         true
     }
 
+    /// Arrange menu / context clip reset: returns clip gain to unity
+    /// (0 dB) as one undo transaction.
+    fn reset_selected_clip_gain_action(&self) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let Some((track_id, clip_id)) = self.selected_clip.get() else {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return false;
+        };
+        let Some((gain, locked)) = self.tracks.with(|tracks| {
+            tracks
+                .iter()
+                .find(|track| track.id == track_id)
+                .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
+                .map(|clip| (clip.gain, clip.locked))
+        }) else {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return false;
+        };
+        if locked {
+            self.set_transport_feedback("Selected clip is locked".to_owned());
+            return false;
+        }
+        if (gain - 1.0).abs() < 1.0e-5 {
+            self.status.set("CLIP GAIN UNITY".to_owned());
+            return true;
+        }
+        let Some(core) = &self.core else { return false };
+        core.begin_undo_transaction("Reset Clip Gain");
+        if core.set_region_gain(track_id, clip_id as u32, 1.0) {
+            let _ = core.end_undo_transaction();
+            self.refresh_arrange_state(core);
+            self.status.set("CLIP GAIN RESET".to_owned());
+            true
+        } else {
+            let _ = core.abort_undo_transaction();
+            self.set_transport_feedback("CLIP GAIN RESET REJECTED".to_owned());
+            false
+        }
+    }
+
+    /// Arrange menu / context clip reset: clears both fade handles
+    /// (audio clips only) as one undo transaction.
+    fn reset_selected_clip_fades_action(&self) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let Some((track_id, clip_id)) = self.selected_clip.get() else {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return false;
+        };
+        let Some((midi, fade_in, fade_out, locked)) = self.tracks.with(|tracks| {
+            tracks
+                .iter()
+                .find(|track| track.id == track_id)
+                .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
+                .map(|clip| (clip.midi, clip.fade_in, clip.fade_out, clip.locked))
+        }) else {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return false;
+        };
+        if midi || clip_id <= 0 {
+            self.set_transport_feedback("Clip fades support audio clips".to_owned());
+            return false;
+        }
+        if locked {
+            self.set_transport_feedback("Selected clip is locked".to_owned());
+            return false;
+        }
+        if fade_in.abs() < 1.0e-5 && fade_out.abs() < 1.0e-5 {
+            self.status.set("CLIP FADES ALREADY CLEAR".to_owned());
+            return true;
+        }
+        let Some(core) = &self.core else { return false };
+        core.begin_undo_transaction("Reset Clip Fades");
+        if core.set_region_fades(track_id, clip_id as u32, 0.0, 0.0) {
+            let _ = core.end_undo_transaction();
+            self.refresh_arrange_state(core);
+            self.status.set("CLIP FADES RESET".to_owned());
+            true
+        } else {
+            let _ = core.abort_undo_transaction();
+            self.set_transport_feedback("CLIP FADES RESET REJECTED".to_owned());
+            false
+        }
+    }
+
+    /// Arrange menu / context clip loop: cycles 1 -> 2 -> 4 -> 1 for
+    /// audio clips as one undo transaction.
+    fn cycle_selected_clip_loop_action(&self) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let Some((track_id, clip_id)) = self.selected_clip.get() else {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return false;
+        };
+        let Some((midi, loop_count, locked)) = self.tracks.with(|tracks| {
+            tracks
+                .iter()
+                .find(|track| track.id == track_id)
+                .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
+                .map(|clip| (clip.midi, clip.loop_count, clip.locked))
+        }) else {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return false;
+        };
+        if midi || clip_id <= 0 {
+            self.set_transport_feedback("Clip loops support audio clips".to_owned());
+            return false;
+        }
+        if locked {
+            self.set_transport_feedback("Selected clip is locked".to_owned());
+            return false;
+        }
+        let next = match loop_count {
+            0 | 1 => 2,
+            2 => 4,
+            _ => 1,
+        };
+        let Some(core) = &self.core else { return false };
+        core.begin_undo_transaction("Cycle Clip Loop");
+        if core.set_region_loop_count(track_id, clip_id as u32, next) {
+            let _ = core.end_undo_transaction();
+            self.refresh_arrange_state(core);
+            self.status.set(format!("CLIP LOOP {next}×"));
+            true
+        } else {
+            let _ = core.abort_undo_transaction();
+            self.set_transport_feedback("CLIP LOOP CHANGE REJECTED".to_owned());
+            false
+        }
+    }
+
     /// Alt+Up/Down / Arrange menu: nudges the primary selected clip's
     /// linear gain by `delta` within 0..=2 in one undo transaction,
     /// reports the dB readout and refreshes the mirror.
@@ -7590,6 +7775,15 @@ impl App for HirariAmeApp {
                 "arrange.clip_gain_down" => {
                     let _ = self.adjust_selected_clip_gain_action(-0.05);
                 }
+                "arrange.reset_clip_gain" => {
+                    let _ = self.reset_selected_clip_gain_action();
+                }
+                "arrange.reset_clip_fades" => {
+                    let _ = self.reset_selected_clip_fades_action();
+                }
+                "arrange.cycle_clip_loop" => {
+                    let _ = self.cycle_selected_clip_loop_action();
+                }
                 "track.show_all_hidden" => {
                     let _ = self.show_all_hidden_tracks_action();
                 }
@@ -7764,6 +7958,21 @@ impl App for HirariAmeApp {
                             }
                             CtxMenuAction::ClipLock { track_id, clip_id } => {
                                 self.toggle_ctx_clip_lock(track_id, clip_id);
+                            }
+                            CtxMenuAction::ClipResetGain { track_id, clip_id } => {
+                                self.selected_clips.set(Vec::new());
+                                self.selected_clip.set(Some((track_id, clip_id)));
+                                let _ = self.reset_selected_clip_gain_action();
+                            }
+                            CtxMenuAction::ClipResetFades { track_id, clip_id } => {
+                                self.selected_clips.set(Vec::new());
+                                self.selected_clip.set(Some((track_id, clip_id)));
+                                let _ = self.reset_selected_clip_fades_action();
+                            }
+                            CtxMenuAction::ClipLoopCycle { track_id, clip_id } => {
+                                self.selected_clips.set(Vec::new());
+                                self.selected_clip.set(Some((track_id, clip_id)));
+                                let _ = self.cycle_selected_clip_loop_action();
                             }
                             CtxMenuAction::ClipCut { track_id, clip_id } => {
                                 let onsets = self.tracks.with(|tracks| {
@@ -8353,15 +8562,57 @@ impl App for HirariAmeApp {
             }
             return true;
         }
-        // +/- zoom the arrange, anchored mid-viewport like the toolbar
-        // buttons.
+        // +/- zoom: in the MIDI editor they step the piano window span
+        // (32/64/128 beats); elsewhere they zoom the arrange anchored
+        // mid-viewport like the toolbar buttons.
         if matches!(key, "=" | "+" | "-") {
+            if self.workspace_screen.get() == "MIDI"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let span = crate::ameui::shell::draw_piano::piano_view_step_zoom(key != "-");
+                self.status.set(format!("PIANO ZOOM {span:.0} BEATS"));
+                self.dirty_piano.set((
+                    self.piano_track.get(),
+                    self.dirty_piano.get().1.wrapping_add(1),
+                ));
+                self.piano_scene_revision
+                    .set(self.piano_scene_revision.get().wrapping_add(1));
+                return true;
+            }
             let width = self.arrange_canvas_width.get() as f32;
             if width > 0.0 {
                 let center = self.arrange_geometry.header_width + width * 0.5;
                 self.zoom_arrange_at(center, if key == "-" { 0.8 } else { 1.25 });
             }
             return true;
+        }
+        // [ / ] scroll the piano window by 16 beats (the header < > buttons).
+        if matches!(
+            key,
+            "[" | "]" | "Named(BracketLeft)" | "Named(BracketRight)"
+        ) {
+            if self.workspace_screen.get() == "MIDI"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let delta = if matches!(key, "[" | "Named(BracketLeft)") {
+                    -16.0
+                } else {
+                    16.0
+                };
+                let start = crate::ameui::shell::draw_piano::piano_view_scroll_by(delta);
+                self.status
+                    .set(format!("PIANO WINDOW FROM {start:.0} BEATS"));
+                self.dirty_piano.set((
+                    self.piano_track.get(),
+                    self.dirty_piano.get().1.wrapping_add(1),
+                ));
+                self.piano_scene_revision
+                    .set(self.piano_scene_revision.get().wrapping_add(1));
+                return true;
+            }
+            return false;
         }
         if self.recording_active.get()
             && matches!(
@@ -9311,6 +9562,21 @@ impl App for HirariAmeApp {
             .checked(clip.locked)
             .disabled(locked),
             Item::new(
+                format!("ctx.clip.gain_reset.{track_id}.{clip_id}"),
+                "Reset clip gain",
+            )
+            .disabled(locked || clip.locked),
+            Item::new(
+                format!("ctx.clip.fades_reset.{track_id}.{clip_id}"),
+                "Reset clip fades",
+            )
+            .disabled(locked || clip.locked || clip.midi || clip_id <= 0),
+            Item::new(
+                format!("ctx.clip.loop_cycle.{track_id}.{clip_id}"),
+                "Cycle clip loop",
+            )
+            .disabled(locked || clip.locked || clip.midi || clip_id <= 0),
+            Item::new(
                 format!("ctx.clip.duplicate.{track_id}.{clip_id}"),
                 "Duplicate clip",
             )
@@ -9778,6 +10044,37 @@ mod keyboard_shortcut_tests {
         assert!(
             after > before + 0.4,
             "legato extends the first note to the next same-pitch onset: {before} -> {after}"
+        );
+    }
+
+    #[test]
+    fn piano_zoom_and_scroll_keys_step_the_window() {
+        let (mut app, _core, _track) = app_with_notes(&[60]);
+        assert!(press(&mut app, "=", KeyModifiers::default()));
+        assert_eq!(app.status.get(), "PIANO ZOOM 32 BEATS");
+        assert_eq!(
+            crate::ameui::shell::draw_piano::piano_view_snapshot().window_beats,
+            32.0
+        );
+        assert!(press(&mut app, "=", KeyModifiers::default()));
+        assert_eq!(app.status.get(), "PIANO ZOOM 32 BEATS");
+        assert!(press(&mut app, "-", KeyModifiers::default()));
+        assert_eq!(app.status.get(), "PIANO ZOOM 64 BEATS");
+        assert!(press(&mut app, "-", KeyModifiers::default()));
+        assert_eq!(app.status.get(), "PIANO ZOOM 128 BEATS");
+        assert!(press(&mut app, "]", KeyModifiers::default()));
+        assert!(
+            app.status.get().starts_with("PIANO WINDOW FROM "),
+            "bracket scroll reports the new window start: {}",
+            app.status.get()
+        );
+        let right = crate::ameui::shell::draw_piano::piano_resolved_window_start();
+        assert!(right > 0.0, "] scrolls the window forward: {right}");
+        assert!(press(&mut app, "[", KeyModifiers::default()));
+        assert_eq!(
+            crate::ameui::shell::draw_piano::piano_resolved_window_start(),
+            0.0,
+            "[ scrolls back to the start"
         );
     }
 
@@ -13433,6 +13730,9 @@ mod shell_ux_tests {
             "arrange.lock_selected_clip",
             "arrange.clip_gain_up",
             "arrange.clip_gain_down",
+            "arrange.reset_clip_gain",
+            "arrange.reset_clip_fades",
+            "arrange.cycle_clip_loop",
             "arrange.zoom_cycle",
             "arrange.delete_marker",
             "arrange.auto_scroll_toggle",
@@ -13930,6 +14230,60 @@ mod shell_ux_tests {
             "Arrange menu unreverses the selected clip"
         );
         assert_eq!(app.status.get(), "CLIP UNREVERSED");
+        assert!(core.set_region_gain(track, remaining as u32, 0.5));
+        assert!(core.set_region_fades(track, remaining as u32, 0.2, 0.3));
+        assert!(core.set_region_loop_count(track, remaining as u32, 2));
+        app.refresh_arrange_state(&core);
+        app.selected_clip.set(Some((track, remaining)));
+        invoke(
+            &mut app,
+            &format!("ctx.clip.gain_reset.{track}.{remaining}"),
+        );
+        assert_eq!(app.status.get(), "CLIP GAIN RESET");
+        assert!(
+            app.tracks.with(|tracks| tracks
+                .iter()
+                .find(|t| t.id == track)
+                .and_then(|t| t.clips.first())
+                .is_some_and(|clip| (clip.gain - 1.0).abs() < 1.0e-5)),
+            "context Reset clip gain restores unity gain"
+        );
+        invoke(
+            &mut app,
+            &format!("ctx.clip.fades_reset.{track}.{remaining}"),
+        );
+        assert_eq!(app.status.get(), "CLIP FADES RESET");
+        assert!(
+            app.tracks.with(|tracks| tracks
+                .iter()
+                .find(|t| t.id == track)
+                .and_then(|t| t.clips.first())
+                .is_some_and(|clip| clip.fade_in.abs() < 1.0e-5 && clip.fade_out.abs() < 1.0e-5)),
+            "context Reset clip fades clears both fades"
+        );
+        invoke(
+            &mut app,
+            &format!("ctx.clip.loop_cycle.{track}.{remaining}"),
+        );
+        assert_eq!(app.status.get(), "CLIP LOOP 4×");
+        assert!(
+            app.tracks.with(|tracks| tracks
+                .iter()
+                .find(|t| t.id == track)
+                .and_then(|t| t.clips.first())
+                .is_some_and(|clip| clip.loop_count == 4)),
+            "context Cycle clip loop advances 2 -> 4"
+        );
+        invoke(&mut app, "arrange.cycle_clip_loop");
+        assert_eq!(app.status.get(), "CLIP LOOP 1×");
+        assert!(
+            app.tracks.with(|tracks| tracks
+                .iter()
+                .find(|t| t.id == track)
+                .and_then(|t| t.clips.first())
+                .is_some_and(|clip| clip.loop_count == 1)),
+            "Arrange menu Cycle Clip Loop wraps 4 -> 1"
+        );
         let _ = std::fs::remove_file(&path);
     }
 

@@ -406,6 +406,27 @@ pub(in crate::ameui) fn piano_view_cycle_zoom() -> f64 {
     })
 }
 
+/// Step the piano window span one notch up (zoom in -> 32) or down
+/// (zoom out -> 128), clamping at the ends instead of wrapping — the
+/// keyboard +/- sibling of the header zoom cycler. Returns the new span.
+pub(in crate::ameui) fn piano_view_step_zoom(zoom_in: bool) -> f64 {
+    PIANO_VIEW.with(|cell| {
+        let mut view = cell.borrow_mut();
+        let current = sanitize_piano_window_beats(view.window_beats);
+        let index = PIANO_WINDOW_SPANS
+            .iter()
+            .position(|span| (*span - current).abs() < 1.0e-6)
+            .unwrap_or(1);
+        let next_index = if zoom_in {
+            index.saturating_sub(1)
+        } else {
+            (index + 1).min(PIANO_WINDOW_SPANS.len() - 1)
+        };
+        view.window_beats = PIANO_WINDOW_SPANS[next_index];
+        view.window_beats
+    })
+}
+
 /// The piano canvas scene revision: the base piano revision folded
 /// with the resolved window start, span and follow flag (the
 /// `notation_scene_revision` fold in `draw_notation.rs`). A header
