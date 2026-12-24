@@ -582,6 +582,64 @@ impl HirariAmeApp {
             if event.button == Some(ame_ui::event::PointerButton::Secondary) {
                 return false;
             }
+            // Hover highlight: track header / clip under the idle pointer,
+            // cleared on Leave. Return true only when the hover changed so
+            // the window repaints without stealing active drag gestures.
+            let mut hover_changed = false;
+            if matches!(
+                event.phase,
+                CanvasPointerPhase::Enter | CanvasPointerPhase::Moved | CanvasPointerPhase::Leave
+            ) && !self.seeking
+                && self.arrange_active_pointer_id.is_none()
+                && event.button.is_none()
+            {
+                let (next_track, next_clip) = if event.phase == CanvasPointerPhase::Leave {
+                    (0u32, (0u32, 0i32))
+                } else {
+                    let geometry = self.arrange_geometry;
+                    let tracks = visible_arrange_tracks(self.tracks.get());
+                    let lane = if geometry.lane_height > 0.0
+                        && (event.y as f32) >= geometry.ruler_height
+                    {
+                        Some(
+                            ((event.y as f32 - geometry.ruler_height) / geometry.lane_height)
+                                .floor() as usize,
+                        )
+                    } else {
+                        None
+                    };
+                    if (event.y as f32) >= geometry.ruler_height
+                        && (event.x as f32) < geometry.header_width
+                    {
+                        (
+                            lane.and_then(|index| tracks.get(index))
+                                .map(|track| track.id)
+                                .unwrap_or(0),
+                            (0u32, 0i32),
+                        )
+                    } else if let Some((track_id, clip_id)) =
+                        clip_at(&tracks, &geometry, event.x as f32, event.y as f32)
+                    {
+                        (0u32, (track_id, clip_id))
+                    } else {
+                        (0u32, (0u32, 0i32))
+                    }
+                };
+                if next_track != self.arrange_hover_track.get() {
+                    self.arrange_hover_track.set(next_track);
+                    hover_changed = true;
+                }
+                if next_clip != self.arrange_hover_clip.get() {
+                    self.arrange_hover_clip.set(next_clip);
+                    hover_changed = true;
+                }
+            }
+            if matches!(
+                event.phase,
+                CanvasPointerPhase::Enter | CanvasPointerPhase::Leave
+            ) {
+                return hover_changed;
+            }
             // Gesture ownership (round-28 P3-5): the first Down claims
             // the gesture for its `pointer_id`; while that claim stands
             // and a gesture is still armed, events from any other
@@ -603,9 +661,11 @@ impl HirariAmeApp {
                 }
             }
             match event.phase {
-                CanvasPointerPhase::Enter | CanvasPointerPhase::Leave => false,
+                CanvasPointerPhase::Enter | CanvasPointerPhase::Leave => hover_changed,
                 CanvasPointerPhase::Down => {
                     self.arrange_active_pointer_id = Some(event.pointer_id);
+                    self.arrange_hover_clip.set((0, 0));
+                    self.arrange_hover_track.set(0);
                     let tool = self.arrange_tool.get();
                     if tool == 8
                         && (event.y as f32) >= self.arrange_geometry.ruler_height
@@ -1723,7 +1783,7 @@ impl HirariAmeApp {
                             }
                         }
                     } else {
-                        false
+                        hover_changed
                     }
                 }
                 CanvasPointerPhase::Up | CanvasPointerPhase::Cancelled => {

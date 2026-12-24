@@ -316,6 +316,8 @@ impl HirariAmeApp {
         });
         let selected_clip = self.selected_clip.get();
         let selected_clips = self.selected_clips.get();
+        let hover_clip = self.arrange_hover_clip.get();
+        let hover_track = self.arrange_hover_track.get();
         // Group-drag preview: selection members ride the grabbed clip's
         // delta (lane-shifted when the drop lane differs).
         let move_group: Vec<(u32, i32)> = if self.move_clip.is_some() {
@@ -618,6 +620,14 @@ impl HirariAmeApp {
                     None,
                     &Rect::new(x0 + 3.0, top + 1.0, x0 + header, top + lane_height - 1.0),
                 );
+            } else if hover_track == track.id {
+                scene.fill(
+                    Fill::NonZero,
+                    Affine::IDENTITY,
+                    Color::from_rgb8(44, 40, 61),
+                    None,
+                    &Rect::new(x0 + 3.0, top + 1.0, x0 + header, top + lane_height - 1.0),
+                );
             }
             scene.stroke(
                 &grid,
@@ -817,6 +827,7 @@ impl HirariAmeApp {
                     || (selected_clip.is_none()
                         && selected_clips.is_empty()
                         && inspector_track_id == track.id);
+                let hovered = !selected && hover_clip == (track.id, clip.id);
                 // Live move preview: the dragged clip follows the pointer
                 // until release commits it (`drag-current-delta`); selected
                 // group members preview the same delta on their own lanes.
@@ -939,6 +950,8 @@ impl HirariAmeApp {
                     }
                 } else if selected {
                     140
+                } else if hovered {
+                    124
                 } else {
                     104
                 };
@@ -956,13 +969,25 @@ impl HirariAmeApp {
                         body,
                     );
                     scene.stroke(
-                        &Stroke::new(if selected { 1.7 } else { 0.8 }),
+                        &Stroke::new(if selected {
+                            1.7
+                        } else if hovered {
+                            1.15
+                        } else {
+                            0.8
+                        }),
                         clip_fit,
                         Color::from_rgba8(
                             (f32::from(track.color[0]) * 0.78 + 52.0).min(255.0) as u8,
                             (f32::from(track.color[1]) * 0.78 + 52.0).min(255.0) as u8,
                             (f32::from(track.color[2]) * 0.78 + 52.0).min(255.0) as u8,
-                            if selected { 126 } else { 72 },
+                            if selected {
+                                126
+                            } else if hovered {
+                                108
+                            } else {
+                                72
+                            },
                         ),
                         None,
                         body,
@@ -972,7 +997,18 @@ impl HirariAmeApp {
                     scene.stroke(
                         &Stroke::new(0.75),
                         clip_fit,
-                        Color::from_rgba8(255, 255, 255, if selected { 52 } else { 24 }),
+                        Color::from_rgba8(
+                            255,
+                            255,
+                            255,
+                            if selected {
+                                52
+                            } else if hovered {
+                                36
+                            } else {
+                                24
+                            },
+                        ),
                         None,
                         highlight,
                     );

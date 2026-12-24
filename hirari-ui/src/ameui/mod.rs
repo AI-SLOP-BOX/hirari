@@ -1887,6 +1887,10 @@ pub struct HirariAmeApp {
     show_undo_history_overlay: State<bool>,
     /// Follow the playhead by scrolling the arrangement while playing.
     arrange_auto_scroll: State<bool>,
+    /// Hovered arrange clip (track id, clip id; (0,0) none) and hovered
+    /// lane header track id (0 none).
+    arrange_hover_clip: State<(u32, i32)>,
+    arrange_hover_track: State<u32>,
     /// Entrance fade for the app's frosted modal overlays (0..1).
     modal_fade: State<f32>,
     modal_open_prev: State<bool>,
@@ -2472,6 +2476,8 @@ pub fn create_app(
         show_shortcut_help: context.state(false),
         show_undo_history_overlay: context.state(false),
         arrange_auto_scroll: context.state(true),
+        arrange_hover_clip: context.state((0u32, 0i32)),
+        arrange_hover_track: context.state(0u32),
         modal_fade: context.state(1.0f32),
         modal_open_prev: context.state(false),
         track_rename_target: context.state(0u32),

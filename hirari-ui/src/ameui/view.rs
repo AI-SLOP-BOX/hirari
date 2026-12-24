@@ -13341,6 +13341,85 @@ mod shell_ux_tests {
     }
 
     #[test]
+    fn arrange_hover_tracks_clips_and_headers() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.apply_audio_config(48_000, 512));
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        let path = std::env::temp_dir().join(format!(
+            "hirari-hover-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        write_sine_wav(&path, 440.0, 96_000);
+        assert!(core.add_region(track, path.to_str().expect("path"), 4.0));
+        app.refresh_arrange_state(&core);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        let lane_count = app.tracks.get().len().max(1);
+        let geometry = arrange_canvas_geometry(1100.0, 400.0, 32.0, lane_count, 1.0, 0.0);
+        app.arrange_geometry = geometry;
+        app.arrange_bounds = (0.0, 0.0, 1100.0, 400.0);
+        let (clip_id, start) = app
+            .tracks
+            .with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|t| t.id == track)
+                    .and_then(|t| t.clips.first())
+                    .map(|clip| (clip.id, clip.start_beat))
+            })
+            .expect("seeded region publishes a clip");
+        let event = |phase: CanvasPointerPhase, x: f64, y: f64| CanvasPointerEvent {
+            phase,
+            kind: ame_ui::app::CanvasPointerKind::Mouse,
+            pointer_id: None,
+            x,
+            y,
+            button: None,
+            modifiers: KeyModifiers::default(),
+            pressure: None,
+            tilt: None,
+            coalesced_samples: Vec::new(),
+            click_count: 1,
+            space_pressed: false,
+            delta_x: 0.0,
+            delta_y: 0.0,
+            locked: false,
+        };
+        let y = f64::from(geometry.ruler_height + geometry.lane_height * 0.5);
+        let clip_x = f64::from(geometry.header_width)
+            + f64::from(start) * f64::from(geometry.px_per_beat)
+            + 10.0;
+        assert!(
+            app.canvas_pointer_event_impl("arrange", event(CanvasPointerPhase::Moved, clip_x, y))
+        );
+        assert_eq!(app.arrange_hover_clip.get(), (track, clip_id));
+        assert_eq!(app.arrange_hover_track.get(), 0);
+        assert!(app.canvas_pointer_event_impl(
+            "arrange",
+            event(
+                CanvasPointerPhase::Moved,
+                f64::from(geometry.header_width * 0.5),
+                y
+            )
+        ));
+        assert_eq!(app.arrange_hover_track.get(), track);
+        assert_eq!(app.arrange_hover_clip.get(), (0, 0));
+        assert!(
+            app.canvas_pointer_event_impl("arrange", event(CanvasPointerPhase::Leave, 0.0, 0.0))
+        );
+        assert_eq!(app.arrange_hover_track.get(), 0);
+        assert_eq!(app.arrange_hover_clip.get(), (0, 0));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn auto_scroll_follows_playhead_when_enabled() {
         let context = StateContext::default();
         let mut app = create_app(&context, None, None);
