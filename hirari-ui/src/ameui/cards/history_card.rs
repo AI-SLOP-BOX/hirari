@@ -360,6 +360,59 @@ impl HirariAmeApp {
         }
     }
 
+    /// Keyboard stepping inside the Undo History overlay: moves the
+    /// history cursor by `delta` entries (negative = older/undo,
+    /// positive = newer/redo), refreshes the arrangement mirror and
+    /// reports the landed step. Clamps at the ends and reports there.
+    pub(in crate::ameui) fn undo_history_step(&self, delta: i64) -> bool {
+        let Some(core) = &self.core else { return false };
+        let Some(history) = parse_undo_history(&core.undo_history_json()) else {
+            self.set_transport_feedback("Undo history unavailable".to_owned());
+            return false;
+        };
+        if history.transaction_active {
+            self.set_transport_feedback(
+                "Finish the current edit before jumping through history".to_owned(),
+            );
+            return false;
+        }
+        let current = history.current_index;
+        let max_index = history
+            .entries
+            .iter()
+            .map(|entry| entry.index)
+            .max()
+            .unwrap_or(current);
+        let target = (current + delta).clamp(0, max_index);
+        if target == current {
+            self.status.set(
+                if delta < 0 {
+                    "OLDEST HISTORY STEP"
+                } else {
+                    "LATEST HISTORY STEP"
+                }
+                .to_owned(),
+            );
+            return true;
+        }
+        match jump_to_history_index(core, target) {
+            Ok(name) => {
+                self.refresh_arrange_state(core);
+                let name = name.trim();
+                self.status.set(if name.is_empty() {
+                    "UNDO HISTORY".to_owned()
+                } else {
+                    format!("UNDO HISTORY · {name}")
+                });
+                true
+            }
+            Err(message) => {
+                self.set_transport_feedback(message);
+                false
+            }
+        }
+    }
+
     pub(crate) fn history_card_view(&self) -> View {
         // UNDO HISTORY card (PROJECT page): the committed history read
         // live from the core at paint — the same re-read-at-paint

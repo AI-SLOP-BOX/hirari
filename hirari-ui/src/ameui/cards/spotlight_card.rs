@@ -508,6 +508,8 @@ fn spotlight_shortcut_for(action_id: &str) -> Option<&'static str> {
         "track.mute_selected" => Some("M"),
         "track.solo_selected" => Some("S"),
         "track.arm_selected" => Some("A"),
+        "track.hide_selected" => Some("H"),
+        "track.show_all_hidden" => Some("Shift+H"),
         "workspace.arrange" => Some("Ctrl+Alt+1"),
         "workspace.mixer" => Some("Ctrl+Alt+2"),
         "workspace.midi" => Some("Ctrl+Alt+3"),
@@ -1700,6 +1702,7 @@ mod tests {
         assert!(hint("menu:track.delete_selected").contains("remove"));
         assert!(hint("menu:track.rename_selected").contains("Ctrl+Alt+R"));
         assert!(hint("menu:track.hide_selected").contains("hide"));
+        assert!(hint("menu:track.hide_selected").contains("H"));
         assert!(hint("menu:track.strip_copy_selected").contains("strip"));
         assert!(hint("menu:track.strip_paste_selected").contains("paste"));
         assert!(hint("menu:track.arm_selected").contains("A"));

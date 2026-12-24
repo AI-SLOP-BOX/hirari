@@ -1379,6 +1379,7 @@ impl HirariAmeApp {
                     row("Shift+L", "Set cycle from selected clip"),
                     row("Ctrl+E", "Split clip at playhead"),
                     row("Ctrl+Shift+M", "Mute / unmute selected clip"),
+                    row("H / Shift+H", "Hide track / show all hidden"),
                     row("Esc", "Close overlay / cancel drag"),
                 ],
             ),
@@ -7204,8 +7205,15 @@ impl App for HirariAmeApp {
             return true;
         }
         if self.show_undo_history_overlay.get() {
-            if key == "Named(Escape)" {
-                self.show_undo_history_overlay.set(false);
+            match key {
+                "Named(Escape)" => self.show_undo_history_overlay.set(false),
+                "Named(Up)" | "Named(Left)" => {
+                    let _ = self.undo_history_step(-1);
+                }
+                "Named(Down)" | "Named(Right)" => {
+                    let _ = self.undo_history_step(1);
+                }
+                _ => {}
             }
             return true;
         }
@@ -7748,6 +7756,18 @@ impl App for HirariAmeApp {
                     let _ = self.add_marker_at_playhead_action();
                 } else {
                     self.toggle_selected_track_flag(false);
+                }
+                true
+            }
+            // H hides/shows the selected track; Shift+H unhides all.
+            "h" | "H" => {
+                let selected = self.piano_track.get();
+                if modifiers.shift {
+                    let _ = self.show_all_hidden_tracks_action();
+                } else if selected != 0 {
+                    self.toggle_ctx_track_hidden(selected);
+                } else {
+                    self.status.set("No track selected".to_owned());
                 }
                 true
             }
@@ -11836,6 +11856,7 @@ mod shell_ux_tests {
             "Set cycle from selected clip",
             "Split clip at playhead",
             "Mute / unmute selected clip",
+            "Hide track / show all hidden",
             "Adjust note velocity ±1",
             "Quantize selected track",
         ] {
@@ -12155,6 +12176,30 @@ mod shell_ux_tests {
             app.tracks.with(|tracks| tracks.iter().all(|t| !t.hidden)),
             "Show All Hidden Tracks restores every hidden track"
         );
+        assert!(press(&mut app, "h", KeyModifiers::default()));
+        assert!(
+            app.tracks.with(|tracks| tracks
+                .iter()
+                .find(|t| t.id == track)
+                .is_some_and(|t| t.hidden)),
+            "H hides the selected track"
+        );
+        assert!(press(&mut app, "h", KeyModifiers::default()));
+        assert!(
+            app.tracks.with(|tracks| tracks
+                .iter()
+                .find(|t| t.id == track)
+                .is_some_and(|t| !t.hidden)),
+            "H shows the selected track again"
+        );
+        assert!(press(
+            &mut app,
+            "H",
+            KeyModifiers {
+                shift: true,
+                ..Default::default()
+            }
+        ));
         invoke(&mut app, "track.delete_selected");
         assert!(
             app.tracks
@@ -12599,6 +12644,35 @@ mod shell_ux_tests {
             harness.layout_overflows().is_empty(),
             "Undo History overlay must fit the window: {:?}",
             harness.layout_overflows()
+        );
+        let depth_before = core.undo_depth();
+        assert!(
+            depth_before > 0,
+            "duplicate step must leave an undo entry to step through"
+        );
+        assert!(press(
+            harness.app_mut(),
+            "Named(Up)",
+            KeyModifiers::default()
+        ));
+        assert_eq!(
+            core.undo_depth(),
+            depth_before - 1,
+            "Up in the Undo History overlay steps one undo back"
+        );
+        assert!(
+            harness.app().show_undo_history_overlay.get(),
+            "stepping keeps the Undo History overlay open"
+        );
+        assert!(press(
+            harness.app_mut(),
+            "Named(Down)",
+            KeyModifiers::default()
+        ));
+        assert_eq!(
+            core.undo_depth(),
+            depth_before,
+            "Down in the Undo History overlay steps one redo forward"
         );
         assert!(press(
             harness.app_mut(),
