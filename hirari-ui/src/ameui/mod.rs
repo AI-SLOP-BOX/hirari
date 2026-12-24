@@ -1901,6 +1901,10 @@ pub struct HirariAmeApp {
     notation_hover_note: State<Option<usize>>,
     /// Hovered clip handle: (track id, clip id, kind; 1 fade in, 2 fade out, 3 gain; (0,0,0) none).
     arrange_hover_handle: State<(u32, i32, u8)>,
+    /// Hovered controller-lane (CC / pitch-bend) event index (None when none).
+    piano_hover_controller: State<Option<usize>>,
+    /// Hovered arranger section id (0 none).
+    arrange_hover_section: State<u32>,
     /// Hovered mixer strip: track id, 0 none, `MIXER_HOVER_MASTER` master.
     mixer_hover_track: State<u32>,
     /// Hovered piano-roll note index (None when none).
@@ -2497,6 +2501,8 @@ pub fn create_app(
         tempo_hover_event: context.state(-1i32),
         notation_hover_note: context.state(None),
         arrange_hover_handle: context.state((0u32, 0i32, 0u8)),
+        piano_hover_controller: context.state(None),
+        arrange_hover_section: context.state(0u32),
         mixer_hover_track: context.state(0u32),
         piano_hover_note: context.state(None),
         modal_fade: context.state(1.0f32),

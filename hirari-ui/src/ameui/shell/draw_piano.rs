@@ -5043,6 +5043,7 @@ impl HirariAmeApp {
             probe
         });
         let hover_note = self.piano_hover_note.get();
+        let hover_controller = self.piano_hover_controller.get();
         let mut draw_note =
             |pitch: u8, start_beat: f32, length_beats: f32, velocity: u8, hovered: bool| {
                 let x = x_for_beat(start_beat);
@@ -5515,8 +5516,13 @@ impl HirariAmeApp {
             // pitch bend draws a dot per point. A step line then joins
             // the points (horizontal hold, vertical jump).
             let mut points: Vec<(f64, f64)> = Vec::new();
+            let hovered_event = if active_drag.is_none() {
+                hover_controller.and_then(|index| events.get(index))
+            } else {
+                None
+            };
             if let Some(core) = &self.core {
-                for event in &events {
+                for (event_index, event) in events.iter().enumerate() {
                     let beat = core.samples_to_beats(event.sample) as f32;
                     let x = x_for_beat(beat);
                     if x < x0 - 6.0 || x > x0 + width + 6.0 {
@@ -5525,28 +5531,39 @@ impl HirariAmeApp {
                     let y = y0
                         + f64::from(controller_lane_y(canvas_height, selected_lane, event.value));
                     points.push((x, y));
+                    let is_hovered = active_drag.is_none() && hover_controller == Some(event_index);
+                    if is_hovered {
+                        scene.fill(
+                            Fill::NonZero,
+                            Affine::IDENTITY,
+                            themed(context.theme().accent, 64),
+                            None,
+                            &Circle::new((x, y), 7.0),
+                        );
+                    }
                     if selected_lane == PianoControllerLane::PitchBend {
                         scene.fill(
                             Fill::NonZero,
                             Affine::IDENTITY,
                             themed(context.theme().accent, 255),
                             None,
-                            &Circle::new((x, y), 2.0),
+                            &Circle::new((x, y), if is_hovered { 3.2 } else { 2.0 }),
                         );
                     } else {
+                        let half = if is_hovered { 2.0 } else { 1.5 };
                         scene.fill(
                             Fill::NonZero,
                             Affine::IDENTITY,
-                            themed(context.theme().accent, 150),
+                            themed(context.theme().accent, if is_hovered { 230 } else { 150 }),
                             None,
-                            &RoundedRect::new(x - 1.5, y, x + 1.5, y0 + height - 2.0, 1.0),
+                            &RoundedRect::new(x - half, y, x + half, y0 + height - 2.0, 1.0),
                         );
                         scene.fill(
                             Fill::NonZero,
                             Affine::IDENTITY,
                             themed(context.theme().accent, 255),
                             None,
-                            &Circle::new((x, y), 1.8),
+                            &Circle::new((x, y), if is_hovered { 2.4 } else { 1.8 }),
                         );
                     }
                 }
@@ -5584,6 +5601,8 @@ impl HirariAmeApp {
             }
             let lane_label = if active_drag.is_some() {
                 format!("{} · DRAG", selected_lane.commit_label())
+            } else if let Some(event) = hovered_event {
+                format!("{} · {}", selected_lane.commit_label(), event.value)
             } else {
                 selected_lane.commit_label().to_owned()
             };
@@ -5593,7 +5612,7 @@ impl HirariAmeApp {
                 &lane_label,
                 x0 + 4.0,
                 y0 + height - 12.0,
-                128.0,
+                176.0,
                 11.0,
                 8.5,
                 context.theme().secondary_text,

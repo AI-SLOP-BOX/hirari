@@ -172,10 +172,12 @@ impl HirariAmeApp {
             && with_piano_note_expression_drag(|_| ()).is_none()
             && with_piano_controller_drag(|_| ()).is_none()
         {
+            let lane = piano_controller_lane();
+            let mut next_controller = None;
             let next = if event.phase == CanvasPointerPhase::Leave {
                 None
             } else if in_lane {
-                if piano_controller_lane() == PianoControllerLane::Velocity {
+                if lane == PianoControllerLane::Velocity {
                     const GRAB: f32 = 5.0;
                     let notes = self.piano_notes.get();
                     notes
@@ -192,6 +194,32 @@ impl HirariAmeApp {
                         .min_by(|a, b| a.1.total_cmp(&b.1))
                         .map(|(index, _)| index)
                 } else {
+                    if let Some(kind) = lane.kind() {
+                        if let Some(core) = &self.core {
+                            let notes = self.piano_notes.get();
+                            let region_id = piano_controller_lane_region(&notes, track_id);
+                            let events =
+                                core.clip_controller_events_lane(track_id, region_id, kind);
+                            next_controller = events
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(index, controller_event)| {
+                                    let beat =
+                                        core.samples_to_beats(controller_event.sample) as f32;
+                                    let x = f64::from(geometry.x_for_beat(beat));
+                                    let y = f64::from(controller_lane_y(
+                                        self.piano_canvas_height,
+                                        lane,
+                                        controller_event.value,
+                                    ));
+                                    let dx = (x - event.x).abs();
+                                    let dy = (y - event.y).abs();
+                                    (dx <= 6.0 && dy <= 7.0).then_some((index, dx + dy))
+                                })
+                                .min_by(|a, b| a.1.total_cmp(&b.1))
+                                .map(|(index, _)| index);
+                        }
+                    }
                     None
                 }
             } else {
@@ -212,6 +240,10 @@ impl HirariAmeApp {
             };
             if next != self.piano_hover_note.get() {
                 self.piano_hover_note.set(next);
+                hover_changed = true;
+            }
+            if next_controller != self.piano_hover_controller.get() {
+                self.piano_hover_controller.set(next_controller);
                 hover_changed = true;
             }
         }
@@ -237,6 +269,7 @@ impl HirariAmeApp {
             CanvasPointerPhase::Enter | CanvasPointerPhase::Leave => hover_changed,
             CanvasPointerPhase::Down => {
                 self.piano_hover_note.set(None);
+                self.piano_hover_controller.set(None);
                 if in_lane {
                     let canvas_height = self.piano_canvas_height;
                     if self.arrange_locked.get() {
@@ -1005,6 +1038,75 @@ mod tests {
         assert_eq!(app.piano_hover_note.get(), Some(0));
         assert!(app.on_piano_pointer(hover_event(CanvasPointerPhase::Leave, 0.0, 0.0)));
         assert_eq!(app.piano_hover_note.get(), None);
+    }
+
+    #[test]
+    fn piano_hover_tracks_controller_lane_event_point() {
+        use crate::ameui::shell::draw_piano::{controller_lane_y, set_piano_controller_lane};
+        use hirari_core_bridge::project_contracts::{
+            ClipControllerEventContract, ClipControllerKind,
+        };
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("offline core must exist");
+        let track = core.add_midi_track();
+        assert_ne!(track, 0);
+        app.piano_track.set(track);
+        app.piano_geometry = PianoRollGeometry {
+            px_per_beat: 10.0,
+            px_per_pitch: 10.0,
+            top_pitch: 72,
+            bottom_pitch: 60,
+        };
+        app.piano_canvas_height = 200.0;
+        let lane_before = piano_controller_lane();
+        set_piano_controller_lane(PianoControllerLane::PitchBend);
+        let bend = |beat: f64, value: i32| ClipControllerEventContract {
+            track_id: track,
+            region_id: 0,
+            kind: ClipControllerKind::PitchBend,
+            sample: core.beats_to_samples(beat),
+            value,
+        };
+        assert!(core.set_clip_controller_events(
+            track,
+            0,
+            ClipControllerKind::PitchBend,
+            vec![bend(0.0, 0), bend(5.0, 8_191)],
+        ));
+        let event_x = f64::from(app.piano_geometry.x_for_beat(5.0));
+        let event_y = f64::from(controller_lane_y(
+            200.0,
+            PianoControllerLane::PitchBend,
+            8_191,
+        ));
+        let hover = |phase: CanvasPointerPhase, x: f64, y: f64| CanvasPointerEvent {
+            phase,
+            kind: ame_ui::app::CanvasPointerKind::Mouse,
+            pointer_id: None,
+            x,
+            y,
+            button: None,
+            pressure: None,
+            tilt: None,
+            coalesced_samples: Vec::new(),
+            modifiers: Default::default(),
+            click_count: 1,
+            space_pressed: false,
+            delta_x: 0.0,
+            delta_y: 0.0,
+            locked: false,
+        };
+        assert!(app.on_piano_pointer(hover(CanvasPointerPhase::Moved, event_x, event_y)));
+        assert_eq!(app.piano_hover_controller.get(), Some(1));
+        assert_eq!(app.piano_hover_note.get(), None);
+        assert!(app.on_piano_pointer(hover(CanvasPointerPhase::Moved, event_x - 40.0, event_y)));
+        assert_eq!(app.piano_hover_controller.get(), None);
+        assert!(app.on_piano_pointer(hover(CanvasPointerPhase::Moved, event_x, event_y)));
+        assert_eq!(app.piano_hover_controller.get(), Some(1));
+        assert!(app.on_piano_pointer(hover(CanvasPointerPhase::Leave, 0.0, 0.0)));
+        assert_eq!(app.piano_hover_controller.get(), None);
+        set_piano_controller_lane(lane_before);
     }
 
     #[test]
