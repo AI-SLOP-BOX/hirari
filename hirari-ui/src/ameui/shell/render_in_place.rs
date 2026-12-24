@@ -1557,6 +1557,7 @@ mod tests {
 
     #[test]
     fn freeze_wet_defaults_to_dry_and_cycles() {
+        let _env = crate::ui_shared::preferences::IsolatedConfigEnv::enter("freeze-wet");
         let key = 977_002usize;
         // The fallback reads the persisted preference; normalize it so a
         // prior run or another test leaving WET on cannot poison this one.

@@ -226,11 +226,18 @@ mod tests {
         assert!(vca_survivors_after_removal(&groups[..1], 9101).is_empty());
     }
 
+    /// The VCA rack lives in the engine, which is process-global across
+    /// test instances: tests that seed it must not overlap.
+    static VCA_RACK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn removing_one_group_keeps_the_other_group_and_its_gain() {
         std::thread::Builder::new()
             .stack_size(8 * 1024 * 1024)
             .spawn(|| {
+                let _rack_guard = VCA_RACK_TEST_LOCK
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let context = ame_ui::app::StateContext::default();
                 let app = create_app(&context, None, None);
                 let core = app.core.clone().expect("headless core must exist");

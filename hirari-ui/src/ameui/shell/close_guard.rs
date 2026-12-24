@@ -2370,6 +2370,7 @@ mod tests {
 
     #[test]
     fn external_sync_setup_wires_to_engine() {
+        let _sync_lock = crate::ui_shared::preferences::lock_config_env();
         let mut app = test_app();
         let core = app.core.clone().expect("headless core must initialize");
         // Normalize to the documented default (MIDI Clock / internal / off).
@@ -2467,6 +2468,7 @@ mod tests {
 
     #[test]
     fn previews_audio_external_sync() {
+        let _sync_lock = crate::ui_shared::preferences::lock_config_env();
         let Ok(output) = std::env::var("HIRARI_EXT_SYNC_SHOT") else {
             return;
         };

@@ -3427,6 +3427,7 @@ mod mixer_visibility_scroll_tests {
 
     #[test]
     fn strip_width_plus_changes_layout_hits_and_center_lands_at_custom_width() {
+        let _env = crate::ui_shared::preferences::IsolatedConfigEnv::enter("mixer-width");
         // Real-handler width press (canvas dispatch -> header ->
         // persist-first store) on the 30-track overflow desk: at
         // the default 100% the desk sits on the 78% fit floor; one

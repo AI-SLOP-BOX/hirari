@@ -469,6 +469,66 @@ pub(crate) fn store_freeze_wet(freeze_wet: bool) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
+static TEST_CONFIG_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Serializes tests that mutate process-global environment variables
+/// (`HIRARI_CONFIG_DIR`, `HIRARI_PLUGIN_PATHS`, log/audit dirs) or
+/// persist into the shared preference store, so a parallel test never
+/// reads another test's temporary configuration mid-flight.
+#[cfg(test)]
+pub(crate) fn lock_config_env() -> std::sync::MutexGuard<'static, ()> {
+    TEST_CONFIG_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Test-scoped isolated configuration directory: holds the shared env
+/// lock for its lifetime, points `HIRARI_CONFIG_DIR` at a fresh temp
+/// folder, and restores the previous value (and removes the folder)
+/// on drop — including on panic.
+#[cfg(test)]
+pub(crate) struct IsolatedConfigEnv {
+    previous: Option<std::ffi::OsString>,
+    root: PathBuf,
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl IsolatedConfigEnv {
+    pub(crate) fn enter(tag: &str) -> Self {
+        let guard = lock_config_env();
+        let previous = std::env::var_os("HIRARI_CONFIG_DIR");
+        let root = std::env::temp_dir().join(format!(
+            "hirari-{tag}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let config = root.join("config");
+        fs::create_dir_all(&config).expect("isolated config dir must create");
+        std::env::set_var("HIRARI_CONFIG_DIR", &config);
+        Self {
+            previous,
+            root,
+            _guard: guard,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for IsolatedConfigEnv {
+    fn drop(&mut self) {
+        match &self.previous {
+            Some(value) => std::env::set_var("HIRARI_CONFIG_DIR", value),
+            None => std::env::remove_var("HIRARI_CONFIG_DIR"),
+        }
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

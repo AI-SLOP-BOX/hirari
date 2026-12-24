@@ -107,10 +107,10 @@ mod tests {
     }
 
     fn run_audit() {
+        let _config_env = crate::ui_shared::preferences::IsolatedConfigEnv::enter("visual-audit");
         let dir = std::env::temp_dir().join(format!("hirari-shot-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::env::set_var("HIRARI_LOG_DIR", dir.join("logs"));
-        std::env::set_var("HIRARI_CONFIG_DIR", dir.join("config"));
         let context = ame_ui::app::StateContext::default();
         let mut app = crate::ameui::create_app(&context, None, None);
         if std::env::var_os("HIRARI_PREVIEW_TEMPLATE").is_some() {

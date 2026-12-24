@@ -2056,6 +2056,10 @@ mod peak_hold_tests {
 
     #[test]
     fn locked_host_clock_chases_playhead_on_poll_and_disabled_poll_is_noop() {
+        // The external-sync transport is engine-global and every
+        // `create_app` with stored sync settings reconfigures it, so
+        // serialize on the shared config/env lock and start clean.
+        let _env = crate::ui_shared::preferences::IsolatedConfigEnv::enter("poll-sync");
         let context = ame_ui::app::StateContext::default();
         let mut app = crate::ameui::create_app(&context, None, None);
         let core = app.core.clone().expect("test app must have a core");

@@ -3668,12 +3668,8 @@ mod tests {
     /// env vars: without it, a parallel quarantine test can replace
     /// the rescan fixture's scan root mid-scan and the found/skipped
     /// counts assert on another test's fixture.
-    static PLUGIN_MANAGER_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     fn plugin_manager_env_lock() -> std::sync::MutexGuard<'static, ()> {
-        PLUGIN_MANAGER_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        crate::ui_shared::preferences::lock_config_env()
     }
 
     #[test]

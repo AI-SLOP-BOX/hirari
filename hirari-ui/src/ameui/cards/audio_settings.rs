@@ -1140,6 +1140,7 @@ mod tests {
 
     #[test]
     fn preroll_selector_paints_persists_and_restores() {
+        let _env = crate::ui_shared::preferences::IsolatedConfigEnv::enter("audio-settings");
         let context = ame_ui::app::StateContext::default();
         let mut app = create_app(&context, None, None);
         // Pin the session value so the painted selection is
@@ -1210,6 +1211,7 @@ mod tests {
 
     #[test]
     fn external_sync_restores_stored_fps_and_fps_cycler_persists() {
+        let _env = crate::ui_shared::preferences::IsolatedConfigEnv::enter("audio-settings");
         use hirari_core_bridge::sync_transport::{
             SyncProtocol, SyncSource, TimecodeLockPreferences,
         };
@@ -1413,6 +1415,7 @@ mod tests {
 
     #[test]
     fn disabled_stored_external_sync_restores_paint_and_first_press_preserves() {
+        let _env = crate::ui_shared::preferences::IsolatedConfigEnv::enter("audio-settings");
         use hirari_core_bridge::sync_transport::{
             SyncProtocol, SyncSource, TimecodeLockPreferences,
         };
@@ -1626,6 +1629,7 @@ mod tests {
 
     #[test]
     fn off_table_stored_source_paints_raw_and_other_presses_preserve_it() {
+        let _env = crate::ui_shared::preferences::IsolatedConfigEnv::enter("audio-settings");
         use hirari_core_bridge::sync_transport::{
             SyncProtocol, SyncSource, TimecodeLockPreferences,
         };
