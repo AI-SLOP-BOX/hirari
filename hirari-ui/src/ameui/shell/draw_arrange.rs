@@ -2043,6 +2043,55 @@ impl HirariAmeApp {
                 draw_automation(&plugin_points, 0.0, 1.0, tint);
                 plugin_previews.push((lane_index, plugin_points));
             }
+            // Hover ring: the automation point under the idle pointer
+            // on the active lane gets a soft halo so the hit target is
+            // visible before pressing.
+            let hover_auto = self.arrange_hover_auto.get();
+            if hover_auto.0 == track.id && hover_auto.1 > 0 {
+                let hover_index = (hover_auto.1 - 1) as usize;
+                let lane = self.auto_lane.get();
+                let hover_xy = match lane {
+                    0 => volume_points.get(hover_index).map(|point| {
+                        (
+                            x_for_beat(point.beat),
+                            top + 4.0 + inner * (1.0 - f64::from(point.value) / 2.0),
+                        )
+                    }),
+                    1 => pan_points.get(hover_index).map(|point| {
+                        (
+                            x_for_beat(point.beat),
+                            top + 4.0 + inner * (1.0 - (f64::from(point.value) + 1.0) / 2.0),
+                        )
+                    }),
+                    _ => plugin_previews
+                        .iter()
+                        .find(|(lane_index, _)| (*lane_index + 2) as u32 == lane)
+                        .and_then(|(_, points)| {
+                            points.get(hover_index).map(|point| {
+                                (
+                                    x_for_beat(point.beat),
+                                    top + 4.0 + inner * (1.0 - f64::from(point.value)),
+                                )
+                            })
+                        }),
+                };
+                if let Some((x, y)) = hover_xy {
+                    scene.fill(
+                        Fill::NonZero,
+                        Affine::IDENTITY,
+                        themed(context.theme().accent, 56),
+                        None,
+                        &Circle::new((x, y), 9.0),
+                    );
+                    scene.stroke(
+                        &Stroke::new(1.4),
+                        Affine::IDENTITY,
+                        themed(context.theme().text, 190),
+                        None,
+                        &Circle::new((x, y), 6.0),
+                    );
+                }
+            }
             // Multi-selection outlines: every selected point (primary
             // plus Shift-marquee extras) on the active lane gets a
             // bright ring at its previewed position, mirroring the

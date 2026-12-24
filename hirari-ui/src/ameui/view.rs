@@ -13974,6 +13974,81 @@ mod shell_ux_tests {
     }
 
     #[test]
+    fn arrange_hover_highlights_automation_point() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        let mut native = Vec::new();
+        for (beat, value, curve) in [
+            (0.0, 0.75, 0.5),
+            (2.0, 1.0, -0.25),
+            (4.0, 1.25, 0.25),
+            (6.0, 0.5, 0.0),
+        ] {
+            native.extend_from_slice(&[core.beats_to_samples(beat) as f64, value, curve]);
+        }
+        assert!(core.set_automation_data(track, 0, native));
+        app.auto_mode.set(true);
+        app.auto_lane.set(0);
+        app.refresh_arrange_state(&core);
+        app.show_genesis.set(false);
+        let lanes = app.tracks.get().len().max(1);
+        let geometry = arrange_canvas_geometry(1100.0, 400.0, 32.0, lanes, 1.0, 0.0);
+        app.arrange_geometry = geometry;
+        app.arrange_bounds = (0.0, 0.0, 1100.0, 400.0);
+        let event = |phase: CanvasPointerPhase, x: f64, y: f64| CanvasPointerEvent {
+            phase,
+            kind: ame_ui::app::CanvasPointerKind::Mouse,
+            pointer_id: None,
+            x,
+            y,
+            button: None,
+            modifiers: KeyModifiers::default(),
+            pressure: None,
+            tilt: None,
+            coalesced_samples: Vec::new(),
+            click_count: 1,
+            space_pressed: false,
+            delta_x: 0.0,
+            delta_y: 0.0,
+            locked: false,
+        };
+        let lane_top = geometry.ruler_height;
+        let inner = (geometry.lane_height - 8.0).max(4.0);
+        let point_x = f64::from(geometry.x_for_beat(4.0));
+        let point_y = f64::from(lane_top + 4.0 + inner * (1.0 - 1.25 / 2.0));
+        assert!(app.canvas_pointer_event_impl(
+            "arrange",
+            event(CanvasPointerPhase::Moved, point_x, point_y)
+        ));
+        assert_eq!(app.arrange_hover_auto.get(), (track, 3));
+        assert!(app.canvas_pointer_event_impl(
+            "arrange",
+            event(CanvasPointerPhase::Moved, point_x, point_y + 40.0)
+        ));
+        assert_eq!(app.arrange_hover_auto.get(), (0, 0));
+        app.auto_mode.set(false);
+        let _ = app.canvas_pointer_event_impl(
+            "arrange",
+            event(CanvasPointerPhase::Moved, point_x, point_y),
+        );
+        assert_eq!(app.arrange_hover_auto.get(), (0, 0));
+        app.arrange_geometry = geometry;
+        app.auto_mode.set(true);
+        assert!(app.canvas_pointer_event_impl(
+            "arrange",
+            event(CanvasPointerPhase::Moved, point_x, point_y),
+        ));
+        assert_eq!(app.arrange_hover_auto.get(), (track, 3));
+        assert!(
+            app.canvas_pointer_event_impl("arrange", event(CanvasPointerPhase::Leave, 0.0, 0.0))
+        );
+        assert_eq!(app.arrange_hover_auto.get(), (0, 0));
+    }
+
+    #[test]
     fn mixer_hover_tracks_channels_and_master() {
         let context = StateContext::default();
         let mut app = create_app(&context, None, None);
