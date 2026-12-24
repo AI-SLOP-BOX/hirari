@@ -5042,39 +5042,54 @@ impl HirariAmeApp {
             let mut probe = |pitch: u8| core.is_note_in_tonal_scale(i32::from(pitch));
             probe
         });
-        let mut draw_note = |pitch: u8, start_beat: f32, length_beats: f32, velocity: u8| {
-            let x = x_for_beat(start_beat);
-            let note_width = (f64::from(length_beats) * f64::from(geometry.px_per_beat)).max(2.0);
-            if x + note_width < x0 || x > x0 + width {
-                return;
-            }
-            let y = y0 + f64::from(geometry.y_for_pitch(pitch));
-            let row_height = f64::from(geometry.px_per_pitch);
-            let mut alpha = 90.0 + f64::from(velocity) * 80.0 / 127.0;
-            // The engine's own pitch-class matcher owns the theory; the
-            // display never re-implements scales.
-            let ghost = scale_mode.as_ref().is_some_and(|in_scale| !in_scale(pitch));
-            if ghost {
-                alpha *= 0.35;
-            }
-            scene.fill(
-                Fill::NonZero,
-                Affine::IDENTITY,
-                themed(context.theme().accent, alpha as u8),
-                None,
-                &RoundedRect::new(x, y + 1.0, x + note_width, y + row_height - 1.0, 2.0),
-            );
-            if ghost {
-                // A dotted edge marks WHY the note is ghosted: not in scale.
-                scene.stroke(
-                    &Stroke::new(0.8).with_dashes(0.0, [2.0, 2.0]),
+        let hover_note = self.piano_hover_note.get();
+        let mut draw_note =
+            |pitch: u8, start_beat: f32, length_beats: f32, velocity: u8, hovered: bool| {
+                let x = x_for_beat(start_beat);
+                let note_width =
+                    (f64::from(length_beats) * f64::from(geometry.px_per_beat)).max(2.0);
+                if x + note_width < x0 || x > x0 + width {
+                    return;
+                }
+                let y = y0 + f64::from(geometry.y_for_pitch(pitch));
+                let row_height = f64::from(geometry.px_per_pitch);
+                let mut alpha = 90.0 + f64::from(velocity) * 80.0 / 127.0;
+                // The engine's own pitch-class matcher owns the theory; the
+                // display never re-implements scales.
+                let ghost = scale_mode.as_ref().is_some_and(|in_scale| !in_scale(pitch));
+                if ghost {
+                    alpha *= 0.35;
+                }
+                if hovered {
+                    alpha = (alpha + 18.0).min(255.0);
+                }
+                scene.fill(
+                    Fill::NonZero,
                     Affine::IDENTITY,
-                    themed(context.theme().secondary_text, 120),
+                    themed(context.theme().accent, alpha as u8),
                     None,
                     &RoundedRect::new(x, y + 1.0, x + note_width, y + row_height - 1.0, 2.0),
                 );
-            }
-        };
+                if hovered {
+                    scene.stroke(
+                        &Stroke::new(1.2),
+                        Affine::IDENTITY,
+                        themed(context.theme().text, 135),
+                        None,
+                        &RoundedRect::new(x, y + 1.0, x + note_width, y + row_height - 1.0, 2.0),
+                    );
+                }
+                if ghost {
+                    // A dotted edge marks WHY the note is ghosted: not in scale.
+                    scene.stroke(
+                        &Stroke::new(0.8).with_dashes(0.0, [2.0, 2.0]),
+                        Affine::IDENTITY,
+                        themed(context.theme().secondary_text, 120),
+                        None,
+                        &RoundedRect::new(x, y + 1.0, x + note_width, y + row_height - 1.0, 2.0),
+                    );
+                }
+            };
         for (global_index, note) in notes.iter().enumerate() {
             if note.track_id != track_id || (drum && !(35..=81).contains(&note.pitch)) {
                 continue;
@@ -5101,6 +5116,7 @@ impl HirariAmeApp {
                             edit.orig_start,
                             length_beats,
                             note.velocity,
+                            false,
                         );
                     }
                 } else if let Some((_, other_pitch, other_start)) = edit
@@ -5113,14 +5129,20 @@ impl HirariAmeApp {
                     // its own originals, ghosting the source on copy-drag.
                     if matches!(edit.kind, PianoEditKind::Move) {
                         if edit.copy {
-                            draw_note(other_pitch, other_start, length_beats, note.velocity);
+                            draw_note(other_pitch, other_start, length_beats, note.velocity, false);
                         }
                         start_beat = (other_start + edit.delta_beats).max(0.0);
                         pitch = (i32::from(other_pitch) + edit.delta_pitches).clamp(0, 127) as u8;
                     }
                 }
             }
-            draw_note(pitch, start_beat, length_beats, note.velocity);
+            draw_note(
+                pitch,
+                start_beat,
+                length_beats,
+                note.velocity,
+                hover_note == Some(global_index),
+            );
         }
         if let Some(edit) = &self.piano_edit {
             if matches!(edit.kind, PianoEditKind::Add) {
@@ -5130,6 +5152,7 @@ impl HirariAmeApp {
                     start.max(0.0),
                     edit.delta_beats.max(step),
                     100,
+                    false,
                 );
             }
         }

@@ -1891,6 +1891,8 @@ pub struct HirariAmeApp {
     /// lane header track id (0 none).
     arrange_hover_clip: State<(u32, i32)>,
     arrange_hover_track: State<u32>,
+    /// Hovered piano-roll note index (None when none).
+    piano_hover_note: State<Option<usize>>,
     /// Entrance fade for the app's frosted modal overlays (0..1).
     modal_fade: State<f32>,
     modal_open_prev: State<bool>,
@@ -2478,6 +2480,7 @@ pub fn create_app(
         arrange_auto_scroll: context.state(true),
         arrange_hover_clip: context.state((0u32, 0i32)),
         arrange_hover_track: context.state(0u32),
+        piano_hover_note: context.state(None),
         modal_fade: context.state(1.0f32),
         modal_open_prev: context.state(false),
         track_rename_target: context.state(0u32),
