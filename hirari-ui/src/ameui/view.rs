@@ -1387,6 +1387,7 @@ impl HirariAmeApp {
                     row("1…9", "Arrange tools"),
                     row("+ / -", "Zoom timeline"),
                     row("Z / Shift+Z", "Zoom to clip / fit arrangement"),
+                    row("Shift+S", "Cycle snap division"),
                     row("Ctrl+Alt+Z", "Zoom to cycle"),
                     row("← / →", "Nudge playhead"),
                     row("Ctrl+← / →", "Previous / next marker"),
@@ -4227,6 +4228,7 @@ impl HirariAmeApp {
             let play_button = ButtonView::new("PLAY")
                 .action_id(format!("library.preview.{}", asset.id))
                 .secondary()
+                .tooltip("Preview this sound")
                 .on_press(move |_| {
                     if let Some(core) = &play_core {
                         // Async decode: the file is decoded off the UI
@@ -4245,6 +4247,7 @@ impl HirariAmeApp {
             let import_button = ButtonView::new("IMPORT")
                 .action_id(format!("library.import.{}", asset.id))
                 .secondary()
+                .tooltip("Import into the selected track at the playhead")
                 .disabled(!import_target_selected)
                 .on_press(move |_| {
                     if let Some(core) = &import_core {
@@ -5313,6 +5316,23 @@ impl HirariAmeApp {
         self.paste_ctx_track_strip_settings(&targets);
     }
 
+    /// Shift+S / palette CYCLE SNAP: advances the snap division through
+    /// 1/1, 1/2, 1/4, 1/8, 1/16 and wraps back to 1/1, reporting the
+    /// new division on the status line.
+    fn cycle_snap_division_action(&self) {
+        const DIVISIONS: [u32; 5] = [1, 2, 4, 8, 16];
+        let current = self.arrange_snap_division.get() as u32;
+        let next = DIVISIONS
+            .iter()
+            .find(|division| **division > current)
+            .copied()
+            .unwrap_or(DIVISIONS[0]);
+        self.arrange_snap_division.set(next as f32);
+        self.dirty_layout
+            .set(self.dirty_layout.get().wrapping_add(1));
+        self.status.set(format!("SNAP 1/{next}"));
+    }
+
     /// Zoom to Cycle (Ctrl+Alt+Z / Arrange menu): fits the cycle range
     /// with 50% context and centers it, mirroring zoom-to-selection.
     fn zoom_arrange_to_cycle_action(&self) -> bool {
@@ -5805,27 +5825,34 @@ impl HirariAmeApp {
             self.set_transport_feedback("MIDI edit FAILED".to_owned());
             return;
         }
-        let Some(index) = self.selected_note.get() else {
-            self.set_transport_feedback("No note selected".to_owned());
-            return;
-        };
         let track_id = self.piano_track.get();
         if track_id == 0 {
             self.set_transport_feedback("No note selected".to_owned());
             return;
         }
-        let mut notes = self.piano_notes.get();
-        let Some(note) = notes.get_mut(index) else {
-            self.set_transport_feedback("No note selected".to_owned());
-            return;
-        };
-        if note.track_id != track_id {
+        let existing = self.piano_notes.get();
+        let valid: Vec<usize> = self
+            .keyboard_effective_selected_notes()
+            .into_iter()
+            .filter(|index| *index < existing.len() && existing[*index].track_id == track_id)
+            .collect();
+        if valid.is_empty() {
             self.set_transport_feedback("No note selected".to_owned());
             return;
         }
-        let before = i32::from(note.velocity);
-        let next = (before + delta).clamp(1, 127);
-        if next == before {
+        let mut notes = existing.clone();
+        let mut changed = 0usize;
+        let mut last_next = 0i32;
+        for index in valid {
+            let before = i32::from(notes[index].velocity);
+            let next = (before + delta).clamp(1, 127);
+            if next != before {
+                notes[index].velocity = next as u8;
+                changed += 1;
+                last_next = next;
+            }
+        }
+        if changed == 0 {
             self.status.set(
                 if delta > 0 {
                     "VELOCITY AT MAXIMUM"
@@ -5836,9 +5863,12 @@ impl HirariAmeApp {
             );
             return;
         }
-        note.velocity = next as u8;
         if self.keyboard_replace_notes(notes) {
-            self.status.set(format!("NOTE VELOCITY {next}"));
+            self.status.set(if changed == 1 {
+                format!("NOTE VELOCITY {last_next}")
+            } else {
+                format!("{changed} NOTES VELOCITY {delta:+}")
+            });
         }
     }
 
@@ -8050,7 +8080,15 @@ impl App for HirariAmeApp {
                 true
             }
             "s" | "S" => {
-                self.toggle_selected_track_flag(true);
+                if modifiers.shift
+                    && matches!(self.workspace_screen.get().as_str(), "ARRANGE" | "MIDI")
+                    && !self.show_spotlight.get()
+                    && !self.close_confirm.get()
+                {
+                    self.cycle_snap_division_action();
+                } else {
+                    self.toggle_selected_track_flag(true);
+                }
                 true
             }
             _ => false,
@@ -9197,6 +9235,26 @@ mod keyboard_shortcut_tests {
             (snapped - 0.25).abs() < 0.001,
             "0.13 snaps to the nearest 16th-grid beat (0.25): {snapped}"
         );
+    }
+
+    #[test]
+    fn ctrl_up_down_adjusts_multi_selected_note_velocity() {
+        let (mut app, _core, _track) = app_with_notes(&[60, 64]);
+        app.selected_note.set(Some(0));
+        app.selected_notes.set(vec![0, 1]);
+        let ctrl = KeyModifiers {
+            control: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "Named(Down)", ctrl));
+        let notes = app.piano_notes.get();
+        assert_eq!(notes[0].velocity, 99);
+        assert_eq!(notes[1].velocity, 99);
+        assert_eq!(app.status.get(), "2 NOTES VELOCITY -1");
+        assert!(press(&mut app, "Named(Up)", ctrl));
+        let notes = app.piano_notes.get();
+        assert_eq!(notes[0].velocity, 100);
+        assert_eq!(notes[1].velocity, 100);
     }
 
     #[test]
@@ -12162,6 +12220,7 @@ mod shell_ux_tests {
             "Adjust clip gain ±0.05",
             "Snap selected note to grid",
             "Adjust note velocity ±1",
+            "Cycle snap division",
             "Zoom to cycle",
             "Cycle track color",
             "Quantize selected track",
@@ -13262,6 +13321,30 @@ mod shell_ux_tests {
         app.about_open.set(false);
         let _ = app.describe();
         assert_eq!(app.modal_fade.get(), 1.0);
+    }
+
+    #[test]
+    fn snap_cycle_shortcut_wraps_divisions() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        app.arrange_snap_division.set(16.0);
+        let shift = KeyModifiers {
+            shift: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "s", shift));
+        assert_eq!(app.arrange_snap_division.get(), 1.0);
+        assert_eq!(app.status.get(), "SNAP 1/1");
+        assert!(press(&mut app, "s", shift));
+        assert_eq!(app.arrange_snap_division.get(), 2.0);
+        assert_eq!(app.status.get(), "SNAP 1/2");
+        assert!(press(&mut app, "s", shift));
+        assert_eq!(app.arrange_snap_division.get(), 4.0);
+        app.workspace_screen.set("MIDI".to_owned());
+        assert!(press(&mut app, "s", shift));
+        assert_eq!(app.arrange_snap_division.get(), 8.0);
     }
 
     #[test]

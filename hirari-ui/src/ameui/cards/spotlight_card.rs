@@ -661,6 +661,7 @@ fn spotlight_special_shortcut(command: SpotlightCommand) -> Option<&'static str>
     match command {
         SpotlightCommand::TogglePlay => Some("Space"),
         SpotlightCommand::ToggleLoop => Some("L"),
+        SpotlightCommand::SnapCycle => Some("Shift+S"),
         SpotlightCommand::Undo => Some("Ctrl+Z"),
         SpotlightCommand::Save => Some("Ctrl+S"),
         _ => None,
@@ -1724,6 +1725,7 @@ mod tests {
         assert!(hint("menu:arrange.mute_selected_clip").contains("Ctrl+Shift+M"));
         assert!(hint("menu:arrange.clip_gain_up").contains("Alt+Up"));
         assert!(hint("menu:arrange.zoom_cycle").contains("Ctrl+Alt+Z"));
+        assert!(hint("special:5").contains("Shift+S"));
         let delete = entries
             .iter()
             .find(|entry| entry.id == "menu:edit.delete")
