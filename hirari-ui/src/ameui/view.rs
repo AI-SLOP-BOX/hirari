@@ -14049,6 +14049,118 @@ mod shell_ux_tests {
     }
 
     #[test]
+    fn arrange_hover_highlights_clip_fade_and_gain_handles() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.apply_audio_config(48_000, 512));
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        let path = std::env::temp_dir().join(format!(
+            "hirari-handle-hover-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        write_sine_wav(&path, 440.0, 96_000);
+        assert!(core.add_region(track, path.to_str().expect("path"), 4.0));
+        app.refresh_arrange_state(&core);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        let lane_count = app.tracks.get().len().max(1);
+        let geometry = arrange_canvas_geometry(1100.0, 400.0, 32.0, lane_count, 1.0, 0.0);
+        app.arrange_geometry = geometry;
+        app.arrange_bounds = (0.0, 0.0, 1100.0, 400.0);
+        let tracks = app.tracks.get();
+        let track_view = tracks
+            .iter()
+            .find(|candidate| candidate.id == track)
+            .expect("seeded track exists");
+        let clip = track_view
+            .clips
+            .first()
+            .expect("seeded region publishes a clip")
+            .clone();
+        let clip_id = clip.id;
+        app.selected_clip.set(Some((track, clip_id)));
+        app.selected_clips.set(Vec::new());
+        app.auto_track.set(track);
+        let (lane_top, lane_height) =
+            geometry.clip_lane(0, track_view.has_mixed_clips(), clip.midi);
+        let (clip_x, clip_y, clip_width, _) = crate::ui_shared::arrange_model::clip_body_rect(
+            &geometry,
+            lane_top,
+            lane_height,
+            &clip,
+        );
+        let event = |phase: CanvasPointerPhase, x: f64, y: f64| CanvasPointerEvent {
+            phase,
+            kind: ame_ui::app::CanvasPointerKind::Mouse,
+            pointer_id: None,
+            x,
+            y,
+            button: None,
+            modifiers: KeyModifiers::default(),
+            pressure: None,
+            tilt: None,
+            coalesced_samples: Vec::new(),
+            click_count: 1,
+            space_pressed: false,
+            delta_x: 0.0,
+            delta_y: 0.0,
+            locked: false,
+        };
+        let gain_y = f64::from(crate::ui_shared::arrange_model::clip_gain_line_y(
+            lane_top,
+            lane_height,
+            clip.gain,
+        ));
+        assert!(app.canvas_pointer_event_impl(
+            "arrange",
+            event(
+                CanvasPointerPhase::Moved,
+                f64::from(clip_x + clip_width * 0.5),
+                gain_y
+            )
+        ));
+        assert_eq!(app.arrange_hover_handle.get(), (track, clip_id, 3));
+        assert!(app.canvas_pointer_event_impl(
+            "arrange",
+            event(
+                CanvasPointerPhase::Moved,
+                f64::from(clip_x + clip.fade_in * clip_width),
+                f64::from(clip_y + 2.0)
+            )
+        ));
+        assert_eq!(app.arrange_hover_handle.get(), (track, clip_id, 1));
+        assert!(app.canvas_pointer_event_impl(
+            "arrange",
+            event(
+                CanvasPointerPhase::Moved,
+                f64::from(clip_x + clip_width * 0.5),
+                f64::from(clip_y + 40.0)
+            )
+        ));
+        assert_eq!(app.arrange_hover_handle.get(), (0, 0, 0));
+        assert!(app.canvas_pointer_event_impl(
+            "arrange",
+            event(
+                CanvasPointerPhase::Moved,
+                f64::from(clip_x + clip.fade_in * clip_width),
+                f64::from(clip_y + 2.0)
+            )
+        ));
+        assert_eq!(app.arrange_hover_handle.get(), (track, clip_id, 1));
+        assert!(
+            app.canvas_pointer_event_impl("arrange", event(CanvasPointerPhase::Leave, 0.0, 0.0))
+        );
+        assert_eq!(app.arrange_hover_handle.get(), (0, 0, 0));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn mixer_hover_tracks_channels_and_master() {
         let context = StateContext::default();
         let mut app = create_app(&context, None, None);

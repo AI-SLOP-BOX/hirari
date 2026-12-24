@@ -1450,16 +1450,35 @@ impl HirariAmeApp {
                     }
                     if audio_lane && selected {
                         let handle_color = Color::from_rgba8(238, 236, 250, 225);
-                        for handle_x in
-                            [clip_x + fade(fade_in), clip_x + clip_width - fade(fade_out)]
-                        {
+                        let hover_handle = self.arrange_hover_handle.get();
+                        for (handle_kind, handle_x) in [
+                            (1u8, clip_x + fade(fade_in)),
+                            (2u8, clip_x + clip_width - fade(fade_out)),
+                        ] {
+                            let hovered = hover_handle == (track.id, clip.id, handle_kind);
+                            let pad = if hovered { 1.5 } else { 0.0 };
                             let handle = RoundedRect::new(
-                                handle_x - 2.5,
-                                clip_y - 0.5,
-                                handle_x + 2.5,
-                                clip_y + 4.5,
+                                handle_x - 2.5 - pad,
+                                clip_y - 0.5 - pad,
+                                handle_x + 2.5 + pad,
+                                clip_y + 4.5 + pad,
                                 1.2,
                             );
+                            if hovered {
+                                scene.fill(
+                                    Fill::NonZero,
+                                    Affine::IDENTITY,
+                                    Color::from_rgba8(150, 214, 190, 70),
+                                    None,
+                                    &RoundedRect::new(
+                                        handle_x - 7.0,
+                                        clip_y - 4.0,
+                                        handle_x + 7.0,
+                                        clip_y + 9.0,
+                                        3.0,
+                                    ),
+                                );
+                            }
                             scene.fill(
                                 Fill::NonZero,
                                 Affine::IDENTITY,
@@ -1471,23 +1490,51 @@ impl HirariAmeApp {
                         // The gain line: position maps gain 0..2 to the
                         // body, unity at the middle; the right end carries
                         // the grab handle.
+                        let gain_hovered = hover_handle == (track.id, clip.id, 3);
                         let line_y =
                             f64::from(clip_gain_line_y(clip_lane_top, clip_lane_height, gain)) + y0;
                         let dragging = matches!(self.clip_gain_preview, Some((id, cid, _)) if id == track.id && cid == clip.id);
                         scene.stroke(
-                            &Stroke::new(if dragging { 1.4 } else { 0.9 }),
+                            &Stroke::new(if dragging {
+                                1.4
+                            } else if gain_hovered {
+                                1.2
+                            } else {
+                                0.9
+                            }),
                             Affine::IDENTITY,
-                            Color::from_rgba8(255, 250, 235, if dragging { 220 } else { 150 }),
+                            Color::from_rgba8(
+                                255,
+                                250,
+                                235,
+                                if dragging || gain_hovered { 220 } else { 150 },
+                            ),
                             None,
                             &Line::new((clip_x + 2.0, line_y), (clip_x + clip_width - 2.0, line_y)),
                         );
+                        let pad = if gain_hovered { 1.8 } else { 0.0 };
                         let handle = RoundedRect::new(
-                            clip_x + clip_width - 6.5,
-                            line_y - 2.5,
-                            clip_x + clip_width - 1.5,
-                            line_y + 2.5,
+                            clip_x + clip_width - 6.5 - pad,
+                            line_y - 2.5 - pad,
+                            clip_x + clip_width - 1.5 + pad,
+                            line_y + 2.5 + pad,
                             1.2,
                         );
+                        if gain_hovered {
+                            scene.fill(
+                                Fill::NonZero,
+                                Affine::IDENTITY,
+                                Color::from_rgba8(150, 214, 190, 70),
+                                None,
+                                &RoundedRect::new(
+                                    clip_x + clip_width - 10.0,
+                                    line_y - 7.0,
+                                    clip_x + clip_width + 2.0,
+                                    line_y + 7.0,
+                                    3.0,
+                                ),
+                            );
+                        }
                         scene.fill(Fill::NonZero, Affine::IDENTITY, handle_color, None, &handle);
                     }
                 }

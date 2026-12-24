@@ -593,9 +593,9 @@ impl HirariAmeApp {
                 && self.arrange_active_pointer_id.is_none()
                 && event.button.is_none()
             {
-                let (next_track, next_clip, next_marker, next_auto) =
+                let (next_track, next_clip, next_marker, next_auto, next_handle) =
                     if event.phase == CanvasPointerPhase::Leave {
-                        (0u32, (0u32, 0i32), 0u32, (0u32, 0u32))
+                        (0u32, (0u32, 0i32), 0u32, (0u32, 0u32), (0u32, 0i32, 0u8))
                     } else {
                         let geometry = self.arrange_geometry;
                         let marker_hover = if (event.y as f32) < geometry.ruler_height - 14.0
@@ -697,13 +697,81 @@ impl HirariAmeApp {
                                 (0u32, 0i32),
                                 marker_hover,
                                 auto_hover,
+                                (0u32, 0i32, 0u8),
                             )
                         } else if let Some((track_id, clip_id)) =
                             clip_at(&tracks, &geometry, event.x as f32, event.y as f32)
                         {
-                            (0u32, (track_id, clip_id), 0u32, (0u32, 0u32))
+                            let handle = if !self.auto_mode.get() && !self.arrange_locked.get() {
+                                let selected_primary = self.selected_clip.get();
+                                let selected_extra = self.selected_clips.get();
+                                let track = tracks.iter().find(|track| track.id == track_id);
+                                let clip = track.and_then(|track| {
+                                    track.clips.iter().find(|clip| clip.id == clip_id)
+                                });
+                                let selected = selected_primary == Some((track_id, clip_id))
+                                    || selected_extra.contains(&(track_id, clip_id))
+                                    || (selected_primary.is_none()
+                                        && selected_extra.is_empty()
+                                        && self.auto_track.get() == track_id);
+                                match (track, clip) {
+                                    (Some(track), Some(clip))
+                                        if selected
+                                            && matches!(track.kind.as_str(), "Audio" | "Vocal") =>
+                                    {
+                                        let lane_index = ((event.y as f32 - geometry.ruler_height)
+                                            / geometry.lane_height)
+                                            .floor()
+                                            .max(0.0)
+                                            as usize;
+                                        let (lane_top, lane_height) = geometry.clip_lane(
+                                            lane_index,
+                                            track.has_mixed_clips(),
+                                            clip.midi,
+                                        );
+                                        if let Some(edge) = clip_fade_handle_at(
+                                            &geometry,
+                                            lane_top,
+                                            lane_height,
+                                            clip,
+                                            event.x as f32,
+                                            event.y as f32,
+                                        ) {
+                                            (
+                                                track_id,
+                                                clip_id,
+                                                match edge {
+                                                    ClipFadeEdge::In => 1u8,
+                                                    ClipFadeEdge::Out => 2u8,
+                                                },
+                                            )
+                                        } else if clip_gain_handle_at(
+                                            &geometry,
+                                            lane_top,
+                                            lane_height,
+                                            clip,
+                                            event.x as f32,
+                                            event.y as f32,
+                                        ) {
+                                            (track_id, clip_id, 3u8)
+                                        } else {
+                                            (0u32, 0i32, 0u8)
+                                        }
+                                    }
+                                    _ => (0u32, 0i32, 0u8),
+                                }
+                            } else {
+                                (0u32, 0i32, 0u8)
+                            };
+                            (0u32, (track_id, clip_id), 0u32, (0u32, 0u32), handle)
                         } else {
-                            (0u32, (0u32, 0i32), marker_hover, auto_hover)
+                            (
+                                0u32,
+                                (0u32, 0i32),
+                                marker_hover,
+                                auto_hover,
+                                (0u32, 0i32, 0u8),
+                            )
                         }
                     };
                 if next_track != self.arrange_hover_track.get() {
@@ -720,6 +788,10 @@ impl HirariAmeApp {
                 }
                 if next_auto != self.arrange_hover_auto.get() {
                     self.arrange_hover_auto.set(next_auto);
+                    hover_changed = true;
+                }
+                if next_handle != self.arrange_hover_handle.get() {
+                    self.arrange_hover_handle.set(next_handle);
                     hover_changed = true;
                 }
             }
@@ -757,6 +829,7 @@ impl HirariAmeApp {
                     self.arrange_hover_track.set(0);
                     self.arrange_hover_marker.set(0);
                     self.arrange_hover_auto.set((0, 0));
+                    self.arrange_hover_handle.set((0, 0, 0));
                     let tool = self.arrange_tool.get();
                     if tool == 8
                         && (event.y as f32) >= self.arrange_geometry.ruler_height
