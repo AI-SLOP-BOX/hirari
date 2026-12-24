@@ -405,6 +405,7 @@ impl HirariAmeApp {
         let theme_secondary = context.theme().secondary_text;
 
         let chip_drag = self.marker_chip_drag();
+        let hover_marker = self.arrange_hover_marker.get();
         let mut sections = markers.clone();
         sections.sort_by(|a, b| {
             a.beat
@@ -448,20 +449,26 @@ impl HirariAmeApp {
             let chip_paths = section_chip_paths();
             let chip_fit = Affine::translate((chip_x, chip_y))
                 * Affine::scale_non_uniform(chip_width / 100.0, chip_height / 30.0);
+            let hovered = hover_marker == section.id;
             if let Some(body) = chip_paths.first() {
                 scene.fill(
                     Fill::NonZero,
                     chip_fit,
-                    Color::from_rgba8(section.color[0], section.color[1], section.color[2], 172),
+                    Color::from_rgba8(
+                        section.color[0],
+                        section.color[1],
+                        section.color[2],
+                        if hovered { 214 } else { 172 },
+                    ),
                     None,
                     body,
                 );
             }
             if let Some(highlight) = chip_paths.get(1) {
                 scene.stroke(
-                    &Stroke::new(0.8),
+                    &Stroke::new(if hovered { 1.2 } else { 0.8 }),
                     chip_fit,
-                    Color::from_rgba8(255, 255, 255, 44),
+                    Color::from_rgba8(255, 255, 255, if hovered { 96 } else { 44 }),
                     None,
                     highlight,
                 );
@@ -2105,7 +2112,12 @@ impl HirariAmeApp {
             scene.stroke(
                 &grid,
                 Affine::IDENTITY,
-                Color::from_rgba8(marker.color[0], marker.color[1], marker.color[2], 90),
+                Color::from_rgba8(
+                    marker.color[0],
+                    marker.color[1],
+                    marker.color[2],
+                    if hover_marker == marker.id { 168 } else { 90 },
+                ),
                 None,
                 &Line::new((x, y0 + ruler), (x, y0 + height)),
             );

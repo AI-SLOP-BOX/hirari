@@ -593,44 +593,81 @@ impl HirariAmeApp {
                 && self.arrange_active_pointer_id.is_none()
                 && event.button.is_none()
             {
-                let (next_track, next_clip) = if event.phase == CanvasPointerPhase::Leave {
-                    (0u32, (0u32, 0i32))
-                } else {
-                    let geometry = self.arrange_geometry;
-                    let tracks = visible_arrange_tracks(self.tracks.get());
-                    let lane = if geometry.lane_height > 0.0
-                        && (event.y as f32) >= geometry.ruler_height
-                    {
-                        Some(
-                            ((event.y as f32 - geometry.ruler_height) / geometry.lane_height)
-                                .floor() as usize,
-                        )
+                let (next_track, next_clip, next_marker) =
+                    if event.phase == CanvasPointerPhase::Leave {
+                        (0u32, (0u32, 0i32), 0u32)
                     } else {
-                        None
+                        let geometry = self.arrange_geometry;
+                        let marker_hover = if (event.y as f32) < geometry.ruler_height - 14.0
+                            && (event.x as f32) >= geometry.header_width
+                        {
+                            let beat = geometry.beat_for_x(event.x as f32);
+                            let mut chip_markers = self.markers.get();
+                            chip_markers.sort_by(|a, b| {
+                                a.beat
+                                    .partial_cmp(&b.beat)
+                                    .unwrap_or(std::cmp::Ordering::Equal)
+                            });
+                            let timeline_end = f64::from(self.timeline_end_beats.get());
+                            chip_markers
+                                .iter()
+                                .enumerate()
+                                .find_map(|(index, marker)| {
+                                    if marker.beat < 0.0 {
+                                        return None;
+                                    }
+                                    let end = marker.end_beat.unwrap_or_else(|| {
+                                        chip_markers
+                                            .get(index + 1)
+                                            .map(|next| next.beat)
+                                            .unwrap_or(timeline_end)
+                                    });
+                                    (f64::from(beat) >= marker.beat && f64::from(beat) < end)
+                                        .then_some(marker.id)
+                                })
+                                .unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        let tracks = visible_arrange_tracks(self.tracks.get());
+                        let lane = if geometry.lane_height > 0.0
+                            && (event.y as f32) >= geometry.ruler_height
+                        {
+                            Some(
+                                ((event.y as f32 - geometry.ruler_height) / geometry.lane_height)
+                                    .floor() as usize,
+                            )
+                        } else {
+                            None
+                        };
+                        if (event.y as f32) >= geometry.ruler_height
+                            && (event.x as f32) < geometry.header_width
+                        {
+                            (
+                                lane.and_then(|index| tracks.get(index))
+                                    .map(|track| track.id)
+                                    .unwrap_or(0),
+                                (0u32, 0i32),
+                                marker_hover,
+                            )
+                        } else if let Some((track_id, clip_id)) =
+                            clip_at(&tracks, &geometry, event.x as f32, event.y as f32)
+                        {
+                            (0u32, (track_id, clip_id), 0u32)
+                        } else {
+                            (0u32, (0u32, 0i32), marker_hover)
+                        }
                     };
-                    if (event.y as f32) >= geometry.ruler_height
-                        && (event.x as f32) < geometry.header_width
-                    {
-                        (
-                            lane.and_then(|index| tracks.get(index))
-                                .map(|track| track.id)
-                                .unwrap_or(0),
-                            (0u32, 0i32),
-                        )
-                    } else if let Some((track_id, clip_id)) =
-                        clip_at(&tracks, &geometry, event.x as f32, event.y as f32)
-                    {
-                        (0u32, (track_id, clip_id))
-                    } else {
-                        (0u32, (0u32, 0i32))
-                    }
-                };
                 if next_track != self.arrange_hover_track.get() {
                     self.arrange_hover_track.set(next_track);
                     hover_changed = true;
                 }
                 if next_clip != self.arrange_hover_clip.get() {
                     self.arrange_hover_clip.set(next_clip);
+                    hover_changed = true;
+                }
+                if next_marker != self.arrange_hover_marker.get() {
+                    self.arrange_hover_marker.set(next_marker);
                     hover_changed = true;
                 }
             }
@@ -666,6 +703,7 @@ impl HirariAmeApp {
                     self.arrange_active_pointer_id = Some(event.pointer_id);
                     self.arrange_hover_clip.set((0, 0));
                     self.arrange_hover_track.set(0);
+                    self.arrange_hover_marker.set(0);
                     let tool = self.arrange_tool.get();
                     if tool == 8
                         && (event.y as f32) >= self.arrange_geometry.ruler_height
