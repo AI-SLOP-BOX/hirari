@@ -1391,7 +1391,7 @@ impl HirariAmeApp {
                     .frame(Some(112), None),
                 View::Text(label.to_owned()).font_size(12),
             ])
-            .frame(None, Some(18))
+            .frame(None, Some(16))
         };
         let section = |title: &str, rows: Vec<View>| {
             let mut children = vec![View::Caption(title.to_owned()).font_size(10)];
@@ -1454,6 +1454,8 @@ impl HirariAmeApp {
                     row("Q", "Quantize selected track"),
                     row("Shift+Q", "Snap selected note to grid"),
                     row("Ctrl+↑ / ↓", "Adjust note velocity ±1"),
+                    row("Ctrl+Shift+← / →", "Nudge selected notes"),
+                    row("F", "Toggle piano follow"),
                 ],
             ),
         ])
@@ -1519,8 +1521,8 @@ impl HirariAmeApp {
             "#1B1728F5",
             "#5C517A",
             16.0,
-            16,
-            10,
+            12,
+            8,
             12,
         )
         .frame(Some(1012), None);
@@ -5837,6 +5839,107 @@ impl HirariAmeApp {
         }
     }
 
+    /// Ctrl+Shift+Left/Right in the MIDI editor: nudges every selected
+    /// note on the current track by one snap step (clamped at beat 0),
+    /// one undo entry; the selection is relocated to the republished
+    /// note indexes after the replace.
+    fn nudge_selected_notes_keyboard(&self, direction: f32) {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return;
+        }
+        if self.core.is_none() {
+            self.set_transport_feedback("MIDI edit FAILED".to_owned());
+            return;
+        }
+        let track_id = self.piano_track.get();
+        if track_id == 0 {
+            self.set_transport_feedback("No note selected".to_owned());
+            return;
+        }
+        let existing = self.piano_notes.get();
+        let valid: Vec<usize> = self
+            .keyboard_effective_selected_notes()
+            .into_iter()
+            .filter(|index| *index < existing.len() && existing[*index].track_id == track_id)
+            .collect();
+        if valid.is_empty() {
+            self.set_transport_feedback("No note selected".to_owned());
+            return;
+        }
+        let step = self.clipboard_snap_step() * direction;
+        let mut notes = existing.clone();
+        let mut changed = 0usize;
+        for index in &valid {
+            let before = notes[*index].start_beat;
+            let after = (before + step).max(0.0);
+            if (after - before).abs() > 0.0001 {
+                notes[*index].start_beat = after;
+                changed += 1;
+            }
+        }
+        if changed == 0 {
+            self.status.set(
+                if direction < 0.0 {
+                    "NOTE AT START"
+                } else {
+                    "NOTE NUDGE"
+                }
+                .to_owned(),
+            );
+            return;
+        }
+        let expected: Vec<(usize, PianoNote)> = valid
+            .iter()
+            .map(|index| (*index, notes[*index].clone()))
+            .collect();
+        let primary_before = self.selected_note.get();
+        let extras_before = self.selected_notes.get();
+        if self.keyboard_replace_notes(notes) {
+            let republished = self.piano_notes.get();
+            let mut claimed = vec![false; republished.len()];
+            let mut mapping: Vec<(usize, Option<usize>)> = Vec::new();
+            for (old_index, want) in &expected {
+                let hit = republished.iter().enumerate().find(|(index, note)| {
+                    !claimed[*index]
+                        && note.track_id == want.track_id
+                        && note.pitch == want.pitch
+                        && note.velocity == want.velocity
+                        && note.articulation == want.articulation
+                        && (note.start_beat - want.start_beat).abs() < 0.01
+                        && (note.length_beats - want.length_beats).abs() < 0.01
+                });
+                let new_index = if let Some((index, _)) = hit {
+                    claimed[index] = true;
+                    Some(index)
+                } else {
+                    None
+                };
+                mapping.push((*old_index, new_index));
+            }
+            let relocate = |old: usize| {
+                mapping
+                    .iter()
+                    .find(|(index, _)| *index == old)
+                    .and_then(|(_, new)| *new)
+            };
+            self.selected_note
+                .set(primary_before.and_then(relocate).or(primary_before));
+            let mut extras: Vec<usize> = extras_before
+                .iter()
+                .filter_map(|old| relocate(*old))
+                .collect();
+            extras.sort_unstable();
+            extras.dedup();
+            self.selected_notes.set(extras);
+            self.status.set(if changed == 1 {
+                format!("NOTE NUDGED {:+.2} BEATS", step)
+            } else {
+                format!("{changed} NOTES NUDGED {:+.2} BEATS", step)
+            });
+        }
+    }
+
     /// Shift+Q in the MIDI editor: snaps the primary selected note's
     /// start to the current snap grid, one undo entry.
     fn quantize_selected_note_keyboard(&self) {
@@ -7828,6 +7931,19 @@ impl App for HirariAmeApp {
             self.adjust_selected_note_velocity_keyboard(if key == "Named(Up)" { 1 } else { -1 });
             return true;
         }
+        // Ctrl/Cmd+Shift+Left/Right nudges the selected MIDI notes by one
+        // snap step (plain Ctrl+Left/Right stays marker navigation).
+        if (modifiers.control || modifiers.super_key)
+            && modifiers.shift
+            && !modifiers.alt
+            && matches!(key, "Named(Left)" | "Named(Right)")
+            && self.workspace_screen.get() == "MIDI"
+            && !self.show_spotlight.get()
+            && !self.close_confirm.get()
+        {
+            self.nudge_selected_notes_keyboard(if key == "Named(Right)" { 1.0 } else { -1.0 });
+            return true;
+        }
         // Ctrl/Cmd+Left/Right jumps the playhead between markers.
         if (modifiers.control || modifiers.super_key)
             && !modifiers.alt
@@ -8024,6 +8140,25 @@ impl App for HirariAmeApp {
         {
             self.delete_selected_notes_keyboard();
             return true;
+        }
+        // F toggles the piano-roll follow window in the MIDI editor.
+        if matches!(key, "f" | "F") {
+            if self.workspace_screen.get() == "MIDI"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let follow = crate::ameui::shell::draw_piano::piano_view_toggle_follow();
+                self.status.set(
+                    if follow {
+                        "PIANO FOLLOW ON"
+                    } else {
+                        "PIANO FOLLOW OFF"
+                    }
+                    .to_owned(),
+                );
+                return true;
+            }
+            return false;
         }
         // Shift+C cycles the selected track color; plain C toggles Click.
         if matches!(key, "c" | "C") {
@@ -9389,6 +9524,66 @@ mod keyboard_shortcut_tests {
 
         assert!(press(&mut app, "Named(Down)", KeyModifiers::default()));
         assert_eq!(engine_pitches(&core), vec![64, 72]);
+    }
+
+    #[test]
+    fn ctrl_shift_arrows_nudge_selected_notes_by_a_snap_step() {
+        let (mut app, _core, _track) = app_with_notes(&[60, 64]);
+        app.arrange_snap_division.set(16.0);
+        app.selected_note.set(Some(0));
+        app.selected_notes.set(vec![0, 1]);
+        let ctrl_shift = KeyModifiers {
+            control: true,
+            shift: true,
+            ..Default::default()
+        };
+        let starts_before: Vec<f32> = app
+            .piano_notes
+            .get()
+            .iter()
+            .map(|note| note.start_beat)
+            .collect();
+        assert!(press(&mut app, "Named(Right)", ctrl_shift));
+        let starts_after: Vec<f32> = app
+            .piano_notes
+            .get()
+            .iter()
+            .map(|note| note.start_beat)
+            .collect();
+        assert_eq!(app.status.get(), "2 NOTES NUDGED +0.25 BEATS");
+        assert!(
+            (starts_after[0] - (starts_before[0] + 0.25)).abs() < 0.001
+                && (starts_after[1] - (starts_before[1] + 0.25)).abs() < 0.001,
+            "both selected notes move one 16th right: {starts_before:?} -> {starts_after:?}"
+        );
+        assert!(press(&mut app, "Named(Left)", ctrl_shift));
+        let starts_back: Vec<f32> = app
+            .piano_notes
+            .get()
+            .iter()
+            .map(|note| note.start_beat)
+            .collect();
+        assert!(
+            (starts_back[0] - starts_before[0]).abs() < 0.001
+                && (starts_back[1] - starts_before[1]).abs() < 0.001,
+            "left nudge returns to the original starts"
+        );
+    }
+
+    #[test]
+    fn f_toggles_midi_piano_follow() {
+        let (mut app, _core, _track) = app_with_notes(&[60]);
+        let before = crate::ameui::shell::draw_piano::piano_view_snapshot().follow;
+        assert!(press(&mut app, "f", KeyModifiers::default()));
+        assert_eq!(
+            crate::ameui::shell::draw_piano::piano_view_snapshot().follow,
+            !before
+        );
+        assert!(press(&mut app, "f", KeyModifiers::default()));
+        assert_eq!(
+            crate::ameui::shell::draw_piano::piano_view_snapshot().follow,
+            before
+        );
     }
 
     #[test]
@@ -12398,6 +12593,8 @@ mod shell_ux_tests {
             "Adjust clip gain ±0.05",
             "Snap selected note to grid",
             "Adjust note velocity ±1",
+            "Nudge selected notes",
+            "Toggle piano follow",
             "Cycle snap division",
             "Zoom to cycle",
             "Cycle track color",
@@ -12408,10 +12605,10 @@ mod shell_ux_tests {
                 "the cheatsheet must list {expected}: {texts:?}"
             );
         }
+        let overflows = harness.layout_overflows();
         assert!(
-            harness.layout_overflows().is_empty(),
-            "the cheatsheet must fit the window: {:?}",
-            harness.layout_overflows()
+            overflows.is_empty(),
+            "the cheatsheet must fit the window: {overflows:?}"
         );
         if let Ok(path) = std::env::var("HIRARI_SHORTCUTS_SHOT") {
             let _ = harness.render_frame_png(std::path::Path::new(&path));
