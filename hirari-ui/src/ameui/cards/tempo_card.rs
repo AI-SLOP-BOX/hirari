@@ -212,7 +212,7 @@ fn apply_ramp_toggle(
 /// so tests can drive the second tap through the same handler when the
 /// harness centre-click hits the retained-layout fragility (AmeUI #118)
 /// after the signature strip repaints — the F7 sibling-test precedent.
-fn apply_tap_tempo(
+pub(in crate::ameui) fn apply_tap_tempo(
     taps: &std::rc::Rc<std::cell::RefCell<std::collections::VecDeque<std::time::Instant>>>,
     core: &Option<std::rc::Rc<HirariCore>>,
     status: &ame_ui::app::State<String>,

@@ -75,7 +75,7 @@ fn output_field_label(
 /// Display name for a per-edge fade shape code (0=Linear, 1=SCurve,
 /// 2=Exponential, 3=EqualPower). Unknown codes fall back to Linear,
 /// mirroring the core's `FadeType::from_code(...).unwrap_or_default()`.
-pub(super) fn fade_shape_name(code: u8) -> &'static str {
+pub(in crate::ameui) fn fade_shape_name(code: u8) -> &'static str {
     match code {
         1 => "S-CURVE",
         2 => "EXPONENTIAL",
@@ -85,7 +85,7 @@ pub(super) fn fade_shape_name(code: u8) -> &'static str {
 }
 
 /// The next shape in cycler order (Linear→SCurve→Exponential→EqualPower→Linear).
-pub(super) fn next_fade_shape(code: u8) -> u8 {
+pub(in crate::ameui) fn next_fade_shape(code: u8) -> u8 {
     match code {
         0..=2 => code + 1,
         _ => 0,

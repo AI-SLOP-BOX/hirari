@@ -246,6 +246,14 @@ enum CtxMenuAction {
         track_id: u32,
         clip_id: i32,
     },
+    ClipFadeInShape {
+        track_id: u32,
+        clip_id: i32,
+    },
+    ClipFadeOutShape {
+        track_id: u32,
+        clip_id: i32,
+    },
     TrackDelete(u32),
     TrackDuplicate(u32),
     TrackMute(u32),
@@ -307,6 +315,14 @@ fn parse_ctx_menu_action(action_id: &str) -> Option<CtxMenuAction> {
             clip_id: clip.parse().ok()?,
         }),
         ["ctx", "clip", "loop_cycle", track, clip] => Some(CtxMenuAction::ClipLoopCycle {
+            track_id: track.parse().ok()?,
+            clip_id: clip.parse().ok()?,
+        }),
+        ["ctx", "clip", "fade_in_shape", track, clip] => Some(CtxMenuAction::ClipFadeInShape {
+            track_id: track.parse().ok()?,
+            clip_id: clip.parse().ok()?,
+        }),
+        ["ctx", "clip", "fade_out_shape", track, clip] => Some(CtxMenuAction::ClipFadeOutShape {
             track_id: track.parse().ok()?,
             clip_id: clip.parse().ok()?,
         }),
@@ -764,6 +780,24 @@ impl HirariAmeApp {
                     || snapshot.arrange_locked,
             ),
             item("arrange.cycle_clip_loop", "Cycle Clip Loop").disabled(
+                !snapshot.has_selected_clip
+                    || !snapshot.selected_clip_audio
+                    || snapshot.arrange_locked,
+            ),
+            item(
+                "arrange.cycle_clip_fade_in_shape",
+                "Cycle Clip Fade In Shape",
+            )
+            .disabled(
+                !snapshot.has_selected_clip
+                    || !snapshot.selected_clip_audio
+                    || snapshot.arrange_locked,
+            ),
+            item(
+                "arrange.cycle_clip_fade_out_shape",
+                "Cycle Clip Fade Out Shape",
+            )
+            .disabled(
                 !snapshot.has_selected_clip
                     || !snapshot.selected_clip_audio
                     || snapshot.arrange_locked,
@@ -1456,6 +1490,7 @@ impl HirariAmeApp {
                     row("End", "Go to End"),
                     row("M / S", "Mute / Solo selected track"),
                     row("A", "Arm / disarm selected track"),
+                    row("T", "Tap tempo"),
                 ],
             ),
             section(
@@ -6024,6 +6059,70 @@ impl HirariAmeApp {
         }
     }
 
+    /// Arrange menu / context clip fade shape: advances one fade edge
+    /// through Linear -> S-Curve -> Exponential -> Equal Power as one
+    /// undo transaction (audio clips only), leaving the other edge
+    /// untouched.
+    fn cycle_selected_clip_fade_shape_action(&self, fade_in: bool) -> bool {
+        use crate::ameui::cards::clip_inspector::{fade_shape_name, next_fade_shape};
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let Some((track_id, clip_id)) = self.selected_clip.get() else {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return false;
+        };
+        let Some((midi, in_shape, out_shape, locked)) = self.tracks.with(|tracks| {
+            tracks
+                .iter()
+                .find(|track| track.id == track_id)
+                .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
+                .map(|clip| {
+                    (
+                        clip.midi,
+                        clip.fade_in_shape,
+                        clip.fade_out_shape,
+                        clip.locked,
+                    )
+                })
+        }) else {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return false;
+        };
+        if midi || clip_id <= 0 {
+            self.set_transport_feedback("Clip fades support audio clips".to_owned());
+            return false;
+        }
+        if locked {
+            self.set_transport_feedback("Selected clip is locked".to_owned());
+            return false;
+        }
+        let current = if fade_in { in_shape } else { out_shape };
+        let next = next_fade_shape(current);
+        let (new_in, new_out) = if fade_in {
+            (next, out_shape)
+        } else {
+            (in_shape, next)
+        };
+        let Some(core) = &self.core else { return false };
+        core.begin_undo_transaction("Cycle Clip Fade Shape");
+        if core.set_region_fade_shapes(track_id, clip_id as u32, new_in, new_out) {
+            let _ = core.end_undo_transaction();
+            self.refresh_arrange_state(core);
+            self.status.set(format!(
+                "FADE {} SHAPE {}",
+                if fade_in { "IN" } else { "OUT" },
+                fade_shape_name(next)
+            ));
+            true
+        } else {
+            let _ = core.abort_undo_transaction();
+            self.set_transport_feedback("CLIP FADE SHAPE CHANGE REJECTED".to_owned());
+            false
+        }
+    }
+
     /// Ctrl+Shift+Left/Right in the MIDI editor: nudges every selected
     /// note on the current track by one snap step (clamped at beat 0),
     /// one undo entry; the selection is relocated to the republished
@@ -7784,6 +7883,12 @@ impl App for HirariAmeApp {
                 "arrange.cycle_clip_loop" => {
                     let _ = self.cycle_selected_clip_loop_action();
                 }
+                "arrange.cycle_clip_fade_in_shape" => {
+                    let _ = self.cycle_selected_clip_fade_shape_action(true);
+                }
+                "arrange.cycle_clip_fade_out_shape" => {
+                    let _ = self.cycle_selected_clip_fade_shape_action(false);
+                }
                 "track.show_all_hidden" => {
                     let _ = self.show_all_hidden_tracks_action();
                 }
@@ -7973,6 +8078,16 @@ impl App for HirariAmeApp {
                                 self.selected_clips.set(Vec::new());
                                 self.selected_clip.set(Some((track_id, clip_id)));
                                 let _ = self.cycle_selected_clip_loop_action();
+                            }
+                            CtxMenuAction::ClipFadeInShape { track_id, clip_id } => {
+                                self.selected_clips.set(Vec::new());
+                                self.selected_clip.set(Some((track_id, clip_id)));
+                                let _ = self.cycle_selected_clip_fade_shape_action(true);
+                            }
+                            CtxMenuAction::ClipFadeOutShape { track_id, clip_id } => {
+                                self.selected_clips.set(Vec::new());
+                                self.selected_clip.set(Some((track_id, clip_id)));
+                                let _ = self.cycle_selected_clip_fade_shape_action(false);
                             }
                             CtxMenuAction::ClipCut { track_id, clip_id } => {
                                 let onsets = self.tracks.with(|tracks| {
@@ -8513,6 +8628,19 @@ impl App for HirariAmeApp {
         {
             self.delete_selected_notes_keyboard();
             return true;
+        }
+        // T taps tempo from the keyboard (any workspace), sharing the
+        // TAP TEMPO button's handler and status feedback.
+        if matches!(key, "t" | "T") {
+            if !self.show_spotlight.get() && !self.close_confirm.get() {
+                crate::ameui::cards::tempo_card::apply_tap_tempo(
+                    &self.tempo_taps,
+                    &self.core,
+                    &self.status,
+                );
+                return true;
+            }
+            return false;
         }
         // J extends the selected MIDI notes to the next same-pitch note
         // (the LEGATO tool's keyboard sibling).
@@ -9577,6 +9705,16 @@ impl App for HirariAmeApp {
             )
             .disabled(locked || clip.locked || clip.midi || clip_id <= 0),
             Item::new(
+                format!("ctx.clip.fade_in_shape.{track_id}.{clip_id}"),
+                "Cycle fade in shape",
+            )
+            .disabled(locked || clip.locked || clip.midi || clip_id <= 0),
+            Item::new(
+                format!("ctx.clip.fade_out_shape.{track_id}.{clip_id}"),
+                "Cycle fade out shape",
+            )
+            .disabled(locked || clip.locked || clip.midi || clip_id <= 0),
+            Item::new(
                 format!("ctx.clip.duplicate.{track_id}.{clip_id}"),
                 "Duplicate clip",
             )
@@ -10044,6 +10182,29 @@ mod keyboard_shortcut_tests {
         assert!(
             after > before + 0.4,
             "legato extends the first note to the next same-pitch onset: {before} -> {after}"
+        );
+    }
+
+    #[test]
+    fn t_taps_tempo_from_the_keyboard() {
+        let (mut app, core, _track) = app_with_notes(&[60]);
+        app.tempo_taps.borrow_mut().clear();
+        assert!(press(&mut app, "t", KeyModifiers::default()));
+        assert_eq!(app.status.get(), "TAP TEMPO: TAP AGAIN");
+        app.tempo_taps.borrow_mut().clear();
+        app.tempo_taps
+            .borrow_mut()
+            .push_back(std::time::Instant::now() - std::time::Duration::from_millis(500));
+        assert!(press(&mut app, "t", KeyModifiers::default()));
+        let status = app.status.get();
+        assert!(
+            status.starts_with("TAP TEMPO: ") && status.ends_with(" BPM"),
+            "second tap must report the tapped tempo: {status}"
+        );
+        assert!(
+            (core.get_tempo() - 120.0).abs() < 6.0,
+            "tapped tempo ~120: {}",
+            core.get_tempo()
         );
     }
 
@@ -13733,6 +13894,8 @@ mod shell_ux_tests {
             "arrange.reset_clip_gain",
             "arrange.reset_clip_fades",
             "arrange.cycle_clip_loop",
+            "arrange.cycle_clip_fade_in_shape",
+            "arrange.cycle_clip_fade_out_shape",
             "arrange.zoom_cycle",
             "arrange.delete_marker",
             "arrange.auto_scroll_toggle",
@@ -14283,6 +14446,29 @@ mod shell_ux_tests {
                 .and_then(|t| t.clips.first())
                 .is_some_and(|clip| clip.loop_count == 1)),
             "Arrange menu Cycle Clip Loop wraps 4 -> 1"
+        );
+        invoke(
+            &mut app,
+            &format!("ctx.clip.fade_in_shape.{track}.{remaining}"),
+        );
+        assert_eq!(app.status.get(), "FADE IN SHAPE S-CURVE");
+        assert!(
+            app.tracks.with(|tracks| tracks
+                .iter()
+                .find(|t| t.id == track)
+                .and_then(|t| t.clips.first())
+                .is_some_and(|clip| clip.fade_in_shape == 1)),
+            "context Cycle fade in shape advances the in-edge shape"
+        );
+        invoke(&mut app, "arrange.cycle_clip_fade_out_shape");
+        assert_eq!(app.status.get(), "FADE OUT SHAPE S-CURVE");
+        assert!(
+            app.tracks.with(|tracks| tracks
+                .iter()
+                .find(|t| t.id == track)
+                .and_then(|t| t.clips.first())
+                .is_some_and(|clip| clip.fade_out_shape == 1)),
+            "Arrange menu Cycle Clip Fade Out Shape advances the out-edge shape"
         );
         let _ = std::fs::remove_file(&path);
     }
