@@ -254,6 +254,22 @@ enum CtxMenuAction {
         track_id: u32,
         clip_id: i32,
     },
+    ClipPitchUp {
+        track_id: u32,
+        clip_id: i32,
+    },
+    ClipPitchDown {
+        track_id: u32,
+        clip_id: i32,
+    },
+    ClipPitchReset {
+        track_id: u32,
+        clip_id: i32,
+    },
+    ClipTrimReset {
+        track_id: u32,
+        clip_id: i32,
+    },
     TrackDelete(u32),
     TrackDuplicate(u32),
     TrackMute(u32),
@@ -323,6 +339,22 @@ fn parse_ctx_menu_action(action_id: &str) -> Option<CtxMenuAction> {
             clip_id: clip.parse().ok()?,
         }),
         ["ctx", "clip", "fade_out_shape", track, clip] => Some(CtxMenuAction::ClipFadeOutShape {
+            track_id: track.parse().ok()?,
+            clip_id: clip.parse().ok()?,
+        }),
+        ["ctx", "clip", "pitch_up", track, clip] => Some(CtxMenuAction::ClipPitchUp {
+            track_id: track.parse().ok()?,
+            clip_id: clip.parse().ok()?,
+        }),
+        ["ctx", "clip", "pitch_down", track, clip] => Some(CtxMenuAction::ClipPitchDown {
+            track_id: track.parse().ok()?,
+            clip_id: clip.parse().ok()?,
+        }),
+        ["ctx", "clip", "pitch_reset", track, clip] => Some(CtxMenuAction::ClipPitchReset {
+            track_id: track.parse().ok()?,
+            clip_id: clip.parse().ok()?,
+        }),
+        ["ctx", "clip", "trim_reset", track, clip] => Some(CtxMenuAction::ClipTrimReset {
             track_id: track.parse().ok()?,
             clip_id: clip.parse().ok()?,
         }),
@@ -802,6 +834,26 @@ impl HirariAmeApp {
                     || !snapshot.selected_clip_audio
                     || snapshot.arrange_locked,
             ),
+            item("arrange.clip_pitch_up", "Raise Clip Pitch +1 semitone").disabled(
+                !snapshot.has_selected_clip
+                    || !snapshot.selected_clip_audio
+                    || snapshot.arrange_locked,
+            ),
+            item("arrange.clip_pitch_down", "Lower Clip Pitch -1 semitone").disabled(
+                !snapshot.has_selected_clip
+                    || !snapshot.selected_clip_audio
+                    || snapshot.arrange_locked,
+            ),
+            item("arrange.reset_clip_pitch", "Reset Clip Pitch").disabled(
+                !snapshot.has_selected_clip
+                    || !snapshot.selected_clip_audio
+                    || snapshot.arrange_locked,
+            ),
+            item("arrange.reset_clip_trim", "Reset Clip Trim").disabled(
+                !snapshot.has_selected_clip
+                    || !snapshot.selected_clip_audio
+                    || snapshot.arrange_locked,
+            ),
             item("arrange.auto_scroll_toggle", "Auto-Scroll Playhead")
                 .checked(snapshot.arrange_auto_scroll),
             item("arrange.reverse_selected_clip", "Reverse Selected Clip")
@@ -824,10 +876,16 @@ impl HirariAmeApp {
             Item::separator(),
             item("mix.center_selected", "Center Selected Strip")
                 .disabled(snapshot.selected_track == 0),
-            item("mix.reset_volume_selected", "Reset Selected Volume to 0 dB")
-                .disabled(snapshot.selected_track == 0),
-            item("mix.reset_pan_selected", "Center Selected Pan")
-                .disabled(snapshot.selected_track == 0),
+            item(
+                "mix.reset_volume_selected",
+                "Reset Selected Volume to 0 dB  Alt+Shift+Up",
+            )
+            .disabled(snapshot.selected_track == 0),
+            item(
+                "mix.reset_pan_selected",
+                "Center Selected Pan  Alt+Shift+Left",
+            )
+            .disabled(snapshot.selected_track == 0),
             item("mix.show_hidden", "Show Hidden Tracks").checked(snapshot.mixer_show_hidden),
             item("mix.strip_width_minus", "Narrower Strips"),
             item("mix.strip_width_plus", "Wider Strips"),
@@ -1537,7 +1595,7 @@ impl HirariAmeApp {
                     row("Alt+← / →", "Resize selected notes"),
                     row("Q", "Quantize selected track"),
                     row("Shift+Q", "Snap selected note to grid"),
-                    row("Ctrl+↑ / ↓", "Adjust note velocity ±1"),
+                    row("Ctrl+↑ / ↓", "Note velocity ±1 / Shift ±10"),
                     row("Ctrl+Shift+← / →", "Nudge selected notes"),
                     row("F / J", "Follow / legato selected notes"),
                 ],
@@ -1551,6 +1609,7 @@ impl HirariAmeApp {
                     row("Ctrl+Z", "Undo"),
                     row("Ctrl+Shift+Z", "Redo"),
                     row("Ctrl+A", "Select all clips or notes"),
+                    row("Ctrl+Alt+A", "Select track clips / notes"),
                     row("Ctrl+D", "Duplicate selection"),
                     row("Ctrl+C / X / V", "Copy / Cut / Paste"),
                     row("Delete", "Delete selection"),
@@ -1562,7 +1621,7 @@ impl HirariAmeApp {
                 "ARRANGE",
                 vec![
                     row("↑ / ↓", "Select previous / next track"),
-                    row("Ctrl+Alt+←/→", "Select previous / next clip"),
+                    row("Ctrl+Alt+←/→/P", "Prev/next clip / at playhead"),
                     row("Alt+← / →", "Nudge selected clip by snap step"),
                     row("Alt+↑ / ↓", "Adjust clip gain ±0.05"),
                 ],
@@ -1573,6 +1632,7 @@ impl HirariAmeApp {
                     row("↑ / ↓", "Select previous / next channel"),
                     row("Alt+↑ / ↓", "Track volume ±0.05"),
                     row("Alt+← / →", "Track pan ±0.05"),
+                    row("Alt+Shift+↑↓/←→", "Reset track volume / pan"),
                 ],
             ),
             section(
@@ -6139,6 +6199,105 @@ impl HirariAmeApp {
         }
     }
 
+    /// Arrange menu / context clip pitch: shifts the selected audio
+    /// clip's pitch by `delta` semitones as one undo transaction, or
+    /// resets it to 0 when `delta` is None.
+    fn adjust_selected_clip_pitch_action(&self, delta: Option<f32>) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let Some((track_id, clip_id)) = self.selected_clip.get() else {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return false;
+        };
+        let Some((midi, current, locked)) = self.tracks.with(|tracks| {
+            tracks
+                .iter()
+                .find(|track| track.id == track_id)
+                .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
+                .map(|clip| (clip.midi, clip.pitch_semitones, clip.locked))
+        }) else {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return false;
+        };
+        if midi || clip_id <= 0 {
+            self.set_transport_feedback("Clip pitch supports audio clips".to_owned());
+            return false;
+        }
+        if locked {
+            self.set_transport_feedback("Selected clip is locked".to_owned());
+            return false;
+        }
+        let target = match delta {
+            Some(delta) => current + delta,
+            None => 0.0,
+        };
+        if (target - current).abs() < 1.0e-4 {
+            self.status.set(format!("CLIP PITCH {:+.1} st", current));
+            return true;
+        }
+        let Some(core) = &self.core else { return false };
+        core.begin_undo_transaction("Adjust Clip Pitch");
+        if core.set_region_pitch_semitones(track_id, clip_id as u32, target) {
+            let _ = core.end_undo_transaction();
+            self.refresh_arrange_state(core);
+            self.status.set(format!("CLIP PITCH {:+.1} st", target));
+            true
+        } else {
+            let _ = core.abort_undo_transaction();
+            self.set_transport_feedback("CLIP PITCH CHANGE REJECTED".to_owned());
+            false
+        }
+    }
+
+    /// Arrange menu / context clip trim: resets the trim window to the
+    /// full source (0..1) for an audio clip as one undo transaction.
+    fn reset_selected_clip_trim_action(&self) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let Some((track_id, clip_id)) = self.selected_clip.get() else {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return false;
+        };
+        let Some((midi, trim_start, trim_end, locked)) = self.tracks.with(|tracks| {
+            tracks
+                .iter()
+                .find(|track| track.id == track_id)
+                .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
+                .map(|clip| (clip.midi, clip.trim_start, clip.trim_end, clip.locked))
+        }) else {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return false;
+        };
+        if midi || clip_id <= 0 {
+            self.set_transport_feedback("Clip trim supports audio clips".to_owned());
+            return false;
+        }
+        if locked {
+            self.set_transport_feedback("Selected clip is locked".to_owned());
+            return false;
+        }
+        if trim_start.abs() < 1.0e-5 && (trim_end - 1.0).abs() < 1.0e-5 {
+            self.status.set("CLIP TRIM FULL".to_owned());
+            return true;
+        }
+        let Some(core) = &self.core else { return false };
+        core.begin_undo_transaction("Reset Clip Trim");
+        if core.set_region_trim(track_id, clip_id as u32, 0.0, 1.0) {
+            let _ = core.end_undo_transaction();
+            self.refresh_arrange_state(core);
+            self.status.set("CLIP TRIM RESET".to_owned());
+            true
+        } else {
+            let _ = core.abort_undo_transaction();
+            self.set_transport_feedback("CLIP TRIM RESET REJECTED".to_owned());
+            false
+        }
+    }
+
     /// Arrange menu / context clip fade shape: advances one fade edge
     /// through Linear -> S-Curve -> Exponential -> Equal Power as one
     /// undo transaction (audio clips only), leaving the other edge
@@ -6364,6 +6523,104 @@ impl HirariAmeApp {
                      {skipped_note} SELECTED ON OTHER TRACKS SKIPPED"
                 ));
             }
+        }
+    }
+
+    /// Ctrl/Cmd+Shift+Q in the MIDI editor: snaps every selected note
+    /// end on the current track to the current snap grid (start beats
+    /// unchanged), one undo entry; selection is relocated by value
+    /// across the republish.
+    fn quantize_selected_note_ends_keyboard(&self) {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return;
+        }
+        if self.core.is_none() {
+            self.set_transport_feedback("MIDI edit FAILED".to_owned());
+            return;
+        }
+        let track_id = self.piano_track.get();
+        if track_id == 0 {
+            self.set_transport_feedback("No note selected".to_owned());
+            return;
+        }
+        let existing = self.piano_notes.get();
+        let valid: Vec<usize> = self
+            .keyboard_effective_selected_notes()
+            .into_iter()
+            .filter(|index| *index < existing.len() && existing[*index].track_id == track_id)
+            .collect();
+        if valid.is_empty() {
+            self.set_transport_feedback("No note selected".to_owned());
+            return;
+        }
+        let step = self.clipboard_snap_step();
+        let floor = crate::ameui::shell::draw_piano::PIANO_SPLIT_MIN_BEATS;
+        let mut notes = existing.clone();
+        let mut changed = 0usize;
+        for index in &valid {
+            let start = notes[*index].start_beat;
+            let end = start + notes[*index].length_beats;
+            let snapped_end =
+                crate::ui_shared::arrange_model::snap_beats(end, step).max(start + floor);
+            let new_length = (snapped_end - start).max(floor);
+            if (new_length - notes[*index].length_beats).abs() > 0.0001 {
+                notes[*index].length_beats = new_length;
+                changed += 1;
+            }
+        }
+        if changed == 0 {
+            self.status.set("NOTE ENDS ALREADY QUANTIZED".to_owned());
+            return;
+        }
+        let expected: Vec<(usize, PianoNote)> = valid
+            .iter()
+            .map(|index| (*index, notes[*index].clone()))
+            .collect();
+        let primary_before = self.selected_note.get();
+        let extras_before = self.selected_notes.get();
+        if self.keyboard_replace_notes(notes) {
+            let republished = self.piano_notes.get();
+            let mut claimed = vec![false; republished.len()];
+            let mut mapping: Vec<(usize, Option<usize>)> = Vec::new();
+            for (old_index, want) in &expected {
+                let hit = republished.iter().enumerate().find(|(index, note)| {
+                    !claimed[*index]
+                        && note.track_id == want.track_id
+                        && note.pitch == want.pitch
+                        && note.velocity == want.velocity
+                        && note.articulation == want.articulation
+                        && (note.start_beat - want.start_beat).abs() < 0.01
+                        && (note.length_beats - want.length_beats).abs() < 0.01
+                });
+                let new_index = if let Some((index, _)) = hit {
+                    claimed[index] = true;
+                    Some(index)
+                } else {
+                    None
+                };
+                mapping.push((*old_index, new_index));
+            }
+            let relocate = |old: usize| {
+                mapping
+                    .iter()
+                    .find(|(index, _)| *index == old)
+                    .and_then(|(_, new)| *new)
+            };
+            self.selected_note
+                .set(primary_before.and_then(relocate).or(primary_before));
+            let mut extras: Vec<usize> = extras_before
+                .iter()
+                .filter_map(|old| relocate(*old))
+                .collect();
+            extras.sort_unstable();
+            extras.dedup();
+            self.selected_notes.set(extras);
+            self.status.set(if changed == 1 {
+                "NOTE END QUANTIZED".to_owned()
+            } else {
+                format!("{changed} NOTE ENDS QUANTIZED")
+            });
         }
     }
 
@@ -6815,6 +7072,256 @@ impl HirariAmeApp {
         };
         self.status
             .set(format!("CLIP SELECTED: {label} @ {start_beat:.2} BEATS"));
+    }
+
+    /// Ctrl/Cmd+Alt+Shift+Left/Right in MIDI: keeps the current
+    /// selection and adds the adjacent note as the new primary (sorted
+    /// onset/pitch order), so ranges can be built from the keyboard.
+    fn extend_adjacent_note_selection_keyboard(&self, direction: i32) {
+        let track_id = self.piano_track.get();
+        if track_id == 0 {
+            self.status.set("NO NOTES".to_owned());
+            return;
+        }
+        let notes = self.piano_notes.get();
+        let mut entries: Vec<(f32, u8, usize)> = notes
+            .iter()
+            .enumerate()
+            .filter(|(_, note)| note.track_id == track_id)
+            .map(|(index, note)| (note.start_beat, note.pitch, index))
+            .collect();
+        entries.sort_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        if entries.is_empty() {
+            self.status.set("NO NOTES".to_owned());
+            return;
+        }
+        let Some(current_pos) = self
+            .selected_note
+            .get()
+            .and_then(|selected| entries.iter().position(|entry| entry.2 == selected))
+        else {
+            self.select_adjacent_note_keyboard(direction);
+            return;
+        };
+        let next_index =
+            (current_pos as i32 + direction).clamp(0, entries.len() as i32 - 1) as usize;
+        if next_index == current_pos {
+            self.status.set("END OF NOTES".to_owned());
+            return;
+        }
+        let old_index = entries[current_pos].2;
+        let new_index = entries[next_index].2;
+        let mut extras = self.selected_notes.get();
+        if !extras.contains(&old_index) {
+            extras.push(old_index);
+        }
+        extras.retain(|index| *index != new_index);
+        extras.sort_unstable();
+        extras.dedup();
+        self.selected_note.set(Some(new_index));
+        self.selected_notes.set(extras);
+        let (start_beat, pitch, _) = entries[next_index];
+        let count = self.selected_notes.get().len() + 1;
+        self.status.set(format!(
+            "NOTE SELECTED: PITCH {pitch} @ {start_beat:.2} BEATS · {count} SELECTED"
+        ));
+    }
+
+    /// Ctrl/Cmd+Alt+Shift+Left/Right in ARRANGE: keeps the current
+    /// clip selection and adds the adjacent clip as the new primary.
+    fn extend_adjacent_clip_selection_keyboard(&self, direction: i32) {
+        let tracks = visible_arrange_tracks(self.tracks.get());
+        let mut entries: Vec<(f32, u32, i32)> = tracks
+            .iter()
+            .flat_map(|track| {
+                track
+                    .clips
+                    .iter()
+                    .map(move |clip| (clip.start_beat, track.id, clip.id))
+            })
+            .collect();
+        entries.sort_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        if entries.is_empty() {
+            self.status.set("NO CLIPS".to_owned());
+            return;
+        }
+        let Some(current_pos) = self.selected_clip.get().and_then(|(track_id, clip_id)| {
+            entries
+                .iter()
+                .position(|entry| entry.1 == track_id && entry.2 == clip_id)
+        }) else {
+            self.select_adjacent_clip_keyboard(direction);
+            return;
+        };
+        let next_index =
+            (current_pos as i32 + direction).clamp(0, entries.len() as i32 - 1) as usize;
+        if next_index == current_pos {
+            self.status.set("END OF CLIPS".to_owned());
+            return;
+        }
+        let (_, old_track, old_clip) = entries[current_pos];
+        let (start_beat, track_id, clip_id) = entries[next_index];
+        let mut extras = self.selected_clips.get();
+        if !extras.contains(&(old_track, old_clip)) {
+            extras.push((old_track, old_clip));
+        }
+        extras.retain(|pair| *pair != (track_id, clip_id));
+        extras.sort_unstable();
+        extras.dedup();
+        self.selected_clips.set(extras);
+        self.selected_clip.set(Some((track_id, clip_id)));
+        let (name, onsets) = self
+            .tracks
+            .with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|track| track.id == track_id)
+                    .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
+                    .map(|clip| (clip.name.clone(), clip.midi_onsets))
+            })
+            .unwrap_or_default();
+        self.selected_midi_onsets.set(onsets);
+        self.piano_track.set(track_id);
+        let label = if name.trim().is_empty() {
+            format!("CLIP {clip_id}")
+        } else {
+            elide_browser_label(&name, 24)
+        };
+        let count = self.selected_clips.get().len() + 1;
+        self.status.set(format!(
+            "CLIP SELECTED: {label} @ {start_beat:.2} BEATS · {count} SELECTED"
+        ));
+    }
+
+    /// Alt+Shift+Up/Down or Alt+Shift+Left/Right in MIXER: resets the
+    /// selected track's volume to 1.00 or pan to center.
+    fn reset_selected_mixer_track_keyboard(&self, volume: bool) {
+        let selected = self.piano_track.get();
+        if selected == 0 {
+            self.status.set("No track selected".to_owned());
+            return;
+        }
+        let Some(core) = &self.core else { return };
+        if volume {
+            if core.set_volume(selected, 1.0) {
+                self.tracks.set(HirariAmeApp::read_arrange_tracks(core));
+                self.status.set("TRACK VOLUME 1.00".to_owned());
+            } else {
+                self.set_transport_feedback("Could not reset track volume".to_owned());
+            }
+        } else if core.set_pan(selected, 0.0) {
+            self.tracks.set(HirariAmeApp::read_arrange_tracks(core));
+            self.status.set("TRACK PAN +0.00".to_owned());
+        } else {
+            self.set_transport_feedback("Could not center track pan".to_owned());
+        }
+    }
+
+    /// Ctrl/Cmd+Alt+P in ARRANGE: selects the clip under the playhead
+    /// (nearest selected track first, then any visible track).
+    fn select_clip_at_playhead_keyboard(&self) {
+        let beat = self.playhead_beats.get();
+        let tracks = visible_arrange_tracks(self.tracks.get());
+        let selected_track = self.piano_track.get();
+        let find = |track: &crate::ui_shared::arrange_model::ArrangeTrack| {
+            track
+                .clips
+                .iter()
+                .find(|clip| {
+                    f64::from(clip.start_beat) <= beat
+                        && beat < f64::from(clip.start_beat + clip.length_beats)
+                })
+                .map(|clip| (track.id, clip.clone()))
+        };
+        let hit = tracks
+            .iter()
+            .find(|track| track.id == selected_track)
+            .and_then(find)
+            .or_else(|| tracks.iter().find_map(find));
+        let Some((track_id, clip)) = hit else {
+            self.status.set("NO CLIP AT PLAYHEAD".to_owned());
+            return;
+        };
+        self.selected_clips.set(Vec::new());
+        self.selected_clip.set(Some((track_id, clip.id)));
+        self.selected_midi_onsets.set(clip.midi_onsets);
+        self.piano_track.set(track_id);
+        let label = if clip.name.trim().is_empty() {
+            format!("CLIP {}", clip.id)
+        } else {
+            elide_browser_label(&clip.name, 24)
+        };
+        self.status.set(format!(
+            "CLIP SELECTED: {label} @ {:.2} BEATS",
+            clip.start_beat
+        ));
+    }
+
+    /// Ctrl/Cmd+Alt+A: selects every note on the current MIDI track or
+    /// every clip on the selected arrangement track.
+    fn select_track_content_keyboard(&self) {
+        let track_id = self.piano_track.get();
+        if self.workspace_screen.get() == "MIDI" {
+            if track_id == 0 {
+                self.status.set("NO NOTES".to_owned());
+                return;
+            }
+            let selected: Vec<usize> = self
+                .piano_notes
+                .get()
+                .iter()
+                .enumerate()
+                .filter(|(_, note)| note.track_id == track_id)
+                .map(|(index, _)| index)
+                .collect();
+            let count = selected.len();
+            if count == 0 {
+                self.status.set("NO NOTES".to_owned());
+                return;
+            }
+            self.selected_note.set(selected.first().copied());
+            self.selected_notes.set(selected);
+            self.status.set(format!("{count} NOTES SELECTED"));
+            return;
+        }
+        if track_id == 0 {
+            self.status.set("NO CLIPS".to_owned());
+            return;
+        }
+        let selected: Vec<(u32, i32)> = self.tracks.with(|tracks| {
+            tracks
+                .iter()
+                .find(|track| track.id == track_id)
+                .map(|track| track.clips.iter().map(|clip| (track.id, clip.id)).collect())
+                .unwrap_or_default()
+        });
+        let count = selected.len();
+        if count == 0 {
+            self.status.set("NO CLIPS".to_owned());
+            return;
+        }
+        let primary = selected.first().copied();
+        let onsets = primary.and_then(|(track_id, clip_id)| {
+            self.tracks.with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|track| track.id == track_id)
+                    .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
+                    .and_then(|clip| clip.midi_onsets)
+            })
+        });
+        self.selected_clip.set(primary);
+        self.selected_midi_onsets.set(onsets);
+        self.selected_clips.set(selected);
+        self.status.set(format!("{count} CLIPS SELECTED"));
     }
 
     /// Ctrl/Cmd+Alt+Left/Right in MIDI: moves the note selection to the
@@ -8085,6 +8592,18 @@ impl App for HirariAmeApp {
                 "arrange.cycle_clip_fade_out_shape" => {
                     let _ = self.cycle_selected_clip_fade_shape_action(false);
                 }
+                "arrange.clip_pitch_up" => {
+                    let _ = self.adjust_selected_clip_pitch_action(Some(1.0));
+                }
+                "arrange.clip_pitch_down" => {
+                    let _ = self.adjust_selected_clip_pitch_action(Some(-1.0));
+                }
+                "arrange.reset_clip_pitch" => {
+                    let _ = self.adjust_selected_clip_pitch_action(None);
+                }
+                "arrange.reset_clip_trim" => {
+                    let _ = self.reset_selected_clip_trim_action();
+                }
                 "track.show_all_hidden" => {
                     let _ = self.show_all_hidden_tracks_action();
                 }
@@ -8284,6 +8803,26 @@ impl App for HirariAmeApp {
                                 self.selected_clips.set(Vec::new());
                                 self.selected_clip.set(Some((track_id, clip_id)));
                                 let _ = self.cycle_selected_clip_fade_shape_action(false);
+                            }
+                            CtxMenuAction::ClipPitchUp { track_id, clip_id } => {
+                                self.selected_clips.set(Vec::new());
+                                self.selected_clip.set(Some((track_id, clip_id)));
+                                let _ = self.adjust_selected_clip_pitch_action(Some(1.0));
+                            }
+                            CtxMenuAction::ClipPitchDown { track_id, clip_id } => {
+                                self.selected_clips.set(Vec::new());
+                                self.selected_clip.set(Some((track_id, clip_id)));
+                                let _ = self.adjust_selected_clip_pitch_action(Some(-1.0));
+                            }
+                            CtxMenuAction::ClipPitchReset { track_id, clip_id } => {
+                                self.selected_clips.set(Vec::new());
+                                self.selected_clip.set(Some((track_id, clip_id)));
+                                let _ = self.adjust_selected_clip_pitch_action(None);
+                            }
+                            CtxMenuAction::ClipTrimReset { track_id, clip_id } => {
+                                self.selected_clips.set(Vec::new());
+                                self.selected_clip.set(Some((track_id, clip_id)));
+                                let _ = self.reset_selected_clip_trim_action();
                             }
                             CtxMenuAction::ClipCut { track_id, clip_id } => {
                                 let onsets = self.tracks.with(|tracks| {
@@ -8508,6 +9047,14 @@ impl App for HirariAmeApp {
                 self.cycle_controller_lane_keyboard();
                 return true;
             }
+            if matches!(key, "p" | "P")
+                && self.workspace_screen.get() == "ARRANGE"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                self.select_clip_at_playhead_keyboard();
+                return true;
+            }
         }
         // Ctrl/Cmd+/ toggles the shortcut cheatsheet.
         // Ctrl/Cmd+E splits the selected audio clip at the playhead.
@@ -8620,7 +9167,25 @@ impl App for HirariAmeApp {
             && !self.show_spotlight.get()
             && !self.close_confirm.get()
         {
-            self.adjust_selected_note_velocity_keyboard(if key == "Named(Up)" { 1 } else { -1 });
+            let step = if modifiers.shift { 10 } else { 1 };
+            self.adjust_selected_note_velocity_keyboard(if key == "Named(Up)" {
+                step
+            } else {
+                -step
+            });
+            return true;
+        }
+        // Ctrl/Cmd+Shift+Q snaps the selected MIDI notes' ends to the
+        // current snap grid (starts stay put), one undo entry.
+        if (modifiers.control || modifiers.super_key)
+            && modifiers.shift
+            && !modifiers.alt
+            && matches!(key, "q" | "Q")
+            && self.workspace_screen.get() == "MIDI"
+            && !self.show_spotlight.get()
+            && !self.close_confirm.get()
+        {
+            self.quantize_selected_note_ends_keyboard();
             return true;
         }
         // Ctrl/Cmd+Shift+Left/Right nudges the selected MIDI notes by one
@@ -8641,14 +9206,19 @@ impl App for HirariAmeApp {
         // (onset then pitch) — the keyboard path into clip/note editing.
         if (modifiers.control || modifiers.super_key)
             && modifiers.alt
-            && !modifiers.shift
             && matches!(key, "Named(Left)" | "Named(Right)")
             && matches!(self.workspace_screen.get().as_str(), "ARRANGE" | "MIDI")
             && !self.show_spotlight.get()
             && !self.close_confirm.get()
         {
             let direction = if key == "Named(Right)" { 1 } else { -1 };
-            if self.workspace_screen.get() == "MIDI" {
+            if modifiers.shift {
+                if self.workspace_screen.get() == "MIDI" {
+                    self.extend_adjacent_note_selection_keyboard(direction);
+                } else {
+                    self.extend_adjacent_clip_selection_keyboard(direction);
+                }
+            } else if self.workspace_screen.get() == "MIDI" {
                 self.select_adjacent_note_keyboard(direction);
             } else {
                 self.select_adjacent_clip_keyboard(direction);
@@ -8663,6 +9233,19 @@ impl App for HirariAmeApp {
             && !self.close_confirm.get()
         {
             self.jump_to_adjacent_marker_action(if key == "Named(Right)" { 1 } else { -1 });
+            return true;
+        }
+        // Ctrl/Cmd+Alt+A selects every note on the current MIDI track or
+        // every clip on the selected track.
+        if (modifiers.control || modifiers.super_key)
+            && modifiers.alt
+            && !modifiers.shift
+            && matches!(key, "a" | "A")
+            && matches!(self.workspace_screen.get().as_str(), "ARRANGE" | "MIDI")
+            && !self.show_spotlight.get()
+            && !self.close_confirm.get()
+        {
+            self.select_track_content_keyboard();
             return true;
         }
         // Ctrl/Cmd+A selects every note in the piano roll (indexes
@@ -8754,6 +9337,26 @@ impl App for HirariAmeApp {
                     _ => {}
                 }
             }
+        }
+        // Alt+Shift+Up/Down and Alt+Shift+Left/Right in MIXER reset
+        // the selected channel's volume to unity or pan to center.
+        if modifiers.alt
+            && modifiers.shift
+            && !modifiers.control
+            && !modifiers.super_key
+            && self.workspace_screen.get() == "MIXER"
+            && matches!(
+                key,
+                "Named(Up)" | "Named(Down)" | "Named(Left)" | "Named(Right)"
+            )
+            && !self.show_spotlight.get()
+            && !self.close_confirm.get()
+        {
+            if self.recording_active.get() {
+                return true;
+            }
+            self.reset_selected_mixer_track_keyboard(matches!(key, "Named(Up)" | "Named(Down)"));
+            return true;
         }
         // Alt+Left/Right in the piano roll: shorten/lengthen the
         // selected notes by one snap step (the keyboard sibling of
@@ -9998,6 +10601,26 @@ impl App for HirariAmeApp {
             )
             .disabled(locked || clip.locked || clip.midi || clip_id <= 0),
             Item::new(
+                format!("ctx.clip.pitch_up.{track_id}.{clip_id}"),
+                "Raise clip pitch +1",
+            )
+            .disabled(locked || clip.locked || clip.midi || clip_id <= 0),
+            Item::new(
+                format!("ctx.clip.pitch_down.{track_id}.{clip_id}"),
+                "Lower clip pitch -1",
+            )
+            .disabled(locked || clip.locked || clip.midi || clip_id <= 0),
+            Item::new(
+                format!("ctx.clip.pitch_reset.{track_id}.{clip_id}"),
+                "Reset clip pitch",
+            )
+            .disabled(locked || clip.locked || clip.midi || clip_id <= 0),
+            Item::new(
+                format!("ctx.clip.trim_reset.{track_id}.{clip_id}"),
+                "Reset clip trim",
+            )
+            .disabled(locked || clip.locked || clip.midi || clip_id <= 0),
+            Item::new(
                 format!("ctx.clip.duplicate.{track_id}.{clip_id}"),
                 "Duplicate clip",
             )
@@ -10517,6 +11140,149 @@ mod keyboard_shortcut_tests {
         assert!(press(&mut app, "l", ctrl_alt));
         assert_eq!(piano_controller_lane(), PianoControllerLane::Velocity);
         assert_eq!(app.status.get(), "CONTROLLER LANE VELOCITY");
+    }
+
+    #[test]
+    fn ctrl_shift_up_down_adjusts_velocity_in_tens() {
+        let (mut app, _core, _track) = app_with_notes(&[60]);
+        app.selected_note.set(Some(0));
+        let ctrl_shift = KeyModifiers {
+            control: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "Named(Up)", ctrl_shift));
+        assert_eq!(app.piano_notes.get()[0].velocity, 110);
+        assert_eq!(app.status.get(), "NOTE VELOCITY 110");
+        assert!(press(&mut app, "Named(Down)", ctrl_shift));
+        assert_eq!(app.piano_notes.get()[0].velocity, 100);
+        assert_eq!(app.status.get(), "NOTE VELOCITY 100");
+    }
+
+    #[test]
+    fn ctrl_shift_q_quantizes_note_ends() {
+        let (mut app, _core, _track) = app_with_notes(&[60]);
+        app.arrange_snap_division.set(16.0);
+        let mut notes = app.piano_notes.get();
+        notes[0].length_beats = 0.6;
+        app.piano_notes.set(notes);
+        app.selected_note.set(Some(0));
+        let ctrl_shift = KeyModifiers {
+            control: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "q", ctrl_shift));
+        assert_eq!(app.status.get(), "NOTE END QUANTIZED");
+        let length = app.piano_notes.get()[0].length_beats;
+        assert!(
+            (length - 0.5).abs() < 0.001,
+            "0.6-beat end snaps to the 16th grid at 0.5: {length}"
+        );
+    }
+
+    #[test]
+    fn ctrl_alt_a_selects_only_the_current_track_content() {
+        let (mut app, core, track_a) = app_with_notes(&[60, 64]);
+        let track_b = core.add_midi_track();
+        assert_ne!(track_b, 0);
+        core.set_midi_note(
+            track_b,
+            67,
+            100,
+            core.beats_to_samples(0.0),
+            core.beats_to_samples(1.0),
+        );
+        app.refresh_arrange_state(&core);
+        app.piano_track.set(track_a);
+        let ctrl_alt = KeyModifiers {
+            control: true,
+            alt: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "a", ctrl_alt));
+        assert_eq!(app.status.get(), "2 NOTES SELECTED");
+        assert!(
+            app.selected_notes
+                .get()
+                .iter()
+                .all(|index| app.piano_notes.get()[*index].track_id == track_a),
+            "Ctrl+Alt+A selects only notes on the current track"
+        );
+        app.workspace_screen.set("ARRANGE".to_owned());
+        app.selected_clip.set(None);
+        app.selected_clips.set(Vec::new());
+        assert!(press(&mut app, "a", ctrl_alt));
+        assert!(
+            app.selected_clips
+                .get()
+                .iter()
+                .all(|(track_id, _)| *track_id == track_a),
+            "Ctrl+Alt+A selects only clips on the selected track: {:?}",
+            app.selected_clips.get()
+        );
+        assert!(app
+            .selected_clip
+            .get()
+            .is_none_or(|(track_id, _)| track_id == track_a));
+    }
+
+    #[test]
+    fn ctrl_alt_shift_arrows_extend_note_selection() {
+        let (mut app, _core, _track) = app_with_notes(&[60, 64, 67]);
+        app.selected_note.set(Some(0));
+        app.selected_notes.set(Vec::new());
+        let extend = KeyModifiers {
+            control: true,
+            alt: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "Named(Right)", extend));
+        let second = app.selected_note.get().expect("primary moved");
+        assert_eq!(app.piano_notes.get()[second].pitch, 64);
+        assert_eq!(app.selected_notes.get(), vec![0]);
+        assert!(app.status.get().ends_with("2 SELECTED"));
+        assert!(press(&mut app, "Named(Right)", extend));
+        let third = app.selected_note.get().expect("primary moved again");
+        assert_eq!(app.piano_notes.get()[third].pitch, 67);
+        assert_eq!(app.selected_notes.get(), vec![0, 1]);
+        assert!(app.status.get().ends_with("3 SELECTED"));
+    }
+
+    #[test]
+    fn alt_shift_arrows_reset_mixer_volume_and_pan() {
+        let (mut app, core, track) = app_with_notes(&[60]);
+        assert!(core.set_volume(track, 0.5));
+        assert!(core.set_pan(track, 0.5));
+        app.refresh_arrange_state(&core);
+        app.workspace_screen.set("MIXER".to_owned());
+        app.piano_track.set(track);
+        let alt_shift = KeyModifiers {
+            alt: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "Named(Up)", alt_shift));
+        assert_eq!(app.status.get(), "TRACK VOLUME 1.00");
+        assert!(
+            app.tracks.with(
+                |tracks| tracks
+                    .iter()
+                    .find(|t| t.id == track)
+                    .is_some_and(|t| (t.volume - 1.0).abs() < 1.0e-4)
+            ),
+            "Alt+Shift+Up resets the selected track volume to unity"
+        );
+        assert!(press(&mut app, "Named(Left)", alt_shift));
+        assert_eq!(app.status.get(), "TRACK PAN +0.00");
+        assert!(
+            app.tracks.with(|tracks| tracks
+                .iter()
+                .find(|t| t.id == track)
+                .is_some_and(|t| t.pan.abs() < 1.0e-4)),
+            "Alt+Shift+Left centers the selected track pan"
+        );
     }
 
     #[test]
@@ -13636,7 +14402,7 @@ mod shell_ux_tests {
             "Hide track / show all hidden",
             "Adjust clip gain ±0.05",
             "Snap selected note to grid",
-            "Adjust note velocity ±1",
+            "Note velocity ±1 / Shift ±10",
             "Nudge selected notes",
             "Follow / legato selected notes",
             "Cycle snap division",
@@ -14275,6 +15041,10 @@ mod shell_ux_tests {
             "arrange.cycle_clip_loop",
             "arrange.cycle_clip_fade_in_shape",
             "arrange.cycle_clip_fade_out_shape",
+            "arrange.clip_pitch_up",
+            "arrange.clip_pitch_down",
+            "arrange.reset_clip_pitch",
+            "arrange.reset_clip_trim",
             "arrange.zoom_cycle",
             "arrange.delete_marker",
             "arrange.auto_scroll_toggle",
@@ -14849,6 +15619,36 @@ mod shell_ux_tests {
                 .is_some_and(|clip| clip.fade_out_shape == 1)),
             "Arrange menu Cycle Clip Fade Out Shape advances the out-edge shape"
         );
+        invoke(&mut app, &format!("ctx.clip.pitch_up.{track}.{remaining}"));
+        assert_eq!(app.status.get(), "CLIP PITCH +1.0 st");
+        assert!(
+            app.tracks.with(|tracks| tracks
+                .iter()
+                .find(|t| t.id == track)
+                .and_then(|t| t.clips.first())
+                .is_some_and(|clip| (clip.pitch_semitones - 1.0).abs() < 1.0e-4)),
+            "context Raise clip pitch +1 shifts pitch"
+        );
+        invoke(&mut app, "arrange.clip_pitch_down");
+        assert_eq!(app.status.get(), "CLIP PITCH +0.0 st");
+        assert!(core.set_region_trim(track, remaining as u32, 0.25, 0.75));
+        app.refresh_arrange_state(&core);
+        app.selected_clip.set(Some((track, remaining)));
+        invoke(
+            &mut app,
+            &format!("ctx.clip.trim_reset.{track}.{remaining}"),
+        );
+        assert_eq!(app.status.get(), "CLIP TRIM RESET");
+        assert!(
+            app.tracks.with(|tracks| tracks
+                .iter()
+                .find(|t| t.id == track)
+                .and_then(|t| t.clips.first())
+                .is_some_and(
+                    |clip| clip.trim_start.abs() < 1.0e-5 && (clip.trim_end - 1.0).abs() < 1.0e-5
+                )),
+            "context Reset clip trim restores the full source window"
+        );
         let _ = std::fs::remove_file(&path);
     }
 
@@ -15343,6 +16143,55 @@ mod shell_ux_tests {
     }
 
     #[test]
+    fn ctrl_alt_p_selects_the_clip_at_the_playhead() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.apply_audio_config(48_000, 512));
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        let path = std::env::temp_dir().join(format!(
+            "hirari-clip-at-ph-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        write_sine_wav(&path, 440.0, 48_000);
+        assert!(core.add_region(track, path.to_str().expect("path"), 0.0));
+        app.refresh_arrange_state(&core);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        let (clip_id, start, length) = app
+            .tracks
+            .with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|t| t.id == track)
+                    .and_then(|t| t.clips.first())
+                    .map(|clip| (clip.id, clip.start_beat, clip.length_beats))
+            })
+            .expect("seeded region publishes a clip");
+        app.playhead_beats.set(f64::from(start + length * 0.5));
+        app.selected_clip.set(None);
+        app.piano_track.set(0);
+        let ctrl_alt = KeyModifiers {
+            control: true,
+            alt: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "p", ctrl_alt));
+        assert_eq!(app.selected_clip.get(), Some((track, clip_id)));
+        assert_eq!(app.piano_track.get(), track);
+        assert!(app.status.get().starts_with("CLIP SELECTED"));
+        app.playhead_beats.set(10_000.0);
+        assert!(press(&mut app, "p", ctrl_alt));
+        assert_eq!(app.status.get(), "NO CLIP AT PLAYHEAD");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn ctrl_alt_arrows_select_adjacent_clips() {
         let context = StateContext::default();
         let mut app = create_app(&context, None, None);
@@ -15393,6 +16242,20 @@ mod shell_ux_tests {
         assert_eq!(second, clips[1]);
         assert!(press(&mut app, "Named(Left)", ctrl_alt));
         assert_eq!(app.selected_clip.get(), Some(first));
+        let ctrl_alt_shift = KeyModifiers {
+            control: true,
+            alt: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "Named(Right)", ctrl_alt_shift));
+        assert_eq!(app.selected_clip.get(), Some(second));
+        assert_eq!(app.selected_clips.get(), vec![first]);
+        assert!(
+            app.status.get().ends_with("2 SELECTED"),
+            "extended clip selection reports the count: {}",
+            app.status.get()
+        );
         let _ = std::fs::remove_file(&path);
     }
 
