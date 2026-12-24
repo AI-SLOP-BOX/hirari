@@ -5760,6 +5760,7 @@ fn paint_notation_note_model(
     geometry: &NotationGeometry,
     note: &NotationLayoutNote,
     selected: bool,
+    hovered: bool,
 ) {
     let line_w = geometry.line_w;
     // Batch 598: displaced heads shift to the opposite side of
@@ -5943,6 +5944,21 @@ fn paint_notation_note_model(
             None,
             &RoundedRect::new(x - 7.0, y - 6.0, x + 7.0, y + 6.0, 3.0),
         );
+    } else if hovered {
+        scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            themed(context.theme().accent, 48),
+            None,
+            &RoundedRect::new(x - 8.0, y - 7.0, x + 8.0, y + 7.0, 4.0),
+        );
+        scene.stroke(
+            &Stroke::new(1.2),
+            Affine::IDENTITY,
+            themed(context.theme().accent, 190),
+            None,
+            &RoundedRect::new(x - 7.0, y - 6.0, x + 7.0, y + 6.0, 3.0),
+        );
     }
 }
 
@@ -5961,6 +5977,7 @@ fn paint_notation_note(
     start_beat: f64,
     length_beats: f64,
     selected: bool,
+    hovered: bool,
 ) {
     let spelling = notation_note_spelling(pitch, key_signature);
     let render = NotationRenderNote {
@@ -6001,7 +6018,7 @@ fn paint_notation_note(
     };
     let (layout, _) = notation_layout_notes(std::slice::from_ref(&render), &[], &[]);
     let note = &layout[0];
-    paint_notation_note_model(scene, context, bounds, geometry, note, selected);
+    paint_notation_note_model(scene, context, bounds, geometry, note, selected, hovered);
     if !note.beamed {
         paint_notation_flags(scene, context, note);
     }
@@ -9083,6 +9100,7 @@ impl HirariAmeApp {
         let step = 4.0 / self.arrange_snap_division.get().max(1.0);
         let selected_primary = self.selected_note.get();
         let selected_extras = self.selected_notes.get();
+        let hover_note = self.notation_hover_note.get();
         let notes = self.piano_notes.get();
         // Collect first, paint after layout: beams and ties need the
         // laid-out neighbours (shared stem tips, abutting onsets), so
@@ -9099,6 +9117,7 @@ impl HirariAmeApp {
         let window_end = geometry.window_end();
         let mut render_notes: Vec<NotationRenderNote> = Vec::new();
         let mut render_selected: Vec<bool> = Vec::new();
+        let mut render_hovered: Vec<bool> = Vec::new();
         for (global_index, note) in notes.iter().enumerate() {
             if note.track_id != track_id {
                 continue;
@@ -9146,6 +9165,7 @@ impl HirariAmeApp {
                             f64::from(edit.orig_start.max(0.0)),
                             f64::from(length_beats),
                             false,
+                            false,
                         );
                     }
                 } else if let Some((_, other_pitch, other_start)) = edit
@@ -9176,6 +9196,7 @@ impl HirariAmeApp {
                                 other_pitch,
                                 f64::from(other_start.max(0.0)),
                                 f64::from(length_beats),
+                                false,
                                 false,
                             );
                         }
@@ -9235,6 +9256,7 @@ impl HirariAmeApp {
                 parenthesized: note.parenthesized,
             });
             render_selected.push(selected);
+            render_hovered.push(hover_note == Some(global_index));
         }
         // Layout (stem direction, flat beam tips, group membership) is
         // pure geometry; durations are the model's own `length_beats`
@@ -9388,11 +9410,16 @@ impl HirariAmeApp {
                 paint_notation_rest(scene, context, &geometry, &rest);
             }
         }
-        for ((note, &selected), &visible) in
-            layout_notes.iter().zip(&render_selected).zip(&in_window)
+        for (((note, &selected), &hovered), &visible) in layout_notes
+            .iter()
+            .zip(&render_selected)
+            .zip(&render_hovered)
+            .zip(&in_window)
         {
             if visible {
-                paint_notation_note_model(scene, context, &bounds, &geometry, note, selected);
+                paint_notation_note_model(
+                    scene, context, &bounds, &geometry, note, selected, hovered,
+                );
             }
         }
         // Flags for unbeamed eighth-or-shorter notes, then beams capping
@@ -9510,6 +9537,7 @@ impl HirariAmeApp {
                     edit.orig_pitch,
                     f64::from(start.max(0.0)),
                     f64::from(edit.delta_beats.max(step)),
+                    false,
                     false,
                 );
             }
@@ -10068,9 +10096,60 @@ impl HirariAmeApp {
             .set((track_id, self.dirty_piano.get().1.wrapping_add(1)));
         self.piano_scene_revision
             .set(self.piano_scene_revision.get().wrapping_add(1));
+        // Hover highlight for the notehead under an idle pointer; cleared
+        // on Leave and presses, skipped while an edit/marquee owns the drag.
+        let mut hover_changed = false;
+        if matches!(
+            event.phase,
+            CanvasPointerPhase::Enter | CanvasPointerPhase::Moved | CanvasPointerPhase::Leave
+        ) && event.button.is_none()
+            && self.piano_edit.is_none()
+            && self.piano_marquee.is_none()
+        {
+            let next = if event.phase == CanvasPointerPhase::Leave {
+                None
+            } else {
+                let notes = self.piano_notes.get();
+                let visible: Vec<(usize, PianoNote)> = notes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, note)| {
+                        let beat = f64::from(note.start_beat.max(0.0));
+                        note.track_id == track_id
+                            && notation_note_intersects_window(
+                                beat,
+                                f64::from(note.length_beats),
+                                geometry.window_start,
+                                geometry.window_end(),
+                            )
+                    })
+                    .map(|(index, note)| (index, note.clone()))
+                    .collect();
+                let key_signature = self
+                    .core
+                    .as_ref()
+                    .map_or_else(KeySignatureContract::default, |core| core.key_signature());
+                let key_events = self.key_signature_events.get();
+                let ottava_shifts = ottava_shifts_for_piano_notes(&notes, track_id);
+                notation_note_at(
+                    &geometry,
+                    &key_events,
+                    key_signature,
+                    &visible,
+                    event.x,
+                    event.y,
+                    &ottava_shifts,
+                )
+            };
+            if next != self.notation_hover_note.get() {
+                self.notation_hover_note.set(next);
+                hover_changed = true;
+            }
+        }
         match event.phase {
-            CanvasPointerPhase::Enter | CanvasPointerPhase::Leave => false,
+            CanvasPointerPhase::Enter | CanvasPointerPhase::Leave => hover_changed,
             CanvasPointerPhase::Down => {
+                self.notation_hover_note.set(None);
                 let notes = self.piano_notes.get();
                 let visible: Vec<(usize, PianoNote)> = notes
                     .iter()
@@ -10335,7 +10414,7 @@ impl HirariAmeApp {
                     return true;
                 }
                 let Some(edit) = self.piano_edit.as_mut() else {
-                    return false;
+                    return hover_changed;
                 };
                 let step = 4.0 / self.arrange_snap_division.get().max(1.0);
                 let raw_beats = if geometry.px_per_beat > 0.0 {
@@ -10821,6 +10900,27 @@ mod tests {
         );
         assert_eq!(app.selected_note.get(), None);
         assert!(app.status.get().contains("DELETED"));
+    }
+
+    #[test]
+    fn notation_hover_highlights_notehead_under_idle_pointer() {
+        let (mut app, _core, _track) = app_with_one_note();
+        let geometry = test_geometry();
+        let (hx, hy) = head_at(&geometry, 64, 4.0);
+        let hover = |phase: CanvasPointerPhase, x: f64, y: f64| {
+            let mut event = pointer(phase, x, y);
+            event.button = None;
+            event
+        };
+        assert!(app.on_canvas_pointer_event("notation", hover(CanvasPointerPhase::Moved, hx, hy)));
+        assert_eq!(app.notation_hover_note.get(), Some(0));
+        assert!(app
+            .on_canvas_pointer_event("notation", hover(CanvasPointerPhase::Moved, hx, hy + 60.0)));
+        assert_eq!(app.notation_hover_note.get(), None);
+        assert!(app.on_canvas_pointer_event("notation", hover(CanvasPointerPhase::Moved, hx, hy)));
+        assert_eq!(app.notation_hover_note.get(), Some(0));
+        assert!(app.on_canvas_pointer_event("notation", hover(CanvasPointerPhase::Leave, 0.0, 0.0)));
+        assert_eq!(app.notation_hover_note.get(), None);
     }
 
     #[test]
