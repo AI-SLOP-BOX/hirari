@@ -353,6 +353,14 @@ impl HirariAmeApp {
             12,
         )
         .frame(Some(580), None);
+        let dialog = View::Opacity {
+            opacity: self.modal_fade.get(),
+            animation: Some(ame_ui::view::AnimationSpec::new(
+                140,
+                ame_ui::view::Easing::EaseOutCubic,
+            )),
+            child: Box::new(dialog),
+        };
         View::Overlay {
             base: Box::new(base),
             foreground: Box::new(View::Center(vec![dialog])),

@@ -1319,6 +1319,14 @@ impl HirariAmeApp {
             12,
         )
         .frame(Some(440), None);
+        let dialog = View::Opacity {
+            opacity: self.modal_fade.get(),
+            animation: Some(ame_ui::view::AnimationSpec::new(
+                140,
+                ame_ui::view::Easing::EaseOutCubic,
+            )),
+            child: Box::new(dialog),
+        };
         View::Overlay {
             base: Box::new(base),
             foreground: Box::new(View::Center(vec![dialog])),
@@ -1469,6 +1477,14 @@ impl HirariAmeApp {
             12,
         )
         .frame(Some(1012), None);
+        let dialog = View::Opacity {
+            opacity: self.modal_fade.get(),
+            animation: Some(ame_ui::view::AnimationSpec::new(
+                140,
+                ame_ui::view::Easing::EaseOutCubic,
+            )),
+            child: Box::new(dialog),
+        };
         View::Overlay {
             base: Box::new(base),
             foreground: Box::new(View::Center(vec![dialog])),
@@ -1500,9 +1516,17 @@ impl HirariAmeApp {
                     .into(),
             ]),
         ])]);
+        let dialog = View::Opacity {
+            opacity: self.modal_fade.get(),
+            animation: Some(ame_ui::view::AnimationSpec::new(
+                140,
+                ame_ui::view::Easing::EaseOutCubic,
+            )),
+            child: Box::new(dialog.frame(Some(380), None)),
+        };
         View::Overlay {
             base: Box::new(base),
-            foreground: Box::new(View::Center(vec![dialog.frame(Some(380), None)])),
+            foreground: Box::new(View::Center(vec![dialog])),
             dismiss_action_id: Some("about.dismiss".to_owned()),
         }
     }
@@ -1597,6 +1621,18 @@ impl HirariAmeApp {
 
     fn describe(&mut self) -> View {
         self.drain_spotlight_pending();
+        let modal_open = self.about_open.get()
+            || self.show_shortcut_help.get()
+            || self.show_undo_history_overlay.get()
+            || self.track_rename_target.get() != 0;
+        if modal_open && !self.modal_open_prev.get() {
+            self.modal_fade.set(0.2);
+        } else if modal_open && self.modal_fade.get() < 1.0 {
+            self.modal_fade.set((self.modal_fade.get() + 0.2).min(1.0));
+        } else if !modal_open {
+            self.modal_fade.set(1.0);
+        }
+        self.modal_open_prev.set(modal_open);
         const SCREEN_FADE_STEPS: f32 = 12.0;
         let current_screen = self.workspace_screen.get();
         if self.screen_fade_from.get() != current_screen {
@@ -2073,13 +2109,19 @@ impl HirariAmeApp {
                 )
                 .into(),
         ]);
-        // Keep the same layout nodes while recording feedback changes.
-        shell_views.push(
-            frosted_frame(vec![notice], "#2B2236F5", "#594866", 8.0, 0, 12, 8)
-                .frame(None, Some(notice_height))
-                .opacity(if notice_visible { 1.0 } else { 0.0 })
-                .into(),
-        );
+        // Keep the same layout nodes while recording feedback changes;
+        // animate the notice strip in/out so status feedback feels alive
+        // instead of snapping on and off.
+        let notice_card = frosted_frame(vec![notice], "#2B2236F5", "#594866", 8.0, 0, 12, 8)
+            .frame(None, Some(notice_height));
+        shell_views.push(View::Opacity {
+            opacity: if notice_visible { 1.0 } else { 0.0 },
+            animation: Some(ame_ui::view::AnimationSpec::new(
+                160,
+                ame_ui::view::Easing::EaseOutCubic,
+            )),
+            child: Box::new(notice_card),
+        });
         let page_heading = View::Card(vec![View::HStack(vec![
             icon(screen_icon),
             // Title and summary on one baseline row: the stacked layout spent
@@ -13199,6 +13241,27 @@ mod shell_ux_tests {
             "Arrange menu mutes the selected clip"
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn modal_entrance_fade_starts_partial_and_settles() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        app.about_open.set(true);
+        let _ = app.describe();
+        assert_eq!(
+            app.modal_fade.get(),
+            0.2,
+            "a freshly opened modal starts partially faded in"
+        );
+        for _ in 0..4 {
+            let _ = app.describe();
+        }
+        assert_eq!(app.modal_fade.get(), 1.0, "the modal reaches full opacity");
+        app.about_open.set(false);
+        let _ = app.describe();
+        assert_eq!(app.modal_fade.get(), 1.0);
     }
 
     #[test]
