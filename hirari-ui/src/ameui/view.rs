@@ -684,7 +684,9 @@ impl HirariAmeApp {
             item("arrange.clip_gain_down", "Lower Clip Gain  Alt+Down")
                 .disabled(!snapshot.has_selected_clip || snapshot.arrange_locked),
             Item::separator(),
+            item("arrange.zoom_cycle", "Zoom to Cycle  Ctrl+Alt+Z"),
             item("arrange.add_marker", "Add Marker at Playhead  Shift+M"),
+            item("arrange.delete_marker", "Delete Marker at Playhead"),
             item("arrange.prev_marker", "Previous Marker  Ctrl+Left"),
             item("arrange.next_marker", "Next Marker  Ctrl+Right"),
             Item::separator(),
@@ -1377,6 +1379,7 @@ impl HirariAmeApp {
                     row("1…9", "Arrange tools"),
                     row("+ / -", "Zoom timeline"),
                     row("Z / Shift+Z", "Zoom to clip / fit arrangement"),
+                    row("Ctrl+Alt+Z", "Zoom to cycle"),
                     row("← / →", "Nudge playhead"),
                     row("Ctrl+← / →", "Previous / next marker"),
                     row("Shift+M", "Add marker at playhead"),
@@ -1384,6 +1387,7 @@ impl HirariAmeApp {
                     row("Ctrl+E", "Split clip at playhead"),
                     row("Ctrl+Shift+M", "Mute / unmute selected clip"),
                     row("H / Shift+H", "Hide track / show all hidden"),
+                    row("Shift+C", "Cycle track color"),
                     row("Esc", "Close overlay / cancel drag"),
                 ],
             ),
@@ -5267,6 +5271,64 @@ impl HirariAmeApp {
         self.paste_ctx_track_strip_settings(&targets);
     }
 
+    /// Zoom to Cycle (Ctrl+Alt+Z / Arrange menu): fits the cycle range
+    /// with 50% context and centers it, mirroring zoom-to-selection.
+    fn zoom_arrange_to_cycle_action(&self) -> bool {
+        let start = f64::from(self.cycle_start_beats.get());
+        let end = f64::from(self.cycle_end_beats.get());
+        if !(start.is_finite() && end.is_finite()) || end <= start + 1.0e-4 {
+            self.set_transport_feedback("No cycle range".to_owned());
+            return false;
+        }
+        let timeline_end = f64::from(self.timeline_end_beats.get().max(1.0));
+        let length = end - start;
+        let visible = (length * 1.5).max(1.0).min(timeline_end);
+        let zoom = (timeline_end / visible)
+            .clamp(f64::from(ARRANGE_ZOOM_MIN), f64::from(ARRANGE_ZOOM_MAX))
+            as f32;
+        let visible = timeline_end / f64::from(zoom);
+        let max_scroll = (timeline_end - visible).max(0.0);
+        let centered = start + length * 0.5 - visible * 0.5;
+        self.arrange_zoom.set(zoom);
+        self.arrange_scroll_beats
+            .set(centered.clamp(0.0, max_scroll) as f32);
+        self.status
+            .set(format!("ZOOM TO CYCLE · {length:.2} BEATS"));
+        true
+    }
+
+    /// Deletes the marker sitting at the playhead (within 0.05 beat),
+    /// refreshing the marker mirror and reporting the removed label.
+    fn delete_marker_at_playhead_action(&self) -> bool {
+        let playhead = f64::from(self.playhead_beats.get());
+        let target = self.markers.get().into_iter().min_by(|a, b| {
+            (f64::from(a.beat) - playhead)
+                .abs()
+                .partial_cmp(&(f64::from(b.beat) - playhead).abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let Some(marker) = target else {
+            self.set_transport_feedback("No marker at playhead".to_owned());
+            return false;
+        };
+        if (f64::from(marker.beat) - playhead).abs() > 0.05 {
+            self.set_transport_feedback("No marker at playhead".to_owned());
+            return false;
+        }
+        let Some(core) = &self.core else {
+            self.set_transport_feedback("Delete marker FAILED".to_owned());
+            return false;
+        };
+        if !core.delete_marker(marker.id) {
+            self.set_transport_feedback("Delete marker FAILED".to_owned());
+            return false;
+        }
+        self.markers.set(parse_markers(&core.markers_json()));
+        self.status
+            .set(format!("MARKER DELETED · {}", marker.label.trim()));
+        true
+    }
+
     /// Adds a marker at the current playhead with the next free id and
     /// a default name/color (Shift+M / Arrange menu), then republishes
     /// the marker mirror and reports the new marker.
@@ -5614,6 +5676,40 @@ impl HirariAmeApp {
         if self.keyboard_replace_notes(notes) {
             self.status.set("NOTE QUANTIZED".to_owned());
         }
+    }
+
+    /// Shift+C cycles the selected track through the track color
+    /// palette (skipping to the next entry from its current custom
+    /// color, or starting at the first color when none is set).
+    fn cycle_selected_track_color_action(&self) -> bool {
+        let selected = self.piano_track.get();
+        if selected == 0 {
+            self.status.set("No track selected".to_owned());
+            return false;
+        }
+        let Some(track) = self
+            .tracks
+            .get()
+            .into_iter()
+            .find(|track| track.id == selected)
+        else {
+            self.status.set("No track selected".to_owned());
+            return false;
+        };
+        let palette = crate::ui_shared::arrange_model::TRACK_COLOR_PALETTE;
+        let next_index = track
+            .visual_color
+            .and_then(|rgb| {
+                palette.iter().position(|(_, color)| {
+                    crate::ui_shared::arrange_model::packed_track_color(*color) == rgb
+                })
+            })
+            .map(|index| index + 1)
+            .unwrap_or(0)
+            % palette.len();
+        let (_, color) = palette[next_index];
+        self.set_ctx_track_color(selected, color);
+        true
     }
 
     /// Toggles one clip's mute flag through Core set_region_muted,
@@ -7011,8 +7107,14 @@ impl App for HirariAmeApp {
                     let _ = self.show_all_hidden_tracks_action();
                 }
                 "history.overlay.dismiss" => self.show_undo_history_overlay.set(false),
+                "arrange.zoom_cycle" => {
+                    let _ = self.zoom_arrange_to_cycle_action();
+                }
                 "arrange.add_marker" => {
                     let _ = self.add_marker_at_playhead_action();
+                }
+                "arrange.delete_marker" => {
+                    let _ = self.delete_marker_at_playhead_action();
                 }
                 "arrange.prev_marker" => {
                     let _ = self.jump_to_adjacent_marker_action(-1);
@@ -7381,6 +7483,10 @@ impl App for HirariAmeApp {
                 self.open_undo_history_action();
                 return true;
             }
+            if matches!(key, "z" | "Z") {
+                let _ = self.zoom_arrange_to_cycle_action();
+                return true;
+            }
         }
         // Ctrl/Cmd+/ toggles the shortcut cheatsheet.
         // Ctrl/Cmd+E splits the selected audio clip at the playhead.
@@ -7689,8 +7795,16 @@ impl App for HirariAmeApp {
             self.delete_selected_notes_keyboard();
             return true;
         }
-        // Click toggle, as Cubase's C.
+        // Shift+C cycles the selected track color; plain C toggles Click.
         if matches!(key, "c" | "C") {
+            if modifiers.shift
+                && matches!(self.workspace_screen.get().as_str(), "ARRANGE" | "MIXER")
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let _ = self.cycle_selected_track_color_action();
+                return true;
+            }
             if let Some(core) = &self.core {
                 let click = !core.is_metronome_enabled();
                 core.set_metronome_enabled(click);
@@ -12006,6 +12120,8 @@ mod shell_ux_tests {
             "Adjust clip gain ±0.05",
             "Snap selected note to grid",
             "Adjust note velocity ±1",
+            "Zoom to cycle",
+            "Cycle track color",
             "Quantize selected track",
         ] {
             assert!(
@@ -12348,6 +12464,41 @@ mod shell_ux_tests {
                 ..Default::default()
             }
         ));
+        let first_color = {
+            assert!(press(
+                &mut app,
+                "c",
+                KeyModifiers {
+                    shift: true,
+                    ..Default::default()
+                }
+            ));
+            app.tracks.with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|t| t.id == track)
+                    .and_then(|t| t.visual_color)
+            })
+        };
+        assert!(first_color.is_some(), "Shift+C applies a track color");
+        assert!(press(
+            &mut app,
+            "c",
+            KeyModifiers {
+                shift: true,
+                ..Default::default()
+            }
+        ));
+        let second_color = app.tracks.with(|tracks| {
+            tracks
+                .iter()
+                .find(|t| t.id == track)
+                .and_then(|t| t.visual_color)
+        });
+        assert!(
+            second_color.is_some() && second_color != first_color,
+            "Shift+C cycles to the next palette color: {first_color:?} -> {second_color:?}"
+        );
         invoke(&mut app, "track.delete_selected");
         assert!(
             app.tracks
@@ -12597,6 +12748,8 @@ mod shell_ux_tests {
             "arrange.mute_selected_clip",
             "arrange.clip_gain_up",
             "arrange.clip_gain_down",
+            "arrange.zoom_cycle",
+            "arrange.delete_marker",
         ] {
             assert!(arrange_has(id), "Arrange menu must carry {id}");
         }
@@ -12636,6 +12789,13 @@ mod shell_ux_tests {
         assert!(app.status.get().contains("MARKER ADDED"));
         invoke(&mut app, "arrange.add_marker");
         assert_eq!(app.markers.get().len(), 4, "Arrange menu adds a marker too");
+        invoke(&mut app, "arrange.delete_marker");
+        assert_eq!(
+            app.markers.get().len(),
+            3,
+            "Delete Marker at Playhead removes the marker on the playhead"
+        );
+        assert!(app.status.get().starts_with("MARKER DELETED"));
 
         let track = core.add_audio_track();
         assert_ne!(track, 0);
@@ -12672,6 +12832,21 @@ mod shell_ux_tests {
         assert!(
             app.status.get().starts_with("CYCLE RANGE"),
             "cycle from selection must report: {}",
+            app.status.get()
+        );
+        let alt_ctrl = KeyModifiers {
+            control: true,
+            alt: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "z", alt_ctrl));
+        assert!(
+            app.arrange_zoom.get() > 1.0,
+            "Ctrl+Alt+Z zooms to the cycle range"
+        );
+        assert!(
+            app.status.get().starts_with("ZOOM TO CYCLE"),
+            "zoom to cycle must report: {}",
             app.status.get()
         );
         let gain_before = app
