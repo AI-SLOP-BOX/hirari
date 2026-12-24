@@ -1895,6 +1895,10 @@ pub struct HirariAmeApp {
     arrange_hover_marker: State<u32>,
     /// Hovered automation point on the active lane: (track id, point index + 1; (0,0) none).
     arrange_hover_auto: State<(u32, u32)>,
+    /// Hovered tempo graph event index (-1 none).
+    tempo_hover_event: State<i32>,
+    /// Hovered notation note global index (None when none).
+    notation_hover_note: State<Option<usize>>,
     /// Hovered mixer strip: track id, 0 none, `MIXER_HOVER_MASTER` master.
     mixer_hover_track: State<u32>,
     /// Hovered piano-roll note index (None when none).
@@ -2488,6 +2492,8 @@ pub fn create_app(
         arrange_hover_track: context.state(0u32),
         arrange_hover_marker: context.state(0u32),
         arrange_hover_auto: context.state((0u32, 0u32)),
+        tempo_hover_event: context.state(-1i32),
+        notation_hover_note: context.state(None),
         mixer_hover_track: context.state(0u32),
         piano_hover_note: context.state(None),
         modal_fade: context.state(1.0f32),

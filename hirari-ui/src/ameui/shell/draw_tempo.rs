@@ -101,6 +101,7 @@ impl HirariAmeApp {
         let beats = self.timeline_end_beats.get().max(16.0) as f64;
         let geometry = TempoGraphGeometry::local(width, height, beats);
         let selected = self.tempo_event_selected.get() as usize;
+        let hovered = self.tempo_hover_event.get();
         // Scene coordinates are absolute window pixels: every painted
         // point must be offset by the canvas origin. Pointer events
         // arrive canvas-local, so hit testing stays un-offset.
@@ -160,17 +161,36 @@ impl HirariAmeApp {
                 &segment,
             );
         }
-        // Nodes: the selected one bright and ringed, the rest dimmer.
+        // Nodes: the selected one bright and ringed, the hovered one
+        // lifted with an accent halo, the rest dimmer.
         for (index, (beat, bpm, ramp)) in events.iter().enumerate() {
             let x = geometry.x_at_beat(*beat);
             let y = geometry.y_at_bpm(*bpm);
             let is_selected = index == selected;
-            let node =
-                vello::kurbo::Circle::new((px(x), py(y)), if is_selected { 5.5 } else { 4.0 });
+            let is_hovered = hovered == index as i32 && !is_selected;
+            if is_hovered {
+                scene.fill(
+                    Fill::NonZero,
+                    Affine::IDENTITY,
+                    Color::from_rgba8(150, 214, 190, 64),
+                    None,
+                    &vello::kurbo::Circle::new((px(x), py(y)), 9.0),
+                );
+            }
+            let node = vello::kurbo::Circle::new(
+                (px(x), py(y)),
+                if is_selected {
+                    5.5
+                } else if is_hovered {
+                    4.8
+                } else {
+                    4.0
+                },
+            );
             scene.fill(
                 Fill::NonZero,
                 Affine::IDENTITY,
-                if is_selected {
+                if is_selected || is_hovered {
                     Color::from_rgb8(234, 233, 245)
                 } else {
                     Color::from_rgba8(234, 233, 245, 190)
@@ -178,9 +198,9 @@ impl HirariAmeApp {
                 None,
                 &node,
             );
-            if is_selected {
+            if is_selected || is_hovered {
                 scene.stroke(
-                    &Stroke::new(1.2),
+                    &Stroke::new(if is_hovered { 1.0 } else { 1.2 }),
                     Affine::IDENTITY,
                     Color::from_rgb8(150, 214, 190),
                     None,
@@ -243,9 +263,32 @@ impl HirariAmeApp {
             }
             None
         };
+        // Hover highlight for the node under the idle pointer: cleared on
+        // Leave and presses, skipped while a drag owns the graph.
+        let mut hover_changed = false;
+        if matches!(
+            event.phase,
+            CanvasPointerPhase::Enter | CanvasPointerPhase::Moved | CanvasPointerPhase::Leave
+        ) && event.button.is_none()
+            && self.tempo_drag.is_none()
+        {
+            let next = if event.phase == CanvasPointerPhase::Leave {
+                -1
+            } else {
+                node_at(event.x, event.y).map_or(-1, |index| index as i32)
+            };
+            if next != self.tempo_hover_event.get() {
+                self.tempo_hover_event.set(next);
+                hover_changed = true;
+            }
+        }
         match event.phase {
-            CanvasPointerPhase::Enter | CanvasPointerPhase::Leave => false,
+            CanvasPointerPhase::Enter | CanvasPointerPhase::Leave => hover_changed,
             CanvasPointerPhase::Down => {
+                if self.tempo_hover_event.get() >= 0 {
+                    self.tempo_hover_event.set(-1);
+                    hover_changed = true;
+                }
                 if let Some(index) = node_at(event.x, event.y) {
                     self.tempo_event_selected.set(index as u32);
                     let (orig_beat, orig_bpm, _) = events[index];
@@ -297,7 +340,7 @@ impl HirariAmeApp {
             }
             CanvasPointerPhase::Moved => {
                 let Some((orig_beat, orig_bpm)) = self.tempo_drag else {
-                    return false;
+                    return hover_changed;
                 };
                 let Some(&(_, _, ramp)) = events
                     .iter()
@@ -493,6 +536,43 @@ mod tests {
             geometry.y_at_bpm(90.0)
         )));
         assert_eq!(app.status.get(), "TEMPO 90.0 BPM @ 6.00 BEATS");
+    }
+
+    #[test]
+    fn tempo_graph_hover_tracks_node_under_idle_pointer() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.set_tempo_event(4.0, 100.0, false));
+        assert!(core.set_tempo_event(8.0, 140.0, false));
+        app.timeline_end_beats.set(16.0);
+        app.tempo_graph_bounds = Some((0.0, 0.0, 416.0, 128.0));
+        let geometry = TempoGraphGeometry::local(416.0, 128.0, 16.0);
+        let hover = |phase: CanvasPointerPhase, x: f64, y: f64| {
+            let mut event = pointer(phase, x, y);
+            event.button = None;
+            event
+        };
+        let x = geometry.x_at_beat(4.0);
+        let y = geometry.y_at_bpm(100.0);
+        assert!(app.on_tempo_graph_pointer(hover(CanvasPointerPhase::Moved, x, y)));
+        assert_eq!(app.tempo_hover_event.get(), 0);
+        assert!(app.on_tempo_graph_pointer(hover(
+            CanvasPointerPhase::Moved,
+            geometry.x_at_beat(8.0),
+            geometry.y_at_bpm(140.0)
+        )));
+        assert_eq!(app.tempo_hover_event.get(), 1);
+        assert!(app.on_tempo_graph_pointer(hover(
+            CanvasPointerPhase::Moved,
+            geometry.left + 1.0,
+            geometry.bottom - 1.0
+        )));
+        assert_eq!(app.tempo_hover_event.get(), -1);
+        assert!(app.on_tempo_graph_pointer(hover(CanvasPointerPhase::Moved, x, y)));
+        assert_eq!(app.tempo_hover_event.get(), 0);
+        assert!(app.on_tempo_graph_pointer(hover(CanvasPointerPhase::Leave, 0.0, 0.0)));
+        assert_eq!(app.tempo_hover_event.get(), -1);
     }
 
     #[test]
