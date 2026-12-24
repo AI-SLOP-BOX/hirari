@@ -13903,6 +13903,71 @@ mod shell_ux_tests {
     }
 
     #[test]
+    fn mixer_hover_tracks_channels_and_master() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.apply_audio_config(48_000, 512));
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        app.refresh_arrange_state(&core);
+        app.show_genesis.set(false);
+        app.mixer_canvas_scale_x = 1.0;
+        let tracks = app.tracks.get();
+        let columns = crate::ameui::shell::draw_mixer::mixer_columns(&tracks);
+        let column = columns
+            .iter()
+            .position(|(_, candidate)| candidate.id == track)
+            .expect("seeded track is a mixer column");
+        let event = |phase: CanvasPointerPhase, x: f64, y: f64| CanvasPointerEvent {
+            phase,
+            kind: ame_ui::app::CanvasPointerKind::Mouse,
+            pointer_id: None,
+            x,
+            y,
+            button: None,
+            modifiers: KeyModifiers::default(),
+            pressure: None,
+            tilt: None,
+            coalesced_samples: Vec::new(),
+            click_count: 1,
+            space_pressed: false,
+            delta_x: 0.0,
+            delta_y: 0.0,
+            locked: false,
+        };
+        let strip_x = 2.0 + (column as f64 * 63.0) + 30.0;
+        assert!(app.canvas_pointer_event_impl(
+            "mixer_dock",
+            event(CanvasPointerPhase::Moved, strip_x, 120.0)
+        ));
+        assert_eq!(app.mixer_hover_track.get(), track);
+        let master_x = 2.0 + columns.len() as f64 * 63.0 + 70.0;
+        assert!(app.canvas_pointer_event_impl(
+            "mixer_dock",
+            event(CanvasPointerPhase::Moved, master_x, 120.0)
+        ));
+        assert_eq!(
+            app.mixer_hover_track.get(),
+            crate::ameui::shell::draw_mixer::MIXER_HOVER_MASTER
+        );
+        assert!(app.canvas_pointer_event_impl(
+            "mixer_dock",
+            event(CanvasPointerPhase::Moved, master_x + 200.0, 120.0)
+        ));
+        assert_eq!(app.mixer_hover_track.get(), 0);
+        assert!(app.canvas_pointer_event_impl(
+            "mixer_dock",
+            event(CanvasPointerPhase::Moved, strip_x, 120.0)
+        ));
+        assert_eq!(app.mixer_hover_track.get(), track);
+        assert!(
+            app.canvas_pointer_event_impl("mixer_dock", event(CanvasPointerPhase::Leave, 0.0, 0.0))
+        );
+        assert_eq!(app.mixer_hover_track.get(), 0);
+    }
+
+    #[test]
     fn auto_scroll_follows_playhead_when_enabled() {
         let context = StateContext::default();
         let mut app = create_app(&context, None, None);

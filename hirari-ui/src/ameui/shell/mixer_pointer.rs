@@ -4,8 +4,8 @@
 use crate::ameui::shell::draw_mixer::{
     aux_send_dest_ids, compute_strip_sends, fader_gain, is_mixer_return, mixer_columns,
     mixer_fader_extent, mixer_full_layout, mixer_link_chip_top, mixer_send_chip_local_x,
-    MIXER_LINK_CHIP_HEIGHT, MIXER_LINK_CHIP_LEFT, MIXER_LINK_CHIP_RIGHT, MIXER_SEND_CHIP_BOTTOM,
-    MIXER_SEND_CHIP_TOP, MIXER_SEND_WELL_BOTTOM, MIXER_SEND_WELL_TOP,
+    MIXER_HOVER_MASTER, MIXER_LINK_CHIP_HEIGHT, MIXER_LINK_CHIP_LEFT, MIXER_LINK_CHIP_RIGHT,
+    MIXER_SEND_CHIP_BOTTOM, MIXER_SEND_CHIP_TOP, MIXER_SEND_WELL_BOTTOM, MIXER_SEND_WELL_TOP,
 };
 use crate::ameui::*;
 use hirari_core_bridge::{MixerDragTarget, MixerSendDrag};
@@ -288,6 +288,44 @@ impl HirariAmeApp {
         }
     }
 
+    /// Live readout while a fader or pan drag is in flight: the strip
+    /// name with the applied dB/pan value, shown on the status line like
+    /// the arrange clip drag telemetry.
+    fn report_mixer_drag_status(&self, target: MixerDragTarget, value: f32) {
+        let db = |gain: f32| {
+            if gain <= 0.000_001 {
+                "−∞ dB".to_owned()
+            } else {
+                format!("{:.1} dB", 20.0 * gain.log10())
+            }
+        };
+        let track_name = |id: u32| {
+            self.tracks
+                .get()
+                .into_iter()
+                .find(|track| track.id == id)
+                .map(|track| track.name.to_uppercase())
+                .unwrap_or_else(|| format!("#{id}"))
+        };
+        match target {
+            MixerDragTarget::TrackFader(id) => {
+                self.status
+                    .set(format!("FADER {} {}", track_name(id), db(value)));
+            }
+            MixerDragTarget::MasterFader => {
+                self.status.set(format!("MASTER FADER {}", db(value)));
+            }
+            MixerDragTarget::TrackPan(id) => {
+                let pan = if value.abs() < 0.005 {
+                    "CENTER".to_owned()
+                } else {
+                    format!("{value:+.2}")
+                };
+                self.status.set(format!("PAN {} {pan}", track_name(id)));
+            }
+        }
+    }
+
     fn update_mixer_drag(
         &self,
         phase: CanvasPointerPhase,
@@ -300,7 +338,9 @@ impl HirariAmeApp {
         };
         match phase {
             CanvasPointerPhase::Moved => {
-                let _ = self.preview_mixer_value(target, value);
+                if let Some(applied) = self.preview_mixer_value(target, value) {
+                    self.report_mixer_drag_status(target, applied);
+                }
             }
             CanvasPointerPhase::Up => {
                 core.finish_mixer_drag(target, initial, value);
@@ -319,6 +359,51 @@ impl HirariAmeApp {
         let height = f64::from(self.mixer_canvas_height);
         let full = mixer_full_layout(scale_x, height);
         let (top, bottom) = mixer_fader_extent(height, full);
+
+        // Hover highlight: the channel strip (or master) under the idle
+        // pointer. Cleared on press and Leave; returns true only when the
+        // hover changed so the window repaints without disturbing drags.
+        let mut hover_changed = false;
+        if self.mixer_gesture.is_none()
+            && self.strip_eq_drag.is_none()
+            && matches!(
+                event.phase,
+                CanvasPointerPhase::Enter | CanvasPointerPhase::Moved | CanvasPointerPhase::Leave
+            )
+            && event.button.is_none()
+        {
+            let next = if event.phase == CanvasPointerPhase::Leave {
+                0
+            } else {
+                let x = event.x - 2.0;
+                if x < 0.0 {
+                    0
+                } else {
+                    let logical_x = x / scale_x;
+                    let tracks = self.tracks.get();
+                    let columns = mixer_columns(&tracks);
+                    let master_left = columns.len() as f64 * 63.0;
+                    if logical_x >= master_left {
+                        if logical_x < master_left + 144.0 {
+                            MIXER_HOVER_MASTER
+                        } else {
+                            0
+                        }
+                    } else {
+                        let column = (logical_x / 63.0).floor() as usize;
+                        columns.get(column).map(|(_, track)| track.id).unwrap_or(0)
+                    }
+                }
+            };
+            if next != self.mixer_hover_track.get() {
+                self.mixer_hover_track.set(next);
+                hover_changed = true;
+            }
+        }
+        if event.phase == CanvasPointerPhase::Down && self.mixer_hover_track.get() != 0 {
+            self.mixer_hover_track.set(0);
+            hover_changed = true;
+        }
 
         // Finish an owned gesture before allowing the EQ thumbnails or any
         // other strip control to see the event.
@@ -344,6 +429,9 @@ impl HirariAmeApp {
                         match event.phase {
                             CanvasPointerPhase::Moved => {
                                 let applied = self.preview_mixer_value(target, value);
+                                if let Some(applied) = applied {
+                                    self.report_mixer_drag_status(target, applied);
+                                }
                                 let delta =
                                     Self::applied_linked_delta(applied, value, initial_gain);
                                 self.preview_linked_delta(
@@ -431,6 +519,9 @@ impl HirariAmeApp {
                         match event.phase {
                             CanvasPointerPhase::Moved => {
                                 let applied = self.preview_mixer_value(target, pan);
+                                if let Some(applied) = applied {
+                                    self.report_mixer_drag_status(target, applied);
+                                }
                                 let delta = Self::applied_linked_delta(applied, pan, initial_pan);
                                 self.preview_linked_delta(
                                     MixerDragTarget::TrackPan,
@@ -508,6 +599,7 @@ impl HirariAmeApp {
                         match event.phase {
                             CanvasPointerPhase::Moved if did_move => {
                                 core.preview_mixer_send_drag(drag, drag_gain);
+                                self.status.set(format!("SEND {:.0}%", drag_gain * 100.0));
                                 self.mixer_gesture = Some(MixerGesture::Send {
                                     drag,
                                     press_y,
@@ -553,7 +645,7 @@ impl HirariAmeApp {
                 .button
                 .is_some_and(|button| button != ame_ui::event::PointerButton::Primary)
         {
-            return false;
+            return hover_changed;
         }
         if self.on_strip_eq_pointer(event.clone()) {
             return true;
@@ -563,7 +655,7 @@ impl HirariAmeApp {
         let columns = mixer_columns(&all_tracks);
         let x = event.x - 2.0;
         if x < 0.0 {
-            return false;
+            return hover_changed;
         }
         let logical_x = x / scale_x;
         let master_column = columns.len();
@@ -853,7 +945,7 @@ impl HirariAmeApp {
             }
         }
 
-        false
+        hover_changed
     }
 }
 
@@ -983,6 +1075,50 @@ mod tests {
             core.redo();
             assert_eq!(core.mixer_drag_value(target), after);
         }
+    }
+
+    #[test]
+    fn mixer_drag_reports_live_telemetry() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().unwrap();
+        let track_id = core.add_audio_track();
+        assert_ne!(track_id, 0);
+        app.refresh_arrange_state(&core);
+        let tracks = app.tracks.get();
+        let columns = mixer_columns(&tracks);
+        assert_eq!(columns[0].1.id, track_id);
+        let scale = 1.6_f64;
+        app.mixer_canvas_scale_x = scale as f32;
+        app.mixer_canvas_height = 700.0;
+        let name = columns[0].1.name.to_uppercase();
+        let fader_x = 2.0 + 28.0 * scale;
+        let master_x = 2.0 + (columns.len() as f64 * 63.0 + 78.0) * scale;
+
+        assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Down, fader_x, 90.0)));
+        assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Moved, fader_x, 225.0)));
+        let fader_status = app.status.get();
+        assert!(
+            fader_status.starts_with(&format!("FADER {name} ")),
+            "unexpected fader telemetry: {fader_status}"
+        );
+        assert!(fader_status.ends_with(" dB"));
+        assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Cancelled, fader_x, 225.0)));
+
+        let pan_x = 2.0 + 44.0 * scale;
+        assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Down, pan_x, 57.0)));
+        assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Moved, 2.0 + 24.0 * scale, 57.0)));
+        let pan_status = app.status.get();
+        assert!(
+            pan_status.starts_with(&format!("PAN {name} ")),
+            "unexpected pan telemetry: {pan_status}"
+        );
+        assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Cancelled, pan_x, 57.0)));
+
+        assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Down, master_x, 90.0)));
+        assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Moved, master_x, 225.0)));
+        assert!(app.status.get().starts_with("MASTER FADER "));
+        assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Cancelled, master_x, 225.0)));
     }
 
     #[test]

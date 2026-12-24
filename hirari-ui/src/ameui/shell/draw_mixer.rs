@@ -250,6 +250,10 @@ pub(in crate::ameui) fn mixer_columns(tracks: &[ArrangeTrack]) -> Vec<(usize, &A
 /// and pointer both lay out in).
 pub(in crate::ameui) const MIXER_COLUMN_STRIDE: f64 = 63.0;
 
+/// Hover sentinel stored in `mixer_hover_track` when the master strip is
+/// under the idle pointer (real track ids are small and never saturate).
+pub(in crate::ameui) const MIXER_HOVER_MASTER: u32 = u32::MAX;
+
 /// Largest scroll offset (logical units) that keeps the content's far
 /// edge at or beyond the viewport's far edge.
 pub(in crate::ameui) fn mixer_max_scroll_offset(
@@ -717,6 +721,7 @@ impl HirariAmeApp {
         // same content space (local_x = window_x - bounds.x, with
         // bounds.x already shifted by the paint offset), so the
         // strip mapping in mixer_pointer needs no offset term.
+        let hover_strip = self.mixer_hover_track.get();
         let mut x = x0 + 2.0;
         // The dock uses reference-sized strips. The full Mix page widens
         // those same SVG parts to occupy its available width.
@@ -739,6 +744,7 @@ impl HirariAmeApp {
 
         for &(index, track) in tracks {
             let is_selected = self.piano_track.get() == track.id;
+            let is_hovered = hover_strip == track.id && !is_selected;
             let label = match track.name.as_str() {
                 "Guitar L" => "Gtr L",
                 "Guitar R" => "Gtr R",
@@ -761,6 +767,15 @@ impl HirariAmeApp {
                 * Affine::scale_non_uniform(regular / 60.0, height / 240.0);
             // A soft outer halo lifts the selected channel off the panel
             // without brightening every other strip.
+            if is_hovered {
+                scene.stroke(
+                    &Stroke::new(2.4),
+                    strip_fit,
+                    Color::from_rgba8(track.color[0], track.color[1], track.color[2], 42),
+                    None,
+                    &strip_paths[0],
+                );
+            }
             if is_selected {
                 scene.stroke(
                     &Stroke::new(3.2),
@@ -796,21 +811,21 @@ impl HirariAmeApp {
                 scene.fill(
                     Fill::NonZero,
                     strip_fit,
-                    Color::from_rgba8(32, 29, 47, 92),
+                    Color::from_rgba8(32, 29, 47, if is_hovered { 118 } else { 92 }),
                     None,
                     &strip_paths[0],
                 );
                 scene.stroke(
                     &Stroke::new(0.9),
                     strip_fit,
-                    Color::from_rgba8(79, 73, 101, 112),
+                    Color::from_rgba8(79, 73, 101, if is_hovered { 172 } else { 112 }),
                     None,
                     &strip_paths[0],
                 );
                 scene.stroke(
                     &Stroke::new(0.65),
                     strip_fit,
-                    Color::from_rgba8(111, 101, 140, 64),
+                    Color::from_rgba8(111, 101, 140, if is_hovered { 100 } else { 64 }),
                     None,
                     &strip_paths[1],
                 );
@@ -825,14 +840,32 @@ impl HirariAmeApp {
                     track.color[0],
                     track.color[1],
                     track.color[2],
-                    if is_selected { 240 } else { 170 },
+                    if is_selected {
+                        240
+                    } else if is_hovered {
+                        214
+                    } else {
+                        170
+                    },
                 ),
                 None,
                 &color_band,
             );
             // Narrow specular edges give each channel a glass inset without
             // brightening the whole strip or competing with the meters.
-            for (path_index, alpha) in [(2, 44), (3, if is_selected { 34 } else { 20 })] {
+            for (path_index, alpha) in [
+                (2, if is_hovered { 58 } else { 44 }),
+                (
+                    3,
+                    if is_selected {
+                        34
+                    } else if is_hovered {
+                        28
+                    } else {
+                        20
+                    },
+                ),
+            ] {
                 if let Some(edge) = strip_paths.get(path_index) {
                     scene.stroke(
                         &Stroke::new(0.65),
@@ -1730,8 +1763,26 @@ impl HirariAmeApp {
 
         let master_width = 144.0 * scale_x;
         let master = RoundedRect::new(x, y0 + 1.0, x + master_width, y0 + height - 2.0, 9.0);
+        if hover_strip == MIXER_HOVER_MASTER {
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                Color::from_rgba8(44, 40, 70, 60),
+                None,
+                &master,
+            );
+        }
         scene.fill(Fill::NonZero, Affine::IDENTITY, panel, None, &master);
         scene.stroke(&Stroke::new(1.0), Affine::IDENTITY, border, None, &master);
+        if hover_strip == MIXER_HOVER_MASTER {
+            scene.stroke(
+                &Stroke::new(1.2),
+                Affine::IDENTITY,
+                Color::from_rgba8(160, 142, 245, 160),
+                None,
+                &master,
+            );
+        }
         // Recessed readout, matching the channel strips above their meters.
         let master_readout_db = {
             let master_gain = self.master_gain.get();
