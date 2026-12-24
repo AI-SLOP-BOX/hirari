@@ -9074,6 +9074,54 @@ impl App for HirariAmeApp {
         if canvas_id == "eq_dock" {
             return self.on_eq_dock_scroll(event);
         }
+        if canvas_id == "piano" || canvas_id == "notation" {
+            let zoom = event.modifiers.control || event.modifiers.super_key;
+            let status = if canvas_id == "piano" {
+                if zoom {
+                    let span =
+                        crate::ameui::shell::draw_piano::piano_view_step_zoom(event.delta_y < 0.0);
+                    Some(format!("PIANO ZOOM {span:.0} BEATS"))
+                } else {
+                    let geometry = self.piano_geometry;
+                    let delta = if event.delta_x != 0.0 {
+                        event.delta_x
+                    } else {
+                        event.delta_y
+                    };
+                    if geometry.px_per_beat > 0.0 && delta.is_finite() && delta != 0.0 {
+                        let start = crate::ameui::shell::draw_piano::piano_view_scroll_by(
+                            -delta / f64::from(geometry.px_per_beat),
+                        );
+                        Some(format!("PIANO WINDOW FROM {start:.0} BEATS"))
+                    } else {
+                        None
+                    }
+                }
+            } else if zoom {
+                let span = crate::ameui::shell::draw_notation::notation_view_step_zoom(
+                    event.delta_y < 0.0,
+                );
+                Some(format!("SCORE ZOOM {span:.0} BEATS"))
+            } else {
+                let delta = if event.delta_x != 0.0 {
+                    event.delta_x
+                } else {
+                    event.delta_y
+                };
+                crate::ameui::shell::draw_notation::notation_view_scroll_wheel(delta)
+            };
+            if let Some(status) = status {
+                self.status.set(status);
+                self.dirty_piano.set((
+                    self.piano_track.get(),
+                    self.dirty_piano.get().1.wrapping_add(1),
+                ));
+                self.piano_scene_revision
+                    .set(self.piano_scene_revision.get().wrapping_add(1));
+                return true;
+            }
+            return false;
+        }
         if canvas_id != "arrange" {
             return false;
         }
@@ -15164,6 +15212,42 @@ mod shell_ux_tests {
         assert!(press(&mut app, "Named(Left)", ctrl_alt));
         assert_eq!(app.selected_clip.get(), Some(first));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn wheel_scrolls_and_zooms_piano_and_notation_windows() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("MIDI".to_owned());
+        app.piano_geometry = PianoRollGeometry {
+            px_per_beat: 10.0,
+            px_per_pitch: 10.0,
+            top_pitch: 72,
+            bottom_pitch: 60,
+        };
+        let wheel = |delta_x: f64, delta_y: f64, control: bool| CanvasScrollEvent {
+            x: 0.0,
+            y: 0.0,
+            delta_x,
+            delta_y,
+            modifiers: KeyModifiers {
+                control,
+                ..Default::default()
+            },
+        };
+        assert!(app.on_canvas_scroll("piano", wheel(0.0, -50.0, false)));
+        assert_eq!(app.status.get(), "PIANO WINDOW FROM 5 BEATS");
+        assert!(app.on_canvas_scroll("piano", wheel(0.0, -100.0, true)));
+        assert_eq!(app.status.get(), "PIANO ZOOM 32 BEATS");
+        assert!(app.on_canvas_scroll("notation", wheel(0.0, -50.0, false)));
+        assert!(
+            app.status.get().starts_with("SCORE WINDOW FROM "),
+            "notation wheel scroll reports the new start: {}",
+            app.status.get()
+        );
+        assert!(app.on_canvas_scroll("notation", wheel(0.0, -100.0, true)));
+        assert_eq!(app.status.get(), "SCORE ZOOM 32 BEATS");
     }
 
     #[test]

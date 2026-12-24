@@ -4575,6 +4575,42 @@ pub(in crate::ameui) fn notation_view_cycle_zoom() -> f64 {
     })
 }
 
+/// Step the notation window span one notch up (zoom in -> 32) or down
+/// (zoom out -> 128) with end clamping (the wheel sibling of the
+/// header zoom cycler). Returns the new span.
+pub(in crate::ameui) fn notation_view_step_zoom(zoom_in: bool) -> f64 {
+    NOTATION_VIEW.with(|cell| {
+        let mut view = cell.borrow_mut();
+        let current = sanitize_notation_window_beats(view.window_beats);
+        let index = NOTATION_WINDOW_SPANS
+            .iter()
+            .position(|span| (*span - current).abs() < 1.0e-6)
+            .unwrap_or(1);
+        let next_index = if zoom_in {
+            index.saturating_sub(1)
+        } else {
+            (index + 1).min(NOTATION_WINDOW_SPANS.len() - 1)
+        };
+        view.window_beats = NOTATION_WINDOW_SPANS[next_index];
+        view.window_beats
+    })
+}
+
+/// Wheel scroll for the notation canvas: `delta_px` is the logical
+/// pixel wheel delta (positive follows the platform); returns the new
+/// status line when the window moved. Uses the painted geometry's
+/// px-per-beat, falling back to the default 640px/64-beat geometry if
+/// no frame has been painted yet.
+pub(in crate::ameui) fn notation_view_scroll_wheel(delta_px: f64) -> Option<String> {
+    let geometry = notation_geometry_snapshot()
+        .unwrap_or_else(|| NotationGeometry::new(0.0, 0.0, 640.0, 260.0));
+    if geometry.px_per_beat <= 0.0 || !delta_px.is_finite() || delta_px == 0.0 {
+        return None;
+    }
+    let start = notation_view_scroll_by(-delta_px / geometry.px_per_beat);
+    Some(format!("SCORE WINDOW FROM {start:.0} BEATS"))
+}
+
 /// The notation canvas scene revision: the piano revision folded with
 /// the resolved window start, span and follow flag. The notation
 /// canvas shares the piano revision token, but a scroll/zoom press
