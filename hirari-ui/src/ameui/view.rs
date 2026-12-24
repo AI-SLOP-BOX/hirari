@@ -174,6 +174,8 @@ pub(crate) struct MenuSnapshot {
     pub(crate) can_delete_clip: bool,
     pub(crate) has_selected_clip: bool,
     pub(crate) selected_clip_muted: bool,
+    pub(crate) selected_clip_reversed: bool,
+    pub(crate) selected_clip_locked: bool,
     pub(crate) selected_track: u32,
     pub(crate) selected_track_hidden: bool,
     pub(crate) selected_track_color: Option<[u8; 3]>,
@@ -223,6 +225,14 @@ enum CtxMenuAction {
         track_id: u32,
         clip_id: i32,
     },
+    ClipReverse {
+        track_id: u32,
+        clip_id: i32,
+    },
+    ClipLock {
+        track_id: u32,
+        clip_id: i32,
+    },
     TrackDelete(u32),
     TrackDuplicate(u32),
     TrackMute(u32),
@@ -264,6 +274,14 @@ fn parse_ctx_menu_action(action_id: &str) -> Option<CtxMenuAction> {
             clip_id: clip.parse().ok()?,
         }),
         ["ctx", "clip", "mute", track, clip] => Some(CtxMenuAction::ClipMute {
+            track_id: track.parse().ok()?,
+            clip_id: clip.parse().ok()?,
+        }),
+        ["ctx", "clip", "reverse", track, clip] => Some(CtxMenuAction::ClipReverse {
+            track_id: track.parse().ok()?,
+            clip_id: clip.parse().ok()?,
+        }),
+        ["ctx", "clip", "lock", track, clip] => Some(CtxMenuAction::ClipLock {
             track_id: track.parse().ok()?,
             clip_id: clip.parse().ok()?,
         }),
@@ -509,6 +527,24 @@ impl HirariAmeApp {
                         .is_some_and(|clip| clip.muted)
                 })
             }),
+            selected_clip_reversed: self.selected_clip.get().is_some_and(|(track_id, clip_id)| {
+                self.tracks.with(|tracks| {
+                    tracks
+                        .iter()
+                        .find(|track| track.id == track_id)
+                        .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
+                        .is_some_and(|clip| clip.reverse)
+                })
+            }),
+            selected_clip_locked: self.selected_clip.get().is_some_and(|(track_id, clip_id)| {
+                self.tracks.with(|tracks| {
+                    tracks
+                        .iter()
+                        .find(|track| track.id == track_id)
+                        .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
+                        .is_some_and(|clip| clip.locked)
+                })
+            }),
             selected_track,
             selected_track_hidden: selected.as_ref().is_some_and(|track| track.hidden),
             selected_track_color: selected.as_ref().and_then(|track| track.visual_color),
@@ -687,6 +723,12 @@ impl HirariAmeApp {
                 .disabled(!snapshot.has_selected_clip || snapshot.arrange_locked),
             item("arrange.auto_scroll_toggle", "Auto-Scroll Playhead")
                 .checked(snapshot.arrange_auto_scroll),
+            item("arrange.reverse_selected_clip", "Reverse Selected Clip")
+                .checked(snapshot.selected_clip_reversed)
+                .disabled(!snapshot.has_selected_clip || snapshot.arrange_locked),
+            item("arrange.lock_selected_clip", "Lock Selected Clip")
+                .checked(snapshot.selected_clip_locked)
+                .disabled(!snapshot.has_selected_clip),
             Item::separator(),
             item("arrange.zoom_cycle", "Zoom to Cycle  Ctrl+Alt+Z"),
             item("arrange.add_marker", "Add Marker at Playhead  Shift+M"),
@@ -5654,6 +5696,94 @@ impl HirariAmeApp {
         ok
     }
 
+    /// Toggles one clip's reverse flag through Core set_region_reverse
+    /// (audio regions only), refreshes the mirror and reports.
+    fn toggle_ctx_clip_reverse(&self, track_id: u32, clip_id: i32) {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return;
+        }
+        let Some((reverse, midi, locked)) = self.tracks.with(|tracks| {
+            tracks
+                .iter()
+                .find(|track| track.id == track_id)
+                .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
+                .map(|clip| (clip.reverse, clip.midi, clip.locked))
+        }) else {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return;
+        };
+        if midi || clip_id <= 0 {
+            self.set_transport_feedback("Reverse clip supports audio clips".to_owned());
+            return;
+        }
+        if locked {
+            self.set_transport_feedback("Selected clip is locked".to_owned());
+            return;
+        }
+        let Some(core) = &self.core else { return };
+        let next = !reverse;
+        if core.set_region_reverse(track_id, clip_id as u32, next) {
+            self.refresh_arrange_state(core);
+            self.status.set(
+                if next {
+                    "CLIP REVERSED"
+                } else {
+                    "CLIP UNREVERSED"
+                }
+                .to_owned(),
+            );
+        } else {
+            self.set_transport_feedback("Could not reverse clip".to_owned());
+        }
+    }
+
+    /// Toggles one clip's lock flag through Core set_region_locked,
+    /// refreshes the mirror and reports LOCKED/UNLOCKED.
+    fn toggle_ctx_clip_lock(&self, track_id: u32, clip_id: i32) {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return;
+        }
+        let Some(locked) = self.tracks.with(|tracks| {
+            tracks
+                .iter()
+                .find(|track| track.id == track_id)
+                .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
+                .map(|clip| clip.locked)
+        }) else {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return;
+        };
+        let Some(core) = &self.core else { return };
+        let next = !locked;
+        if core.set_region_locked(track_id, clip_id as u32, next) {
+            self.refresh_arrange_state(core);
+            self.status
+                .set(if next { "CLIP LOCKED" } else { "CLIP UNLOCKED" }.to_owned());
+        } else {
+            self.set_transport_feedback("Could not change clip lock".to_owned());
+        }
+    }
+
+    fn toggle_selected_clip_reverse_action(&self) -> bool {
+        let Some((track_id, clip_id)) = self.selected_clip.get() else {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return false;
+        };
+        self.toggle_ctx_clip_reverse(track_id, clip_id);
+        true
+    }
+
+    fn toggle_selected_clip_lock_action(&self) -> bool {
+        let Some((track_id, clip_id)) = self.selected_clip.get() else {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return false;
+        };
+        self.toggle_ctx_clip_lock(track_id, clip_id);
+        true
+    }
+
     /// Alt+Up/Down / Arrange menu: nudges the primary selected clip's
     /// linear gain by `delta` within 0..=2 in one undo transaction,
     /// reports the dB readout and refreshes the mirror.
@@ -7185,6 +7315,12 @@ impl App for HirariAmeApp {
                 "arrange.mute_selected_clip" => {
                     let _ = self.toggle_selected_clip_mute_action();
                 }
+                "arrange.reverse_selected_clip" => {
+                    let _ = self.toggle_selected_clip_reverse_action();
+                }
+                "arrange.lock_selected_clip" => {
+                    let _ = self.toggle_selected_clip_lock_action();
+                }
                 "arrange.clip_gain_up" => {
                     let _ = self.adjust_selected_clip_gain_action(0.05);
                 }
@@ -7359,6 +7495,12 @@ impl App for HirariAmeApp {
                             }
                             CtxMenuAction::ClipMute { track_id, clip_id } => {
                                 self.toggle_ctx_clip_mute(track_id, clip_id);
+                            }
+                            CtxMenuAction::ClipReverse { track_id, clip_id } => {
+                                self.toggle_ctx_clip_reverse(track_id, clip_id);
+                            }
+                            CtxMenuAction::ClipLock { track_id, clip_id } => {
+                                self.toggle_ctx_clip_lock(track_id, clip_id);
                             }
                             CtxMenuAction::ClipCut { track_id, clip_id } => {
                                 let onsets = self.tracks.with(|tracks| {
@@ -8836,6 +8978,26 @@ impl App for HirariAmeApp {
                 },
             )
             .checked(clip.muted)
+            .disabled(locked),
+            Item::new(
+                format!("ctx.clip.reverse.{track_id}.{clip_id}"),
+                if clip.reverse {
+                    "Unreverse clip"
+                } else {
+                    "Reverse clip"
+                },
+            )
+            .checked(clip.reverse)
+            .disabled(locked || clip.locked || clip.midi || clip_id <= 0),
+            Item::new(
+                format!("ctx.clip.lock.{track_id}.{clip_id}"),
+                if clip.locked {
+                    "Unlock clip"
+                } else {
+                    "Lock clip"
+                },
+            )
+            .checked(clip.locked)
             .disabled(locked),
             Item::new(
                 format!("ctx.clip.duplicate.{track_id}.{clip_id}"),
@@ -12863,6 +13025,8 @@ mod shell_ux_tests {
             "arrange.cycle_from_selection",
             "arrange.split_at_playhead",
             "arrange.mute_selected_clip",
+            "arrange.reverse_selected_clip",
+            "arrange.lock_selected_clip",
             "arrange.clip_gain_up",
             "arrange.clip_gain_down",
             "arrange.zoom_cycle",
@@ -13316,6 +13480,52 @@ mod shell_ux_tests {
                 .is_some_and(|clip| clip.muted)),
             "Arrange menu mutes the selected clip"
         );
+        invoke(&mut app, &format!("ctx.clip.reverse.{track}.{remaining}"));
+        assert!(
+            app.tracks.with(|tracks| tracks
+                .iter()
+                .find(|t| t.id == track)
+                .and_then(|t| t.clips.first())
+                .is_some_and(|clip| clip.reverse)),
+            "context Reverse clip reverses the clip"
+        );
+        assert_eq!(app.status.get(), "CLIP REVERSED");
+        invoke(&mut app, &format!("ctx.clip.lock.{track}.{remaining}"));
+        assert!(
+            app.tracks.with(|tracks| tracks
+                .iter()
+                .find(|t| t.id == track)
+                .and_then(|t| t.clips.first())
+                .is_some_and(|clip| clip.locked)),
+            "context Lock clip locks the clip"
+        );
+        assert_eq!(app.status.get(), "CLIP LOCKED");
+        app.transport_feedback.set(None);
+        invoke(&mut app, "arrange.reverse_selected_clip");
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Selected clip is locked"),
+            "a locked clip refuses reverse"
+        );
+        invoke(&mut app, "arrange.lock_selected_clip");
+        assert!(
+            app.tracks.with(|tracks| tracks
+                .iter()
+                .find(|t| t.id == track)
+                .and_then(|t| t.clips.first())
+                .is_some_and(|clip| !clip.locked)),
+            "Arrange menu unlocks the selected clip"
+        );
+        invoke(&mut app, "arrange.reverse_selected_clip");
+        assert!(
+            app.tracks.with(|tracks| tracks
+                .iter()
+                .find(|t| t.id == track)
+                .and_then(|t| t.clips.first())
+                .is_some_and(|clip| !clip.reverse)),
+            "Arrange menu unreverses the selected clip"
+        );
+        assert_eq!(app.status.get(), "CLIP UNREVERSED");
         let _ = std::fs::remove_file(&path);
     }
 
