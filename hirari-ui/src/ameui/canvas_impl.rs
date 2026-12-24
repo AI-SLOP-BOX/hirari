@@ -593,9 +593,16 @@ impl HirariAmeApp {
                 && self.arrange_active_pointer_id.is_none()
                 && event.button.is_none()
             {
-                let (next_track, next_clip, next_marker, next_auto, next_handle) =
+                let (next_track, next_clip, next_marker, next_auto, next_handle, next_section) =
                     if event.phase == CanvasPointerPhase::Leave {
-                        (0u32, (0u32, 0i32), 0u32, (0u32, 0u32), (0u32, 0i32, 0u8))
+                        (
+                            0u32,
+                            (0u32, 0i32),
+                            0u32,
+                            (0u32, 0u32),
+                            (0u32, 0i32, 0u8),
+                            0u32,
+                        )
                     } else {
                         let geometry = self.arrange_geometry;
                         let marker_hover = if (event.y as f32) < geometry.ruler_height - 14.0
@@ -677,6 +684,23 @@ impl HirariAmeApp {
                         } else {
                             (0u32, 0u32)
                         };
+                        let section_hover = if (event.y as f32) >= geometry.ruler_height - 6.0
+                            && (event.y as f32) < geometry.ruler_height
+                            && (event.x as f32) >= geometry.header_width
+                        {
+                            let beat = geometry.beat_for_x(event.x as f32);
+                            self.arranger_sections
+                                .get()
+                                .into_iter()
+                                .find(|section| {
+                                    f64::from(beat) >= f64::from(section.start_beat)
+                                        && f64::from(beat) < f64::from(section.end_beat)
+                                })
+                                .map(|section| section.id)
+                                .unwrap_or(0)
+                        } else {
+                            0
+                        };
                         let lane = if geometry.lane_height > 0.0
                             && (event.y as f32) >= geometry.ruler_height
                         {
@@ -698,6 +722,7 @@ impl HirariAmeApp {
                                 marker_hover,
                                 auto_hover,
                                 (0u32, 0i32, 0u8),
+                                section_hover,
                             )
                         } else if let Some((track_id, clip_id)) =
                             clip_at(&tracks, &geometry, event.x as f32, event.y as f32)
@@ -763,7 +788,14 @@ impl HirariAmeApp {
                             } else {
                                 (0u32, 0i32, 0u8)
                             };
-                            (0u32, (track_id, clip_id), 0u32, (0u32, 0u32), handle)
+                            (
+                                0u32,
+                                (track_id, clip_id),
+                                0u32,
+                                (0u32, 0u32),
+                                handle,
+                                section_hover,
+                            )
                         } else {
                             (
                                 0u32,
@@ -771,6 +803,7 @@ impl HirariAmeApp {
                                 marker_hover,
                                 auto_hover,
                                 (0u32, 0i32, 0u8),
+                                section_hover,
                             )
                         }
                     };
@@ -792,6 +825,10 @@ impl HirariAmeApp {
                 }
                 if next_handle != self.arrange_hover_handle.get() {
                     self.arrange_hover_handle.set(next_handle);
+                    hover_changed = true;
+                }
+                if next_section != self.arrange_hover_section.get() {
+                    self.arrange_hover_section.set(next_section);
                     hover_changed = true;
                 }
             }
@@ -830,6 +867,7 @@ impl HirariAmeApp {
                     self.arrange_hover_marker.set(0);
                     self.arrange_hover_auto.set((0, 0));
                     self.arrange_hover_handle.set((0, 0, 0));
+                    self.arrange_hover_section.set(0);
                     let tool = self.arrange_tool.get();
                     if tool == 8
                         && (event.y as f32) >= self.arrange_geometry.ruler_height

@@ -14161,6 +14161,62 @@ mod shell_ux_tests {
     }
 
     #[test]
+    fn arrange_hover_highlights_arranger_section() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        app.timeline_end_beats.set(64.0);
+        app.arranger_sections
+            .set(vec![crate::ui_shared::arrange_model::ArrangeSection {
+                id: 31,
+                name: "Verse".to_owned(),
+                start_beat: 4.0,
+                end_beat: 12.0,
+            }]);
+        let geometry = arrange_canvas_geometry(1100.0, 400.0, 64.0, 1, 1.0, 0.0);
+        app.arrange_geometry = geometry;
+        app.arrange_bounds = (0.0, 0.0, 1100.0, 400.0);
+        let event = |phase: CanvasPointerPhase, x: f64, y: f64| CanvasPointerEvent {
+            phase,
+            kind: ame_ui::app::CanvasPointerKind::Mouse,
+            pointer_id: None,
+            x,
+            y,
+            button: None,
+            modifiers: KeyModifiers::default(),
+            pressure: None,
+            tilt: None,
+            coalesced_samples: Vec::new(),
+            click_count: 1,
+            space_pressed: false,
+            delta_x: 0.0,
+            delta_y: 0.0,
+            locked: false,
+        };
+        let x_for_beat = |beat: f32| f64::from(geometry.header_width + beat * geometry.px_per_beat);
+        let band_y = f64::from(geometry.ruler_height - 3.0);
+        assert!(app.canvas_pointer_event_impl(
+            "arrange",
+            event(CanvasPointerPhase::Moved, x_for_beat(6.0), band_y)
+        ));
+        assert_eq!(app.arrange_hover_section.get(), 31);
+        assert!(app.canvas_pointer_event_impl(
+            "arrange",
+            event(CanvasPointerPhase::Moved, x_for_beat(20.0), band_y)
+        ));
+        assert_eq!(app.arrange_hover_section.get(), 0);
+        assert!(app.canvas_pointer_event_impl(
+            "arrange",
+            event(CanvasPointerPhase::Moved, x_for_beat(8.0), band_y)
+        ));
+        assert_eq!(app.arrange_hover_section.get(), 31);
+        assert!(
+            app.canvas_pointer_event_impl("arrange", event(CanvasPointerPhase::Leave, 0.0, 0.0))
+        );
+        assert_eq!(app.arrange_hover_section.get(), 0);
+    }
+
+    #[test]
     fn mixer_hover_tracks_channels_and_master() {
         let context = StateContext::default();
         let mut app = create_app(&context, None, None);

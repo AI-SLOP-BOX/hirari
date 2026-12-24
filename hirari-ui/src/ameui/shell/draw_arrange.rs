@@ -525,7 +525,9 @@ impl HirariAmeApp {
             None,
             &Line::new((x0 + header, arranger_top), (x0 + width, arranger_top)),
         );
+        let hover_section = self.arrange_hover_section.get();
         for section in self.arranger_sections.get().iter() {
+            let hovered = hover_section == section.id;
             let left = x_for_beat(section.start_beat).max(x0 + header);
             let right = x_for_beat(section.end_beat).min(x0 + width);
             if right - left < 2.0 {
@@ -545,15 +547,19 @@ impl HirariAmeApp {
                     (110 + (hue * 7) % 100) as u8,
                     (110 + (hue * 11) % 90) as u8,
                     (150 + (hue * 13) % 80) as u8,
-                    150,
+                    if hovered { 208 } else { 150 },
                 ),
                 None,
                 &block,
             );
             scene.stroke(
-                &Stroke::new(0.8),
+                &Stroke::new(if hovered { 1.2 } else { 0.8 }),
                 Affine::IDENTITY,
-                themed(context.theme().surface_border, 180),
+                if hovered {
+                    themed(context.theme().text, 220)
+                } else {
+                    themed(context.theme().surface_border, 180)
+                },
                 None,
                 &block,
             );
