@@ -1560,6 +1560,7 @@ impl HirariAmeApp {
                 "ARRANGE",
                 vec![
                     row("↑ / ↓", "Select previous / next track"),
+                    row("Ctrl+Alt+←/→", "Select previous / next clip"),
                     row("Alt+← / →", "Nudge selected clip by snap step"),
                     row("Alt+↑ / ↓", "Adjust clip gain ±0.05"),
                 ],
@@ -1571,6 +1572,10 @@ impl HirariAmeApp {
                     row("Alt+↑ / ↓", "Track volume ±0.05"),
                     row("Alt+← / →", "Track pan ±0.05"),
                 ],
+            ),
+            section(
+                "MIDI NOTES",
+                vec![row("Ctrl+Alt+←/→", "Select previous / next note")],
             ),
             section("LIBRARY", vec![row("Esc", "Clear library search")]),
         ])
@@ -6679,6 +6684,106 @@ impl HirariAmeApp {
     /// inspector shows. On the Mixer page the selected strip is also
     /// centered in the horizontal strip viewport so keyboard navigation
     /// follows the highlighted channel.
+    /// Ctrl/Cmd+Alt+Left/Right in ARRANGE: moves the clip selection to
+    /// the previous/next visible clip in time order (start beat, then
+    /// track/clip id), switching the selected track with it so every
+    /// clip keyboard shortcut acts on the newly selected clip.
+    fn select_adjacent_clip_keyboard(&self, direction: i32) {
+        let tracks = visible_arrange_tracks(self.tracks.get());
+        let mut entries: Vec<(f32, u32, i32)> = tracks
+            .iter()
+            .flat_map(|track| {
+                track
+                    .clips
+                    .iter()
+                    .map(move |clip| (clip.start_beat, track.id, clip.id))
+            })
+            .collect();
+        entries.sort_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        if entries.is_empty() {
+            self.status.set("NO CLIPS".to_owned());
+            return;
+        }
+        let current = self.selected_clip.get().and_then(|(track_id, clip_id)| {
+            entries
+                .iter()
+                .position(|entry| entry.1 == track_id && entry.2 == clip_id)
+        });
+        let next_index = match current {
+            Some(index) => (index as i32 + direction).clamp(0, entries.len() as i32 - 1) as usize,
+            None if direction > 0 => 0,
+            None => entries.len() - 1,
+        };
+        let (start_beat, track_id, clip_id) = entries[next_index];
+        let (name, onsets) = self
+            .tracks
+            .with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|track| track.id == track_id)
+                    .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
+                    .map(|clip| (clip.name.clone(), clip.midi_onsets))
+            })
+            .unwrap_or_default();
+        self.selected_clips.set(Vec::new());
+        self.selected_clip.set(Some((track_id, clip_id)));
+        self.selected_midi_onsets.set(onsets);
+        self.piano_track.set(track_id);
+        let label = if name.trim().is_empty() {
+            format!("CLIP {clip_id}")
+        } else {
+            elide_browser_label(&name, 24)
+        };
+        self.status
+            .set(format!("CLIP SELECTED: {label} @ {start_beat:.2} BEATS"));
+    }
+
+    /// Ctrl/Cmd+Alt+Left/Right in MIDI: moves the note selection to the
+    /// previous/next note on the current track in onset order (pitch
+    /// breaks ties), making it the single primary selection.
+    fn select_adjacent_note_keyboard(&self, direction: i32) {
+        let track_id = self.piano_track.get();
+        if track_id == 0 {
+            self.status.set("NO NOTES".to_owned());
+            return;
+        }
+        let notes = self.piano_notes.get();
+        let mut entries: Vec<(f32, u8, usize)> = notes
+            .iter()
+            .enumerate()
+            .filter(|(_, note)| note.track_id == track_id)
+            .map(|(index, note)| (note.start_beat, note.pitch, index))
+            .collect();
+        entries.sort_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        if entries.is_empty() {
+            self.status.set("NO NOTES".to_owned());
+            return;
+        }
+        let current = self
+            .selected_note
+            .get()
+            .and_then(|selected| entries.iter().position(|entry| entry.2 == selected));
+        let next_index = match current {
+            Some(index) => (index as i32 + direction).clamp(0, entries.len() as i32 - 1) as usize,
+            None if direction > 0 => 0,
+            None => entries.len() - 1,
+        };
+        let (start_beat, pitch, index) = entries[next_index];
+        self.selected_note.set(Some(index));
+        self.selected_notes.set(Vec::new());
+        self.status.set(format!(
+            "NOTE SELECTED: PITCH {pitch} @ {start_beat:.2} BEATS"
+        ));
+    }
+
     fn select_adjacent_track_keyboard(&mut self, direction: i32) -> bool {
         let tracks = self.tracks.get();
         if tracks.is_empty() {
@@ -8432,6 +8537,25 @@ impl App for HirariAmeApp {
             self.nudge_selected_notes_keyboard(if key == "Named(Right)" { 1.0 } else { -1.0 });
             return true;
         }
+        // Ctrl/Cmd+Alt+Left/Right selects the previous/next clip in the
+        // arrangement (time order) or note on the current MIDI track
+        // (onset then pitch) — the keyboard path into clip/note editing.
+        if (modifiers.control || modifiers.super_key)
+            && modifiers.alt
+            && !modifiers.shift
+            && matches!(key, "Named(Left)" | "Named(Right)")
+            && matches!(self.workspace_screen.get().as_str(), "ARRANGE" | "MIDI")
+            && !self.show_spotlight.get()
+            && !self.close_confirm.get()
+        {
+            let direction = if key == "Named(Right)" { 1 } else { -1 };
+            if self.workspace_screen.get() == "MIDI" {
+                self.select_adjacent_note_keyboard(direction);
+            } else {
+                self.select_adjacent_clip_keyboard(direction);
+            }
+            return true;
+        }
         // Ctrl/Cmd+Left/Right jumps the playhead between markers.
         if (modifiers.control || modifiers.super_key)
             && !modifiers.alt
@@ -10183,6 +10307,31 @@ mod keyboard_shortcut_tests {
             after > before + 0.4,
             "legato extends the first note to the next same-pitch onset: {before} -> {after}"
         );
+    }
+
+    #[test]
+    fn ctrl_alt_arrows_select_adjacent_notes() {
+        let (mut app, _core, _track) = app_with_notes(&[60, 64, 67]);
+        app.selected_note.set(None);
+        let ctrl_alt = KeyModifiers {
+            control: true,
+            alt: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "Named(Right)", ctrl_alt));
+        let first = app.selected_note.get().expect("first note selected");
+        assert_eq!(app.piano_notes.get()[first].pitch, 60);
+        assert!(
+            app.status.get().starts_with("NOTE SELECTED"),
+            "note selection reports the note: {}",
+            app.status.get()
+        );
+        assert!(press(&mut app, "Named(Right)", ctrl_alt));
+        let second = app.selected_note.get().expect("second note selected");
+        assert_eq!(app.piano_notes.get()[second].pitch, 64);
+        assert!(app.selected_notes.get().is_empty());
+        assert!(press(&mut app, "Named(Left)", ctrl_alt));
+        assert_eq!(app.selected_note.get(), Some(first));
     }
 
     #[test]
@@ -14961,6 +15110,60 @@ mod shell_ux_tests {
             app.canvas_pointer_event_impl("arrange", event(CanvasPointerPhase::Leave, 0.0, 0.0))
         );
         assert_eq!(app.arrange_hover_section.get(), 0);
+    }
+
+    #[test]
+    fn ctrl_alt_arrows_select_adjacent_clips() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.apply_audio_config(48_000, 512));
+        let track_a = core.add_audio_track();
+        let track_b = core.add_audio_track();
+        assert_ne!(track_a, 0);
+        assert_ne!(track_b, 0);
+        let path = std::env::temp_dir().join(format!(
+            "hirari-clip-nav-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        write_sine_wav(&path, 440.0, 48_000);
+        assert!(core.add_region(track_a, path.to_str().expect("path"), 0.0));
+        assert!(core.add_region(track_b, path.to_str().expect("path"), 0.0));
+        app.refresh_arrange_state(&core);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        app.selected_clip.set(None);
+        let ctrl_alt = KeyModifiers {
+            control: true,
+            alt: true,
+            ..Default::default()
+        };
+        let clips = app
+            .tracks
+            .get()
+            .iter()
+            .flat_map(|track| track.clips.iter().map(move |clip| (track.id, clip.id)))
+            .collect::<Vec<_>>();
+        assert_eq!(clips.len(), 2, "two seeded regions publish two clips");
+        assert!(press(&mut app, "Named(Right)", ctrl_alt));
+        let first = app.selected_clip.get().expect("first clip selected");
+        assert_eq!(first, clips[0]);
+        assert!(
+            app.status.get().starts_with("CLIP SELECTED"),
+            "selection reports the clip: {}",
+            app.status.get()
+        );
+        assert_eq!(app.piano_track.get(), first.0);
+        assert!(press(&mut app, "Named(Right)", ctrl_alt));
+        let second = app.selected_clip.get().expect("second clip selected");
+        assert_eq!(second, clips[1]);
+        assert!(press(&mut app, "Named(Left)", ctrl_alt));
+        assert_eq!(app.selected_clip.get(), Some(first));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
