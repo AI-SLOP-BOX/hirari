@@ -856,12 +856,18 @@ impl HirariAmeApp {
             ),
             item("arrange.auto_scroll_toggle", "Auto-Scroll Playhead")
                 .checked(snapshot.arrange_auto_scroll),
-            item("arrange.reverse_selected_clip", "Reverse Selected Clip")
-                .checked(snapshot.selected_clip_reversed)
-                .disabled(!snapshot.has_selected_clip || snapshot.arrange_locked),
-            item("arrange.lock_selected_clip", "Lock Selected Clip")
-                .checked(snapshot.selected_clip_locked)
-                .disabled(!snapshot.has_selected_clip),
+            item(
+                "arrange.reverse_selected_clip",
+                "Reverse Selected Clip  Ctrl+Shift+R",
+            )
+            .checked(snapshot.selected_clip_reversed)
+            .disabled(!snapshot.has_selected_clip || snapshot.arrange_locked),
+            item(
+                "arrange.lock_selected_clip",
+                "Lock Selected Clip  Ctrl+Shift+L",
+            )
+            .checked(snapshot.selected_clip_locked)
+            .disabled(!snapshot.has_selected_clip),
             Item::separator(),
             item("arrange.zoom_cycle", "Zoom to Cycle  Ctrl+Alt+Z"),
             item("arrange.add_marker", "Add Marker at Playhead  Shift+M"),
@@ -1585,7 +1591,7 @@ impl HirariAmeApp {
                     row("Ctrl+Shift+M", "Mute / unmute selected clip"),
                     row("H / Shift+H", "Hide track / show all hidden"),
                     row("Shift+C", "Cycle track color"),
-                    row("Esc", "Close overlay / cancel drag"),
+                    row("Esc", "Close / cancel / clear selection"),
                 ],
             ),
             section(
@@ -1608,7 +1614,7 @@ impl HirariAmeApp {
                 vec![
                     row("Ctrl+Z", "Undo"),
                     row("Ctrl+Shift+Z", "Redo"),
-                    row("Ctrl+A", "Select all clips or notes"),
+                    row("Ctrl+A / Shift", "Select all / from playhead"),
                     row("Ctrl+Alt+A", "Select track clips / notes"),
                     row("Ctrl+D", "Duplicate selection"),
                     row("Ctrl+C / X / V", "Copy / Cut / Paste"),
@@ -1639,7 +1645,8 @@ impl HirariAmeApp {
                 "MIDI NOTES",
                 vec![
                     row("Ctrl+Alt+←/→", "Select previous / next note"),
-                    row("Ctrl+Alt+L", "Cycle controller lane"),
+                    row("Ctrl+Alt+L", "Cycle lane / Shift+clear"),
+                    row("Ctrl+Alt+Shift", "P pitch / C cycle / Q strength"),
                 ],
             ),
             section("LIBRARY", vec![row("Esc", "Clear library search")]),
@@ -1673,8 +1680,8 @@ impl HirariAmeApp {
             "#1B1728F5",
             "#5C517A",
             16.0,
-            10,
             6,
+            4,
             12,
         )
         .frame(Some(1012), None);
@@ -5920,6 +5927,116 @@ impl HirariAmeApp {
         }
     }
 
+    /// Ctrl/Cmd+Shift+R in ARRANGE: toggles reverse on every selected
+    /// audio clip (Midi/locked clips are skipped; all-reversed becomes
+    /// unreverse).
+    fn toggle_selected_clips_reverse_action(&self) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let effective = self.effective_selected_clips();
+        if effective.is_empty() {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return false;
+        }
+        if effective.len() == 1 {
+            let (track_id, clip_id) = effective[0];
+            self.toggle_ctx_clip_reverse(track_id, clip_id);
+            return true;
+        }
+        let states: Vec<(u32, i32, bool)> = self.tracks.with(|tracks| {
+            effective
+                .iter()
+                .filter_map(|(track_id, clip_id)| {
+                    tracks
+                        .iter()
+                        .find(|track| track.id == *track_id)
+                        .and_then(|track| track.clips.iter().find(|clip| clip.id == *clip_id))
+                        .filter(|clip| !clip.midi && clip.id > 0 && !clip.locked)
+                        .map(|clip| (*track_id, *clip_id, clip.reverse))
+                })
+                .collect()
+        });
+        if states.is_empty() {
+            self.set_transport_feedback("Reverse clip supports audio clips".to_owned());
+            return false;
+        }
+        let target = !states.iter().all(|state| state.2);
+        let Some(core) = &self.core else { return false };
+        let mut changed = 0usize;
+        for (track_id, clip_id, _) in &states {
+            if core.set_region_reverse(*track_id, *clip_id as u32, target) {
+                changed += 1;
+            }
+        }
+        if changed == 0 {
+            self.set_transport_feedback("Could not reverse clips".to_owned());
+            return false;
+        }
+        self.refresh_arrange_state(core);
+        self.status.set(if target {
+            format!("{changed} CLIPS REVERSED")
+        } else {
+            format!("{changed} CLIPS UNREVERSED")
+        });
+        true
+    }
+
+    /// Ctrl/Cmd+Shift+L in ARRANGE: locks or unlocks every selected clip
+    /// (all-locked becomes unlock).
+    fn toggle_selected_clips_lock_action(&self) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let effective = self.effective_selected_clips();
+        if effective.is_empty() {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return false;
+        }
+        if effective.len() == 1 {
+            let (track_id, clip_id) = effective[0];
+            self.toggle_ctx_clip_lock(track_id, clip_id);
+            return true;
+        }
+        let states: Vec<(u32, i32, bool)> = self.tracks.with(|tracks| {
+            effective
+                .iter()
+                .filter_map(|(track_id, clip_id)| {
+                    tracks
+                        .iter()
+                        .find(|track| track.id == *track_id)
+                        .and_then(|track| track.clips.iter().find(|clip| clip.id == *clip_id))
+                        .map(|clip| (*track_id, *clip_id, clip.locked))
+                })
+                .collect()
+        });
+        if states.is_empty() {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return false;
+        }
+        let target = !states.iter().all(|state| state.2);
+        let Some(core) = &self.core else { return false };
+        let mut changed = 0usize;
+        for (track_id, clip_id, _) in &states {
+            if core.set_region_locked(*track_id, *clip_id as u32, target) {
+                changed += 1;
+            }
+        }
+        if changed == 0 {
+            self.set_transport_feedback("Could not change clip lock".to_owned());
+            return false;
+        }
+        self.refresh_arrange_state(core);
+        self.status.set(if target {
+            format!("{changed} CLIPS LOCKED")
+        } else {
+            format!("{changed} CLIPS UNLOCKED")
+        });
+        true
+    }
+
     fn toggle_selected_clip_reverse_action(&self) -> bool {
         let Some((track_id, clip_id)) = self.selected_clip.get() else {
             self.set_transport_feedback("No clip selected".to_owned());
@@ -6154,49 +6271,81 @@ impl HirariAmeApp {
             self.set_transport_feedback("Arrange is locked".to_owned());
             return false;
         }
-        let Some((track_id, clip_id)) = self.selected_clip.get() else {
+        let effective = self.effective_selected_clips();
+        if effective.is_empty() {
             self.set_transport_feedback("No clip selected".to_owned());
             return false;
-        };
-        let Some(gain) = self.tracks.with(|tracks| {
-            tracks
-                .iter()
-                .find(|track| track.id == track_id)
-                .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
-                .map(|clip| clip.gain)
-        }) else {
-            self.set_transport_feedback("No clip selected".to_owned());
-            return false;
-        };
-        let target = (gain + delta).clamp(0.0, 2.0);
-        if (target - gain).abs() < 1.0e-5 {
-            self.status.set(
-                if delta > 0.0 {
-                    "CLIP GAIN AT MAXIMUM"
-                } else {
-                    "CLIP GAIN AT MINIMUM"
+        }
+        let mut targets: Vec<(u32, i32, f32)> = Vec::new();
+        let mut locked_count = 0usize;
+        let mut at_limit: Vec<f32> = Vec::new();
+        self.tracks.with(|tracks| {
+            for (track_id, clip_id) in &effective {
+                let Some(clip) = tracks
+                    .iter()
+                    .find(|track| track.id == *track_id)
+                    .and_then(|track| track.clips.iter().find(|clip| clip.id == *clip_id))
+                else {
+                    continue;
+                };
+                if clip.locked {
+                    locked_count += 1;
+                    continue;
                 }
-                .to_owned(),
-            );
+                let target = (clip.gain + delta).clamp(0.0, 2.0);
+                if (target - clip.gain).abs() < 1.0e-5 {
+                    at_limit.push(target);
+                } else {
+                    targets.push((*track_id, *clip_id, target));
+                }
+            }
+        });
+        if targets.is_empty() {
+            if !at_limit.is_empty() {
+                self.status.set(if at_limit.len() == 1 {
+                    if delta > 0.0 {
+                        "CLIP GAIN AT MAXIMUM"
+                    } else {
+                        "CLIP GAIN AT MINIMUM"
+                    }
+                    .to_owned()
+                } else if delta > 0.0 {
+                    format!("{} CLIPS GAIN AT MAXIMUM", at_limit.len())
+                } else {
+                    format!("{} CLIPS GAIN AT MINIMUM", at_limit.len())
+                });
+            } else if locked_count > 0 {
+                self.set_transport_feedback("Selected clips are locked".to_owned());
+            } else {
+                self.set_transport_feedback("No clip selected".to_owned());
+            }
             return true;
         }
         let Some(core) = &self.core else { return false };
         core.begin_undo_transaction("Adjust Clip Gain");
-        if core.set_region_gain(track_id, clip_id as u32, target) {
-            let _ = core.end_undo_transaction();
-            self.refresh_arrange_state(core);
-            let db = if target <= 0.001 {
+        let mut applied = 0usize;
+        let mut last_db = "±0.0".to_owned();
+        for (track_id, clip_id, target) in &targets {
+            if !core.set_region_gain(*track_id, *clip_id as u32, *target) {
+                let _ = core.abort_undo_transaction();
+                self.set_transport_feedback("CLIP GAIN CHANGE REJECTED".to_owned());
+                return false;
+            }
+            applied += 1;
+            last_db = if *target <= 0.001 {
                 "−∞".to_owned()
             } else {
                 format!("{:+.1}", 20.0 * target.log10())
             };
-            self.status.set(format!("CLIP GAIN {db} dB"));
-            true
-        } else {
-            let _ = core.abort_undo_transaction();
-            self.set_transport_feedback("CLIP GAIN CHANGE REJECTED".to_owned());
-            false
         }
+        let _ = core.end_undo_transaction();
+        self.refresh_arrange_state(core);
+        if applied == 1 && effective.len() == 1 {
+            self.status.set(format!("CLIP GAIN {last_db} dB"));
+        } else {
+            self.status.set(format!("{applied} CLIPS GAIN ADJUSTED"));
+        }
+        true
     }
 
     /// Arrange menu / context clip pitch: shifts the selected audio
@@ -6823,11 +6972,64 @@ impl HirariAmeApp {
     /// Mute toggle for the primary selected clip (Ctrl+Shift+M /
     /// Arrange menu), sharing toggle_ctx_clip_mute.
     fn toggle_selected_clip_mute_action(&self) -> bool {
-        let Some((track_id, clip_id)) = self.selected_clip.get() else {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let effective = self.effective_selected_clips();
+        if effective.is_empty() {
             self.set_transport_feedback("No clip selected".to_owned());
             return false;
-        };
-        self.toggle_ctx_clip_mute(track_id, clip_id);
+        }
+        if effective.len() == 1 {
+            let (track_id, clip_id) = effective[0];
+            self.toggle_ctx_clip_mute(track_id, clip_id);
+            return true;
+        }
+        let states: Vec<(u32, i32, bool, bool)> = self.tracks.with(|tracks| {
+            effective
+                .iter()
+                .filter_map(|(track_id, clip_id)| {
+                    tracks
+                        .iter()
+                        .find(|track| track.id == *track_id)
+                        .and_then(|track| track.clips.iter().find(|clip| clip.id == *clip_id))
+                        .map(|clip| (*track_id, *clip_id, clip.muted, clip.locked))
+                })
+                .collect()
+        });
+        if states.is_empty() {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return false;
+        }
+        let target = !states.iter().all(|state| state.2);
+        let Some(core) = &self.core else { return false };
+        let mut changed = 0usize;
+        for (track_id, clip_id, _, locked) in &states {
+            if *locked {
+                continue;
+            }
+            if core.set_region_muted(*track_id, *clip_id as u32, target) {
+                changed += 1;
+            }
+        }
+        if changed == 0 {
+            self.set_transport_feedback(
+                if target {
+                    "Could not mute selected clips"
+                } else {
+                    "Could not unmute selected clips"
+                }
+                .to_owned(),
+            );
+            return false;
+        }
+        self.refresh_arrange_state(core);
+        self.status.set(if target {
+            format!("{changed} CLIPS MUTED")
+        } else {
+            format!("{changed} CLIPS UNMUTED")
+        });
         true
     }
 
@@ -7263,6 +7465,227 @@ impl HirariAmeApp {
             "CLIP SELECTED: {label} @ {:.2} BEATS",
             clip.start_beat
         ));
+    }
+
+    /// Ctrl/Cmd+Alt+Shift+L in MIDI: clears the selected controller
+    /// lane (velocity resets notes to default velocity in one undo;
+    /// CC/pitch-bend lanes clear through the core replace; note
+    /// expression reports that its curves live on notes).
+    fn clear_controller_lane_keyboard(&self) {
+        use crate::ameui::shell::draw_piano::{
+            clear_velocity_lane, piano_controller_lane, piano_controller_lane_region,
+            PianoControllerLane,
+        };
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return;
+        }
+        let Some(core) = &self.core else { return };
+        let lane = piano_controller_lane();
+        if lane == PianoControllerLane::Velocity {
+            clear_velocity_lane(
+                core,
+                &self.piano_notes,
+                &self.selected_note,
+                &self.selected_notes,
+                &self.piano_track,
+                &self.arrange_locked,
+                &self.transport_feedback,
+                &self.status,
+            );
+            return;
+        }
+        let Some(kind) = lane.kind() else {
+            self.status
+                .set("NOTE EXPRESSION CLEAR: USE NOTE CURVES".to_owned());
+            return;
+        };
+        let track_id = self.piano_track.get();
+        if track_id == 0 {
+            return;
+        }
+        let notes = self.piano_notes.get();
+        let region_id = piano_controller_lane_region(&notes, track_id);
+        let label = lane.commit_label();
+        let status = self.status.clone();
+        if engine_checked(
+            core.set_clip_controller_events(track_id, region_id, kind, Vec::new()),
+            label,
+            move |msg| status.set(msg),
+        ) {
+            self.status
+                .set(format!("{label} CLEARED (not undoable): 0 POINTS"));
+        }
+    }
+
+    /// Ctrl/Cmd+Alt+Shift+P in MIDI: selects every note sharing the
+    /// primary note's pitch on the current track.
+    fn select_same_pitch_keyboard(&self) {
+        let track_id = self.piano_track.get();
+        let Some(primary) = self.selected_note.get() else {
+            self.set_transport_feedback("No note selected".to_owned());
+            return;
+        };
+        let notes = self.piano_notes.get();
+        let Some(pitch) = notes.get(primary).map(|note| note.pitch) else {
+            self.set_transport_feedback("No note selected".to_owned());
+            return;
+        };
+        let selected: Vec<usize> = notes
+            .iter()
+            .enumerate()
+            .filter(|(_, note)| note.track_id == track_id && note.pitch == pitch)
+            .map(|(index, _)| index)
+            .collect();
+        let count = selected.len();
+        if count == 0 {
+            self.status.set("NO NOTES".to_owned());
+            return;
+        }
+        self.selected_note.set(Some(primary));
+        self.selected_notes.set(selected);
+        self.status
+            .set(format!("{count} NOTES OF PITCH {pitch} SELECTED"));
+    }
+
+    /// Ctrl/Cmd+Alt+Shift+C: selects every note (MIDI, current track)
+    /// or clip (ARRANGE, visible tracks) intersecting the cycle range.
+    fn select_in_cycle_keyboard(&self) {
+        let start = f64::from(self.cycle_start_beats.get());
+        let end = f64::from(self.cycle_end_beats.get());
+        if end <= start + 1.0e-6 {
+            self.status.set("NO CYCLE RANGE".to_owned());
+            return;
+        }
+        if self.workspace_screen.get() == "MIDI" {
+            let track_id = self.piano_track.get();
+            if track_id == 0 {
+                self.status.set("NO NOTES IN CYCLE".to_owned());
+                return;
+            }
+            let notes = self.piano_notes.get();
+            let selected: Vec<usize> = notes
+                .iter()
+                .enumerate()
+                .filter(|(_, note)| {
+                    note.track_id == track_id
+                        && f64::from(note.start_beat) < end
+                        && start < f64::from(note.start_beat + note.length_beats)
+                })
+                .map(|(index, _)| index)
+                .collect();
+            let count = selected.len();
+            if count == 0 {
+                self.status.set("NO NOTES IN CYCLE".to_owned());
+                return;
+            }
+            self.selected_note.set(selected.first().copied());
+            self.selected_notes.set(selected);
+            self.status.set(format!("{count} NOTES IN CYCLE"));
+            return;
+        }
+        let tracks = visible_arrange_tracks(self.tracks.get());
+        let selected: Vec<(u32, i32)> = tracks
+            .iter()
+            .flat_map(|track| {
+                track
+                    .clips
+                    .iter()
+                    .filter(move |clip| {
+                        f64::from(clip.start_beat) < end
+                            && start < f64::from(clip.start_beat + clip.length_beats)
+                    })
+                    .map(move |clip| (track.id, clip.id))
+            })
+            .collect();
+        let count = selected.len();
+        if count == 0 {
+            self.status.set("NO CLIPS IN CYCLE".to_owned());
+            return;
+        }
+        let primary = selected.first().copied();
+        let onsets = primary.and_then(|(track_id, clip_id)| {
+            self.tracks.with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|track| track.id == track_id)
+                    .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
+                    .and_then(|clip| clip.midi_onsets)
+            })
+        });
+        self.selected_clip.set(primary);
+        self.selected_midi_onsets.set(onsets);
+        if let Some((track_id, _)) = primary {
+            self.piano_track.set(track_id);
+        }
+        self.selected_clips.set(selected);
+        self.status.set(format!("{count} CLIPS IN CYCLE"));
+    }
+
+    /// Ctrl/Cmd+Shift+A: selects every note/clip starting at or after
+    /// the playhead (current MIDI track / visible arrangement tracks).
+    fn select_from_playhead_keyboard(&self) {
+        let playhead = self.playhead_beats.get();
+        if self.workspace_screen.get() == "MIDI" {
+            let track_id = self.piano_track.get();
+            if track_id == 0 {
+                self.status.set("NO NOTES FROM PLAYHEAD".to_owned());
+                return;
+            }
+            let notes = self.piano_notes.get();
+            let selected: Vec<usize> = notes
+                .iter()
+                .enumerate()
+                .filter(|(_, note)| {
+                    note.track_id == track_id && f64::from(note.start_beat) >= playhead - 1.0e-4
+                })
+                .map(|(index, _)| index)
+                .collect();
+            let count = selected.len();
+            if count == 0 {
+                self.status.set("NO NOTES FROM PLAYHEAD".to_owned());
+                return;
+            }
+            self.selected_note.set(selected.first().copied());
+            self.selected_notes.set(selected);
+            self.status
+                .set(format!("{count} NOTES SELECTED FROM PLAYHEAD"));
+            return;
+        }
+        let tracks = visible_arrange_tracks(self.tracks.get());
+        let selected: Vec<(u32, i32)> = tracks
+            .iter()
+            .flat_map(|track| {
+                track
+                    .clips
+                    .iter()
+                    .filter(move |clip| f64::from(clip.start_beat) >= playhead - 1.0e-4)
+                    .map(move |clip| (track.id, clip.id))
+            })
+            .collect();
+        let count = selected.len();
+        if count == 0 {
+            self.status.set("NO CLIPS FROM PLAYHEAD".to_owned());
+            return;
+        }
+        let primary = selected.first().copied();
+        let onsets = primary.and_then(|(track_id, clip_id)| {
+            self.tracks.with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|track| track.id == track_id)
+                    .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
+                    .and_then(|clip| clip.midi_onsets)
+            })
+        });
+        self.selected_clip.set(primary);
+        self.selected_midi_onsets.set(onsets);
+        if let Some((track_id, _)) = primary {
+            self.piano_track.set(track_id);
+        }
+        self.selected_clips.set(selected);
+        self.status
+            .set(format!("{count} CLIPS SELECTED FROM PLAYHEAD"));
     }
 
     /// Ctrl/Cmd+Alt+A: selects every note on the current MIDI track or
@@ -8979,16 +9402,36 @@ impl App for HirariAmeApp {
             }
             return true;
         }
-        // Ctrl/Cmd+Alt+1..7 jumps between the main workspaces without
-        // taking the plain 1..9 arrange-tool keys or Ctrl/Cmd+Z/K/S.
-        if (modifiers.control || modifiers.super_key) && modifiers.alt && !modifiers.shift {
-            if let Some(screen) = workspace_shortcut_target(key) {
-                self.workspace_screen.set(screen.to_owned());
-                self.show_spotlight.set(false);
-                self.status.set(format!("WORKSPACE {screen}"));
+        // Ctrl/Cmd+Shift+R reverses every selected audio clip in
+        // ARRANGE; Ctrl/Cmd+Shift+L locks/unlocks every selected clip.
+        if (modifiers.control || modifiers.super_key)
+            && modifiers.shift
+            && !modifiers.alt
+            && self.workspace_screen.get() == "ARRANGE"
+            && !self.show_spotlight.get()
+            && !self.close_confirm.get()
+        {
+            if matches!(key, "r" | "R") {
+                let _ = self.toggle_selected_clips_reverse_action();
                 return true;
             }
-            if matches!(key, "b" | "B") {
+            if matches!(key, "l" | "L") {
+                let _ = self.toggle_selected_clips_lock_action();
+                return true;
+            }
+        }
+        // Ctrl/Cmd+Alt+1..7 jumps between the main workspaces without
+        // taking the plain 1..9 arrange-tool keys or Ctrl/Cmd+Z/K/S.
+        if (modifiers.control || modifiers.super_key) && modifiers.alt {
+            if !modifiers.shift {
+                if let Some(screen) = workspace_shortcut_target(key) {
+                    self.workspace_screen.set(screen.to_owned());
+                    self.show_spotlight.set(false);
+                    self.status.set(format!("WORKSPACE {screen}"));
+                    return true;
+                }
+            }
+            if !modifiers.shift && matches!(key, "b" | "B") {
                 let next = !self.vertical_rail.get();
                 self.vertical_rail.set(next);
                 self.status.set(
@@ -9001,7 +9444,7 @@ impl App for HirariAmeApp {
                 );
                 return true;
             }
-            if matches!(key, "f" | "F") {
+            if !modifiers.shift && matches!(key, "f" | "F") {
                 self.toggle_focus_mode_action();
                 self.status.set(
                     if self.focus_mode.get() {
@@ -9013,7 +9456,7 @@ impl App for HirariAmeApp {
                 );
                 return true;
             }
-            if matches!(key, "r" | "R") {
+            if !modifiers.shift && matches!(key, "r" | "R") {
                 let selected = self.piano_track.get();
                 if selected != 0 {
                     self.open_track_rename_dialog(selected);
@@ -9022,7 +9465,7 @@ impl App for HirariAmeApp {
                 }
                 return true;
             }
-            if matches!(key, "d" | "D") {
+            if !modifiers.shift && matches!(key, "d" | "D") {
                 let selected = self.piano_track.get();
                 if selected != 0 {
                     self.duplicate_track_by_id(selected);
@@ -9031,12 +9474,26 @@ impl App for HirariAmeApp {
                 }
                 return true;
             }
-            if matches!(key, "h" | "H") {
+            if !modifiers.shift && matches!(key, "h" | "H") {
                 self.open_undo_history_action();
                 return true;
             }
-            if matches!(key, "z" | "Z") {
+            if !modifiers.shift && matches!(key, "z" | "Z") {
                 let _ = self.zoom_arrange_to_cycle_action();
+                return true;
+            }
+            // 940: Ctrl/Cmd+Alt+Shift+Q cycles the MIDI quantize strength.
+            if matches!(key, "q" | "Q")
+                && modifiers.shift
+                && self.workspace_screen.get() == "MIDI"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                const STRENGTHS: [u32; 4] = [100, 75, 50, 25];
+                let next = (self.quantize_strength.get() + 1) % 4;
+                self.quantize_strength.set(next);
+                self.status
+                    .set(format!("QUANTIZE STRENGTH {}%", STRENGTHS[next as usize]));
                 return true;
             }
             if matches!(key, "l" | "L")
@@ -9044,10 +9501,37 @@ impl App for HirariAmeApp {
                 && !self.show_spotlight.get()
                 && !self.close_confirm.get()
             {
-                self.cycle_controller_lane_keyboard();
+                if modifiers.shift {
+                    self.clear_controller_lane_keyboard();
+                } else {
+                    self.cycle_controller_lane_keyboard();
+                }
+                return true;
+            }
+            // 935: Ctrl/Cmd+Alt+Shift+P selects every note of the
+            // primary note's pitch on the current track.
+            if matches!(key, "p" | "P")
+                && modifiers.shift
+                && self.workspace_screen.get() == "MIDI"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                self.select_same_pitch_keyboard();
+                return true;
+            }
+            // 939: Ctrl/Cmd+Alt+Shift+C selects clips/notes inside the
+            // current cycle range.
+            if matches!(key, "c" | "C")
+                && modifiers.shift
+                && matches!(self.workspace_screen.get().as_str(), "ARRANGE" | "MIDI")
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                self.select_in_cycle_keyboard();
                 return true;
             }
             if matches!(key, "p" | "P")
+                && !modifiers.shift
                 && self.workspace_screen.get() == "ARRANGE"
                 && !self.show_spotlight.get()
                 && !self.close_confirm.get()
@@ -9091,6 +9575,25 @@ impl App for HirariAmeApp {
                 self.library_query.set(String::new());
                 self.status.set("LIBRARY SEARCH CLEARED".to_owned());
                 return true;
+            }
+            if !self.show_spotlight.get() && !self.close_confirm.get() {
+                if self.workspace_screen.get() == "ARRANGE"
+                    && (self.selected_clip.get().is_some() || !self.selected_clips.get().is_empty())
+                {
+                    self.selected_clip.set(None);
+                    self.selected_clips.set(Vec::new());
+                    self.selected_midi_onsets.set(None);
+                    self.status.set("SELECTION CLEARED".to_owned());
+                    return true;
+                }
+                if self.workspace_screen.get() == "MIDI"
+                    && (self.selected_note.get().is_some() || !self.selected_notes.get().is_empty())
+                {
+                    self.selected_note.set(None);
+                    self.selected_notes.set(Vec::new());
+                    self.status.set("SELECTION CLEARED".to_owned());
+                    return true;
+                }
             }
             return false;
         }
@@ -9233,6 +9736,19 @@ impl App for HirariAmeApp {
             && !self.close_confirm.get()
         {
             self.jump_to_adjacent_marker_action(if key == "Named(Right)" { 1 } else { -1 });
+            return true;
+        }
+        // Ctrl/Cmd+Shift+A selects every note/clip starting at or after
+        // the playhead.
+        if (modifiers.control || modifiers.super_key)
+            && modifiers.shift
+            && !modifiers.alt
+            && matches!(key, "a" | "A")
+            && matches!(self.workspace_screen.get().as_str(), "ARRANGE" | "MIDI")
+            && !self.show_spotlight.get()
+            && !self.close_confirm.get()
+        {
+            self.select_from_playhead_keyboard();
             return true;
         }
         // Ctrl/Cmd+Alt+A selects every note on the current MIDI track or
@@ -11283,6 +11799,133 @@ mod keyboard_shortcut_tests {
                 .is_some_and(|t| t.pan.abs() < 1.0e-4)),
             "Alt+Shift+Left centers the selected track pan"
         );
+    }
+
+    #[test]
+    fn escape_clears_midi_selection() {
+        let (mut app, _core, _track) = app_with_notes(&[60, 64]);
+        app.selected_note.set(Some(0));
+        app.selected_notes.set(vec![0, 1]);
+        assert!(press(&mut app, "Named(Escape)", KeyModifiers::default()));
+        assert_eq!(app.selected_note.get(), None);
+        assert!(app.selected_notes.get().is_empty());
+        assert_eq!(app.status.get(), "SELECTION CLEARED");
+    }
+
+    #[test]
+    fn ctrl_alt_shift_l_clears_the_controller_lane() {
+        use crate::ameui::shell::draw_piano::{
+            piano_controller_lane, set_piano_controller_lane, PianoControllerLane,
+        };
+        use hirari_core_bridge::project_contracts::{
+            ClipControllerEventContract, ClipControllerKind,
+        };
+        let (mut app, core, track) = app_with_notes(&[60]);
+        let lane_before = piano_controller_lane();
+        set_piano_controller_lane(PianoControllerLane::Mod);
+        let event = ClipControllerEventContract {
+            track_id: track,
+            region_id: 0,
+            kind: ClipControllerKind::Cc { number: 1 },
+            sample: core.beats_to_samples(0.0),
+            value: 64,
+        };
+        assert!(core.set_clip_controller_events(
+            track,
+            0,
+            ClipControllerKind::Cc { number: 1 },
+            vec![event],
+        ));
+        let ctrl_alt_shift = KeyModifiers {
+            control: true,
+            alt: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "l", ctrl_alt_shift));
+        assert_eq!(app.status.get(), "MOD CC1 CLEARED (not undoable): 0 POINTS");
+        assert!(
+            core.clip_controller_events_lane(track, 0, ClipControllerKind::Cc { number: 1 })
+                .is_empty(),
+            "Ctrl+Alt+Shift+L clears the selected controller lane"
+        );
+        set_piano_controller_lane(lane_before);
+    }
+
+    #[test]
+    fn ctrl_alt_shift_p_selects_same_pitch_notes() {
+        let (mut app, _core, _track) = app_with_notes(&[60, 64, 60]);
+        app.selected_note.set(Some(0));
+        app.selected_notes.set(Vec::new());
+        let ctrl_alt_shift = KeyModifiers {
+            control: true,
+            alt: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "p", ctrl_alt_shift));
+        assert_eq!(app.status.get(), "2 NOTES OF PITCH 60 SELECTED");
+        assert_eq!(app.selected_notes.get(), vec![0, 2]);
+    }
+
+    #[test]
+    fn ctrl_alt_shift_c_selects_notes_in_the_cycle() {
+        let (mut app, _core, _track) = app_with_notes(&[60, 64, 67]);
+        app.cycle_start_beats.set(0.5);
+        app.cycle_end_beats.set(2.5);
+        let ctrl_alt_shift = KeyModifiers {
+            control: true,
+            alt: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "c", ctrl_alt_shift));
+        assert_eq!(app.status.get(), "2 NOTES IN CYCLE");
+        assert_eq!(app.selected_notes.get(), vec![1, 2]);
+        assert_eq!(app.selected_note.get(), Some(1));
+        app.cycle_start_beats.set(0.0);
+        app.cycle_end_beats.set(0.0);
+        assert!(press(&mut app, "c", ctrl_alt_shift));
+        assert_eq!(app.status.get(), "NO CYCLE RANGE");
+    }
+
+    #[test]
+    fn ctrl_shift_a_selects_notes_from_the_playhead() {
+        let (mut app, _core, _track) = app_with_notes(&[60, 64, 67]);
+        app.playhead_beats.set(1.5);
+        let ctrl_shift = KeyModifiers {
+            control: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "a", ctrl_shift));
+        assert_eq!(app.status.get(), "1 NOTES SELECTED FROM PLAYHEAD");
+        assert_eq!(app.selected_notes.get(), vec![2]);
+        app.playhead_beats.set(0.0);
+        assert!(press(&mut app, "a", ctrl_shift));
+        assert_eq!(app.status.get(), "3 NOTES SELECTED FROM PLAYHEAD");
+    }
+
+    #[test]
+    fn ctrl_alt_shift_q_cycles_quantize_strength() {
+        let (mut app, _core, _track) = app_with_notes(&[60]);
+        app.quantize_strength.set(0);
+        let ctrl_alt_shift = KeyModifiers {
+            control: true,
+            alt: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "q", ctrl_alt_shift));
+        assert_eq!(app.status.get(), "QUANTIZE STRENGTH 75%");
+        assert_eq!(app.quantize_strength.get(), 1);
+        assert!(press(&mut app, "q", ctrl_alt_shift));
+        assert_eq!(app.status.get(), "QUANTIZE STRENGTH 50%");
+        assert!(press(&mut app, "q", ctrl_alt_shift));
+        assert_eq!(app.status.get(), "QUANTIZE STRENGTH 25%");
+        assert!(press(&mut app, "q", ctrl_alt_shift));
+        assert_eq!(app.status.get(), "QUANTIZE STRENGTH 100%");
+        assert_eq!(app.quantize_strength.get(), 0);
     }
 
     #[test]
@@ -16256,6 +16899,76 @@ mod shell_ux_tests {
             "extended clip selection reports the count: {}",
             app.status.get()
         );
+        assert!(press(
+            &mut app,
+            "m",
+            KeyModifiers {
+                control: true,
+                shift: true,
+                ..Default::default()
+            }
+        ));
+        assert_eq!(app.status.get(), "2 CLIPS MUTED");
+        assert!(
+            app.tracks.with(|tracks| tracks
+                .iter()
+                .all(|track| { track.clips.iter().all(|clip| clip.muted) })),
+            "Ctrl+Shift+M mutes every selected clip"
+        );
+        assert!(press(
+            &mut app,
+            "Named(Up)",
+            KeyModifiers {
+                alt: true,
+                ..Default::default()
+            }
+        ));
+        assert_eq!(app.status.get(), "2 CLIPS GAIN ADJUSTED");
+        assert!(
+            app.tracks.with(|tracks| tracks.iter().all(|track| {
+                track
+                    .clips
+                    .iter()
+                    .all(|clip| (clip.gain - 1.05).abs() < 1.0e-4)
+            })),
+            "Alt+Up adjusts gain on every selected clip"
+        );
+        assert!(press(
+            &mut app,
+            "r",
+            KeyModifiers {
+                control: true,
+                shift: true,
+                ..Default::default()
+            }
+        ));
+        assert_eq!(app.status.get(), "2 CLIPS REVERSED");
+        assert!(
+            app.tracks.with(|tracks| tracks
+                .iter()
+                .all(|track| { track.clips.iter().all(|clip| clip.reverse) })),
+            "Ctrl+Shift+R reverses every selected clip"
+        );
+        assert!(press(
+            &mut app,
+            "l",
+            KeyModifiers {
+                control: true,
+                shift: true,
+                ..Default::default()
+            }
+        ));
+        assert_eq!(app.status.get(), "2 CLIPS LOCKED");
+        assert!(
+            app.tracks.with(|tracks| tracks
+                .iter()
+                .all(|track| { track.clips.iter().all(|clip| clip.locked) })),
+            "Ctrl+Shift+L locks every selected clip"
+        );
+        assert!(press(&mut app, "Named(Escape)", KeyModifiers::default()));
+        assert_eq!(app.selected_clip.get(), None);
+        assert!(app.selected_clips.get().is_empty());
+        assert_eq!(app.status.get(), "SELECTION CLEARED");
         let _ = std::fs::remove_file(&path);
     }
 
