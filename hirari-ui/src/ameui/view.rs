@@ -13341,6 +13341,82 @@ mod shell_ux_tests {
     }
 
     #[test]
+    fn clip_drag_preview_reports_live_status() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.apply_audio_config(48_000, 512));
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        let path = std::env::temp_dir().join(format!(
+            "hirari-drag-status-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        write_sine_wav(&path, 440.0, 96_000);
+        assert!(core.add_region(track, path.to_str().expect("path"), 4.0));
+        app.refresh_arrange_state(&core);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        let geometry = arrange_canvas_geometry(1100.0, 400.0, 32.0, 1, 1.0, 0.0);
+        app.arrange_geometry = geometry;
+        app.arrange_bounds = (0.0, 0.0, 1100.0, 400.0);
+        app.arrange_snap_division.set(16.0);
+        let (clip_id, clip_start) = app
+            .tracks
+            .with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|t| t.id == track)
+                    .and_then(|t| t.clips.first())
+                    .map(|clip| (clip.id, clip.start_beat))
+            })
+            .expect("seeded region publishes a clip");
+        let down_x = f64::from(geometry.header_width)
+            + f64::from(clip_start) * f64::from(geometry.px_per_beat);
+        let down_y = f64::from(geometry.ruler_height + geometry.lane_height * 0.5);
+        app.move_clip = Some((track, clip_id));
+        app.move_start_beat = clip_start;
+        app.down_x = down_x;
+        app.down_y = down_y;
+        app.move_delta_beats = 0.0;
+        app.move_destination = Some(track);
+        let event = CanvasPointerEvent {
+            phase: CanvasPointerPhase::Moved,
+            kind: ame_ui::app::CanvasPointerKind::Mouse,
+            pointer_id: None,
+            x: down_x + 2.0 * f64::from(geometry.px_per_beat),
+            y: down_y,
+            button: Some(ame_ui::event::PointerButton::Primary),
+            modifiers: KeyModifiers::default(),
+            pressure: None,
+            tilt: None,
+            coalesced_samples: Vec::new(),
+            click_count: 1,
+            space_pressed: false,
+            delta_x: 0.0,
+            delta_y: 0.0,
+            locked: false,
+        };
+        app.update_clip_move_preview(&event);
+        assert!(
+            app.status.get().starts_with("MOVE "),
+            "dragging a clip reports its live target: {}",
+            app.status.get()
+        );
+        let expected = format!("@ {:.2} BEATS", clip_start + 2.0);
+        assert!(
+            app.status.get().contains(&expected),
+            "the snapped target beat is shown ({expected}): {}",
+            app.status.get()
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn arrange_hover_tracks_clips_and_headers() {
         let context = StateContext::default();
         let mut app = create_app(&context, None, None);

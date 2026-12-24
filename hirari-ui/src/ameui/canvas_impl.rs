@@ -1742,6 +1742,14 @@ impl HirariAmeApp {
                                         // Clamp the preview delta through the
                                         // same fraction math the commit uses.
                                         self.trim_delta_beats = self.clamped_trim_delta(snapped);
+                                        self.status.set(format!(
+                                            "TRIM {} · {:+.2} BEATS",
+                                            match self.trim_edge {
+                                                TrimEdge::Left => "LEFT",
+                                                TrimEdge::Right => "RIGHT",
+                                            },
+                                            self.trim_delta_beats
+                                        ));
                                     }
                                     true
                                 }
@@ -1765,6 +1773,10 @@ impl HirariAmeApp {
                                         // engine enforces: the trim window must
                                         // stay inside the base media.
                                         self.slip_delta_beats = self.clamped_slip_delta(snapped);
+                                        self.status.set(format!(
+                                            "SLIP {:+.2} BEATS",
+                                            self.slip_delta_beats
+                                        ));
                                     }
                                     true
                                 }

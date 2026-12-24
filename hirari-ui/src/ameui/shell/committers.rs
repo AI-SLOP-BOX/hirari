@@ -24,6 +24,36 @@ impl HirariAmeApp {
             self.move_destination = destination;
             self.dirty_layout
                 .set(self.dirty_layout.get().wrapping_add(1));
+            // Live drag telemetry: name, destination track and the snapped
+            // target beat show on the status line while the clip moves.
+            if let Some((source_track, source_clip)) = self.move_clip {
+                let tracks = self.tracks.get();
+                if let Some(clip) = tracks
+                    .iter()
+                    .find(|track| track.id == source_track)
+                    .and_then(|track| track.clips.iter().find(|clip| clip.id == source_clip))
+                {
+                    let target_beat = (clip.start_beat + delta).max(0.0);
+                    let clip_name = if clip.name.trim().is_empty() {
+                        format!("CLIP {source_clip}")
+                    } else {
+                        clip.name.clone()
+                    };
+                    let dest_name = destination.and_then(|id| {
+                        tracks
+                            .iter()
+                            .find(|track| track.id == id)
+                            .map(|track| track.name.clone())
+                    });
+                    self.status.set(match (destination, dest_name) {
+                        (Some(dest), Some(dest_name)) if dest != source_track => format!(
+                            "MOVE {clip_name} → {} @ {target_beat:.2} BEATS",
+                            dest_name.trim()
+                        ),
+                        _ => format!("MOVE {clip_name} @ {target_beat:.2} BEATS"),
+                    });
+                }
+            }
         }
     }
 
@@ -136,6 +166,20 @@ impl HirariAmeApp {
         if let Some((track, clip, original, down_y, height)) = self.clip_gain_drag {
             let delta = 2.0 * ((down_y - event.y) / f64::from(height)) as f32;
             self.clip_gain_preview = Some((track, clip, (original + delta).clamp(0.0, 2.0)));
+        }
+        if let Some((_, _, fade_in, fade_out)) = self.clip_fade_preview {
+            self.status.set(format!(
+                "FADE IN {:.0}% · OUT {:.0}%",
+                fade_in * 100.0,
+                fade_out * 100.0
+            ));
+        } else if let Some((_, _, gain)) = self.clip_gain_preview {
+            let db = if gain <= 0.001 {
+                "−∞".to_owned()
+            } else {
+                format!("{:+.1}", 20.0 * gain.log10())
+            };
+            self.status.set(format!("CLIP GAIN {db} dB"));
         }
         self.dirty_layout
             .set(self.dirty_layout.get().wrapping_add(1));
