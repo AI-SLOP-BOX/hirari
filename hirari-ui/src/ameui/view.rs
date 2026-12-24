@@ -1491,6 +1491,8 @@ impl HirariAmeApp {
                     row("M / S", "Mute / Solo selected track"),
                     row("A", "Arm / disarm selected track"),
                     row("T", "Tap tempo"),
+                    row("I / O", "Set punch in / out"),
+                    row("P", "Toggle punch recording"),
                 ],
             ),
             section(
@@ -1575,7 +1577,10 @@ impl HirariAmeApp {
             ),
             section(
                 "MIDI NOTES",
-                vec![row("Ctrl+Alt+←/→", "Select previous / next note")],
+                vec![
+                    row("Ctrl+Alt+←/→", "Select previous / next note"),
+                    row("Ctrl+Alt+L", "Cycle controller lane"),
+                ],
             ),
             section("LIBRARY", vec![row("Esc", "Clear library search")]),
         ])
@@ -5873,6 +5878,76 @@ impl HirariAmeApp {
         true
     }
 
+    /// I / O keys: set the punch-in or punch-out locator at the
+    /// playhead (the transport Set In / Set Out buttons' keyboard path).
+    fn set_punch_point_keyboard(&self, punch_in: bool) {
+        use crate::ameui::cards::transport::punch_point_label;
+        if self.recording_active.get() {
+            return;
+        }
+        let Some(core) = &self.core else { return };
+        let playhead = core.get_playhead();
+        if punch_in {
+            let out = core.punch_end_sample().filter(|end| *end > playhead);
+            let cleared = out.is_none() && core.punch_end_sample().is_some();
+            if core.set_punch_points(Some(playhead), out, core.is_punch_enabled()) {
+                let mut message = format!(
+                    "Punch in {playhead} · out {}",
+                    punch_point_label(core.punch_end_sample())
+                );
+                if cleared {
+                    message.push_str(" · punch out cleared");
+                }
+                self.set_transport_feedback(message);
+            } else {
+                self.set_transport_feedback(
+                    "Punch in not set: move the playhead before punch-out, or disable punch first"
+                        .to_owned(),
+                );
+            }
+        } else {
+            let start = core.punch_start_sample().filter(|start| *start < playhead);
+            let cleared = start.is_none() && core.punch_start_sample().is_some();
+            if core.set_punch_points(start, Some(playhead), core.is_punch_enabled()) {
+                let mut message = format!(
+                    "Punch out {playhead} · in {}",
+                    punch_point_label(core.punch_start_sample())
+                );
+                if cleared {
+                    message.push_str(" · punch in cleared");
+                }
+                self.set_transport_feedback(message);
+            } else {
+                self.set_transport_feedback(
+                    "Punch out not set: move the playhead after punch-in, or disable punch first"
+                        .to_owned(),
+                );
+            }
+        }
+    }
+
+    /// P key: toggles punch recording on the current punch locators.
+    fn toggle_punch_keyboard(&self) {
+        use crate::ameui::cards::transport::punch_point_label;
+        if self.recording_active.get() {
+            return;
+        }
+        let Some(core) = &self.core else { return };
+        let target = !core.is_punch_enabled();
+        if core.set_punch_points(core.punch_start_sample(), core.punch_end_sample(), target) {
+            self.set_transport_feedback(format!(
+                "Punch {} · in {} · out {}",
+                if target { "on" } else { "off" },
+                punch_point_label(core.punch_start_sample()),
+                punch_point_label(core.punch_end_sample())
+            ));
+        } else {
+            self.set_transport_feedback(
+                "Punch could not be enabled: set punch in and out first".to_owned(),
+            );
+        }
+    }
+
     /// Arrange menu / context clip reset: returns clip gain to unity
     /// (0 dB) as one undo transaction.
     fn reset_selected_clip_gain_action(&self) -> bool {
@@ -6782,6 +6857,22 @@ impl HirariAmeApp {
         self.status.set(format!(
             "NOTE SELECTED: PITCH {pitch} @ {start_beat:.2} BEATS"
         ));
+    }
+
+    /// Ctrl/Cmd+Alt+L in MIDI: cycles the controller lane selector
+    /// (Velocity -> Pitch Bend -> Mod CC1 -> Expression CC11 -> Note
+    /// Expression), bumping the scene revision so the strip repaints.
+    fn cycle_controller_lane_keyboard(&self) {
+        use crate::ameui::shell::draw_piano::{piano_controller_lane, set_piano_controller_lane};
+        let chosen = set_piano_controller_lane(piano_controller_lane().next());
+        self.status
+            .set(format!("CONTROLLER LANE {}", chosen.label()));
+        self.dirty_piano.set((
+            self.piano_track.get(),
+            self.dirty_piano.get().1.wrapping_add(1),
+        ));
+        self.piano_scene_revision
+            .set(self.piano_scene_revision.get().wrapping_add(1));
     }
 
     fn select_adjacent_track_keyboard(&mut self, direction: i32) -> bool {
@@ -8409,6 +8500,14 @@ impl App for HirariAmeApp {
                 let _ = self.zoom_arrange_to_cycle_action();
                 return true;
             }
+            if matches!(key, "l" | "L")
+                && self.workspace_screen.get() == "MIDI"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                self.cycle_controller_lane_keyboard();
+                return true;
+            }
         }
         // Ctrl/Cmd+/ toggles the shortcut cheatsheet.
         // Ctrl/Cmd+E splits the selected audio clip at the playhead.
@@ -8906,6 +9005,18 @@ impl App for HirariAmeApp {
             return true;
         }
         match key {
+            "i" | "I" => {
+                self.set_punch_point_keyboard(true);
+                true
+            }
+            "o" | "O" => {
+                self.set_punch_point_keyboard(false);
+                true
+            }
+            "p" | "P" => {
+                self.toggle_punch_keyboard();
+                true
+            }
             "Named(Space)" => {
                 self.transport_commands
                     .borrow_mut()
@@ -10380,6 +10491,77 @@ mod keyboard_shortcut_tests {
         assert!(app.selected_notes.get().is_empty());
         assert!(press(&mut app, "Named(Left)", ctrl_alt));
         assert_eq!(app.selected_note.get(), Some(first));
+    }
+
+    #[test]
+    fn ctrl_alt_l_cycles_the_midi_controller_lane() {
+        use crate::ameui::shell::draw_piano::{
+            piano_controller_lane, set_piano_controller_lane, PianoControllerLane,
+        };
+        let (mut app, _core, _track) = app_with_notes(&[60]);
+        set_piano_controller_lane(PianoControllerLane::Velocity);
+        let ctrl_alt = KeyModifiers {
+            control: true,
+            alt: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "l", ctrl_alt));
+        assert_eq!(piano_controller_lane(), PianoControllerLane::PitchBend);
+        assert_eq!(app.status.get(), "CONTROLLER LANE PITCHBEND");
+        assert!(press(&mut app, "l", ctrl_alt));
+        assert_eq!(piano_controller_lane(), PianoControllerLane::Mod);
+        assert!(press(&mut app, "l", ctrl_alt));
+        assert_eq!(piano_controller_lane(), PianoControllerLane::Expression);
+        assert!(press(&mut app, "l", ctrl_alt));
+        assert_eq!(piano_controller_lane(), PianoControllerLane::NoteExpression);
+        assert!(press(&mut app, "l", ctrl_alt));
+        assert_eq!(piano_controller_lane(), PianoControllerLane::Velocity);
+        assert_eq!(app.status.get(), "CONTROLLER LANE VELOCITY");
+    }
+
+    #[test]
+    fn punch_keys_set_locators_and_toggle_punch() {
+        let (mut app, core, _track) = app_with_notes(&[60]);
+        let in_sample = core.beats_to_samples(2.0);
+        let out_sample = core.beats_to_samples(4.0);
+        core.set_playhead(in_sample);
+        assert!(press(&mut app, "i", KeyModifiers::default()));
+        assert_eq!(core.punch_start_sample(), Some(in_sample));
+        assert!(
+            app.transport_feedback
+                .get()
+                .is_some_and(|msg| msg.starts_with("Punch in ")),
+            "punch-in reports through feedback: {:?}",
+            app.transport_feedback.get()
+        );
+        core.set_playhead(out_sample);
+        assert!(press(&mut app, "o", KeyModifiers::default()));
+        assert_eq!(core.punch_end_sample(), Some(out_sample));
+        assert!(
+            app.transport_feedback
+                .get()
+                .is_some_and(|msg| msg.starts_with("Punch out ")),
+            "punch-out reports through feedback: {:?}",
+            app.transport_feedback.get()
+        );
+        assert!(press(&mut app, "p", KeyModifiers::default()));
+        assert!(core.is_punch_enabled());
+        assert!(
+            app.transport_feedback
+                .get()
+                .is_some_and(|msg| msg.starts_with("Punch on ")),
+            "punch toggle reports on: {:?}",
+            app.transport_feedback.get()
+        );
+        assert!(press(&mut app, "p", KeyModifiers::default()));
+        assert!(!core.is_punch_enabled());
+        assert!(
+            app.transport_feedback
+                .get()
+                .is_some_and(|msg| msg.starts_with("Punch off ")),
+            "punch toggle reports off: {:?}",
+            app.transport_feedback.get()
+        );
     }
 
     #[test]

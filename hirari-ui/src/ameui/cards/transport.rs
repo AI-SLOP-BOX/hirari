@@ -2,7 +2,7 @@
 use crate::ameui::*;
 
 /// One punch locator point for status text, or an em dash when unset.
-fn punch_point_label(point: Option<u64>) -> String {
+pub(in crate::ameui) fn punch_point_label(point: Option<u64>) -> String {
     point.map_or_else(|| "—".to_owned(), |sample| sample.to_string())
 }
 impl HirariAmeApp {
