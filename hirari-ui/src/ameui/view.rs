@@ -679,6 +679,10 @@ impl HirariAmeApp {
             )
             .checked(snapshot.selected_clip_muted)
             .disabled(!snapshot.has_selected_clip || snapshot.arrange_locked),
+            item("arrange.clip_gain_up", "Raise Clip Gain  Alt+Up")
+                .disabled(!snapshot.has_selected_clip || snapshot.arrange_locked),
+            item("arrange.clip_gain_down", "Lower Clip Gain  Alt+Down")
+                .disabled(!snapshot.has_selected_clip || snapshot.arrange_locked),
             Item::separator(),
             item("arrange.add_marker", "Add Marker at Playhead  Shift+M"),
             item("arrange.prev_marker", "Previous Marker  Ctrl+Left"),
@@ -1389,6 +1393,7 @@ impl HirariAmeApp {
                     row("↑ / ↓", "Transpose note (Shift: octave)"),
                     row("Alt+← / →", "Resize selected notes"),
                     row("Q", "Quantize selected track"),
+                    row("Shift+Q", "Snap selected note to grid"),
                     row("Ctrl+↑ / ↓", "Adjust note velocity ±1"),
                 ],
             ),
@@ -1413,6 +1418,7 @@ impl HirariAmeApp {
                 vec![
                     row("↑ / ↓", "Select previous / next track"),
                     row("Alt+← / →", "Nudge selected clip by snap step"),
+                    row("Alt+↑ / ↓", "Adjust clip gain ±0.05"),
                 ],
             ),
             section(
@@ -5520,6 +5526,96 @@ impl HirariAmeApp {
         ok
     }
 
+    /// Alt+Up/Down / Arrange menu: nudges the primary selected clip's
+    /// linear gain by `delta` within 0..=2 in one undo transaction,
+    /// reports the dB readout and refreshes the mirror.
+    fn adjust_selected_clip_gain_action(&self, delta: f32) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let Some((track_id, clip_id)) = self.selected_clip.get() else {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return false;
+        };
+        let Some(gain) = self.tracks.with(|tracks| {
+            tracks
+                .iter()
+                .find(|track| track.id == track_id)
+                .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
+                .map(|clip| clip.gain)
+        }) else {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return false;
+        };
+        let target = (gain + delta).clamp(0.0, 2.0);
+        if (target - gain).abs() < 1.0e-5 {
+            self.status.set(
+                if delta > 0.0 {
+                    "CLIP GAIN AT MAXIMUM"
+                } else {
+                    "CLIP GAIN AT MINIMUM"
+                }
+                .to_owned(),
+            );
+            return true;
+        }
+        let Some(core) = &self.core else { return false };
+        core.begin_undo_transaction("Adjust Clip Gain");
+        if core.set_region_gain(track_id, clip_id as u32, target) {
+            let _ = core.end_undo_transaction();
+            self.refresh_arrange_state(core);
+            let db = if target <= 0.001 {
+                "−∞".to_owned()
+            } else {
+                format!("{:+.1}", 20.0 * target.log10())
+            };
+            self.status.set(format!("CLIP GAIN {db} dB"));
+            true
+        } else {
+            let _ = core.abort_undo_transaction();
+            self.set_transport_feedback("CLIP GAIN CHANGE REJECTED".to_owned());
+            false
+        }
+    }
+
+    /// Shift+Q in the MIDI editor: snaps the primary selected note's
+    /// start to the current snap grid, one undo entry.
+    fn quantize_selected_note_keyboard(&self) {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return;
+        }
+        if self.core.is_none() {
+            self.set_transport_feedback("MIDI edit FAILED".to_owned());
+            return;
+        }
+        let Some(index) = self.selected_note.get() else {
+            self.set_transport_feedback("No note selected".to_owned());
+            return;
+        };
+        let track_id = self.piano_track.get();
+        let mut notes = self.piano_notes.get();
+        let Some(note) = notes.get_mut(index) else {
+            self.set_transport_feedback("No note selected".to_owned());
+            return;
+        };
+        if track_id == 0 || note.track_id != track_id {
+            self.set_transport_feedback("No note selected".to_owned());
+            return;
+        }
+        let step = f64::from(self.clipboard_snap_step());
+        let snapped = ((f64::from(note.start_beat) / step).round() * step) as f32;
+        if (snapped - note.start_beat).abs() < 0.001 {
+            self.status.set("NOTE ALREADY QUANTIZED".to_owned());
+            return;
+        }
+        note.start_beat = snapped;
+        if self.keyboard_replace_notes(notes) {
+            self.status.set("NOTE QUANTIZED".to_owned());
+        }
+    }
+
     /// Toggles one clip's mute flag through Core set_region_muted,
     /// refreshes the arrangement mirror and reports MUTED/UNMUTED.
     fn toggle_ctx_clip_mute(&self, track_id: u32, clip_id: i32) {
@@ -6905,6 +7001,12 @@ impl App for HirariAmeApp {
                 "arrange.mute_selected_clip" => {
                     let _ = self.toggle_selected_clip_mute_action();
                 }
+                "arrange.clip_gain_up" => {
+                    let _ = self.adjust_selected_clip_gain_action(0.05);
+                }
+                "arrange.clip_gain_down" => {
+                    let _ = self.adjust_selected_clip_gain_action(-0.05);
+                }
                 "track.show_all_hidden" => {
                     let _ = self.show_all_hidden_tracks_action();
                 }
@@ -7520,6 +7622,22 @@ impl App for HirariAmeApp {
             }
             return true;
         }
+        // Alt+Up/Down in ARRANGE nudges the selected clip gain.
+        if modifiers.alt
+            && !modifiers.control
+            && !modifiers.super_key
+            && matches!(key, "Named(Up)" | "Named(Down)")
+            && self.workspace_screen.get() == "ARRANGE"
+            && !self.show_spotlight.get()
+            && !self.close_confirm.get()
+        {
+            if self.recording_active.get() {
+                return true;
+            }
+            let delta = if key == "Named(Up)" { 0.05 } else { -0.05 };
+            let _ = self.adjust_selected_clip_gain_action(delta);
+            return true;
+        }
         // Alt+Up/Down on the Mixer page nudges the selected track volume.
         if modifiers.alt
             && !modifiers.control
@@ -7658,7 +7776,11 @@ impl App for HirariAmeApp {
                     && !self.show_spotlight.get()
                     && !self.close_confirm.get()
                 {
-                    self.quantize_piano_track_keyboard();
+                    if modifiers.shift {
+                        self.quantize_selected_note_keyboard();
+                    } else {
+                        self.quantize_piano_track_keyboard();
+                    }
                     true
                 } else {
                     false
@@ -8895,6 +9017,30 @@ mod keyboard_shortcut_tests {
 
         assert!(press(&mut app, "Named(Down)", KeyModifiers::default()));
         assert_eq!(engine_pitches(&core), vec![64, 72]);
+    }
+
+    #[test]
+    fn shift_q_snaps_the_selected_note_to_the_grid() {
+        let (mut app, _core, _track) = app_with_notes(&[60]);
+        let mut notes = app.piano_notes.get();
+        notes[0].start_beat = 0.13;
+        app.piano_notes.set(notes);
+        app.selected_note.set(Some(0));
+        let shift = KeyModifiers {
+            shift: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "q", shift));
+        assert_eq!(
+            app.status.get(),
+            "NOTE QUANTIZED",
+            "Shift+Q must snap the selected note"
+        );
+        let snapped = app.piano_notes.get()[0].start_beat;
+        assert!(
+            (snapped - 0.25).abs() < 0.001,
+            "0.13 snaps to the nearest 16th-grid beat (0.25): {snapped}"
+        );
     }
 
     #[test]
@@ -11857,6 +12003,8 @@ mod shell_ux_tests {
             "Split clip at playhead",
             "Mute / unmute selected clip",
             "Hide track / show all hidden",
+            "Adjust clip gain ±0.05",
+            "Snap selected note to grid",
             "Adjust note velocity ±1",
             "Quantize selected track",
         ] {
@@ -12447,6 +12595,8 @@ mod shell_ux_tests {
             "arrange.cycle_from_selection",
             "arrange.split_at_playhead",
             "arrange.mute_selected_clip",
+            "arrange.clip_gain_up",
+            "arrange.clip_gain_down",
         ] {
             assert!(arrange_has(id), "Arrange menu must carry {id}");
         }
@@ -12524,6 +12674,52 @@ mod shell_ux_tests {
             "cycle from selection must report: {}",
             app.status.get()
         );
+        let gain_before = app
+            .tracks
+            .with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|t| t.id == track)
+                    .and_then(|t| t.clips.first())
+                    .map(|clip| clip.gain)
+            })
+            .unwrap();
+        let alt_key = KeyModifiers {
+            alt: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "Named(Up)", alt_key));
+        let gain_up = app
+            .tracks
+            .with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|t| t.id == track)
+                    .and_then(|t| t.clips.first())
+                    .map(|clip| clip.gain)
+            })
+            .unwrap();
+        assert!(
+            gain_up > gain_before,
+            "Alt+Up raises the selected clip gain: {gain_before} -> {gain_up}"
+        );
+        assert!(
+            app.status.get().starts_with("CLIP GAIN"),
+            "gain nudge must report dB: {}",
+            app.status.get()
+        );
+        assert!(press(&mut app, "Named(Down)", alt_key));
+        let gain_back = app
+            .tracks
+            .with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|t| t.id == track)
+                    .and_then(|t| t.clips.first())
+                    .map(|clip| clip.gain)
+            })
+            .unwrap();
+        assert!((gain_back - gain_before).abs() < 0.001);
         app.playhead_beats.set(f64::from(clip.1 + clip.2 * 0.5));
         assert!(press(&mut app, "e", ctrl));
         let split_count = app.tracks.with(|tracks| {
