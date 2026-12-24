@@ -796,7 +796,7 @@ impl HirariAmeApp {
             .action_id("piano.legato_selection")
             .secondary()
             .tooltip(
-                "Extend selected notes to the next same-pitch note on this track (one undo entry)",
+                "Extend selected notes to the next same-pitch note on this track (J; one undo entry)",
             )
             .on_press(move |_| {
                 if legato_locked.get() {
@@ -871,7 +871,9 @@ impl HirariAmeApp {
             .content(ame_kit::button_glyph(View::Text("SPLIT".to_owned())))
             .action_id("piano.split_selection")
             .secondary()
-            .tooltip("Split the selected note(s) on this track at the playhead (one undo entry)")
+            .tooltip(
+                "Split the selected note(s) on this track at the playhead (Ctrl+E; one undo entry)",
+            )
             .on_press(move |_| {
                 if split_locked.get() {
                     let report_status = split_status.clone();

@@ -1439,7 +1439,7 @@ impl HirariAmeApp {
                     row("Ctrl+← / →", "Previous / next marker"),
                     row("Shift+M", "Add marker at playhead"),
                     row("Shift+L", "Set cycle from selected clip"),
-                    row("Ctrl+E", "Split clip at playhead"),
+                    row("Ctrl+E", "Split clip / MIDI note at playhead"),
                     row("Ctrl+Shift+M", "Mute / unmute selected clip"),
                     row("H / Shift+H", "Hide track / show all hidden"),
                     row("Shift+C", "Cycle track color"),
@@ -1455,7 +1455,7 @@ impl HirariAmeApp {
                     row("Shift+Q", "Snap selected note to grid"),
                     row("Ctrl+↑ / ↓", "Adjust note velocity ±1"),
                     row("Ctrl+Shift+← / →", "Nudge selected notes"),
-                    row("F", "Toggle piano follow"),
+                    row("F / J", "Follow / legato selected notes"),
                 ],
             ),
         ])
@@ -1521,8 +1521,8 @@ impl HirariAmeApp {
             "#1B1728F5",
             "#5C517A",
             16.0,
-            12,
-            8,
+            10,
+            6,
             12,
         )
         .frame(Some(1012), None);
@@ -5843,6 +5843,166 @@ impl HirariAmeApp {
     /// note on the current track by one snap step (clamped at beat 0),
     /// one undo entry; the selection is relocated to the republished
     /// note indexes after the replace.
+    /// J in the piano roll: the LEGATO tool's keyboard path — extends
+    /// each selected note to the next same-pitch note on the track in
+    /// one engine undo entry, then republishes the note mirror.
+    fn legato_selected_notes_keyboard(&self) {
+        if self.arrange_locked.get() {
+            let _ = engine_checked(false, "Legato", |msg| self.set_transport_feedback(msg));
+            return;
+        }
+        let Some(core) = self.core.clone() else {
+            return;
+        };
+        let track_id = self.piano_track.get();
+        if track_id == 0 {
+            return;
+        }
+        let indexes = self.keyboard_effective_selected_notes();
+        if indexes.is_empty() {
+            self.set_transport_feedback("No note selected".to_owned());
+            return;
+        }
+        if engine_checked(
+            core.legato_selected_notes(track_id, &indexes),
+            "Legato",
+            |msg| self.set_transport_feedback(msg),
+        ) {
+            republish_notes_from_engine(&core, &self.piano_notes);
+            self.status.set("LEGATO APPLIED".to_owned());
+            self.dirty_piano
+                .set((track_id, self.dirty_piano.get().1.wrapping_add(1)));
+            self.piano_scene_revision
+                .set(self.piano_scene_revision.get().wrapping_add(1));
+        }
+    }
+
+    /// Ctrl/Cmd+E in the piano roll: splits the selected notes at the
+    /// playhead (the SPLIT toolbar button's keyboard path), keeping
+    /// unaffected selections relocated by value across the republish.
+    fn split_selected_notes_keyboard(&self) {
+        if self.arrange_locked.get() {
+            let _ = engine_checked(false, "Split note", |msg| self.set_transport_feedback(msg));
+            return;
+        }
+        let Some(core) = self.core.clone() else {
+            return;
+        };
+        let track_id = self.piano_track.get();
+        if track_id == 0 {
+            return;
+        }
+        let indexes = self.keyboard_effective_selected_notes();
+        if indexes.is_empty() {
+            self.set_transport_feedback("No note selected".to_owned());
+            return;
+        }
+        let split_beat = self.playhead_beats.get() as f32;
+        let notes = self.piano_notes.get();
+        let skipped_note = crate::ameui::shell::draw_piano::selected_other_track_indexes(
+            &notes, track_id, &indexes,
+        )
+        .len();
+        let Some(outcome) = crate::ameui::shell::draw_piano::split_notes_at_beat_detailed(
+            &notes, track_id, &indexes, split_beat,
+        ) else {
+            let has_current_selected = indexes.iter().any(|index| {
+                notes
+                    .get(*index)
+                    .is_some_and(|note| note.track_id == track_id)
+            });
+            let message = if skipped_note == 0 {
+                "Playhead not inside selected note".to_owned()
+            } else if has_current_selected {
+                format!(
+                    "Playhead not inside selected note; \
+                     {skipped_note} selected on other tracks skipped"
+                )
+            } else {
+                format!(
+                    "No selected note on this track; \
+                     {skipped_note} selected on other tracks skipped"
+                )
+            };
+            self.set_transport_feedback(message);
+            return;
+        };
+        let split_count = outcome.split_indexes.len();
+        let primary_before = self.selected_note.get();
+        let retained_indexes: Vec<usize> = indexes
+            .iter()
+            .copied()
+            .filter(|index| *index < notes.len() && !outcome.split_indexes.contains(index))
+            .collect();
+        let retained_expected: Vec<PianoNote> = retained_indexes
+            .iter()
+            .map(|index| notes[*index].clone())
+            .collect();
+        let feedback_before = self.transport_feedback.get();
+        let applied = replace_notes(
+            &core,
+            &self.piano_notes,
+            outcome.notes,
+            Some(&self.transport_feedback),
+        );
+        let undo_commit_failed = !applied
+            && self.transport_feedback.get() != feedback_before
+            && self
+                .transport_feedback
+                .get()
+                .is_some_and(|msg| msg.contains("applied but undo commit FAILED"));
+        if !applied && !undo_commit_failed {
+            if self.transport_feedback.get() == feedback_before {
+                let message = if skipped_note == 0 {
+                    "Split note FAILED".to_owned()
+                } else {
+                    format!(
+                        "Split note FAILED; \
+                         {skipped_note} selected on other tracks skipped"
+                    )
+                };
+                self.set_transport_feedback(message);
+            }
+            return;
+        }
+        let republished = self.piano_notes.get();
+        let located =
+            crate::ameui::shell::draw_piano::locate_notes_by_value_excluding_split_produced(
+                &republished,
+                &retained_expected,
+                &outcome.split_produced_notes,
+            );
+        let new_primary = primary_before.and_then(|primary| {
+            retained_indexes
+                .iter()
+                .position(|index| *index == primary)
+                .and_then(|position| located[position])
+        });
+        let retained_new: Vec<usize> = located
+            .into_iter()
+            .flatten()
+            .filter(|index| Some(*index) != new_primary)
+            .collect();
+        self.selected_note.set(new_primary);
+        self.selected_notes.set(retained_new);
+        self.dirty_piano
+            .set((track_id, self.dirty_piano.get().1.wrapping_add(1)));
+        self.piano_scene_revision
+            .set(self.piano_scene_revision.get().wrapping_add(1));
+        if applied {
+            if skipped_note == 0 {
+                self.status.set(format!(
+                    "NOTE SPLIT AT {split_beat:.2} BEATS: {split_count} NOTES"
+                ));
+            } else {
+                self.status.set(format!(
+                    "NOTE SPLIT AT {split_beat:.2} BEATS: {split_count} NOTES; \
+                     {skipped_note} SELECTED ON OTHER TRACKS SKIPPED"
+                ));
+            }
+        }
+    }
+
     fn nudge_selected_notes_keyboard(&self, direction: f32) {
         if self.arrange_locked.get() {
             self.set_transport_feedback("Arrange is locked".to_owned());
@@ -7826,11 +7986,15 @@ impl App for HirariAmeApp {
         if (modifiers.control || modifiers.super_key)
             && matches!(key, "e" | "E")
             && !modifiers.alt
-            && self.workspace_screen.get() == "ARRANGE"
+            && matches!(self.workspace_screen.get().as_str(), "ARRANGE" | "MIDI")
             && !self.show_spotlight.get()
             && !self.close_confirm.get()
         {
-            let _ = self.split_selected_clip_at_playhead_action();
+            if self.workspace_screen.get() == "MIDI" {
+                self.split_selected_notes_keyboard();
+            } else {
+                let _ = self.split_selected_clip_at_playhead_action();
+            }
             return true;
         }
         if (modifiers.control || modifiers.super_key) && matches!(key, "/" | "?") {
@@ -8140,6 +8304,18 @@ impl App for HirariAmeApp {
         {
             self.delete_selected_notes_keyboard();
             return true;
+        }
+        // J extends the selected MIDI notes to the next same-pitch note
+        // (the LEGATO tool's keyboard sibling).
+        if matches!(key, "j" | "J") {
+            if self.workspace_screen.get() == "MIDI"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                self.legato_selected_notes_keyboard();
+                return true;
+            }
+            return false;
         }
         // F toggles the piano-roll follow window in the MIDI editor.
         if matches!(key, "f" | "F") {
@@ -9571,6 +9747,41 @@ mod keyboard_shortcut_tests {
     }
 
     #[test]
+    fn ctrl_e_splits_selected_notes_at_playhead() {
+        let (mut app, core, track) = app_with_notes(&[60]);
+        app.selected_note.set(Some(0));
+        app.playhead_beats.set(0.25);
+        let ctrl = KeyModifiers {
+            control: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "e", ctrl));
+        let notes = parse_midi_notes(&core.midi_notes_json(), |samples| {
+            core.samples_to_beats(samples)
+        })
+        .into_iter()
+        .filter(|note| note.track_id == track)
+        .count();
+        assert_eq!(notes, 2, "Ctrl+E splits the selected note into two halves");
+        assert!(app.status.get().starts_with("NOTE SPLIT AT 0.25 BEATS"));
+        assert_eq!(app.piano_notes.get().len(), 2);
+    }
+
+    #[test]
+    fn j_extends_selected_notes_to_the_next_same_pitch_note() {
+        let (mut app, _core, _track) = app_with_notes(&[60, 60]);
+        app.selected_note.set(Some(0));
+        let before = app.piano_notes.get()[0].length_beats;
+        assert!(press(&mut app, "j", KeyModifiers::default()));
+        assert_eq!(app.status.get(), "LEGATO APPLIED");
+        let after = app.piano_notes.get()[0].length_beats;
+        assert!(
+            after > before + 0.4,
+            "legato extends the first note to the next same-pitch onset: {before} -> {after}"
+        );
+    }
+
+    #[test]
     fn f_toggles_midi_piano_follow() {
         let (mut app, _core, _track) = app_with_notes(&[60]);
         let before = crate::ameui::shell::draw_piano::piano_view_snapshot().follow;
@@ -10575,12 +10786,8 @@ mod menu_table_tests {
     /// Serializes the tests that root the user templates directory in
     /// a temp config dir via `HIRARI_CONFIG_DIR` (process-global env:
     /// the set/restore window must not overlap another such test).
-    static TEMPLATE_CONFIG_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     fn with_temp_config_dir<F: FnOnce(&std::path::Path)>(body: F) {
-        let _guard = TEMPLATE_CONFIG_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let _guard = crate::ui_shared::preferences::lock_config_env();
         let previous = std::env::var_os("HIRARI_CONFIG_DIR");
         let root = std::env::temp_dir().join(format!(
             "hirari-template-config-{}-{}",
@@ -12587,14 +12794,14 @@ mod shell_ux_tests {
             "Previous / next marker",
             "Add marker at playhead",
             "Set cycle from selected clip",
-            "Split clip at playhead",
+            "Split clip / MIDI note at playhead",
             "Mute / unmute selected clip",
             "Hide track / show all hidden",
             "Adjust clip gain ±0.05",
             "Snap selected note to grid",
             "Adjust note velocity ±1",
             "Nudge selected notes",
-            "Toggle piano follow",
+            "Follow / legato selected notes",
             "Cycle snap division",
             "Zoom to cycle",
             "Cycle track color",
