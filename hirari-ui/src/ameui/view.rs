@@ -170,6 +170,7 @@ pub(crate) struct MenuSnapshot {
     pub(crate) vertical_rail: bool,
     pub(crate) loop_enabled: bool,
     pub(crate) arrange_locked: bool,
+    pub(crate) arrange_auto_scroll: bool,
     pub(crate) can_delete_clip: bool,
     pub(crate) has_selected_clip: bool,
     pub(crate) selected_clip_muted: bool,
@@ -496,6 +497,7 @@ impl HirariAmeApp {
             vertical_rail: self.vertical_rail.get(),
             loop_enabled: self.loop_enabled.get(),
             arrange_locked: self.arrange_locked.get(),
+            arrange_auto_scroll: self.arrange_auto_scroll.get(),
             can_delete_clip: self.can_delete_arrange_clip(),
             has_selected_clip: self.selected_clip.get().is_some(),
             selected_clip_muted: self.selected_clip.get().is_some_and(|(track_id, clip_id)| {
@@ -683,6 +685,8 @@ impl HirariAmeApp {
                 .disabled(!snapshot.has_selected_clip || snapshot.arrange_locked),
             item("arrange.clip_gain_down", "Lower Clip Gain  Alt+Down")
                 .disabled(!snapshot.has_selected_clip || snapshot.arrange_locked),
+            item("arrange.auto_scroll_toggle", "Auto-Scroll Playhead")
+                .checked(snapshot.arrange_auto_scroll),
             Item::separator(),
             item("arrange.zoom_cycle", "Zoom to Cycle  Ctrl+Alt+Z"),
             item("arrange.add_marker", "Add Marker at Playhead  Shift+M"),
@@ -7166,6 +7170,18 @@ impl App for HirariAmeApp {
                 "arrange.split_at_playhead" => {
                     let _ = self.split_selected_clip_at_playhead_action();
                 }
+                "arrange.auto_scroll_toggle" => {
+                    let next = !self.arrange_auto_scroll.get();
+                    self.arrange_auto_scroll.set(next);
+                    self.status.set(
+                        if next {
+                            "AUTO-SCROLL ON"
+                        } else {
+                            "AUTO-SCROLL OFF"
+                        }
+                        .to_owned(),
+                    );
+                }
                 "arrange.mute_selected_clip" => {
                     let _ = self.toggle_selected_clip_mute_action();
                 }
@@ -12851,6 +12867,7 @@ mod shell_ux_tests {
             "arrange.clip_gain_down",
             "arrange.zoom_cycle",
             "arrange.delete_marker",
+            "arrange.auto_scroll_toggle",
         ] {
             assert!(arrange_has(id), "Arrange menu must carry {id}");
         }
@@ -13321,6 +13338,45 @@ mod shell_ux_tests {
         app.about_open.set(false);
         let _ = app.describe();
         assert_eq!(app.modal_fade.get(), 1.0);
+    }
+
+    #[test]
+    fn auto_scroll_follows_playhead_when_enabled() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        app.timeline_end_beats.set(64.0);
+        app.arrange_geometry = arrange_canvas_geometry(1000.0, 600.0, 64.0, 2, 4.0, 0.0);
+        app.arrange_bounds = (0.0, 20.0, 1000.0, 600.0);
+        app.arrange_auto_scroll.set(true);
+        app.arrange_scroll_beats.set(0.0);
+        app.auto_scroll_playhead(5.0);
+        assert_eq!(
+            app.arrange_scroll_beats.get(),
+            0.0,
+            "a playhead already visible must not scroll"
+        );
+        app.auto_scroll_playhead(50.0);
+        let scrolled = app.arrange_scroll_beats.get();
+        assert!(
+            scrolled > 0.0,
+            "playhead past the right band scrolls the view: {scrolled}"
+        );
+        app.arrange_scroll_beats.set(0.0);
+        app.arrange_auto_scroll.set(false);
+        app.auto_scroll_playhead(50.0);
+        assert_eq!(
+            app.arrange_scroll_beats.get(),
+            0.0,
+            "disabled auto-scroll leaves the viewport alone"
+        );
+        invoke(&mut app, "arrange.auto_scroll_toggle");
+        assert!(app.arrange_auto_scroll.get());
+        assert_eq!(app.status.get(), "AUTO-SCROLL ON");
+        invoke(&mut app, "arrange.auto_scroll_toggle");
+        assert!(!app.arrange_auto_scroll.get());
+        assert_eq!(app.status.get(), "AUTO-SCROLL OFF");
     }
 
     #[test]

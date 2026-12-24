@@ -598,6 +598,7 @@ fn spotlight_menu_keywords(action_id: &str) -> Option<&'static str> {
         "arrange.zoom_cycle" => Some("cycle range locators zoom"),
         "arrange.delete_marker" => Some("delete remove marker playhead"),
         "track.show_all_hidden" => Some("show hidden unhide all tracks"),
+        "arrange.auto_scroll_toggle" => Some("follow playhead auto scroll"),
         _ => None,
     }
 }

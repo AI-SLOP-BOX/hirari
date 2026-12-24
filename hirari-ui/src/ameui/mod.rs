@@ -1885,6 +1885,8 @@ pub struct HirariAmeApp {
     show_shortcut_help: State<bool>,
     /// Undo History overlay visibility (Edit menu / Ctrl+Alt+H).
     show_undo_history_overlay: State<bool>,
+    /// Follow the playhead by scrolling the arrangement while playing.
+    arrange_auto_scroll: State<bool>,
     /// Entrance fade for the app's frosted modal overlays (0..1).
     modal_fade: State<f32>,
     modal_open_prev: State<bool>,
@@ -2469,6 +2471,7 @@ pub fn create_app(
         close_confirm: context.state(false),
         show_shortcut_help: context.state(false),
         show_undo_history_overlay: context.state(false),
+        arrange_auto_scroll: context.state(true),
         modal_fade: context.state(1.0f32),
         modal_open_prev: context.state(false),
         track_rename_target: context.state(0u32),

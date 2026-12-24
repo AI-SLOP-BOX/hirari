@@ -3,6 +3,36 @@ use crate::ameui::*;
 use crate::ui_shared::arrange_model::try_parse_comping_takes;
 
 impl HirariAmeApp {
+    /// Follow-playhead auto-scroll: while playing (and enabled on the
+    /// ARRANGE page), keep the playhead inside the visible timeline
+    /// window, advancing the scroll when it crosses the right 90% band
+    /// (or sits behind the left edge) with a clamped 15% lead-in.
+    pub(in crate::ameui) fn auto_scroll_playhead(&self, playhead: f64) {
+        if !self.arrange_auto_scroll.get() || self.workspace_screen.get() != "ARRANGE" {
+            return;
+        }
+        let geometry = self.arrange_geometry;
+        let total_width = self.arrange_bounds.2;
+        if geometry.px_per_beat <= 0.0 || total_width <= geometry.header_width + 1.0 {
+            return;
+        }
+        let visible = f64::from((total_width - geometry.header_width) / geometry.px_per_beat);
+        if !visible.is_finite() || visible <= 0.0 {
+            return;
+        }
+        let scroll = f64::from(self.arrange_scroll_beats.get());
+        if !(playhead > scroll + visible * 0.9 || playhead < scroll) {
+            return;
+        }
+        let target = (playhead - visible * 0.15).max(0.0);
+        let timeline_end = f64::from(self.timeline_end_beats.get().max(1.0));
+        let max_scroll = (timeline_end - visible).max(0.0);
+        let clamped = target.clamp(0.0, max_scroll);
+        if (clamped - scroll).abs() > 0.001 {
+            self.arrange_scroll_beats.set(clamped as f32);
+        }
+    }
+
     /// Poll-driven ARA harvest (batch 466): asks the core to
     /// harvest+apply the bound session's latest plug-in analysis.
     /// The core dedups unchanged snapshots (no undo entry, no
@@ -201,8 +231,11 @@ impl HirariAmeApp {
         self.sample_rate.set(core.get_sample_rate());
         self.device_sample_rate
             .set(core.audio_device_sample_rate().unwrap_or(0.0));
-        self.playhead_beats
-            .set(core.samples_to_beats(core.get_playhead()));
+        let playhead = core.samples_to_beats(core.get_playhead());
+        self.playhead_beats.set(playhead);
+        if self.playing.get() {
+            self.auto_scroll_playhead(playhead);
+        }
 
         self.mixer_peaks.set(core.get_mixer_levels_v());
         let loudness = core.get_master_loudness();
