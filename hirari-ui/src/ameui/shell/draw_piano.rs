@@ -5407,13 +5407,21 @@ impl HirariAmeApp {
                 )) + y0;
                 let is_selected =
                     selected == Some(global_index) || multi_notes.contains(&global_index);
-                let bar_alpha = if is_selected { 235_u8 } else { 150_u8 };
+                let is_hovered = hover_note == Some(global_index) && !is_selected;
+                let bar_alpha = if is_selected {
+                    235_u8
+                } else if is_hovered {
+                    215_u8
+                } else {
+                    150_u8
+                };
+                let bar_half = if is_hovered { 2.0 } else { 1.5 };
                 scene.fill(
                     Fill::NonZero,
                     Affine::IDENTITY,
                     themed(context.theme().accent, bar_alpha),
                     None,
-                    &RoundedRect::new(x - 1.5, top_y, x + 1.5, y0 + height - 2.0, 1.0),
+                    &RoundedRect::new(x - bar_half, top_y, x + bar_half, y0 + height - 2.0, 1.0),
                 );
                 // A cap dot marks the exact velocity value like a fader tip.
                 scene.fill(
@@ -5421,7 +5429,16 @@ impl HirariAmeApp {
                     Affine::IDENTITY,
                     themed(context.theme().accent, 255),
                     None,
-                    &Circle::new((x, top_y), if is_selected { 2.4 } else { 1.8 }),
+                    &Circle::new(
+                        (x, top_y),
+                        if is_selected {
+                            2.4
+                        } else if is_hovered {
+                            2.2
+                        } else {
+                            1.8
+                        },
+                    ),
                 );
             }
             // During a velocity drag the lane label carries the live

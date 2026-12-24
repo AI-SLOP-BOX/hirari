@@ -153,8 +153,14 @@ impl HirariAmeApp {
         let track_id = self.piano_track.get();
         let geometry = self.piano_geometry;
         let drum = self.drum_mode.get();
-        // Hover highlight for the note under an idle pointer; cleared on
-        // Leave and while any edit/velocity/controller stroke is active.
+        let lane_rect = piano_lane_rect(self.piano_canvas_height);
+        let lane_top = f64::from(self.piano_canvas_height) - f64::from(lane_rect.lane_height);
+        let in_lane = event.y > lane_top
+            && self.piano_canvas_height > 0.0
+            && event.y <= f64::from(self.piano_canvas_height);
+        // Hover highlight for the note under an idle pointer (or its
+        // velocity bar in the controller lane); cleared on Leave and
+        // while any edit/velocity/controller stroke is active.
         let mut hover_changed = false;
         if matches!(
             event.phase,
@@ -168,6 +174,26 @@ impl HirariAmeApp {
         {
             let next = if event.phase == CanvasPointerPhase::Leave {
                 None
+            } else if in_lane {
+                if piano_controller_lane() == PianoControllerLane::Velocity {
+                    const GRAB: f32 = 5.0;
+                    let notes = self.piano_notes.get();
+                    notes
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, note)| {
+                            note.track_id == track_id && !(drum && !(35..=81).contains(&note.pitch))
+                        })
+                        .filter_map(|(index, note)| {
+                            let distance =
+                                (geometry.x_for_beat(note.start_beat) - event.x as f32).abs();
+                            (distance <= GRAB).then_some((index, distance))
+                        })
+                        .min_by(|a, b| a.1.total_cmp(&b.1))
+                        .map(|(index, _)| index)
+                } else {
+                    None
+                }
             } else {
                 let notes = self.piano_notes.get();
                 let pitch = geometry.pitch_at_y(event.y as f32);
@@ -207,11 +233,6 @@ impl HirariAmeApp {
         // inverses), so the maximum value's cap — `span_top`, strictly
         // below this divider at every canvas height — stays reachable
         // by a press even when the lane is scaled under 100px.
-        let lane_rect = piano_lane_rect(self.piano_canvas_height);
-        let lane_top = f64::from(self.piano_canvas_height) - f64::from(lane_rect.lane_height);
-        let in_lane = event.y > lane_top
-            && self.piano_canvas_height > 0.0
-            && event.y <= f64::from(self.piano_canvas_height);
         match event.phase {
             CanvasPointerPhase::Enter | CanvasPointerPhase::Leave => hover_changed,
             CanvasPointerPhase::Down => {
@@ -929,6 +950,59 @@ mod tests {
             Some(0),
             "Moved over a note must record its index"
         );
+        assert!(app.on_piano_pointer(hover_event(CanvasPointerPhase::Leave, 0.0, 0.0)));
+        assert_eq!(app.piano_hover_note.get(), None);
+    }
+
+    #[test]
+    fn piano_hover_tracks_velocity_bar_in_controller_lane() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("offline core must exist");
+        let track = core.add_midi_track();
+        assert_ne!(track, 0);
+        core.set_midi_note(track, 60, 100, 0, core.beats_to_samples(2.0));
+        app.piano_track.set(track);
+        let geometry = PianoRollGeometry {
+            px_per_beat: 10.0,
+            px_per_pitch: 10.0,
+            top_pitch: 72,
+            bottom_pitch: 60,
+        };
+        app.piano_geometry = geometry;
+        app.piano_canvas_height = 200.0;
+        set_piano_controller_lane(PianoControllerLane::Velocity);
+        app.refresh_arrange_state(&core);
+        let bar_x = app
+            .piano_notes
+            .get()
+            .first()
+            .map(|note| f64::from(geometry.x_for_beat(note.start_beat)))
+            .expect("seeded note mirrors into the piano roll");
+        let hover_event = |phase: CanvasPointerPhase, x: f64, y: f64| CanvasPointerEvent {
+            phase,
+            kind: ame_ui::app::CanvasPointerKind::Mouse,
+            pointer_id: None,
+            x,
+            y,
+            button: None,
+            pressure: None,
+            tilt: None,
+            coalesced_samples: Vec::new(),
+            modifiers: Default::default(),
+            click_count: 1,
+            space_pressed: false,
+            delta_x: 0.0,
+            delta_y: 0.0,
+            locked: false,
+        };
+        let lane_y = 195.0;
+        assert!(app.on_piano_pointer(hover_event(CanvasPointerPhase::Moved, bar_x + 2.0, lane_y)));
+        assert_eq!(app.piano_hover_note.get(), Some(0));
+        assert!(app.on_piano_pointer(hover_event(CanvasPointerPhase::Moved, bar_x + 40.0, lane_y)));
+        assert_eq!(app.piano_hover_note.get(), None);
+        assert!(app.on_piano_pointer(hover_event(CanvasPointerPhase::Moved, bar_x, lane_y)));
+        assert_eq!(app.piano_hover_note.get(), Some(0));
         assert!(app.on_piano_pointer(hover_event(CanvasPointerPhase::Leave, 0.0, 0.0)));
         assert_eq!(app.piano_hover_note.get(), None);
     }
