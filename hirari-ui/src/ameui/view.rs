@@ -901,14 +901,18 @@ impl HirariAmeApp {
                     || !snapshot.selected_clip_audio
                     || snapshot.arrange_locked,
             ),
-            item("arrange.cycle_clip_loop", "Cycle Clip Loop").disabled(
+            item(
+                "arrange.cycle_clip_loop",
+                "Cycle Clip Loop  Ctrl+Alt+Shift+U",
+            )
+            .disabled(
                 !snapshot.has_selected_clip
                     || !snapshot.selected_clip_audio
                     || snapshot.arrange_locked,
             ),
             item(
                 "arrange.cycle_clip_fade_in_shape",
-                "Cycle Clip Fade In Shape",
+                "Cycle Clip Fade In Shape  Ctrl+Alt+Shift+F",
             )
             .disabled(
                 !snapshot.has_selected_clip
@@ -917,7 +921,7 @@ impl HirariAmeApp {
             ),
             item(
                 "arrange.cycle_clip_fade_out_shape",
-                "Cycle Clip Fade Out Shape",
+                "Cycle Clip Fade Out Shape  Ctrl+Alt+Shift+G",
             )
             .disabled(
                 !snapshot.has_selected_clip
@@ -957,6 +961,11 @@ impl HirariAmeApp {
             item(
                 "arrange.move_to_playhead",
                 "Move Selected Clips to Playhead  Ctrl+Alt+Shift+H",
+            )
+            .disabled(!snapshot.has_selected_clip || snapshot.arrange_locked),
+            item(
+                "arrange.duplicate_to_playhead",
+                "Duplicate Selected Clips to Playhead  Ctrl+Alt+Shift+V",
             )
             .disabled(!snapshot.has_selected_clip || snapshot.arrange_locked),
             item("arrange.cycle_auto_curve", "Cycle Automation Curve  E").disabled(
@@ -1002,7 +1011,7 @@ impl HirariAmeApp {
             ),
             item(
                 "arrange.audio_gain_plus_3db",
-                "Process Selected Clip Gain +3 dB",
+                "Process Selected Clip Gain +3 dB  Ctrl+Alt+Shift+=",
             )
             .disabled(
                 snapshot.arrange_locked
@@ -1011,7 +1020,7 @@ impl HirariAmeApp {
             ),
             item(
                 "arrange.audio_gain_minus_3db",
-                "Process Selected Clip Gain -3 dB",
+                "Process Selected Clip Gain -3 dB  Ctrl+Alt+Shift+-",
             )
             .disabled(
                 snapshot.arrange_locked
@@ -7786,6 +7795,253 @@ impl HirariAmeApp {
         true
     }
 
+    /// Ctrl/Cmd+Alt+Shift+U in the MIDI editor: cycles the selected
+    /// groove template through NONE and every extracted template,
+    /// reporting GROOVE <name> or GROOVE NONE.
+    fn cycle_groove_template_keyboard(&self) -> bool {
+        let templates = self.groove_templates.get();
+        let ids: Vec<u32> = templates.iter().map(|groove| groove.id).collect();
+        let next = match ids.iter().position(|id| *id == self.groove_selected.get()) {
+            Some(index) if index + 1 < ids.len() => ids[index + 1],
+            Some(_) => 0,
+            None => ids.first().copied().unwrap_or(0),
+        };
+        self.groove_selected.set(next);
+        let name = templates
+            .iter()
+            .find(|groove| groove.id == next)
+            .map(|groove| groove.name.clone())
+            .unwrap_or_else(|| "NONE".to_owned());
+        self.status.set(format!("GROOVE {name}"));
+        true
+    }
+
+    /// Ctrl/Cmd+Alt+Shift+Backspace in the MIDI editor: deletes the
+    /// selected groove template through Core, clears the selection when
+    /// it named the deleted template and refreshes the groove mirror.
+    fn delete_selected_groove_keyboard(&self) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let Some(core) = &self.core else {
+            self.set_transport_feedback("Delete groove FAILED".to_owned());
+            return false;
+        };
+        let groove_id = self.groove_selected.get();
+        if groove_id == 0 {
+            self.set_transport_feedback("No groove selected".to_owned());
+            return false;
+        }
+        let name = self
+            .groove_templates
+            .get()
+            .iter()
+            .find(|groove| groove.id == groove_id)
+            .map(|groove| groove.name.clone())
+            .unwrap_or_else(|| groove_id.to_string());
+        if engine_checked(core.delete_groove(groove_id), "Delete groove", |msg| {
+            self.set_transport_feedback(msg)
+        }) {
+            if self.groove_selected.get() == groove_id {
+                self.groove_selected.set(0);
+            }
+            if let Some(templates) =
+                crate::ui_shared::arrange_model::try_parse_grooves(&core.grooves_json())
+            {
+                self.groove_templates.set(templates);
+            }
+            self.status.set(format!("GROOVE DELETED: {name}"));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Ctrl/Cmd+Alt+Shift+M in the MIDI editor: moves every selected
+    /// on-track note as one group so the earliest selected start lands
+    /// on the snapped playhead, preserving relative offsets inside one
+    /// keyboard_replace_notes undo entry.
+    fn move_selected_notes_to_playhead_keyboard(&self) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        if self.core.is_none() {
+            self.set_transport_feedback("MIDI edit FAILED".to_owned());
+            return false;
+        }
+        let track_id = self.piano_track.get();
+        if track_id == 0 {
+            self.set_transport_feedback("No note selected".to_owned());
+            return false;
+        }
+        let existing = self.piano_notes.get();
+        let valid: Vec<usize> = self
+            .keyboard_effective_selected_notes()
+            .into_iter()
+            .filter(|index| *index < existing.len() && existing[*index].track_id == track_id)
+            .collect();
+        if valid.is_empty() {
+            self.set_transport_feedback("No note selected".to_owned());
+            return false;
+        }
+        let min_start = valid
+            .iter()
+            .map(|index| existing[*index].start_beat)
+            .fold(f32::INFINITY, f32::min);
+        if !min_start.is_finite() {
+            self.set_transport_feedback("No note selected".to_owned());
+            return false;
+        }
+        let origin = self.clipboard_snapped_playhead() as f32;
+        let delta = origin - min_start;
+        if delta.abs() < 1.0e-5 {
+            self.status.set(if valid.len() == 1 {
+                "NOTE ALREADY AT PLAYHEAD".to_owned()
+            } else {
+                format!("{} NOTES ALREADY AT PLAYHEAD", valid.len())
+            });
+            return true;
+        }
+        let mut notes = existing.clone();
+        for index in &valid {
+            notes[*index].start_beat = (notes[*index].start_beat + delta).max(0.0);
+        }
+        let expected: Vec<(usize, PianoNote)> = valid
+            .iter()
+            .map(|index| (*index, notes[*index].clone()))
+            .collect();
+        let primary_before = self.selected_note.get();
+        let extras_before = self.selected_notes.get();
+        if self.keyboard_replace_notes(notes) {
+            let republished = self.piano_notes.get();
+            let mut claimed = vec![false; republished.len()];
+            let mut mapping: Vec<(usize, Option<usize>)> = Vec::new();
+            for (old_index, want) in &expected {
+                let hit = republished.iter().enumerate().find(|(index, note)| {
+                    !claimed[*index]
+                        && note.track_id == want.track_id
+                        && note.pitch == want.pitch
+                        && note.velocity == want.velocity
+                        && note.articulation == want.articulation
+                        && (note.start_beat - want.start_beat).abs() < 0.01
+                        && (note.length_beats - want.length_beats).abs() < 0.01
+                });
+                let new_index = if let Some((index, _)) = hit {
+                    claimed[index] = true;
+                    Some(index)
+                } else {
+                    None
+                };
+                mapping.push((*old_index, new_index));
+            }
+            let relocate = |old: usize| {
+                mapping
+                    .iter()
+                    .find(|(index, _)| *index == old)
+                    .and_then(|(_, new)| *new)
+            };
+            self.selected_note
+                .set(primary_before.and_then(relocate).or(primary_before));
+            let mut extras: Vec<usize> = extras_before
+                .iter()
+                .filter_map(|old| relocate(*old))
+                .collect();
+            extras.sort_unstable();
+            extras.dedup();
+            self.selected_notes.set(extras);
+            self.status.set(if valid.len() == 1 {
+                format!("NOTE MOVED TO PLAYHEAD @ {origin:.2} BEATS")
+            } else {
+                format!(
+                    "{} NOTES MOVED TO PLAYHEAD @ {origin:.2} BEATS",
+                    valid.len()
+                )
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Ctrl/Cmd+Alt+Shift+N in the MIDI editor: appends copies of the
+    /// selected on-track notes at the snapped playhead (relative layout
+    /// preserved), selects the copies and reports N NOTES DUPLICATED TO
+    /// PLAYHEAD inside one keyboard_replace_notes undo entry.
+    fn duplicate_selected_notes_to_playhead_keyboard(&self) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        if self.core.is_none() {
+            self.set_transport_feedback("MIDI edit FAILED".to_owned());
+            return false;
+        }
+        let track_id = self.piano_track.get();
+        if track_id == 0 {
+            self.set_transport_feedback("No note selected".to_owned());
+            return false;
+        }
+        let existing = self.piano_notes.get();
+        let valid: Vec<usize> = self
+            .keyboard_effective_selected_notes()
+            .into_iter()
+            .filter(|index| *index < existing.len() && existing[*index].track_id == track_id)
+            .collect();
+        if valid.is_empty() {
+            self.set_transport_feedback("No note selected".to_owned());
+            return false;
+        }
+        let min_start = valid
+            .iter()
+            .map(|index| existing[*index].start_beat)
+            .fold(f32::INFINITY, f32::min);
+        let origin = self.clipboard_snapped_playhead() as f32;
+        let pasted: Vec<PianoNote> = valid
+            .iter()
+            .map(|index| {
+                let mut note = existing[*index].clone();
+                note.start_beat = origin + (note.start_beat - min_start).max(0.0);
+                note
+            })
+            .collect();
+        let count = pasted.len();
+        let mut notes = existing.clone();
+        notes.extend(pasted.iter().cloned());
+        if self.keyboard_replace_notes(notes) {
+            let republished = self.piano_notes.get();
+            let mut claimed = vec![false; republished.len()];
+            let mut found: Vec<usize> = Vec::new();
+            for expected in &pasted {
+                let hit = republished.iter().enumerate().find(|(index, note)| {
+                    !claimed[*index]
+                        && note.track_id == expected.track_id
+                        && note.pitch == expected.pitch
+                        && note.velocity == expected.velocity
+                        && note.articulation == expected.articulation
+                        && (note.start_beat - expected.start_beat).abs() < 0.01
+                        && (note.length_beats - expected.length_beats).abs() < 0.01
+                });
+                if let Some((index, _)) = hit {
+                    claimed[index] = true;
+                    found.push(index);
+                }
+            }
+            found.sort_unstable();
+            if let Some(primary) = found.first().copied() {
+                self.selected_note.set(Some(primary));
+                self.selected_notes
+                    .set(found.iter().skip(1).copied().collect());
+            }
+            self.status
+                .set(format!("{count} NOTES DUPLICATED TO PLAYHEAD"));
+            true
+        } else {
+            false
+        }
+    }
+
     /// Ctrl/Cmd+Alt+Shift+X in the MIDI editor: clears every expression
     /// curve on the effective note selection inside one undo
     /// transaction, then republishes the roll.
@@ -11705,6 +11961,63 @@ impl HirariAmeApp {
         true
     }
 
+    /// Ctrl/Cmd+Alt+Shift+V / Arrange menu: duplicates the selected
+    /// clips at the snapped playhead with their relative layout preserved
+    /// through the same group paste transaction, selecting the copies and
+    /// reporting N CLIPS DUPLICATED TO PLAYHEAD.
+    fn duplicate_selected_clips_to_playhead_action(&self) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let effective = self.effective_selected_clips();
+        if effective.is_empty() {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return false;
+        }
+        let tracks = self.tracks.get();
+        let mut group: Vec<ArrangeClipClipboardEntry> = Vec::new();
+        for (track_id, clip_id) in &effective {
+            let Some(clip) = tracks
+                .iter()
+                .find(|track| track.id == *track_id)
+                .and_then(|track| track.clips.iter().find(|clip| clip.id == *clip_id))
+            else {
+                continue;
+            };
+            group.push(ArrangeClipClipboardEntry {
+                track_id: *track_id,
+                clip_id: *clip_id,
+                is_midi: clip.midi,
+                midi_onsets: clip.midi_onsets,
+                start_beat: clip.start_beat,
+                len_beats: clip.length_beats,
+            });
+        }
+        if group.is_empty() {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return false;
+        }
+        let count = group.len();
+        let primary = group[0].clone();
+        let snapshot = ArrangeClipClipboard {
+            track_id: primary.track_id,
+            clip_id: primary.clip_id,
+            is_midi: primary.is_midi,
+            midi_onsets: primary.midi_onsets,
+            start_beat: primary.start_beat,
+            len_beats: primary.len_beats,
+            group,
+        };
+        if self.paste_clip_group_keyboard(&snapshot) {
+            self.status
+                .set(format!("{count} CLIPS DUPLICATED TO PLAYHEAD"));
+            true
+        } else {
+            false
+        }
+    }
+
     /// Ctrl+X in the arrangement: copy, then delete through
     /// `delete_arrange_clip`. The copy is read-only (no undo entry),
     /// so the cut composes to exactly the delete's undo entry — the
@@ -11725,10 +12038,10 @@ impl HirariAmeApp {
     /// earliest start, inside one undo transaction (audio via
     /// duplicate_region, MIDI groups via reposition_midi_notes copy),
     /// then selects the pasted copies.
-    fn paste_clip_group_keyboard(&self, snapshot: &ArrangeClipClipboard) {
+    fn paste_clip_group_keyboard(&self, snapshot: &ArrangeClipClipboard) -> bool {
         let Some(core) = self.core.clone() else {
             self.set_transport_feedback("Paste clip FAILED".to_owned());
-            return;
+            return false;
         };
         let origin = self.clipboard_snapped_playhead();
         let min_start = snapshot
@@ -11802,7 +12115,7 @@ impl HirariAmeApp {
         }
         if plans.is_empty() {
             let _ = engine_checked(false, "Paste clip", |msg| self.set_transport_feedback(msg));
-            return;
+            return false;
         }
         core.begin_undo_transaction("Paste Clips");
         let mut created: Vec<(u32, i32)> = Vec::new();
@@ -11823,7 +12136,7 @@ impl HirariAmeApp {
                         let _ = engine_checked(false, "Paste clip", |msg| {
                             self.set_transport_feedback(msg)
                         });
-                        return;
+                        return false;
                     }
                     created.push((track_id, new_id as i32));
                 }
@@ -11843,7 +12156,7 @@ impl HirariAmeApp {
                         let _ = engine_checked(false, "Paste clip", |msg| {
                             self.set_transport_feedback(msg)
                         });
-                        return;
+                        return false;
                     };
                     midi_starts.push((track_id, start));
                 }
@@ -11852,7 +12165,7 @@ impl HirariAmeApp {
         let ended = end_undo_checked(&core, "Paste clips", |msg| self.set_transport_feedback(msg));
         self.refresh_arrange_state(&core);
         if !ended {
-            return;
+            return false;
         }
         let refreshed = self.tracks.get();
         for (track_id, start) in midi_starts {
@@ -11871,7 +12184,7 @@ impl HirariAmeApp {
         }
         let Some(first) = created.first().copied() else {
             self.set_transport_feedback("No clip pasted".to_owned());
-            return;
+            return false;
         };
         let onsets = refreshed
             .iter()
@@ -11889,6 +12202,7 @@ impl HirariAmeApp {
             message.push_str(&format!(" · {skipped} SKIPPED"));
         }
         self.status.set(message);
+        true
     }
 
     /// Ctrl+V in the arrangement: duplicates the copied clip at the
@@ -11910,7 +12224,7 @@ impl HirariAmeApp {
             return;
         };
         if snapshot.group.len() > 1 {
-            self.paste_clip_group_keyboard(&snapshot);
+            let _ = self.paste_clip_group_keyboard(&snapshot);
             return;
         }
         let Some(core) = self.core.clone() else {
@@ -12510,6 +12824,9 @@ impl App for HirariAmeApp {
                 }
                 "arrange.move_to_playhead" => {
                     let _ = self.move_selected_clips_to_playhead_action();
+                }
+                "arrange.duplicate_to_playhead" => {
+                    let _ = self.duplicate_selected_clips_to_playhead_action();
                 }
                 "arrange.auto_scroll_toggle" => {
                     let _ = self.toggle_arrange_auto_scroll_action();
@@ -13210,6 +13527,15 @@ impl App for HirariAmeApp {
                 return true;
             }
             if modifiers.shift
+                && matches!(key, "v" | "V")
+                && self.workspace_screen.get() == "ARRANGE"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let _ = self.duplicate_selected_clips_to_playhead_action();
+                return true;
+            }
+            if modifiers.shift
                 && matches!(key, "f" | "F")
                 && self.workspace_screen.get() == "MIDI"
                 && !self.show_spotlight.get()
@@ -13288,6 +13614,87 @@ impl App for HirariAmeApp {
                 && !self.close_confirm.get()
             {
                 self.toggle_input_quantize_midi_keyboard();
+                return true;
+            }
+            if modifiers.shift
+                && matches!(key, "u" | "U")
+                && self.workspace_screen.get() == "MIDI"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let _ = self.cycle_groove_template_keyboard();
+                return true;
+            }
+            if modifiers.shift
+                && matches!(key, "u" | "U")
+                && self.workspace_screen.get() == "ARRANGE"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let _ = self.cycle_selected_clip_loop_action();
+                return true;
+            }
+            if modifiers.shift
+                && matches!(key, "Named(Backspace)" | "Named(Delete)")
+                && self.workspace_screen.get() == "MIDI"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let _ = self.delete_selected_groove_keyboard();
+                return true;
+            }
+            if modifiers.shift
+                && matches!(key, "f" | "F")
+                && self.workspace_screen.get() == "ARRANGE"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let _ = self.cycle_selected_clip_fade_shape_action(true);
+                return true;
+            }
+            if modifiers.shift
+                && matches!(key, "g" | "G")
+                && self.workspace_screen.get() == "ARRANGE"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let _ = self.cycle_selected_clip_fade_shape_action(false);
+                return true;
+            }
+            if modifiers.shift
+                && matches!(key, "=" | "+")
+                && self.workspace_screen.get() == "ARRANGE"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let _ = self.selected_audio_clip_process_action("gain_up");
+                return true;
+            }
+            if modifiers.shift
+                && matches!(key, "-" | "_")
+                && self.workspace_screen.get() == "ARRANGE"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let _ = self.selected_audio_clip_process_action("gain_down");
+                return true;
+            }
+            if modifiers.shift
+                && matches!(key, "m" | "M")
+                && self.workspace_screen.get() == "MIDI"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let _ = self.move_selected_notes_to_playhead_keyboard();
+                return true;
+            }
+            if modifiers.shift
+                && matches!(key, "n" | "N")
+                && self.workspace_screen.get() == "MIDI"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let _ = self.duplicate_selected_notes_to_playhead_keyboard();
                 return true;
             }
             if !modifiers.shift
@@ -17380,6 +17787,92 @@ mod keyboard_shortcut_tests {
     }
 
     #[test]
+    fn ctrl_alt_shift_u_cycles_and_backspace_deletes_groove() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        let core = app.core.clone().expect("headless core must exist");
+        let track = core.add_midi_track();
+        assert_ne!(track, 0);
+        for (pitch, beat) in [(60u8, 0.375f64), (64, 1.375), (67, 2.375)] {
+            let start = core.beats_to_samples(beat);
+            let end = core.beats_to_samples(beat + 0.25);
+            core.set_midi_note(track, pitch, 100, start, end - start);
+        }
+        app.workspace_screen.set("MIDI".to_owned());
+        app.piano_track.set(track);
+        app.arrange_snap_division.set(16.0);
+        app.refresh_arrange_state(&core);
+        let combo = ctrl_alt_shift_combo();
+        assert!(press(&mut app, "t", combo));
+        let groove_id = app.groove_selected.get();
+        assert_ne!(groove_id, 0);
+        let groove_name = app.groove_templates.get()[0].name.clone();
+        assert!(press(&mut app, "u", combo));
+        assert_eq!(app.groove_selected.get(), 0);
+        assert_eq!(app.status.get(), "GROOVE NONE");
+        assert!(press(&mut app, "u", combo));
+        assert_eq!(app.groove_selected.get(), groove_id);
+        assert_eq!(app.status.get(), format!("GROOVE {groove_name}"));
+        assert!(press(&mut app, "Named(Backspace)", combo));
+        assert_eq!(app.status.get(), format!("GROOVE DELETED: {groove_name}"));
+        assert!(app.groove_templates.get().is_empty());
+        assert_eq!(app.groove_selected.get(), 0);
+        assert!(press(&mut app, "Named(Backspace)", combo));
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("No groove selected")
+        );
+    }
+
+    #[test]
+    fn ctrl_alt_shift_m_and_n_move_and_duplicate_notes_to_playhead() {
+        let (mut app, core, _track) = app_with_notes(&[60, 64]);
+        let starts = |app: &HirariAmeApp| {
+            let mut values: Vec<f32> = app
+                .piano_notes
+                .get()
+                .iter()
+                .map(|note| note.start_beat)
+                .collect();
+            values.sort_by(|a, b| a.total_cmp(b));
+            values
+        };
+        app.selected_note.set(Some(0));
+        app.selected_notes.set(vec![1]);
+        app.playhead_beats.set(8.0);
+        let combo = ctrl_alt_shift_combo();
+        assert!(press(&mut app, "m", combo));
+        assert_eq!(app.status.get(), "2 NOTES MOVED TO PLAYHEAD @ 8.00 BEATS");
+        let moved = starts(&app);
+        assert!((moved[0] - 8.0).abs() < 0.01);
+        assert!((moved[1] - 9.0).abs() < 0.01);
+        assert_eq!(app.piano_notes.get().len(), 2);
+        core.undo();
+        app.refresh_arrange_state(&core);
+        let restored = starts(&app);
+        assert!((restored[0] - 0.0).abs() < 0.01);
+        assert!((restored[1] - 1.0).abs() < 0.01);
+
+        app.selected_note.set(Some(0));
+        app.selected_notes.set(vec![1]);
+        app.playhead_beats.set(8.0);
+        assert!(press(&mut app, "n", combo));
+        assert_eq!(app.status.get(), "2 NOTES DUPLICATED TO PLAYHEAD");
+        assert_eq!(app.piano_notes.get().len(), 4);
+        let duplicated = starts(&app);
+        assert!(duplicated.iter().any(|beat| (*beat - 8.0).abs() < 0.01));
+        assert!(duplicated.iter().any(|beat| (*beat - 9.0).abs() < 0.01));
+        assert!(
+            app.selected_note.get().is_some(),
+            "pasted copies must be selected after duplicate to playhead"
+        );
+        core.undo();
+        app.refresh_arrange_state(&core);
+        assert_eq!(app.piano_notes.get().len(), 2);
+    }
+
+    #[test]
     fn r_queues_record_toggle_and_ctrl_alt_shift_a_cycles_auto_lane() {
         let (mut app, _core, _track) = app_with_notes(&[60]);
         app.transport_commands.borrow_mut().clear();
@@ -21207,6 +21700,10 @@ mod shell_ux_tests {
             app.status.get(),
             app.transport_feedback.get()
         );
+        assert!(press(&mut app, "=", combo));
+        assert_eq!(app.status.get(), "CLIP GAIN +3 dB");
+        assert!(press(&mut app, "-", combo));
+        assert_eq!(app.status.get(), "CLIP GAIN -3 dB");
         invoke(&mut app, "arrange.audio_gain_plus_3db");
         assert_eq!(app.status.get(), "CLIP GAIN +3 dB");
         invoke(&mut app, "arrange.audio_remove_dc");
@@ -21556,6 +22053,53 @@ mod shell_ux_tests {
             "one undo restores the previous fade: {:?}",
             fades(&app)
         );
+        let combo = KeyModifiers {
+            control: true,
+            alt: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "f", combo));
+        assert_eq!(app.status.get(), "FADE IN SHAPE S-CURVE");
+        assert!(press(&mut app, "g", combo));
+        assert_eq!(app.status.get(), "FADE OUT SHAPE S-CURVE");
+        let shapes = app
+            .tracks
+            .with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|candidate| candidate.id == track)
+                    .and_then(|candidate| candidate.clips.first())
+                    .map(|clip| (clip.fade_in_shape, clip.fade_out_shape))
+            })
+            .expect("clip must still exist");
+        assert_eq!(shapes, (1, 1));
+        assert!(press(&mut app, "u", combo));
+        assert_eq!(app.status.get(), "CLIP LOOP 2×");
+        let loop_count = app
+            .tracks
+            .with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|candidate| candidate.id == track)
+                    .and_then(|candidate| candidate.clips.first())
+                    .map(|clip| clip.loop_count)
+            })
+            .expect("clip must still exist");
+        assert_eq!(loop_count, 2);
+        core.undo();
+        app.refresh_arrange_state(&core);
+        let loop_restored = app
+            .tracks
+            .with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|candidate| candidate.id == track)
+                    .and_then(|candidate| candidate.clips.first())
+                    .map(|clip| clip.loop_count)
+            })
+            .unwrap_or(0);
+        assert_eq!(loop_restored, 1, "one undo restores the loop count");
         let _ = std::fs::remove_file(&path);
     }
 
@@ -21630,6 +22174,26 @@ mod shell_ux_tests {
         let restored = clips(&app);
         assert!((restored[0].2 - before[0].2).abs() < 0.05);
         assert!((restored[1].2 - before[1].2).abs() < 0.05);
+        app.selected_clip.set(Some((restored[0].0, restored[0].1)));
+        app.selected_clips.set(vec![(restored[1].0, restored[1].1)]);
+        app.playhead_beats.set(20.0);
+        assert!(press(&mut app, "v", combo));
+        assert_eq!(app.status.get(), "2 CLIPS DUPLICATED TO PLAYHEAD");
+        let duplicated = clips(&app);
+        assert_eq!(duplicated.len(), 4);
+        assert!(duplicated.iter().any(|clip| (clip.2 - 20.0).abs() < 0.05));
+        assert!(duplicated.iter().any(|clip| (clip.2 - 26.0).abs() < 0.05));
+        core.undo();
+        app.refresh_arrange_state(&core);
+        assert_eq!(clips(&app).len(), 2);
+        let table = HirariAmeApp::build_menu_table(&app.menu_snapshot());
+        assert!(
+            table.iter().any(|(name, items)| name == "Arrange"
+                && items
+                    .iter()
+                    .any(|item| item.action_id == "arrange.duplicate_to_playhead")),
+            "Arrange menu must carry arrange.duplicate_to_playhead"
+        );
         let _ = std::fs::remove_file(&path);
     }
 
