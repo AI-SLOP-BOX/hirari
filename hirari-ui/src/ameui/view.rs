@@ -184,6 +184,8 @@ pub(crate) struct MenuSnapshot {
     pub(crate) selected_track_phase_inverted: bool,
     pub(crate) can_move_track_up: bool,
     pub(crate) can_move_track_down: bool,
+    pub(crate) auto_mode: bool,
+    pub(crate) has_auto_selection: bool,
     pub(crate) mixer_show_hidden: bool,
     pub(crate) hidden_track_count: u32,
     pub(crate) strip_clipboard_empty: bool,
@@ -668,6 +670,12 @@ impl HirariAmeApp {
                 .is_some_and(|track| track.phase_inverted),
             can_move_track_up,
             can_move_track_down,
+            auto_mode: self.auto_mode.get(),
+            has_auto_selection: !effective_auto_points(
+                self.auto_point.get(),
+                &self.auto_points.get(),
+            )
+            .is_empty(),
             mixer_show_hidden: self.mixer_show_hidden.get(),
             hidden_track_count: self
                 .tracks
@@ -904,6 +912,14 @@ impl HirariAmeApp {
                 "Ripple Delete Selected Clips  Shift+Delete",
             )
             .disabled(!snapshot.has_selected_clip || snapshot.arrange_locked),
+            item("arrange.cycle_auto_curve", "Cycle Automation Curve  E").disabled(
+                !snapshot.auto_mode || !snapshot.has_auto_selection || snapshot.arrange_locked,
+            ),
+            item(
+                "arrange.auto_add_point",
+                "Add Automation Point at Playhead  Ctrl+Alt+N",
+            )
+            .disabled(!snapshot.auto_mode || snapshot.arrange_locked),
             item("arrange.auto_scroll_toggle", "Auto-Scroll Playhead")
                 .checked(snapshot.arrange_auto_scroll),
             item(
@@ -1606,6 +1622,7 @@ impl HirariAmeApp {
                     row("A", "Arm / disarm selected track"),
                     row("T", "Tap tempo"),
                     row("I / O", "Set punch in / out"),
+                    row("Shift+I / O", "Set cycle start / end"),
                     row("P", "Toggle punch recording"),
                 ],
             ),
@@ -5839,6 +5856,331 @@ impl HirariAmeApp {
         })
     }
 
+    /// Ctrl/Cmd+Alt+N in ARRANGE automation mode / Arrange menu:
+    /// inserts a point at the playhead with the lane interpolated value,
+    /// selects it, and commits one undo entry.
+    fn add_automation_point_at_playhead_action(&self) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let Some(core) = &self.core else { return false };
+        let track_id = self.auto_track.get();
+        let lane = self.auto_lane.get();
+        if track_id == 0 {
+            self.set_transport_feedback("No automation lane selected".to_owned());
+            return false;
+        }
+        let beat = f64::from(self.playhead_beats.get().max(0.0));
+        let tracks = self.tracks.get();
+        let Some(track) = tracks.iter().find(|track| track.id == track_id) else {
+            self.set_transport_feedback("No automation lane selected".to_owned());
+            return false;
+        };
+        let mut plugin_lane: Option<(u32, u32)> = None;
+        let mut points: Vec<crate::ui_shared::arrange_model::AutomationPoint> = match lane {
+            0 => track.volume_automation.clone(),
+            1 => track.pan_automation.clone(),
+            lane_index => {
+                let Some(lane_data) = track.plugin_automation.get((lane_index - 2) as usize) else {
+                    self.set_transport_feedback("No automation lane selected".to_owned());
+                    return false;
+                };
+                plugin_lane = Some((lane_data.plugin_index, lane_data.parameter_id));
+                lane_data.points.clone()
+            }
+        };
+        if let Some(existing) = points
+            .iter()
+            .position(|point| (f64::from(point.beat) - beat).abs() < 1.0e-3)
+        {
+            self.auto_point.set(Some(existing));
+            self.auto_points.set(Vec::new());
+            self.status.set("AUTOMATION POINT ALREADY HERE".to_owned());
+            return true;
+        }
+        let (lower, upper) = match lane {
+            0 => (0.0_f32, 2.0_f32),
+            1 => (-1.0_f32, 1.0_f32),
+            _ => (0.0_f32, 1.0_f32),
+        };
+        let value = if points.is_empty() {
+            match lane {
+                0 => 1.0,
+                1 => 0.0,
+                _ => 0.0,
+            }
+        } else {
+            points.sort_by(|a, b| a.beat.total_cmp(&b.beat));
+            let beat_f = beat as f32;
+            if let Some(left) = points.iter().rev().find(|point| point.beat <= beat_f) {
+                match points
+                    .iter()
+                    .find(|point| point.beat > left.beat)
+                    .filter(|right| right.beat >= beat_f)
+                {
+                    Some(right) => {
+                        let span = right.beat - left.beat;
+                        let amount = if span > 1.0e-6 {
+                            ((beat_f - left.beat) / span).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        crate::ui_shared::arrange_model::automation_segment_value(
+                            left.value,
+                            right.value,
+                            amount,
+                            left.curve,
+                        )
+                    }
+                    None => left.value,
+                }
+            } else {
+                points[0].value
+            }
+        }
+        .clamp(lower, upper);
+        let insert_index = points
+            .iter()
+            .position(|point| f64::from(point.beat) > beat)
+            .unwrap_or(points.len());
+        points.insert(
+            insert_index,
+            crate::ui_shared::arrange_model::AutomationPoint {
+                beat: beat as f32,
+                value,
+                curve: hirari_core_bridge::project_contracts::Curve::default(),
+            },
+        );
+        let native = crate::ui_shared::arrange_model::pack_automation_points(&points, |beat| {
+            core.beats_to_samples(beat) as f64
+        });
+        core.begin_undo_transaction("Add Automation Point");
+        let accepted = if let Some((plugin_index, parameter_id)) = plugin_lane {
+            core.set_plugin_automation(track_id, plugin_index, parameter_id, native)
+        } else {
+            core.set_automation_data(track_id, lane, native)
+        };
+        if engine_checked(accepted, "Automation edit", |msg| {
+            self.set_transport_feedback(msg)
+        }) {
+            let ended = end_undo_checked(core, "Add automation point", |msg| {
+                self.set_transport_feedback(msg)
+            });
+            self.refresh_arrange_state(core);
+            if ended {
+                self.auto_point.set(Some(insert_index));
+                self.auto_points.set(Vec::new());
+                self.status
+                    .set(format!("AUTOMATION POINT {value:.2} @ {beat:.2} BEATS"));
+            }
+            true
+        } else {
+            abort_undo_checked(core, "Add automation point", |msg| {
+                self.set_transport_feedback(msg)
+            });
+            self.refresh_arrange_state(core);
+            false
+        }
+    }
+
+    /// Alt+Up/Down in ARRANGE automation mode with selected points:
+    /// trims every selected point value by delta inside the active
+    /// lane clamp, in one undo transaction.
+    fn adjust_selected_auto_values_keyboard(&self, delta: f32) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let effective = effective_auto_points(self.auto_point.get(), &self.auto_points.get());
+        if effective.is_empty() {
+            self.set_transport_feedback("No automation point selected".to_owned());
+            return false;
+        }
+        let Some(core) = &self.core else { return false };
+        let track_id = self.auto_track.get();
+        let lane = self.auto_lane.get();
+        let tracks = self.tracks.get();
+        let Some(track) = tracks.iter().find(|track| track.id == track_id) else {
+            self.set_transport_feedback("No automation lane selected".to_owned());
+            return false;
+        };
+        let mut plugin_lane: Option<(u32, u32)> = None;
+        let mut points: Vec<crate::ui_shared::arrange_model::AutomationPoint> = match lane {
+            0 => track.volume_automation.clone(),
+            1 => track.pan_automation.clone(),
+            lane_index => {
+                let Some(lane_data) = track.plugin_automation.get((lane_index - 2) as usize) else {
+                    self.set_transport_feedback("No automation lane selected".to_owned());
+                    return false;
+                };
+                plugin_lane = Some((lane_data.plugin_index, lane_data.parameter_id));
+                lane_data.points.clone()
+            }
+        };
+        if effective.iter().any(|index| *index >= points.len()) {
+            self.set_transport_feedback("No automation point selected".to_owned());
+            return false;
+        }
+        let (lower, upper) = match lane {
+            0 => (0.0_f32, 2.0_f32),
+            1 => (-1.0_f32, 1.0_f32),
+            _ => (0.0_f32, 1.0_f32),
+        };
+        let mut last_value = 0.0_f32;
+        let mut changed = 0usize;
+        for index in &effective {
+            if let Some(point) = points.get_mut(*index) {
+                let next = (point.value + delta).clamp(lower, upper);
+                if (next - point.value).abs() > 1.0e-5 {
+                    point.value = next;
+                    changed += 1;
+                }
+                last_value = next;
+            }
+        }
+        if changed == 0 {
+            self.status.set(
+                if delta > 0.0 {
+                    "AUTOMATION VALUE AT MAXIMUM"
+                } else {
+                    "AUTOMATION VALUE AT MINIMUM"
+                }
+                .to_owned(),
+            );
+            return true;
+        }
+        let native = crate::ui_shared::arrange_model::pack_automation_points(&points, |beat| {
+            core.beats_to_samples(beat) as f64
+        });
+        core.begin_undo_transaction("Adjust Automation Values");
+        let accepted = if let Some((plugin_index, parameter_id)) = plugin_lane {
+            core.set_plugin_automation(track_id, plugin_index, parameter_id, native)
+        } else {
+            core.set_automation_data(track_id, lane, native)
+        };
+        if engine_checked(accepted, "Automation edit", |msg| {
+            self.set_transport_feedback(msg)
+        }) {
+            let ended = end_undo_checked(core, "Automation value", |msg| {
+                self.set_transport_feedback(msg)
+            });
+            self.refresh_arrange_state(core);
+            if ended {
+                self.status.set(if changed == 1 {
+                    format!("AUTOMATION VALUE {last_value:.2}")
+                } else {
+                    format!("{changed} POINTS VALUE ADJUSTED")
+                });
+            }
+            true
+        } else {
+            abort_undo_checked(core, "Automation value", |msg| {
+                self.set_transport_feedback(msg)
+            });
+            self.refresh_arrange_state(core);
+            false
+        }
+    }
+
+    /// E in ARRANGE automation mode / Arrange menu: cycles the curve
+    /// shape of every selected automation point on the active lane
+    /// (Shortcut -> Linear -> Step -> Bezier -> Shortcut) inside one
+    /// undo transaction.
+    fn cycle_selected_auto_curve_action(&self) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let effective = effective_auto_points(self.auto_point.get(), &self.auto_points.get());
+        if effective.is_empty() {
+            self.set_transport_feedback("No automation point selected".to_owned());
+            return false;
+        }
+        let Some(core) = &self.core else { return false };
+        use hirari_core_bridge::project_contracts::Curve;
+        let track_id = self.auto_track.get();
+        let lane = self.auto_lane.get();
+        let tracks = self.tracks.get();
+        let Some(track) = tracks.iter().find(|track| track.id == track_id) else {
+            self.set_transport_feedback("No automation lane selected".to_owned());
+            return false;
+        };
+        let mut plugin_lane: Option<(u32, u32)> = None;
+        let mut points: Vec<crate::ui_shared::arrange_model::AutomationPoint> = match lane {
+            0 => track.volume_automation.clone(),
+            1 => track.pan_automation.clone(),
+            lane_index => {
+                let Some(lane_data) = track.plugin_automation.get((lane_index - 2) as usize) else {
+                    self.set_transport_feedback("No automation lane selected".to_owned());
+                    return false;
+                };
+                plugin_lane = Some((lane_data.plugin_index, lane_data.parameter_id));
+                lane_data.points.clone()
+            }
+        };
+        if effective.iter().any(|index| *index >= points.len()) {
+            self.set_transport_feedback("No automation point selected".to_owned());
+            return false;
+        }
+        let mut next_curve = None;
+        for index in &effective {
+            if let Some(point) = points.get_mut(*index) {
+                let cycled = match point.curve {
+                    Curve::Shortcut(weight) => {
+                        let next = if weight <= -0.25 {
+                            0.0
+                        } else if weight < 0.25 {
+                            0.5
+                        } else {
+                            -0.5
+                        };
+                        Curve::Shortcut(next)
+                    }
+                    Curve::Shaped(_) => Curve::Shortcut(0.0),
+                };
+                point.curve = cycled;
+                next_curve = Some(cycled);
+            }
+        }
+        let Some(next_curve) = next_curve else {
+            self.set_transport_feedback("No automation point selected".to_owned());
+            return false;
+        };
+        let native = crate::ui_shared::arrange_model::pack_automation_points(&points, |beat| {
+            core.beats_to_samples(beat) as f64
+        });
+        core.begin_undo_transaction("Cycle Automation Curve");
+        let accepted = if let Some((plugin_index, parameter_id)) = plugin_lane {
+            core.set_plugin_automation(track_id, plugin_index, parameter_id, native)
+        } else {
+            core.set_automation_data(track_id, lane, native)
+        };
+        if engine_checked(accepted, "Automation edit", |msg| {
+            self.set_transport_feedback(msg)
+        }) {
+            let ended = end_undo_checked(core, "Automation curve", |msg| {
+                self.set_transport_feedback(msg)
+            });
+            self.refresh_arrange_state(core);
+            if ended {
+                let name = crate::ui_shared::arrange_model::curve_shape_name(next_curve);
+                self.status.set(if effective.len() == 1 {
+                    format!("AUTOMATION CURVE {name}")
+                } else {
+                    format!("{} POINTS CURVE {name}", effective.len())
+                });
+            }
+            true
+        } else {
+            abort_undo_checked(core, "Automation curve", |msg| {
+                self.set_transport_feedback(msg)
+            });
+            self.refresh_arrange_state(core);
+            false
+        }
+    }
+
     fn set_cycle_from_selection_action(&self) -> bool {
         let Some((start, end)) = self.selected_clip_bounds() else {
             self.set_transport_feedback("No clip selected".to_owned());
@@ -6203,6 +6545,43 @@ impl HirariAmeApp {
         };
         self.toggle_ctx_clip_lock(track_id, clip_id);
         true
+    }
+
+    /// Shift+I / Shift+O: set the cycle start or end locator at the
+    /// playhead (opening a four-beat default span when the other
+    /// locator would invert the range).
+    fn set_cycle_locator_keyboard(&self, start: bool) {
+        let playhead = f64::from(self.playhead_beats.get());
+        if !playhead.is_finite() || playhead < 0.0 {
+            return;
+        }
+        let current_start = f64::from(self.cycle_start_beats.get());
+        let current_end = f64::from(self.cycle_end_beats.get());
+        let (new_start, new_end) = if start {
+            if current_end > playhead + 1.0e-4 {
+                (playhead, current_end)
+            } else {
+                (playhead, playhead + 4.0)
+            }
+        } else if current_start < playhead - 1.0e-4 {
+            (current_start, playhead)
+        } else {
+            ((playhead - 4.0).max(0.0), playhead)
+        };
+        let Some(core) = &self.core else { return };
+        if core.set_cycle_range(
+            core.beats_to_samples(new_start),
+            core.beats_to_samples(new_end),
+            true,
+        ) {
+            self.loop_enabled.set(true);
+            self.cycle_start_beats.set(new_start as f32);
+            self.cycle_end_beats.set(new_end as f32);
+            self.status
+                .set(format!("CYCLE RANGE {new_start:.2}–{new_end:.2}"));
+        } else {
+            self.set_transport_feedback("Set loop range FAILED".to_owned());
+        }
     }
 
     /// I / O keys: set the punch-in or punch-out locator at the
@@ -7031,29 +7410,84 @@ impl HirariAmeApp {
             self.set_transport_feedback("MIDI edit FAILED".to_owned());
             return;
         }
-        let Some(index) = self.selected_note.get() else {
-            self.set_transport_feedback("No note selected".to_owned());
-            return;
-        };
         let track_id = self.piano_track.get();
-        let mut notes = self.piano_notes.get();
-        let Some(note) = notes.get_mut(index) else {
-            self.set_transport_feedback("No note selected".to_owned());
-            return;
-        };
-        if track_id == 0 || note.track_id != track_id {
+        if track_id == 0 {
             self.set_transport_feedback("No note selected".to_owned());
             return;
         }
-        let step = f64::from(self.clipboard_snap_step());
-        let snapped = ((f64::from(note.start_beat) / step).round() * step) as f32;
-        if (snapped - note.start_beat).abs() < 0.001 {
+        let existing = self.piano_notes.get();
+        let valid: Vec<usize> = self
+            .keyboard_effective_selected_notes()
+            .into_iter()
+            .filter(|index| *index < existing.len() && existing[*index].track_id == track_id)
+            .collect();
+        if valid.is_empty() {
+            self.set_transport_feedback("No note selected".to_owned());
+            return;
+        }
+        let step = self.clipboard_snap_step();
+        let mut notes = existing.clone();
+        let mut changed = 0usize;
+        for index in &valid {
+            let before = notes[*index].start_beat;
+            let after = crate::ui_shared::arrange_model::snap_beats(before, step).max(0.0);
+            if (after - before).abs() > 0.0001 {
+                notes[*index].start_beat = after;
+                changed += 1;
+            }
+        }
+        if changed == 0 {
             self.status.set("NOTE ALREADY QUANTIZED".to_owned());
             return;
         }
-        note.start_beat = snapped;
+        let expected: Vec<(usize, PianoNote)> = valid
+            .iter()
+            .map(|index| (*index, notes[*index].clone()))
+            .collect();
+        let primary_before = self.selected_note.get();
+        let extras_before = self.selected_notes.get();
         if self.keyboard_replace_notes(notes) {
-            self.status.set("NOTE QUANTIZED".to_owned());
+            let republished = self.piano_notes.get();
+            let mut claimed = vec![false; republished.len()];
+            let mut mapping: Vec<(usize, Option<usize>)> = Vec::new();
+            for (old_index, want) in &expected {
+                let hit = republished.iter().enumerate().find(|(index, note)| {
+                    !claimed[*index]
+                        && note.track_id == want.track_id
+                        && note.pitch == want.pitch
+                        && note.velocity == want.velocity
+                        && note.articulation == want.articulation
+                        && (note.start_beat - want.start_beat).abs() < 0.01
+                        && (note.length_beats - want.length_beats).abs() < 0.01
+                });
+                let new_index = if let Some((index, _)) = hit {
+                    claimed[index] = true;
+                    Some(index)
+                } else {
+                    None
+                };
+                mapping.push((*old_index, new_index));
+            }
+            let relocate = |old: usize| {
+                mapping
+                    .iter()
+                    .find(|(index, _)| *index == old)
+                    .and_then(|(_, new)| *new)
+            };
+            self.selected_note
+                .set(primary_before.and_then(relocate).or(primary_before));
+            let mut extras: Vec<usize> = extras_before
+                .iter()
+                .filter_map(|old| relocate(*old))
+                .collect();
+            extras.sort_unstable();
+            extras.dedup();
+            self.selected_notes.set(extras);
+            self.status.set(if changed == 1 {
+                "NOTE QUANTIZED".to_owned()
+            } else {
+                format!("{changed} NOTES QUANTIZED")
+            });
         }
     }
 
@@ -9580,6 +10014,12 @@ impl App for HirariAmeApp {
                 "arrange.ripple_delete" => {
                     let _ = self.ripple_delete_selected_clips_action();
                 }
+                "arrange.cycle_auto_curve" => {
+                    let _ = self.cycle_selected_auto_curve_action();
+                }
+                "arrange.auto_add_point" => {
+                    let _ = self.add_automation_point_at_playhead_action();
+                }
                 "track.show_all_hidden" => {
                     let _ = self.show_all_hidden_tracks_action();
                 }
@@ -9973,6 +10413,12 @@ impl App for HirariAmeApp {
                 "Named(Down)" | "Named(Right)" => {
                     let _ = self.undo_history_step(1);
                 }
+                "Named(Home)" => {
+                    let _ = self.undo_history_step(-(i64::MAX / 2));
+                }
+                "Named(End)" => {
+                    let _ = self.undo_history_step(i64::MAX / 2);
+                }
                 _ => {}
             }
             return true;
@@ -10084,6 +10530,38 @@ impl App for HirariAmeApp {
                 self.quantize_strength.set(next);
                 self.status
                     .set(format!("QUANTIZE STRENGTH {}%", STRENGTHS[next as usize]));
+                return true;
+            }
+            if matches!(key, "n" | "N")
+                && !modifiers.shift
+                && self.workspace_screen.get() == "ARRANGE"
+                && self.auto_mode.get()
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let _ = self.add_automation_point_at_playhead_action();
+                return true;
+            }
+            if matches!(key, "e" | "E")
+                && !modifiers.shift
+                && self.workspace_screen.get() == "MIDI"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                use crate::ameui::shell::draw_piano::{
+                    cycle_piano_note_expression_parameter, piano_note_expression_parameter_label,
+                };
+                let parameter = cycle_piano_note_expression_parameter();
+                self.status.set(format!(
+                    "NOTE EXPRESSION {}",
+                    piano_note_expression_parameter_label(parameter)
+                ));
+                self.dirty_piano.set((
+                    self.piano_track.get(),
+                    self.dirty_piano.get().1.wrapping_add(1),
+                ));
+                self.piano_scene_revision
+                    .set(self.piano_scene_revision.get().wrapping_add(1));
                 return true;
             }
             if matches!(key, "l" | "L")
@@ -10507,6 +10985,12 @@ impl App for HirariAmeApp {
                 return true;
             }
             let delta = if key == "Named(Up)" { 0.05 } else { -0.05 };
+            if self.auto_mode.get()
+                && !effective_auto_points(self.auto_point.get(), &self.auto_points.get()).is_empty()
+            {
+                let _ = self.adjust_selected_auto_values_keyboard(delta);
+                return true;
+            }
             let _ = self.adjust_selected_clip_gain_action(delta);
             return true;
         }
@@ -10724,6 +11208,26 @@ impl App for HirariAmeApp {
             return true;
         }
         match key {
+            "i" | "I" if modifiers.shift => {
+                self.set_cycle_locator_keyboard(true);
+                true
+            }
+            "o" | "O" if modifiers.shift => {
+                self.set_cycle_locator_keyboard(false);
+                true
+            }
+            "e" | "E" => {
+                if self.workspace_screen.get() == "ARRANGE"
+                    && self.auto_mode.get()
+                    && !self.show_spotlight.get()
+                    && !self.close_confirm.get()
+                {
+                    let _ = self.cycle_selected_auto_curve_action();
+                    true
+                } else {
+                    false
+                }
+            }
             "i" | "I" => {
                 self.set_punch_point_keyboard(true);
                 true
@@ -12301,6 +12805,36 @@ mod keyboard_shortcut_tests {
     }
 
     #[test]
+    fn shift_q_quantizes_every_selected_note_start() {
+        let (mut app, _core, _track) = app_with_notes(&[60, 64]);
+        app.arrange_snap_division.set(16.0);
+        let mut notes = app.piano_notes.get();
+        notes[0].start_beat = 0.13;
+        notes[1].start_beat = 1.13;
+        app.piano_notes.set(notes);
+        app.selected_note.set(Some(0));
+        app.selected_notes.set(vec![1]);
+        let shift = KeyModifiers {
+            shift: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "q", shift));
+        assert_eq!(app.status.get(), "2 NOTES QUANTIZED");
+        let starts: Vec<f32> = app
+            .piano_notes
+            .get()
+            .iter()
+            .map(|note| note.start_beat)
+            .collect();
+        assert!(
+            (starts[0] - 0.25).abs() < 0.001 && (starts[1] - 1.25).abs() < 0.001,
+            "both selected note starts snap to the 16th grid: {starts:?}"
+        );
+        assert!(app.selected_note.get().is_some());
+        assert_eq!(app.selected_notes.get().len(), 1);
+    }
+
+    #[test]
     fn ctrl_shift_q_quantizes_note_ends() {
         let (mut app, _core, _track) = app_with_notes(&[60]);
         app.arrange_snap_division.set(16.0);
@@ -12641,6 +13175,33 @@ mod keyboard_shortcut_tests {
         ));
         assert_eq!(engine_pitches(&core), vec![64, 73, 80]);
         assert_eq!(app.status.get(), "2 NOTES TRANSPOSED +12");
+    }
+
+    #[test]
+    fn shift_i_o_set_the_cycle_locators_at_the_playhead() {
+        let (mut app, core, _track) = app_with_notes(&[60]);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        let shift = KeyModifiers {
+            shift: true,
+            ..Default::default()
+        };
+        app.playhead_beats.set(2.0);
+        assert!(press(&mut app, "i", shift));
+        assert!((app.cycle_start_beats.get() - 2.0).abs() < 0.01);
+        assert!((app.cycle_end_beats.get() - 6.0).abs() < 0.01);
+        assert_eq!(core.cycle_start_sample(), core.beats_to_samples(2.0));
+        assert_eq!(app.status.get(), "CYCLE RANGE 2.00–6.00");
+        app.playhead_beats.set(8.0);
+        assert!(press(&mut app, "o", shift));
+        assert!((app.cycle_start_beats.get() - 2.0).abs() < 0.01);
+        assert!((app.cycle_end_beats.get() - 8.0).abs() < 0.01);
+        assert_eq!(app.status.get(), "CYCLE RANGE 2.00–8.00");
+        assert!(app.loop_enabled.get());
+        app.playhead_beats.set(0.5);
+        assert!(press(&mut app, "o", shift));
+        assert!((app.cycle_start_beats.get() - 0.0).abs() < 0.01);
+        assert!((app.cycle_end_beats.get() - 0.5).abs() < 0.01);
+        assert_eq!(app.status.get(), "CYCLE RANGE 0.00–0.50");
     }
 
     #[test]
@@ -16405,6 +16966,8 @@ mod shell_ux_tests {
             "arrange.reset_clip_trim",
             "arrange.fill_cycle",
             "arrange.ripple_delete",
+            "arrange.cycle_auto_curve",
+            "arrange.auto_add_point",
             "arrange.zoom_cycle",
             "arrange.delete_marker",
             "arrange.auto_scroll_toggle",
@@ -18012,6 +18575,208 @@ mod shell_ux_tests {
         );
         assert!(app.arrange_zoom.get() > 1.0);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn e_cycles_automation_point_curves_on_the_active_lane() {
+        use hirari_core_bridge::project_contracts::Curve;
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        let mut native = Vec::new();
+        for (beat, value, curve) in [(0.0, 0.75, 0.5), (2.0, 1.0, -0.25), (4.0, 1.25, 0.25)] {
+            native.extend_from_slice(&[core.beats_to_samples(beat) as f64, value, curve]);
+        }
+        assert!(core.set_automation_data(track, 0, native));
+        app.refresh_arrange_state(&core);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        app.auto_mode.set(true);
+        app.auto_track.set(track);
+        app.auto_lane.set(0);
+        app.auto_point.set(Some(1));
+        app.auto_points.set(Vec::new());
+        assert!(press(&mut app, "e", KeyModifiers::default()));
+        assert_eq!(app.status.get(), "AUTOMATION CURVE Shortcut (0.00)");
+        assert!(
+            app.tracks.with(|tracks| tracks
+                .iter()
+                .find(|t| t.id == track)
+                .is_some_and(|t| t.volume_automation[1].curve == Curve::Shortcut(0.0))),
+            "E advances the selected automation point to zero curvature"
+        );
+        assert!(press(&mut app, "e", KeyModifiers::default()));
+        assert_eq!(app.status.get(), "AUTOMATION CURVE Shortcut (0.50)");
+        assert!(
+            app.tracks.with(|tracks| tracks
+                .iter()
+                .find(|t| t.id == track)
+                .is_some_and(|t| t.volume_automation[1].curve == Curve::Shortcut(0.5))),
+            "second press reaches the positive curvature"
+        );
+        app.auto_points.set(vec![2]);
+        assert!(press(&mut app, "e", KeyModifiers::default()));
+        assert_eq!(app.status.get(), "2 POINTS CURVE Shortcut (-0.50)");
+        assert!(
+            app.tracks.with(
+                |tracks| tracks
+                    .iter()
+                    .find(|t| t.id == track)
+                    .is_some_and(|t| t.volume_automation[1].curve == Curve::Shortcut(-0.5)
+                        && t.volume_automation[2].curve == Curve::Shortcut(-0.5))
+            ),
+            "both selected points cycle together and round-trip through the core"
+        );
+        core.undo();
+        app.refresh_arrange_state(&core);
+        assert!(
+            app.tracks.with(
+                |tracks| tracks
+                    .iter()
+                    .find(|t| t.id == track)
+                    .is_some_and(|t| t.volume_automation[1].curve == Curve::Shortcut(0.5)
+                        && t.volume_automation[2].curve == Curve::Shortcut(0.25))
+            ),
+            "one undo restores the previous point curves"
+        );
+    }
+
+    #[test]
+    fn ctrl_alt_n_adds_an_automation_point_at_the_playhead() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        let mut native = Vec::new();
+        for (beat, value, curve) in [(0.0, 0.5, 0.0), (2.0, 1.5, 0.0)] {
+            native.extend_from_slice(&[core.beats_to_samples(beat) as f64, value, curve]);
+        }
+        assert!(core.set_automation_data(track, 0, native));
+        app.refresh_arrange_state(&core);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        app.auto_mode.set(true);
+        app.auto_track.set(track);
+        app.auto_lane.set(0);
+        app.playhead_beats.set(1.0);
+        let ctrl_alt = KeyModifiers {
+            control: true,
+            alt: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "n", ctrl_alt));
+        assert_eq!(app.status.get(), "AUTOMATION POINT 1.00 @ 1.00 BEATS");
+        assert!(
+            app.tracks.with(
+                |tracks| tracks.iter().find(|t| t.id == track).is_some_and(|t| t
+                    .volume_automation
+                    .len()
+                    == 3
+                    && (t.volume_automation[1].beat - 1.0).abs() < 0.01
+                    && (t.volume_automation[1].value - 1.0).abs() < 0.01)
+            ),
+            "N inserts the interpolated point at the playhead"
+        );
+        assert_eq!(app.auto_point.get(), Some(1));
+        assert!(press(&mut app, "n", ctrl_alt));
+        assert_eq!(app.status.get(), "AUTOMATION POINT ALREADY HERE");
+        core.undo();
+        app.refresh_arrange_state(&core);
+        assert!(
+            app.tracks.with(|tracks| tracks
+                .iter()
+                .find(|t| t.id == track)
+                .is_some_and(|t| t.volume_automation.len() == 2)),
+            "one undo removes the inserted automation point"
+        );
+    }
+
+    #[test]
+    fn alt_up_down_adjusts_selected_automation_values() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        let mut native = Vec::new();
+        for (beat, value, curve) in [(0.0, 0.75, 0.5), (2.0, 1.0, 0.0)] {
+            native.extend_from_slice(&[core.beats_to_samples(beat) as f64, value, curve]);
+        }
+        assert!(core.set_automation_data(track, 0, native));
+        app.refresh_arrange_state(&core);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        app.auto_mode.set(true);
+        app.auto_track.set(track);
+        app.auto_lane.set(0);
+        app.auto_point.set(Some(1));
+        app.auto_points.set(Vec::new());
+        let alt_up = KeyModifiers {
+            alt: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "Named(Up)", alt_up));
+        assert_eq!(app.status.get(), "AUTOMATION VALUE 1.05");
+        assert!(
+            app.tracks.with(
+                |tracks| tracks.iter().find(|t| t.id == track).is_some_and(|t| (t
+                    .volume_automation[1]
+                    .value
+                    - 1.05)
+                    .abs()
+                    < 1.0e-4)
+            ),
+            "Alt+Up raises the selected automation point value"
+        );
+        assert!(press(&mut app, "Named(Down)", alt_up));
+        assert_eq!(app.status.get(), "AUTOMATION VALUE 1.00");
+        app.auto_points.set(vec![0]);
+        assert!(press(&mut app, "Named(Up)", alt_up));
+        assert_eq!(app.status.get(), "2 POINTS VALUE ADJUSTED");
+    }
+
+    #[test]
+    fn ctrl_alt_e_cycles_note_expression_parameter() {
+        use crate::ameui::shell::draw_piano::{
+            piano_note_expression_parameter, set_piano_note_expression_parameter,
+        };
+        use hirari_core_bridge::mpe::NoteExpressionParameter;
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("MIDI".to_owned());
+        set_piano_note_expression_parameter(NoteExpressionParameter::Pitch);
+        let ctrl_alt = KeyModifiers {
+            control: true,
+            alt: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "e", ctrl_alt));
+        assert_eq!(
+            piano_note_expression_parameter(),
+            NoteExpressionParameter::Pressure
+        );
+        assert_eq!(app.status.get(), "NOTE EXPRESSION PRESSURE");
+        assert!(press(&mut app, "e", ctrl_alt));
+        assert_eq!(
+            piano_note_expression_parameter(),
+            NoteExpressionParameter::Timbre
+        );
+        assert!(press(&mut app, "e", ctrl_alt));
+        assert_eq!(
+            piano_note_expression_parameter(),
+            NoteExpressionParameter::Controller(74)
+        );
+        assert_eq!(app.status.get(), "NOTE EXPRESSION CC74");
+        assert!(press(&mut app, "e", ctrl_alt));
+        assert_eq!(
+            piano_note_expression_parameter(),
+            NoteExpressionParameter::Pitch
+        );
+        assert_eq!(app.status.get(), "NOTE EXPRESSION PITCH");
     }
 
     #[test]
