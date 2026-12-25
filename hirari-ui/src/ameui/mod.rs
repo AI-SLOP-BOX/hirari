@@ -974,6 +974,16 @@ enum TransportCommand {
 /// duplicating, so a moved/deleted source fails instead of pasting
 /// stale geometry.
 #[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ArrangeClipClipboardEntry {
+    pub(crate) track_id: u32,
+    pub(crate) clip_id: i32,
+    pub(crate) is_midi: bool,
+    pub(crate) midi_onsets: Option<(u64, u64)>,
+    pub(crate) start_beat: f32,
+    pub(crate) len_beats: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ArrangeClipClipboard {
     pub(crate) track_id: u32,
     pub(crate) clip_id: i32,
@@ -981,6 +991,7 @@ pub(crate) struct ArrangeClipClipboard {
     pub(crate) midi_onsets: Option<(u64, u64)>,
     pub(crate) start_beat: f32,
     pub(crate) len_beats: f32,
+    pub(crate) group: Vec<ArrangeClipClipboardEntry>,
 }
 
 /// Copied channel-strip settings (track-header "Copy Strip Settings"):

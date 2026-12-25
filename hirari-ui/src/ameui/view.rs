@@ -5984,6 +5984,142 @@ impl HirariAmeApp {
         }
     }
 
+    /// Alt+Left/Right in ARRANGE automation mode with selected points:
+    /// shifts every selected point beat by one snap step (clamped at 0),
+    /// refusing when the target beat collides with an unselected point,
+    /// inside one undo transaction.
+    fn nudge_selected_auto_beats_keyboard(&self, direction: f32) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let effective = effective_auto_points(self.auto_point.get(), &self.auto_points.get());
+        if effective.is_empty() {
+            self.set_transport_feedback("No automation point selected".to_owned());
+            return false;
+        }
+        let Some(core) = &self.core else { return false };
+        let track_id = self.auto_track.get();
+        let lane = self.auto_lane.get();
+        let tracks = self.tracks.get();
+        let Some(track) = tracks.iter().find(|track| track.id == track_id) else {
+            self.set_transport_feedback("No automation lane selected".to_owned());
+            return false;
+        };
+        let mut plugin_lane: Option<(u32, u32)> = None;
+        let mut points: Vec<crate::ui_shared::arrange_model::AutomationPoint> = match lane {
+            0 => track.volume_automation.clone(),
+            1 => track.pan_automation.clone(),
+            lane_index => {
+                let Some(lane_data) = track.plugin_automation.get((lane_index - 2) as usize) else {
+                    self.set_transport_feedback("No automation lane selected".to_owned());
+                    return false;
+                };
+                plugin_lane = Some((lane_data.plugin_index, lane_data.parameter_id));
+                lane_data.points.clone()
+            }
+        };
+        if effective.iter().any(|index| *index >= points.len()) {
+            self.set_transport_feedback("No automation point selected".to_owned());
+            return false;
+        }
+        let step = f32::from(self.clipboard_snap_step()) * direction;
+        let mut targets: Vec<(usize, f32)> = Vec::new();
+        for index in &effective {
+            let target = (points[*index].beat + step).max(0.0);
+            if (target - points[*index].beat).abs() < 1.0e-5 {
+                continue;
+            }
+            let collision = points.iter().enumerate().any(|(other_index, other)| {
+                !effective.contains(&other_index) && (other.beat - target).abs() < 0.01
+            });
+            if collision {
+                self.status.set("AUTOMATION BEAT OCCUPIED".to_owned());
+                return true;
+            }
+            targets.push((*index, target));
+        }
+        if targets.is_empty() {
+            self.status.set(
+                if direction < 0.0 {
+                    "AUTOMATION AT START"
+                } else {
+                    "AUTOMATION NUDGE"
+                }
+                .to_owned(),
+            );
+            return true;
+        }
+        let expected: Vec<(f32, f32)> = targets
+            .iter()
+            .map(|(index, target)| (*target, points[*index].value))
+            .collect();
+        for (index, target) in &targets {
+            points[*index].beat = *target;
+        }
+        let native = crate::ui_shared::arrange_model::pack_automation_points(&points, |beat| {
+            core.beats_to_samples(beat) as f64
+        });
+        core.begin_undo_transaction("Nudge Automation Points");
+        let accepted = if let Some((plugin_index, parameter_id)) = plugin_lane {
+            core.set_plugin_automation(track_id, plugin_index, parameter_id, native)
+        } else {
+            core.set_automation_data(track_id, lane, native)
+        };
+        if engine_checked(accepted, "Automation edit", |msg| {
+            self.set_transport_feedback(msg)
+        }) {
+            let ended = end_undo_checked(core, "Automation nudge", |msg| {
+                self.set_transport_feedback(msg)
+            });
+            self.refresh_arrange_state(core);
+            if ended {
+                let refreshed = self.tracks.get();
+                let lane_points: Vec<crate::ui_shared::arrange_model::AutomationPoint> = refreshed
+                    .iter()
+                    .find(|track| track.id == track_id)
+                    .map(|track| match lane {
+                        0 => track.volume_automation.clone(),
+                        1 => track.pan_automation.clone(),
+                        lane_index => track
+                            .plugin_automation
+                            .get((lane_index - 2) as usize)
+                            .map(|lane_data| lane_data.points.clone())
+                            .unwrap_or_default(),
+                    })
+                    .unwrap_or_default();
+                let mut located: Vec<usize> = Vec::new();
+                for (beat, value) in &expected {
+                    if let Some(index) = lane_points.iter().position(|point| {
+                        (point.beat - beat).abs() < 0.02 && (point.value - value).abs() < 1.0e-4
+                    }) {
+                        if !located.contains(&index) {
+                            located.push(index);
+                        }
+                    }
+                }
+                if let Some(primary) = located.first().copied() {
+                    self.auto_point.set(Some(primary));
+                    self.auto_points
+                        .set(located.iter().skip(1).copied().collect());
+                }
+                let moved = targets.len();
+                self.status.set(if moved == 1 {
+                    format!("AUTOMATION BEAT {:.2}", targets[0].1)
+                } else {
+                    format!("{moved} POINTS MOVED {step:+.2} BEATS")
+                });
+            }
+            true
+        } else {
+            abort_undo_checked(core, "Automation nudge", |msg| {
+                self.set_transport_feedback(msg)
+            });
+            self.refresh_arrange_state(core);
+            false
+        }
+    }
+
     /// Alt+Up/Down in ARRANGE automation mode with selected points:
     /// trims every selected point value by delta inside the active
     /// lane clamp, in one undo transaction.
@@ -6661,40 +6797,69 @@ impl HirariAmeApp {
             self.set_transport_feedback("Arrange is locked".to_owned());
             return false;
         }
-        let Some((track_id, clip_id)) = self.selected_clip.get() else {
+        let effective = self.effective_selected_clips();
+        if effective.is_empty() {
             self.set_transport_feedback("No clip selected".to_owned());
-            return false;
-        };
-        let Some((gain, locked)) = self.tracks.with(|tracks| {
-            tracks
-                .iter()
-                .find(|track| track.id == track_id)
-                .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
-                .map(|clip| (clip.gain, clip.locked))
-        }) else {
-            self.set_transport_feedback("No clip selected".to_owned());
-            return false;
-        };
-        if locked {
-            self.set_transport_feedback("Selected clip is locked".to_owned());
             return false;
         }
-        if (gain - 1.0).abs() < 1.0e-5 {
-            self.status.set("CLIP GAIN UNITY".to_owned());
+        let tracks = self.tracks.get();
+        let mut plans: Vec<(u32, u32)> = Vec::new();
+        let mut skipped = 0usize;
+        let mut already = 0usize;
+        for (track_id, clip_id) in &effective {
+            let Some(clip) = tracks
+                .iter()
+                .find(|track| track.id == *track_id)
+                .and_then(|track| track.clips.iter().find(|clip| clip.id == *clip_id))
+            else {
+                continue;
+            };
+            if clip.locked {
+                skipped += 1;
+                continue;
+            }
+            if (clip.gain - 1.0).abs() < 1.0e-5 {
+                already += 1;
+                continue;
+            }
+            plans.push((*track_id, clip.id as u32));
+        }
+        if plans.is_empty() {
+            if already > 0 {
+                self.status.set(if already == 1 {
+                    "CLIP GAIN UNITY".to_owned()
+                } else {
+                    format!("{already} CLIPS GAIN UNITY")
+                });
+            } else if skipped > 0 {
+                self.set_transport_feedback("Selected clips are locked".to_owned());
+            } else {
+                self.set_transport_feedback("No clip selected".to_owned());
+            }
             return true;
         }
         let Some(core) = &self.core else { return false };
         core.begin_undo_transaction("Reset Clip Gain");
-        if core.set_region_gain(track_id, clip_id as u32, 1.0) {
-            let _ = core.end_undo_transaction();
-            self.refresh_arrange_state(core);
-            self.status.set("CLIP GAIN RESET".to_owned());
-            true
-        } else {
-            let _ = core.abort_undo_transaction();
-            self.set_transport_feedback("CLIP GAIN RESET REJECTED".to_owned());
-            false
+        for (track_id, clip_id) in &plans {
+            if !core.set_region_gain(*track_id, *clip_id, 1.0) {
+                let _ = core.abort_undo_transaction();
+                self.refresh_arrange_state(core);
+                self.set_transport_feedback("CLIP GAIN RESET REJECTED".to_owned());
+                return false;
+            }
         }
+        let _ = core.end_undo_transaction();
+        self.refresh_arrange_state(core);
+        let mut message = if plans.len() == 1 && effective.len() == 1 {
+            "CLIP GAIN RESET".to_owned()
+        } else {
+            format!("{} CLIPS GAIN RESET", plans.len())
+        };
+        if skipped > 0 {
+            message.push_str(&format!(" · {skipped} SKIPPED"));
+        }
+        self.status.set(message);
+        true
     }
 
     /// Arrange menu / context clip reset: clears both fade handles
@@ -6704,44 +6869,69 @@ impl HirariAmeApp {
             self.set_transport_feedback("Arrange is locked".to_owned());
             return false;
         }
-        let Some((track_id, clip_id)) = self.selected_clip.get() else {
+        let effective = self.effective_selected_clips();
+        if effective.is_empty() {
             self.set_transport_feedback("No clip selected".to_owned());
             return false;
-        };
-        let Some((midi, fade_in, fade_out, locked)) = self.tracks.with(|tracks| {
-            tracks
+        }
+        let tracks = self.tracks.get();
+        let mut plans: Vec<(u32, u32)> = Vec::new();
+        let mut skipped = 0usize;
+        let mut already = 0usize;
+        for (track_id, clip_id) in &effective {
+            let Some(clip) = tracks
                 .iter()
-                .find(|track| track.id == track_id)
-                .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
-                .map(|clip| (clip.midi, clip.fade_in, clip.fade_out, clip.locked))
-        }) else {
-            self.set_transport_feedback("No clip selected".to_owned());
-            return false;
-        };
-        if midi || clip_id <= 0 {
-            self.set_transport_feedback("Clip fades support audio clips".to_owned());
-            return false;
+                .find(|track| track.id == *track_id)
+                .and_then(|track| track.clips.iter().find(|clip| clip.id == *clip_id))
+            else {
+                continue;
+            };
+            if clip.midi || clip.id <= 0 || clip.locked {
+                skipped += 1;
+                continue;
+            }
+            if clip.fade_in.abs() < 1.0e-5 && clip.fade_out.abs() < 1.0e-5 {
+                already += 1;
+                continue;
+            }
+            plans.push((*track_id, clip.id as u32));
         }
-        if locked {
-            self.set_transport_feedback("Selected clip is locked".to_owned());
-            return false;
-        }
-        if fade_in.abs() < 1.0e-5 && fade_out.abs() < 1.0e-5 {
-            self.status.set("CLIP FADES ALREADY CLEAR".to_owned());
+        if plans.is_empty() {
+            if already > 0 {
+                self.status.set(if already == 1 {
+                    "CLIP FADES ALREADY CLEAR".to_owned()
+                } else {
+                    format!("{already} CLIPS FADES ALREADY CLEAR")
+                });
+            } else if skipped > 0 {
+                self.set_transport_feedback("Clip fades support audio clips".to_owned());
+            } else {
+                self.set_transport_feedback("No clip selected".to_owned());
+            }
             return true;
         }
         let Some(core) = &self.core else { return false };
         core.begin_undo_transaction("Reset Clip Fades");
-        if core.set_region_fades(track_id, clip_id as u32, 0.0, 0.0) {
-            let _ = core.end_undo_transaction();
-            self.refresh_arrange_state(core);
-            self.status.set("CLIP FADES RESET".to_owned());
-            true
-        } else {
-            let _ = core.abort_undo_transaction();
-            self.set_transport_feedback("CLIP FADES RESET REJECTED".to_owned());
-            false
+        for (track_id, clip_id) in &plans {
+            if !core.set_region_fades(*track_id, *clip_id, 0.0, 0.0) {
+                let _ = core.abort_undo_transaction();
+                self.refresh_arrange_state(core);
+                self.set_transport_feedback("CLIP FADES RESET REJECTED".to_owned());
+                return false;
+            }
         }
+        let _ = core.end_undo_transaction();
+        self.refresh_arrange_state(core);
+        let mut message = if plans.len() == 1 && effective.len() == 1 {
+            "CLIP FADES RESET".to_owned()
+        } else {
+            format!("{} CLIPS FADES RESET", plans.len())
+        };
+        if skipped > 0 {
+            message.push_str(&format!(" · {skipped} SKIPPED"));
+        }
+        self.status.set(message);
+        true
     }
 
     /// Arrange menu / context clip loop: cycles 1 -> 2 -> 4 -> 1 for
@@ -6751,50 +6941,76 @@ impl HirariAmeApp {
             self.set_transport_feedback("Arrange is locked".to_owned());
             return false;
         }
-        let Some((track_id, clip_id)) = self.selected_clip.get() else {
+        let effective = self.effective_selected_clips();
+        if effective.is_empty() {
             self.set_transport_feedback("No clip selected".to_owned());
             return false;
-        };
-        let Some((midi, loop_count, locked)) = self.tracks.with(|tracks| {
-            tracks
+        }
+        let tracks = self.tracks.get();
+        let mut plans: Vec<(u32, u32, u32)> = Vec::new();
+        let mut skipped = 0usize;
+        for (track_id, clip_id) in &effective {
+            let Some(clip) = tracks
                 .iter()
-                .find(|track| track.id == track_id)
-                .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
-                .map(|clip| (clip.midi, clip.loop_count, clip.locked))
-        }) else {
-            self.set_transport_feedback("No clip selected".to_owned());
-            return false;
-        };
-        if midi || clip_id <= 0 {
-            self.set_transport_feedback("Clip loops support audio clips".to_owned());
+                .find(|track| track.id == *track_id)
+                .and_then(|track| track.clips.iter().find(|clip| clip.id == *clip_id))
+            else {
+                continue;
+            };
+            if clip.midi || clip.id <= 0 || clip.locked {
+                skipped += 1;
+                continue;
+            }
+            let next = match clip.loop_count {
+                0 | 1 => 2,
+                2 => 4,
+                _ => 1,
+            };
+            plans.push((*track_id, clip.id as u32, next));
+        }
+        if plans.is_empty() {
+            self.set_transport_feedback(
+                if skipped > 0 {
+                    "Selected clips are locked or not audio"
+                } else {
+                    "No clip selected"
+                }
+                .to_owned(),
+            );
             return false;
         }
-        if locked {
-            self.set_transport_feedback("Selected clip is locked".to_owned());
-            return false;
-        }
-        let next = match loop_count {
-            0 | 1 => 2,
-            2 => 4,
-            _ => 1,
-        };
         let Some(core) = &self.core else { return false };
         core.begin_undo_transaction("Cycle Clip Loop");
-        if core.set_region_loop_count(track_id, clip_id as u32, next) {
-            let _ = core.end_undo_transaction();
-            self.refresh_arrange_state(core);
-            self.status.set(format!("CLIP LOOP {next}×"));
+        for (track_id, clip_id, next) in &plans {
+            if !core.set_region_loop_count(*track_id, *clip_id, *next) {
+                abort_undo_checked(core, "Cycle clip loop", |msg| {
+                    self.set_transport_feedback(msg)
+                });
+                self.refresh_arrange_state(core);
+                self.set_transport_feedback("CLIP LOOP CHANGE REJECTED".to_owned());
+                return false;
+            }
+        }
+        let ended = end_undo_checked(core, "Cycle clip loop", |msg| {
+            self.set_transport_feedback(msg)
+        });
+        self.refresh_arrange_state(core);
+        if ended {
+            let mut message = if plans.len() == 1 {
+                format!("CLIP LOOP {}×", plans[0].2)
+            } else {
+                format!("{} CLIPS LOOP CYCLED", plans.len())
+            };
+            if skipped > 0 {
+                message.push_str(&format!(" · {skipped} SKIPPED"));
+            }
+            self.status.set(message);
             true
         } else {
-            let _ = core.abort_undo_transaction();
-            self.set_transport_feedback("CLIP LOOP CHANGE REJECTED".to_owned());
             false
         }
     }
 
-    /// Alt+Up/Down / Arrange menu: nudges the primary selected clip's
-    /// linear gain by `delta` within 0..=2 in one undo transaction,
-    /// reports the dB readout and refreshes the mirror.
     fn adjust_selected_clip_gain_action(&self, delta: f32) -> bool {
         if self.arrange_locked.get() {
             self.set_transport_feedback("Arrange is locked".to_owned());
@@ -6885,48 +7101,82 @@ impl HirariAmeApp {
             self.set_transport_feedback("Arrange is locked".to_owned());
             return false;
         }
-        let Some((track_id, clip_id)) = self.selected_clip.get() else {
+        let effective = self.effective_selected_clips();
+        if effective.is_empty() {
             self.set_transport_feedback("No clip selected".to_owned());
             return false;
-        };
-        let Some((midi, current, locked)) = self.tracks.with(|tracks| {
-            tracks
+        }
+        let tracks = self.tracks.get();
+        let mut plans: Vec<(u32, u32, f32)> = Vec::new();
+        let mut skipped = 0usize;
+        let mut unchanged = 0usize;
+        for (track_id, clip_id) in &effective {
+            let Some(clip) = tracks
                 .iter()
-                .find(|track| track.id == track_id)
-                .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
-                .map(|clip| (clip.midi, clip.pitch_semitones, clip.locked))
-        }) else {
-            self.set_transport_feedback("No clip selected".to_owned());
-            return false;
-        };
-        if midi || clip_id <= 0 {
-            self.set_transport_feedback("Clip pitch supports audio clips".to_owned());
-            return false;
+                .find(|track| track.id == *track_id)
+                .and_then(|track| track.clips.iter().find(|clip| clip.id == *clip_id))
+            else {
+                continue;
+            };
+            if clip.midi || clip.id <= 0 || clip.locked {
+                skipped += 1;
+                continue;
+            }
+            let target = match delta {
+                Some(delta) => clip.pitch_semitones + delta,
+                None => 0.0,
+            };
+            if (target - clip.pitch_semitones).abs() < 1.0e-4 {
+                unchanged += 1;
+                continue;
+            }
+            plans.push((*track_id, clip.id as u32, target));
         }
-        if locked {
-            self.set_transport_feedback("Selected clip is locked".to_owned());
-            return false;
-        }
-        let target = match delta {
-            Some(delta) => current + delta,
-            None => 0.0,
-        };
-        if (target - current).abs() < 1.0e-4 {
-            self.status.set(format!("CLIP PITCH {:+.1} st", current));
+        if plans.is_empty() {
+            if unchanged > 0 {
+                let pitch = match delta {
+                    Some(delta) => tracks
+                        .iter()
+                        .find(|track| track.id == effective[0].0)
+                        .and_then(|track| track.clips.iter().find(|clip| clip.id == effective[0].1))
+                        .map(|clip| clip.pitch_semitones + delta)
+                        .unwrap_or(0.0),
+                    None => 0.0,
+                };
+                self.status.set(if unchanged == 1 {
+                    format!("CLIP PITCH {pitch:+.1} st")
+                } else {
+                    format!("{unchanged} CLIPS PITCH {pitch:+.1} st")
+                });
+            } else if skipped > 0 {
+                self.set_transport_feedback("Clip pitch supports audio clips".to_owned());
+            } else {
+                self.set_transport_feedback("No clip selected".to_owned());
+            }
             return true;
         }
         let Some(core) = &self.core else { return false };
         core.begin_undo_transaction("Adjust Clip Pitch");
-        if core.set_region_pitch_semitones(track_id, clip_id as u32, target) {
-            let _ = core.end_undo_transaction();
-            self.refresh_arrange_state(core);
-            self.status.set(format!("CLIP PITCH {:+.1} st", target));
-            true
-        } else {
-            let _ = core.abort_undo_transaction();
-            self.set_transport_feedback("CLIP PITCH CHANGE REJECTED".to_owned());
-            false
+        for (track_id, clip_id, target) in &plans {
+            if !core.set_region_pitch_semitones(*track_id, *clip_id, *target) {
+                let _ = core.abort_undo_transaction();
+                self.refresh_arrange_state(core);
+                self.set_transport_feedback("CLIP PITCH CHANGE REJECTED".to_owned());
+                return false;
+            }
         }
+        let _ = core.end_undo_transaction();
+        self.refresh_arrange_state(core);
+        let mut message = if plans.len() == 1 && effective.len() == 1 {
+            format!("CLIP PITCH {:+.1} st", plans[0].2)
+        } else {
+            format!("{} CLIPS PITCH ADJUSTED", plans.len())
+        };
+        if skipped > 0 {
+            message.push_str(&format!(" · {skipped} SKIPPED"));
+        }
+        self.status.set(message);
+        true
     }
 
     /// Arrange menu / context clip trim: resets the trim window to the
@@ -6936,44 +7186,69 @@ impl HirariAmeApp {
             self.set_transport_feedback("Arrange is locked".to_owned());
             return false;
         }
-        let Some((track_id, clip_id)) = self.selected_clip.get() else {
+        let effective = self.effective_selected_clips();
+        if effective.is_empty() {
             self.set_transport_feedback("No clip selected".to_owned());
             return false;
-        };
-        let Some((midi, trim_start, trim_end, locked)) = self.tracks.with(|tracks| {
-            tracks
+        }
+        let tracks = self.tracks.get();
+        let mut plans: Vec<(u32, u32)> = Vec::new();
+        let mut skipped = 0usize;
+        let mut full = 0usize;
+        for (track_id, clip_id) in &effective {
+            let Some(clip) = tracks
                 .iter()
-                .find(|track| track.id == track_id)
-                .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
-                .map(|clip| (clip.midi, clip.trim_start, clip.trim_end, clip.locked))
-        }) else {
-            self.set_transport_feedback("No clip selected".to_owned());
-            return false;
-        };
-        if midi || clip_id <= 0 {
-            self.set_transport_feedback("Clip trim supports audio clips".to_owned());
-            return false;
+                .find(|track| track.id == *track_id)
+                .and_then(|track| track.clips.iter().find(|clip| clip.id == *clip_id))
+            else {
+                continue;
+            };
+            if clip.midi || clip.id <= 0 || clip.locked {
+                skipped += 1;
+                continue;
+            }
+            if clip.trim_start.abs() < 1.0e-5 && (clip.trim_end - 1.0).abs() < 1.0e-5 {
+                full += 1;
+                continue;
+            }
+            plans.push((*track_id, clip.id as u32));
         }
-        if locked {
-            self.set_transport_feedback("Selected clip is locked".to_owned());
-            return false;
-        }
-        if trim_start.abs() < 1.0e-5 && (trim_end - 1.0).abs() < 1.0e-5 {
-            self.status.set("CLIP TRIM FULL".to_owned());
+        if plans.is_empty() {
+            if full > 0 {
+                self.status.set(if full == 1 {
+                    "CLIP TRIM FULL".to_owned()
+                } else {
+                    format!("{full} CLIPS TRIM FULL")
+                });
+            } else if skipped > 0 {
+                self.set_transport_feedback("Clip trim supports audio clips".to_owned());
+            } else {
+                self.set_transport_feedback("No clip selected".to_owned());
+            }
             return true;
         }
         let Some(core) = &self.core else { return false };
         core.begin_undo_transaction("Reset Clip Trim");
-        if core.set_region_trim(track_id, clip_id as u32, 0.0, 1.0) {
-            let _ = core.end_undo_transaction();
-            self.refresh_arrange_state(core);
-            self.status.set("CLIP TRIM RESET".to_owned());
-            true
-        } else {
-            let _ = core.abort_undo_transaction();
-            self.set_transport_feedback("CLIP TRIM RESET REJECTED".to_owned());
-            false
+        for (track_id, clip_id) in &plans {
+            if !core.set_region_trim(*track_id, *clip_id, 0.0, 1.0) {
+                let _ = core.abort_undo_transaction();
+                self.refresh_arrange_state(core);
+                self.set_transport_feedback("CLIP TRIM RESET REJECTED".to_owned());
+                return false;
+            }
         }
+        let _ = core.end_undo_transaction();
+        self.refresh_arrange_state(core);
+        let mut message = if plans.len() == 1 && effective.len() == 1 {
+            "CLIP TRIM RESET".to_owned()
+        } else {
+            format!("{} CLIPS TRIM RESET", plans.len())
+        };
+        if skipped > 0 {
+            message.push_str(&format!(" · {skipped} SKIPPED"));
+        }
+        self.status.set(message);
+        true
     }
 
     /// Arrange menu / context clip fade shape: advances one fade edge
@@ -6986,56 +7261,66 @@ impl HirariAmeApp {
             self.set_transport_feedback("Arrange is locked".to_owned());
             return false;
         }
-        let Some((track_id, clip_id)) = self.selected_clip.get() else {
+        let effective = self.effective_selected_clips();
+        if effective.is_empty() {
             self.set_transport_feedback("No clip selected".to_owned());
             return false;
-        };
-        let Some((midi, in_shape, out_shape, locked)) = self.tracks.with(|tracks| {
-            tracks
+        }
+        let tracks = self.tracks.get();
+        let mut plans: Vec<(u32, u32, u8, u8, u8)> = Vec::new();
+        for (track_id, clip_id) in &effective {
+            let Some(clip) = tracks
                 .iter()
-                .find(|track| track.id == track_id)
-                .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
-                .map(|clip| {
-                    (
-                        clip.midi,
-                        clip.fade_in_shape,
-                        clip.fade_out_shape,
-                        clip.locked,
-                    )
-                })
-        }) else {
-            self.set_transport_feedback("No clip selected".to_owned());
-            return false;
-        };
-        if midi || clip_id <= 0 {
+                .find(|track| track.id == *track_id)
+                .and_then(|track| track.clips.iter().find(|clip| clip.id == *clip_id))
+            else {
+                continue;
+            };
+            if clip.midi || clip.id <= 0 || clip.locked {
+                continue;
+            }
+            let current = if fade_in {
+                clip.fade_in_shape
+            } else {
+                clip.fade_out_shape
+            };
+            let next = next_fade_shape(current);
+            let (new_in, new_out) = if fade_in {
+                (next, clip.fade_out_shape)
+            } else {
+                (clip.fade_in_shape, next)
+            };
+            plans.push((*track_id, clip.id as u32, new_in, new_out, next));
+        }
+        if plans.is_empty() {
             self.set_transport_feedback("Clip fades support audio clips".to_owned());
             return false;
         }
-        if locked {
-            self.set_transport_feedback("Selected clip is locked".to_owned());
-            return false;
-        }
-        let current = if fade_in { in_shape } else { out_shape };
-        let next = next_fade_shape(current);
-        let (new_in, new_out) = if fade_in {
-            (next, out_shape)
-        } else {
-            (in_shape, next)
-        };
         let Some(core) = &self.core else { return false };
         core.begin_undo_transaction("Cycle Clip Fade Shape");
-        if core.set_region_fade_shapes(track_id, clip_id as u32, new_in, new_out) {
-            let _ = core.end_undo_transaction();
-            self.refresh_arrange_state(core);
-            self.status.set(format!(
-                "FADE {} SHAPE {}",
-                if fade_in { "IN" } else { "OUT" },
-                fade_shape_name(next)
-            ));
+        for (track_id, clip_id, new_in, new_out, _) in &plans {
+            if !core.set_region_fade_shapes(*track_id, *clip_id, *new_in, *new_out) {
+                abort_undo_checked(core, "Cycle fade shape", |msg| {
+                    self.set_transport_feedback(msg)
+                });
+                self.refresh_arrange_state(core);
+                self.set_transport_feedback("CLIP FADE SHAPE CHANGE REJECTED".to_owned());
+                return false;
+            }
+        }
+        let ended = end_undo_checked(core, "Cycle fade shape", |msg| {
+            self.set_transport_feedback(msg)
+        });
+        self.refresh_arrange_state(core);
+        if ended {
+            let edge = if fade_in { "IN" } else { "OUT" };
+            self.status.set(if plans.len() == 1 {
+                format!("FADE {edge} SHAPE {}", fade_shape_name(plans[0].4))
+            } else {
+                format!("{} CLIPS FADE {edge} SHAPE CYCLED", plans.len())
+            });
             true
         } else {
-            let _ = core.abort_undo_transaction();
-            self.set_transport_feedback("CLIP FADE SHAPE CHANGE REJECTED".to_owned());
             false
         }
     }
@@ -9316,28 +9601,59 @@ impl HirariAmeApp {
     /// for a later paste. Read-only, so neither the edit lock nor a
     /// per-clip lock gates the copy itself.
     fn copy_selected_clip_keyboard(&self) -> bool {
-        let Some((track_id, clip_id)) = self.selected_clip.get() else {
+        let effective = self.effective_selected_clips();
+        if effective.is_empty() {
             self.set_transport_feedback("No clip selected".to_owned());
             return false;
-        };
+        }
         let tracks = self.tracks.get();
-        let Some(clip) = tracks
-            .iter()
-            .find(|track| track.id == track_id)
-            .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
-        else {
+        let mut group: Vec<ArrangeClipClipboardEntry> = Vec::new();
+        for (track_id, clip_id) in &effective {
+            let Some(clip) = tracks
+                .iter()
+                .find(|track| track.id == *track_id)
+                .and_then(|track| track.clips.iter().find(|clip| clip.id == *clip_id))
+            else {
+                continue;
+            };
+            group.push(ArrangeClipClipboardEntry {
+                track_id: *track_id,
+                clip_id: *clip_id,
+                is_midi: clip.midi,
+                midi_onsets: clip.midi_onsets,
+                start_beat: clip.start_beat,
+                len_beats: clip.length_beats,
+            });
+        }
+        if group.is_empty() {
             self.set_transport_feedback("No clip selected".to_owned());
             return false;
-        };
+        }
+        let primary_index = self
+            .selected_clip
+            .get()
+            .and_then(|(track_id, clip_id)| {
+                group
+                    .iter()
+                    .position(|entry| entry.track_id == track_id && entry.clip_id == clip_id)
+            })
+            .unwrap_or(0);
+        let primary = &group[primary_index];
+        let count = group.len();
         self.arrange_clip_clipboard.set(Some(ArrangeClipClipboard {
-            track_id,
-            clip_id,
-            is_midi: clip.midi,
-            midi_onsets: clip.midi_onsets,
-            start_beat: clip.start_beat,
-            len_beats: clip.length_beats,
+            track_id: primary.track_id,
+            clip_id: primary.clip_id,
+            is_midi: primary.is_midi,
+            midi_onsets: primary.midi_onsets,
+            start_beat: primary.start_beat,
+            len_beats: primary.len_beats,
+            group,
         }));
-        self.status.set("CLIP COPIED".to_owned());
+        self.status.set(if count == 1 {
+            "CLIP COPIED".to_owned()
+        } else {
+            format!("{count} CLIPS COPIED")
+        });
         true
     }
 
@@ -9354,6 +9670,177 @@ impl HirariAmeApp {
             return;
         }
         self.delete_arrange_clip();
+    }
+
+    /// Multi-clip paste: recreates every copied clip at the snapped
+    /// playhead offset by its relative position from the selection
+    /// earliest start, inside one undo transaction (audio via
+    /// duplicate_region, MIDI groups via reposition_midi_notes copy),
+    /// then selects the pasted copies.
+    fn paste_clip_group_keyboard(&self, snapshot: &ArrangeClipClipboard) {
+        let Some(core) = self.core.clone() else {
+            self.set_transport_feedback("Paste clip FAILED".to_owned());
+            return;
+        };
+        let origin = self.clipboard_snapped_playhead();
+        let min_start = snapshot
+            .group
+            .iter()
+            .map(|entry| f64::from(entry.start_beat))
+            .fold(f64::INFINITY, f64::min);
+        let tracks = self.tracks.get();
+        enum PastePlan {
+            Audio {
+                track_id: u32,
+                clip_id: u32,
+                target: f64,
+            },
+            Midi {
+                track_id: u32,
+                onsets: (u64, u64),
+                target: f64,
+            },
+        }
+        let mut plans: Vec<PastePlan> = Vec::new();
+        let mut skipped = 0usize;
+        for entry in &snapshot.group {
+            let clip = tracks
+                .iter()
+                .find(|track| track.id == entry.track_id)
+                .and_then(|track| {
+                    if entry.is_midi {
+                        match entry.midi_onsets {
+                            Some(onsets) => track
+                                .clips
+                                .iter()
+                                .find(|clip| clip.midi_onsets == Some(onsets)),
+                            None => track.clips.iter().find(|clip| clip.id == entry.clip_id),
+                        }
+                    } else {
+                        track
+                            .clips
+                            .iter()
+                            .find(|clip| clip.id == entry.clip_id && !clip.midi)
+                    }
+                });
+            let Some(clip) = clip else {
+                skipped += 1;
+                continue;
+            };
+            if clip.locked {
+                skipped += 1;
+                continue;
+            }
+            let target = origin + (f64::from(entry.start_beat) - min_start);
+            if entry.is_midi {
+                let Some(onsets) = entry.midi_onsets.or(clip.midi_onsets) else {
+                    skipped += 1;
+                    continue;
+                };
+                plans.push(PastePlan::Midi {
+                    track_id: entry.track_id,
+                    onsets,
+                    target,
+                });
+            } else if clip.id > 0 {
+                plans.push(PastePlan::Audio {
+                    track_id: entry.track_id,
+                    clip_id: clip.id as u32,
+                    target,
+                });
+            } else {
+                skipped += 1;
+            }
+        }
+        if plans.is_empty() {
+            let _ = engine_checked(false, "Paste clip", |msg| self.set_transport_feedback(msg));
+            return;
+        }
+        core.begin_undo_transaction("Paste Clips");
+        let mut created: Vec<(u32, i32)> = Vec::new();
+        let mut midi_starts: Vec<(u32, u64)> = Vec::new();
+        for plan in plans {
+            match plan {
+                PastePlan::Audio {
+                    track_id,
+                    clip_id,
+                    target,
+                } => {
+                    let new_id = core.duplicate_region(track_id, clip_id, target);
+                    if new_id == 0 {
+                        abort_undo_checked(&core, "Paste clips", |msg| {
+                            self.set_transport_feedback(msg)
+                        });
+                        self.refresh_arrange_state(&core);
+                        let _ = engine_checked(false, "Paste clip", |msg| {
+                            self.set_transport_feedback(msg)
+                        });
+                        return;
+                    }
+                    created.push((track_id, new_id as i32));
+                }
+                PastePlan::Midi {
+                    track_id,
+                    onsets,
+                    target,
+                } => {
+                    let delta = target - core.samples_to_beats(onsets.0);
+                    let Some(start) =
+                        core.reposition_midi_notes(track_id, onsets.0..onsets.1, delta, true)
+                    else {
+                        abort_undo_checked(&core, "Paste clips", |msg| {
+                            self.set_transport_feedback(msg)
+                        });
+                        self.refresh_arrange_state(&core);
+                        let _ = engine_checked(false, "Paste clip", |msg| {
+                            self.set_transport_feedback(msg)
+                        });
+                        return;
+                    };
+                    midi_starts.push((track_id, start));
+                }
+            }
+        }
+        let ended = end_undo_checked(&core, "Paste clips", |msg| self.set_transport_feedback(msg));
+        self.refresh_arrange_state(&core);
+        if !ended {
+            return;
+        }
+        let refreshed = self.tracks.get();
+        for (track_id, start) in midi_starts {
+            if let Some(clip) = refreshed
+                .iter()
+                .find(|track| track.id == track_id)
+                .and_then(|track| {
+                    track.clips.iter().find(|clip| {
+                        clip.midi_onsets
+                            .is_some_and(|(first, after)| (first..after).contains(&start))
+                    })
+                })
+            {
+                created.push((track_id, clip.id));
+            }
+        }
+        let Some(first) = created.first().copied() else {
+            self.set_transport_feedback("No clip pasted".to_owned());
+            return;
+        };
+        let onsets = refreshed
+            .iter()
+            .find(|track| track.id == first.0)
+            .and_then(|track| track.clips.iter().find(|clip| clip.id == first.1))
+            .and_then(|clip| clip.midi_onsets);
+        self.selected_clip.set(Some(first));
+        self.selected_clips
+            .set(created.iter().skip(1).copied().collect());
+        self.selected_midi_onsets.set(onsets);
+        self.piano_track.set(first.0);
+        let count = created.len();
+        let mut message = format!("{count} CLIPS PASTED");
+        if skipped > 0 {
+            message.push_str(&format!(" · {skipped} SKIPPED"));
+        }
+        self.status.set(message);
     }
 
     /// Ctrl+V in the arrangement: duplicates the copied clip at the
@@ -9374,6 +9861,10 @@ impl HirariAmeApp {
             self.set_transport_feedback("Clipboard empty".to_owned());
             return;
         };
+        if snapshot.group.len() > 1 {
+            self.paste_clip_group_keyboard(&snapshot);
+            return;
+        }
         let Some(core) = self.core.clone() else {
             self.set_transport_feedback("Paste clip FAILED".to_owned());
             return;
@@ -10959,7 +11450,7 @@ impl App for HirariAmeApp {
             && !self.close_confirm.get()
             && (self.workspace_screen.get() == "MIDI"
                 || self.workspace_screen.get() == "MIXER"
-                || (self.workspace_screen.get() == "ARRANGE" && !self.auto_mode.get()))
+                || self.workspace_screen.get() == "ARRANGE")
         {
             if self.recording_active.get() {
                 return true;
@@ -10968,7 +11459,16 @@ impl App for HirariAmeApp {
             match self.workspace_screen.get().as_str() {
                 "MIDI" => self.resize_selected_notes_keyboard(delta),
                 "MIXER" => self.adjust_selected_mixer_track(0.05 * delta, 0.0),
-                _ => self.nudge_selected_clip_keyboard(delta),
+                _ => {
+                    if self.auto_mode.get()
+                        && !effective_auto_points(self.auto_point.get(), &self.auto_points.get())
+                            .is_empty()
+                    {
+                        let _ = self.nudge_selected_auto_beats_keyboard(delta);
+                    } else if !self.auto_mode.get() {
+                        self.nudge_selected_clip_keyboard(delta);
+                    }
+                }
             }
             return true;
         }
@@ -18213,6 +18713,33 @@ mod shell_ux_tests {
             })),
             "Alt+Up adjusts gain on every selected clip"
         );
+        invoke(&mut app, "arrange.cycle_clip_loop");
+        assert_eq!(app.status.get(), "2 CLIPS LOOP CYCLED");
+        assert!(
+            app.tracks.with(|tracks| tracks
+                .iter()
+                .all(|track| { track.clips.iter().all(|clip| clip.loop_count == 2) })),
+            "Cycle Clip Loop applies to every selected clip"
+        );
+        invoke(&mut app, "arrange.cycle_clip_fade_in_shape");
+        assert_eq!(app.status.get(), "2 CLIPS FADE IN SHAPE CYCLED");
+        assert!(
+            app.tracks.with(|tracks| tracks
+                .iter()
+                .all(|track| { track.clips.iter().all(|clip| clip.fade_in_shape == 1) })),
+            "Cycle Clip Fade In Shape applies to every selected clip"
+        );
+        invoke(&mut app, "arrange.reset_clip_gain");
+        assert_eq!(app.status.get(), "2 CLIPS GAIN RESET");
+        assert!(
+            app.tracks.with(|tracks| tracks.iter().all(|track| {
+                track
+                    .clips
+                    .iter()
+                    .all(|clip| (clip.gain - 1.0).abs() < 1.0e-5)
+            })),
+            "Reset Clip Gain applies to every selected clip"
+        );
         assert!(press(
             &mut app,
             "r",
@@ -18695,6 +19222,62 @@ mod shell_ux_tests {
     }
 
     #[test]
+    fn alt_left_right_nudges_selected_automation_beats() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        let mut native = Vec::new();
+        for (beat, value, curve) in [(0.0, 0.75, 0.0), (2.0, 1.0, 0.0), (4.0, 0.5, 0.0)] {
+            native.extend_from_slice(&[core.beats_to_samples(beat) as f64, value, curve]);
+        }
+        assert!(core.set_automation_data(track, 0, native));
+        app.refresh_arrange_state(&core);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        app.arrange_snap_division.set(4.0);
+        app.auto_mode.set(true);
+        app.auto_track.set(track);
+        app.auto_lane.set(0);
+        app.auto_point.set(Some(1));
+        app.auto_points.set(Vec::new());
+        let alt_right = KeyModifiers {
+            alt: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "Named(Right)", alt_right));
+        assert_eq!(app.status.get(), "AUTOMATION BEAT 3.00");
+        assert!(
+            app.tracks.with(
+                |tracks| tracks.iter().find(|t| t.id == track).is_some_and(|t| (t
+                    .volume_automation[1]
+                    .beat
+                    - 3.0)
+                    .abs()
+                    < 0.01)
+            ),
+            "Alt+Right nudges the selected automation point by the snap step"
+        );
+        assert_eq!(app.auto_point.get(), Some(1));
+        assert!(press(&mut app, "Named(Right)", alt_right));
+        assert_eq!(app.status.get(), "AUTOMATION BEAT OCCUPIED");
+        core.undo();
+        app.refresh_arrange_state(&core);
+        assert!(
+            app.tracks.with(
+                |tracks| tracks.iter().find(|t| t.id == track).is_some_and(|t| (t
+                    .volume_automation[1]
+                    .beat
+                    - 2.0)
+                    .abs()
+                    < 0.01)
+            ),
+            "undo restores the previous point beat"
+        );
+    }
+
+    #[test]
     fn alt_up_down_adjusts_selected_automation_values() {
         let context = StateContext::default();
         let mut app = create_app(&context, None, None);
@@ -18777,6 +19360,68 @@ mod shell_ux_tests {
             NoteExpressionParameter::Pitch
         );
         assert_eq!(app.status.get(), "NOTE EXPRESSION PITCH");
+    }
+
+    #[test]
+    fn multi_clip_copy_and_paste_preserves_relative_offsets() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.apply_audio_config(48_000, 512));
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        let path = std::env::temp_dir().join(format!(
+            "hirari-multipaste-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        write_sine_wav(&path, 440.0, 48_000);
+        let text = path.to_str().expect("path");
+        assert!(core.add_region_at_beat(track, text, 0.0));
+        assert!(core.add_region_at_beat(track, text, 6.0));
+        app.refresh_arrange_state(&core);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        let rows = |app: &HirariAmeApp| -> Vec<(f32, i32)> {
+            let mut out: Vec<(f32, i32)> = app.tracks.with(|tracks| {
+                tracks
+                    .iter()
+                    .filter(|t| t.id == track)
+                    .flat_map(|t| t.clips.iter().map(|c| (c.start_beat, c.id)))
+                    .collect()
+            });
+            out.sort_by(|a, b| a.0.total_cmp(&b.0));
+            out
+        };
+        let before = rows(&app);
+        assert_eq!(before.len(), 2);
+        app.selected_clip.set(Some((track, before[1].1)));
+        app.selected_clips.set(vec![(track, before[0].1)]);
+        let ctrl = KeyModifiers {
+            control: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "c", ctrl));
+        assert_eq!(app.status.get(), "2 CLIPS COPIED");
+        app.playhead_beats.set(20.0);
+        assert!(press(&mut app, "v", ctrl));
+        assert_eq!(app.status.get(), "2 CLIPS PASTED");
+        let after = rows(&app);
+        assert_eq!(after.len(), 4, "both copied clips paste at the playhead");
+        assert!(
+            (after[2].0 - 20.0).abs() < 0.05 && (after[3].0 - 26.0).abs() < 0.05,
+            "pasted clips keep their relative six-beat offset: {:?}",
+            after
+        );
+        assert_eq!(app.selected_clips.get().len(), 1);
+        assert_eq!(app.selected_clip.get(), Some((track, after[2].1)));
+        core.undo();
+        app.refresh_arrange_state(&core);
+        assert_eq!(rows(&app).len(), 2, "one undo removes both pasted clips");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
