@@ -4242,8 +4242,15 @@ impl HirariAmeApp {
                             zoom_button.into(),
                             key_caption,
                             View::HStack(key_buttons),
-                            View::HStack(notation_voice_views),
                         ]),
+                        // Notation editing buttons (voice, articulations,
+                        // repeat sections) get their own wrapping row so
+                        // the crowded header cannot clip trailing controls.
+                        View::Wrap {
+                            item_spacing: 4,
+                            line_spacing: 4,
+                            children: notation_voice_views,
+                        },
                         // Batch 540: exports ride their own row —
                         // the crowded notation header ellipsizes
                         // trailing buttons to unreadable stubs.
@@ -4874,6 +4881,7 @@ impl HirariAmeApp {
                         border_color: Some("#48405D".to_owned()),
                         radius: Some(7.0),
                         border: Some(true),
+                        border_width: None,
                         corner_smoothing: Some(0.4),
                         shadows: None,
                     }

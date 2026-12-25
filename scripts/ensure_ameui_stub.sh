@@ -107,70 +107,106 @@ import os
 lock_path, out_dir = sys.argv[1], os.environ["AMEUI_DIR"]
 lock = open(lock_path, encoding="utf-8").read()
 
-manifest = re.search(
-    r'\[\[package\]\]\nname = "ame-ui"\nversion = "([^"]+)"\ndependencies = \[\n(.*?)\]\n',
-    lock,
-    re.S,
-)
-if not manifest:
-    sys.exit("ensure_ameui_stub: Cargo.lock has no ame-ui entry; refusing to guess")
+blocks = re.split(r"\n\[\[package\]\]\n", "\n" + lock)
+local_pkgs = {}
+for block in blocks:
+    head = re.match(r"name = \"([^\"]+)\"\nversion = \"([^\"]+)\"\n", block)
+    if not head:
+        continue
+    if re.search(r"^source = ", block, re.M):
+        continue
+    local_pkgs[head.group(1)] = (head.group(2), block)
 
-uuidless = [
-    (re.match(r"(\S+)(?: (\S+))?$", entry).group(1),
-     re.match(r"(\S+)(?: (\S+))?$", entry).group(2))
-    for entry in re.findall(r'"([^"]+)"', manifest.group(2))
-]
+if "ame-ui" not in local_pkgs:
+    sys.exit("ensure_ameui_stub: Cargo.lock has no ame-ui entry; refusing to guess")
 
 pkg_versions = {}
 for name, version in re.findall(
-    r'\[\[package\]\]\nname = "([^"]+)"\nversion = "([^"]+)"', lock
+    r"\[\[package\]\]\nname = \"([^\"]+)\"\nversion = \"([^\"]+)\"", lock
 ):
     pkg_versions.setdefault(name, set()).add(version)
 
-deps = []
-for name, pinned in uuidless:
+def dep_entries(body):
+    match = re.search(r"dependencies = \[\n(.*?)\]\n", body, re.S)
+    if not match:
+        return []
+    entries = []
+    for raw in re.findall(r"\"([^\"]+)\"", match.group(1)):
+        parts = raw.split()
+        entries.append((parts[0], parts[1] if len(parts) > 1 else None))
+    return entries
+
+def pin_for(name, pinned):
     if pinned is None:
         versions = pkg_versions.get(name, set())
         if len(versions) != 1:
             sys.exit(
                 f"ensure_ameui_stub: ambiguous lock versions for {name}: {sorted(versions)}"
             )
-        pinned = versions.pop()
-    deps.append((name, pinned.split('+', 1)[0]))
+        pinned = next(iter(versions))
+    return pinned.split("+", 1)[0]
 
-print(f"ensure_ameui_stub: generating stub at {out_dir} with {len(deps)} pinned deps")
-lines = [
-    "[package]",
-    'name = "ame-ui"',
-    'version = "0.1.0"',
-    'edition = "2021"',
-    "",
-    "# Placeholder for the private AmeUI crate. Manifest only; never built.",
-    '[lib]\npath = "src/lib.rs"',
-    "",
-    "[dependencies]",
-]
-# Cargo.lock preserves versions but omits feature selections. Mirror the
-# feature union of the real UI dependency so the engine-only lock resolves
-# without adding e.g. Image AVIF codecs or the GTK tray implementation.
+local_children = {}
+
+def collect_children(name, body):
+    for dep_name, _ in dep_entries(body):
+        if dep_name in local_pkgs and dep_name != name and dep_name not in local_children:
+            local_children[dep_name] = local_pkgs[dep_name]
+            collect_children(dep_name, local_pkgs[dep_name][1])
+
+collect_children("ame-ui", local_pkgs["ame-ui"][1])
+
 feature_options = {
-    "arboard": 'default-features = false, features = ["wayland-data-control", "image-data"]',
-    "getrandom": 'features = ["wasm_js"]',
-    "image": 'default-features = false, features = ["png", "jpeg", "webp", "gif"]',
+    "arboard": "default-features = false, features = [\"wayland-data-control\", \"image-data\"]",
+    "getrandom": "features = [\"wasm_js\"]",
+    "image": "default-features = false, features = [\"png\", \"jpeg\", \"webp\", \"gif\"]",
     "muda": "default-features = false",
-    "parley": 'features = ["complex-scripts"]',
-    "serde": 'features = ["derive"]',
-    "tray-icon": 'default-features = false, features = ["ksni"]',
-    "winit": 'default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita", "android-native-activity"]',
+    "naga": "features = [\"wgsl-in\"]",
+    "parley": "features = [\"complex-scripts\"]",
+    "serde": "features = [\"derive\"]",
+    "tray-icon": "default-features = false, features = [\"ksni\"]",
+    "winit": "default-features = false, features = [\"rwh_06\", \"x11\", \"wayland\", \"wayland-dlopen\", \"wayland-csd-adwaita\", \"android-native-activity\"]",
     "x11rb": "default-features = false",
 }
-for name, pinned in deps:
-    if name in feature_options:
-        lines.append(f'{name} = {{ version = "={pinned}", {feature_options[name]} }}')
-    else:
-        lines.append(f'{name} = "={pinned}"')
-with open(out_dir + "/Cargo.toml", "w", encoding="utf-8") as fh:
-    fh.write("\n".join(lines) + "\n")
+
+def write_stub(name, version, body, out_path):
+    entries = dep_entries(body)
+    deps = [
+        (dep_name, pin_for(dep_name, pinned), dep_name in local_children)
+        for dep_name, pinned in entries
+    ]
+    print(f"ensure_ameui_stub: generating stub at {out_path} with {len(deps)} pinned deps")
+    lines = [
+        "[package]",
+        f"name = \"{name}\"",
+        f"version = \"{version}\"",
+        "edition = \"2021\"",
+        "",
+        "# Placeholder for the private AmeUI crate. Manifest only; never built.",
+        "[lib]\npath = \"src/lib.rs\"",
+        "",
+        "[dependencies]",
+    ]
+    for dep_name, pinned, is_local in deps:
+        if is_local:
+            child_version = local_children[dep_name][0]
+            lines.append(
+                f"{dep_name} = {{ path = \"crates/{dep_name}\", version = \"={child_version}\" }}"
+            )
+        elif dep_name in feature_options:
+            lines.append(f"{dep_name} = {{ version = \"={pinned}\", {feature_options[dep_name]} }}")
+        else:
+            lines.append(f"{dep_name} = \"={pinned}\"")
+    os.makedirs(out_path + "/src", exist_ok=True)
+    with open(out_path + "/Cargo.toml", "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+    with open(out_path + "/src/lib.rs", "w", encoding="utf-8") as fh:
+        fh.write(f"//! Placeholder for the private {name} crate. Manifest only; never built.\n")
+
+ame_version, ame_body = local_pkgs["ame-ui"]
+write_stub("ame-ui", ame_version, ame_body, out_dir)
+for child_name, (child_version, child_body) in sorted(local_children.items()):
+    write_stub(child_name, child_version, child_body, out_dir + "/crates/" + child_name)
 PY
-printf '//! Placeholder for the private ame-ui crate. Manifest only; never built.\n' > "$AMEUI_DIR/src/lib.rs"
+printf "//! Placeholder for the private ame-ui crate. Manifest only; never built.\n" > "$AMEUI_DIR/src/lib.rs"
 echo "Created a placeholder AmeUI sibling at $AMEUI_DIR (manifest only; not buildable)"

@@ -397,11 +397,15 @@ impl HirariAmeApp {
                     rip_tail_label(next)
                 )));
             });
-        View::HStack(vec![
-            View::from(tail),
-            self.freeze_wet_view(),
-            self.freeze_cycle_range_view(),
-        ])
+        View::Wrap {
+            item_spacing: 4,
+            line_spacing: 4,
+            children: vec![
+                View::from(tail),
+                self.freeze_wet_view(),
+                self.freeze_cycle_range_view(),
+            ],
+        }
     }
 
     /// Freeze Range button: freezes the current cycle range (padded —

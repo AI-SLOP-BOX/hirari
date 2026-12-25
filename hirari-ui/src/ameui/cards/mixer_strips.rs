@@ -128,6 +128,7 @@ impl HirariAmeApp {
                 border_color: Some("#272537".to_owned()),
                 radius: Some(14.0),
                 border: Some(true),
+                border_width: None,
                 corner_smoothing: Some(0.35),
                 shadows: None,
             };
@@ -276,6 +277,7 @@ impl HirariAmeApp {
             border_color: Some("#37334D".to_owned()),
             radius: Some(14.0),
             border: Some(true),
+            border_width: None,
             corner_smoothing: Some(0.35),
             shadows: None,
         };

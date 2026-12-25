@@ -459,6 +459,7 @@ impl HirariAmeApp {
                 border_color: Some("#3A354C".to_owned()),
                 radius: Some(8.0),
                 border: Some(true),
+                border_width: None,
                 corner_smoothing: Some(0.35),
                 shadows: None,
             }
@@ -480,6 +481,7 @@ impl HirariAmeApp {
                 border_color: Some("#3A354C".to_owned()),
                 radius: Some(7.0),
                 border: Some(true),
+                border_width: None,
                 corner_smoothing: Some(0.35),
                 shadows: None,
             }
@@ -560,6 +562,7 @@ impl HirariAmeApp {
             border_color: Some("#3B374D".to_owned()),
             radius: Some(11.0),
             border: Some(true),
+            border_width: None,
             corner_smoothing: Some(0.35),
             shadows: None,
         }
@@ -892,6 +895,7 @@ impl HirariAmeApp {
                 border_color: Some(send_color.to_owned()),
                 radius: Some(6.0),
                 border: Some(true),
+                border_width: None,
                 corner_smoothing: Some(0.35),
                 shadows: None,
             }
@@ -995,6 +999,7 @@ impl HirariAmeApp {
                     border_color: Some("#393548".to_owned()),
                     radius: Some(8.0),
                     border: Some(true),
+                    border_width: None,
                     corner_smoothing: Some(0.35),
                     shadows: None,
                 }
