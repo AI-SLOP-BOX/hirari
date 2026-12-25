@@ -1290,7 +1290,7 @@ impl HirariAmeApp {
             .viewport_width
             .get()
             .saturating_sub(120)
-            .clamp(520, 760);
+            .clamp(520, 900);
         let entries = self.spotlight_command_entries();
         let query_state = self.spotlight_query.clone();
         let query_reset = self.spotlight_query.clone();
@@ -1312,7 +1312,7 @@ impl HirariAmeApp {
         let generation_key = self.spotlight_generation.get();
         let palette = View::keyed_zstack(vec![(
             ame_ui::view::StableKey::from(format!("spotlight.palette.{generation_key}")),
-            View::from(palette).frame(Some(palette_width), Some(440)),
+            View::from(palette).frame(Some(palette_width.saturating_sub(40)), Some(440)),
         )]);
         let header = View::HStack(vec![
             icons::sized_icon("command", 18),

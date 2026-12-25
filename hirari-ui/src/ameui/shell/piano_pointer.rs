@@ -1462,6 +1462,8 @@ mod tests {
         let lane_before = piano_controller_lane();
         set_piano_controller_lane(PianoControllerLane::Velocity);
         app.workspace_screen.set("MIDI".to_owned());
+        app.screen_fade_from.set("MIDI".to_owned());
+        app.screen_fade.set(1.0);
 
         // Mid-drag at velocity 127 across the first two bars: the
         // lane label and status carry the live value while the
@@ -1477,6 +1479,9 @@ mod tests {
             },
         )
         .unwrap();
+        harness.app_mut().screen_fade.set(1.0);
+        let _ = harness.advance_time_by(std::time::Duration::from_millis(220));
+        let _ = harness.refresh();
         harness
             .render_frame_png(std::path::Path::new(&output))
             .unwrap();

@@ -489,8 +489,8 @@ impl HirariAmeApp {
                 View::Caption(reference_track.clone().unwrap_or_else(|| "--".to_owned())),
             ]));
             if audio_tracks.is_empty() {
-                speaker_views.push(View::Caption(
-                    "No audio tracks — add an audio track to use as the reference.".to_owned(),
+                speaker_views.push(readable_caption(
+                    "No audio tracks — add one to use as the reference.",
                 ));
             } else {
                 for (track_id, track_name) in &audio_tracks {
@@ -1048,6 +1048,8 @@ mod tests {
         assert!(core.select_control_room_speaker(1));
         assert!(core.upsert_control_room_cue(7, 1.5, true));
         app.workspace_screen.set("MASTER".to_owned());
+        app.screen_fade_from.set("MASTER".to_owned());
+        app.screen_fade.set(1.0);
         app.show_control_room.set(true);
         app.show_spectrum.set(false);
         app.show_genesis.set(false);

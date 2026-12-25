@@ -1876,7 +1876,9 @@ impl HirariAmeApp {
             View::Caption(format!(
                 "{missing_count} missing · {changed_count} changed · \
                  {quarantined_count} quarantined · {blocklisted_count} blocklisted"
-            )),
+            ))
+            .font_size(12)
+            .grow(1),
         ]));
 
         // Scan-path editor + RESCAN: extra folders persist in
@@ -1943,8 +1945,9 @@ impl HirariAmeApp {
             View::HStack(vec![
                 View::Caption(
                     "Extra folders extend the defaults and HIRARI_PLUGIN_PATHS.".to_owned(),
-                ),
-                View::Spacer,
+                )
+                .font_size(12)
+                .grow(1),
                 rescan_button.into(),
             ])
             .frame(None, Some(PLUGIN_MANAGER_ROW_HEIGHT)),
@@ -1952,6 +1955,9 @@ impl HirariAmeApp {
         let (page_start, page_end) =
             scan_paths_page_range(scan_path_page_start(), scan_paths.len());
         for slot in 0..SCAN_PATH_VISIBLE_ROWS {
+            if scan_paths.is_empty() {
+                break;
+            }
             match scan_paths.get(page_start + slot) {
                 Some(path) => {
                     let remove_status = self.status.clone();
@@ -1975,18 +1981,13 @@ impl HirariAmeApp {
                 }
                 None => {
                     rows.push(
-                        View::HStack(vec![
-                            View::Caption(String::new()),
-                            View::Spacer,
-                            View::from(ButtonView::new("").ghost().disabled(true))
-                                .with_accessibility_name("Empty scan folder slot"),
-                        ])
-                        .frame(None, Some(PLUGIN_MANAGER_ROW_HEIGHT)),
+                        View::HStack(vec![View::Caption("—".to_owned())])
+                            .frame(None, Some(PLUGIN_MANAGER_ROW_HEIGHT)),
                     );
                 }
             }
         }
-        rows.push(View::Caption(scan_paths_footer(
+        rows.push(readable_caption(scan_paths_footer(
             &scan_paths,
             page_start,
             page_end,
@@ -2269,15 +2270,9 @@ impl HirariAmeApp {
                     );
                 }
                 None => {
-                    // Same node kinds and height as a missing slot.
                     rows.push(
-                        View::HStack(vec![
-                            View::Caption(String::new()),
-                            View::Spacer,
-                            View::from(ButtonView::new("").ghost().disabled(true))
-                                .with_accessibility_name("Empty missing-plugin slot"),
-                        ])
-                        .frame(None, Some(PLUGIN_MANAGER_ROW_HEIGHT)),
+                        View::HStack(vec![View::Caption("—".to_owned())])
+                            .frame(None, Some(PLUGIN_MANAGER_ROW_HEIGHT)),
                     );
                 }
             }
@@ -2465,13 +2460,8 @@ impl HirariAmeApp {
                 }
                 None => {
                     rows.push(
-                        View::HStack(vec![
-                            View::Caption(String::new()),
-                            View::Spacer,
-                            View::from(ButtonView::new("").ghost().disabled(true))
-                                .with_accessibility_name("Empty quarantined-plugin slot"),
-                        ])
-                        .frame(None, Some(PLUGIN_MANAGER_ROW_HEIGHT)),
+                        View::HStack(vec![View::Caption("—".to_owned())])
+                            .frame(None, Some(PLUGIN_MANAGER_ROW_HEIGHT)),
                     );
                 }
             }
@@ -2644,13 +2634,8 @@ impl HirariAmeApp {
                 }
                 None => {
                     rows.push(
-                        View::HStack(vec![
-                            View::Caption(String::new()),
-                            View::Spacer,
-                            View::from(ButtonView::new("").ghost().disabled(true))
-                                .with_accessibility_name("Empty blocklist slot"),
-                        ])
-                        .frame(None, Some(PLUGIN_MANAGER_ROW_HEIGHT)),
+                        View::HStack(vec![View::Caption("—".to_owned())])
+                            .frame(None, Some(PLUGIN_MANAGER_ROW_HEIGHT)),
                     );
                 }
             }

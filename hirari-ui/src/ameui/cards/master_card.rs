@@ -183,10 +183,10 @@ fn clear_loudness_preset_selection() {
 }
 
 /// Fixed-slot button label for one preset: name, target and ceiling
-/// straight from the core table (`Streaming -14▸-1.0`).
+/// straight from the core table (`Streaming -14 · -1.0`).
 fn loudness_preset_button_label(preset: LoudnessPreset) -> String {
     let (target, ceiling) = preset.limits();
-    format!("{} {:.0}▸{:.1}", preset.label(), target, ceiling)
+    format!("{} {:.0} · {:.1}", preset.label(), target, ceiling)
 }
 
 /// Target-vs-measured caption for the row under the preset buttons.
@@ -210,7 +210,7 @@ pub(crate) fn loudness_target_label(
                 .map(|value| format!("{:+.1}", value - target))
                 .unwrap_or_else(|| "—".to_owned());
             format!(
-                "Target {} {:.1} LUFS ▸ {:.1} dBTP · Δ {} LU · ST {}",
+                "Target {} {:.1} LUFS · {:.1} dBTP · Δ {} LU · ST {}",
                 preset.label(),
                 target,
                 ceiling,
@@ -372,7 +372,7 @@ fn apply_loudness_preset(
     let applied = |status: &State<String>, feedback: &State<Option<String>>| {
         set_selected_loudness_preset(preset);
         status.set(format!(
-            "LOUDNESS PRESET APPLIED · {} {:.1} LUFS ▸ {:.1} dBTP",
+            "LOUDNESS PRESET APPLIED · {} {:.1} LUFS · {:.1} dBTP",
             preset.label(),
             target,
             ceiling
@@ -521,7 +521,9 @@ impl HirariAmeApp {
             selected_loudness_preset(),
             measured_integrated,
             measured_short_term,
-        ))])
+        ))
+        .font_size(11)
+        .grow(1)])
         .frame(None, Some(20));
 
         let master_body = if self.narrow_layout.get() {
@@ -644,7 +646,7 @@ mod loudness_range_label_tests {
         let label =
             loudness_target_label(Some(LoudnessPreset::Streaming), Some(-20.0), Some(-19.5));
         assert!(
-            label.contains("Target Streaming -14.0 LUFS ▸ -1.0 dBTP"),
+            label.contains("Target Streaming -14.0 LUFS · -1.0 dBTP"),
             "{label}"
         );
         // Delta follows the core report convention (integrated - target).
@@ -655,7 +657,7 @@ mod loudness_range_label_tests {
         // an invented delta.
         let label = loudness_target_label(Some(LoudnessPreset::EbuR128), None, None);
         assert!(
-            label.contains("Target EBU R128 -23.0 LUFS ▸ -1.0 dBTP"),
+            label.contains("Target EBU R128 -23.0 LUFS · -1.0 dBTP"),
             "{label}"
         );
         assert!(label.contains("Δ — LU"), "{label}");
@@ -672,19 +674,19 @@ mod loudness_range_label_tests {
     fn preset_button_labels_come_from_the_core_table() {
         assert_eq!(
             loudness_preset_button_label(LoudnessPreset::Streaming),
-            "Streaming -14▸-1.0"
+            "Streaming -14 · -1.0"
         );
         assert_eq!(
             loudness_preset_button_label(LoudnessPreset::EbuR128),
-            "EBU R128 -23▸-1.0"
+            "EBU R128 -23 · -1.0"
         );
         assert_eq!(
             loudness_preset_button_label(LoudnessPreset::AtscA85),
-            "ATSC A/85 -24▸-2.0"
+            "ATSC A/85 -24 · -2.0"
         );
         assert_eq!(
             loudness_preset_button_label(LoudnessPreset::JapaneseBroadcast),
-            "Japanese Broadcast -24▸-1.0"
+            "Japanese Broadcast -24 · -1.0"
         );
     }
 

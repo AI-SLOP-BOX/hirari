@@ -499,6 +499,14 @@ pub(in crate::ameui) struct AutoClipboardPoint {
 
 /// Checked engine result: on failure, warn and report `"{what} FAILED"`
 /// through `report`; on success the report closure is never called.
+/// Full-width caption line for explanatory / empty-state text inside
+/// cards. Flex-grow stretches the text box to the row width so AmeUI's
+/// wrapped text measurement does not clip trailing words at the intrinsic
+/// width.
+pub(in crate::ameui) fn readable_caption(text: impl Into<String>) -> View {
+    View::HStack(vec![View::Caption(text.into()).font_size(12).grow(1)])
+}
+
 pub(in crate::ameui) fn engine_checked(ok: bool, what: &str, report: impl FnOnce(String)) -> bool {
     if ok {
         return true;

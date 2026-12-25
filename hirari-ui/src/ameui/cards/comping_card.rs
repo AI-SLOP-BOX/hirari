@@ -151,8 +151,8 @@ impl HirariAmeApp {
             )));
         }
         if comp_takes.is_empty() {
-            comp_rows.push(View::Caption(
-                "No takes yet. Record audio on a track to create a take lane.".to_owned(),
+            comp_rows.push(readable_caption(
+                "No takes yet. Record audio to create a take lane.",
             ));
         } else {
             for take in comp_takes {

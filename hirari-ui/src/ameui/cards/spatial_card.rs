@@ -145,19 +145,19 @@ impl HirariAmeApp {
             ]),
         ];
         if ok {
-            rows.push(View::Caption(format!(
+            rows.push(readable_caption(format!(
                 "POSITION X {x:+.0} Y {y:+.0} Z {z:+.0} · AZ {azimuth:+.1}° EL {elevation:+.1}°"
             )));
             rows.push(View::HStack(vec![
                 x_minus, x_plus, y_minus, y_plus, z_minus, z_plus,
             ]));
-            rows.push(View::Caption(speaker_text));
+            rows.push(readable_caption(speaker_text));
         } else {
-            rows.push(View::Caption(
-                "SELECT A TRACK IN ARRANGE TO EDIT SPATIAL POSITION".to_owned(),
+            rows.push(readable_caption(
+                "Select a track in Arrangement to edit spatial position.",
             ));
         }
-        rows.push(View::Caption(self.spatial_status.get()));
+        rows.push(readable_caption(self.spatial_status.get()));
         View::Card(vec![View::VStack(rows)])
     }
 }

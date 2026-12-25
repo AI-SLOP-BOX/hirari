@@ -2355,10 +2355,12 @@ impl HirariAmeApp {
                 View::VStack(dop_rows),
             ])])
         } else {
-            View::Card(vec![View::HStack(vec![View::Caption(
+            View::Card(vec![View::HStack(vec![View::Text(
                 "Select a clip in the arrangement to enable audio edits (REVERSE, PITCH±, SPLIT)."
                     .to_owned(),
-            )])])
+            )
+            .font_size(12)
+            .grow(1)])])
         };
 
         audio_edit_card

@@ -813,6 +813,8 @@ mod eq_dock_tests {
         assert!(core.set_phase_invert(track, true));
         assert!(core.set_track_delay_samples(track, 4_800));
         app.workspace_screen.set("MIXER".to_owned());
+        app.screen_fade_from.set("MIXER".to_owned());
+        app.screen_fade.set(1.0);
         app.show_native_mixer_controls.set(true);
         app.show_genesis.set(false);
         for _ in 0..12 {
@@ -830,6 +832,9 @@ mod eq_dock_tests {
             harness.find_button("ø").is_some(),
             "phase button must paint on the mixer strip"
         );
+        harness.app_mut().screen_fade.set(1.0);
+        let _ = harness.advance_time_by(std::time::Duration::from_millis(220));
+        let _ = harness.refresh();
         harness
             .render_frame_png(std::path::Path::new(&output))
             .unwrap();
