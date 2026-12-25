@@ -739,6 +739,10 @@ impl HirariAmeApp {
             item("edit.cut", "Cut  Ctrl+X"),
             item("edit.copy", "Copy  Ctrl+C"),
             item("edit.paste", "Paste  Ctrl+V"),
+            item(
+                "edit.paste_original",
+                "Paste at Original Position  Ctrl+Shift+V",
+            ),
         ];
         let freeze_label = if snapshot.selected_track_frozen {
             "Unfreeze selected track"
@@ -824,7 +828,7 @@ impl HirariAmeApp {
             Item::separator(),
             Item::new(
                 format!("inspector.freeze.{}", snapshot.selected_track),
-                freeze_label,
+                format!("{freeze_label}  Ctrl+Alt+Shift+T"),
             )
             .checked(snapshot.selected_track_frozen)
             .disabled(snapshot.selected_track == 0 || !snapshot.selected_track_freezable),
@@ -1791,6 +1795,10 @@ impl HirariAmeApp {
                     row("Ctrl+Alt+H", "Undo history"),
                     row("Ctrl+Alt+L", "Toggle edit lock"),
                 ],
+            ),
+            section(
+                "PANELS",
+                vec![row("Ctrl+Alt+Shift+1…0", "Toggle workspace panels")],
             ),
         ])
         .frame(Some(320), None);
@@ -6261,6 +6269,86 @@ impl HirariAmeApp {
         true
     }
 
+    /// Ctrl/Cmd+Alt+Shift+1..0: toggles the numbered panel on the active
+    /// workspace (MIXER: sends, control room, VCA, snapshots, channel
+    /// controls; MIDI: chords, step seq, MIDI learn, notation, MPE, note
+    /// expression, modifiers, chord pads, arpeggiator, sampler; MASTER:
+    /// spectrum, control room, VCA, snapshots; PROJECT: systems, MUFU
+    /// hub), repainting and reporting "<PANEL> PANEL ON/OFF".
+    fn toggle_workspace_panel_keyboard(&self, digit: u32) -> bool {
+        let (label, state) = match self.workspace_screen.get().as_str() {
+            "MIXER" => match digit {
+                1 => ("SENDS", self.show_sends.clone()),
+                2 => ("CONTROL ROOM", self.show_control_room.clone()),
+                3 => ("VCA", self.show_vca.clone()),
+                4 => ("SNAPSHOTS", self.show_snapshots.clone()),
+                5 => ("CHANNEL CONTROLS", self.show_native_mixer_controls.clone()),
+                _ => return false,
+            },
+            "MIDI" => match digit {
+                1 => ("CHORDS", self.show_chords.clone()),
+                2 => ("STEP SEQ", self.show_step_seq.clone()),
+                3 => ("MIDI LEARN", self.show_midi.clone()),
+                4 => ("NOTATION", self.show_notation.clone()),
+                5 => ("MPE", self.show_mpe.clone()),
+                6 => ("NOTE EXPR", self.show_note_expr.clone()),
+                7 => ("MODIFIERS", self.show_midi_modifiers.clone()),
+                8 => ("CHORD PADS", self.show_chord_pads.clone()),
+                9 => ("ARPEG", self.show_arpeggiator.clone()),
+                10 => ("SMPL", self.show_sampler.clone()),
+                _ => return false,
+            },
+            "MASTER" => match digit {
+                1 => ("SPECTRUM", self.show_spectrum.clone()),
+                2 => ("CONTROL ROOM", self.show_control_room.clone()),
+                3 => ("VCA", self.show_vca.clone()),
+                4 => ("SNAPSHOTS", self.show_snapshots.clone()),
+                _ => return false,
+            },
+            "PROJECT" => match digit {
+                1 => ("SYSTEMS", self.show_diagnostics.clone()),
+                2 => ("MOUFU HUB", self.show_moufu.clone()),
+                _ => return false,
+            },
+            _ => return false,
+        };
+        let next = !state.get();
+        state.set(next);
+        self.dirty_layout
+            .set(self.dirty_layout.get().wrapping_add(1));
+        self.status
+            .set(format!("{label} PANEL {}", if next { "ON" } else { "OFF" }));
+        true
+    }
+
+    /// Ctrl/Cmd+Alt+Shift+T in ARRANGE/MIXER: toggles freeze on the
+    /// selected track through the existing freeze worker path.
+    fn toggle_selected_track_freeze_keyboard(&self) -> bool {
+        let selected = self.piano_track.get();
+        if selected == 0 {
+            self.status.set("No track selected".to_owned());
+            return true;
+        }
+        self.toggle_track_freeze(selected);
+        true
+    }
+
+    /// Edit menu / Ctrl+Shift+V: pastes at the original captured position
+    /// for the active editor (notes in MIDI, automation points in ARRANGE
+    /// AUTO mode, clips otherwise).
+    fn paste_at_original_keyboard(&self) -> bool {
+        if self.workspace_screen.get() == "MIDI" {
+            return self.paste_notes_at_original_keyboard();
+        }
+        if self.workspace_screen.get() == "ARRANGE" {
+            if self.auto_mode.get() {
+                return self.paste_auto_points_at_original_keyboard();
+            }
+            return self.paste_clips_at_original_keyboard();
+        }
+        false
+    }
+
     /// Ctrl/Cmd+Alt+Shift+A in ARRANGE: cycles the active automation
     /// lane through VOL, PAN and every persisted plugin-parameter lane.
     fn cycle_auto_lane_keyboard(&self) {
@@ -6734,6 +6822,7 @@ impl HirariAmeApp {
             .collect();
         let count = clipboard.len();
         self.auto_clipboard.set(clipboard);
+        self.auto_clipboard_origin.set(base_beat);
         self.status.set(format!("{count} AUTOMATION POINTS COPIED"));
         true
     }
@@ -6742,13 +6831,116 @@ impl HirariAmeApp {
     /// lane inside one undo transaction, clamping values to the lane
     /// range and merging points that land on an existing beat.
     fn paste_auto_points_keyboard(&self) -> bool {
+        let clipboard = self.auto_clipboard.get();
+        if clipboard.is_empty() {
+            self.set_transport_feedback("No automation points copied".to_owned());
+            return false;
+        }
+        let base = f64::from(self.playhead_beats.get().max(0.0));
+        let count = self.insert_auto_points_at_base_keyboard(base, &clipboard);
+        if count > 0 {
+            self.status
+                .set(format!("{count} AUTOMATION POINTS PASTED @ {base:.2}"));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Ctrl+Shift+V in automation mode / Edit menu: pastes the copied
+    /// automation points back at the earliest copied beat, selecting
+    /// the pasted points inside one undo transaction.
+    fn paste_auto_points_at_original_keyboard(&self) -> bool {
+        let clipboard = self.auto_clipboard.get();
+        if clipboard.is_empty() {
+            self.set_transport_feedback("No automation points copied".to_owned());
+            return false;
+        }
+        let base = f64::from(self.auto_clipboard_origin.get().max(0.0));
+        let count = self.insert_auto_points_at_base_keyboard(base, &clipboard);
+        if count > 0 {
+            self.status.set(format!(
+                "{count} AUTOMATION POINTS PASTED AT ORIGINAL POSITION"
+            ));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Ctrl/Cmd+Alt+Shift+N in ARRANGE automation mode: duplicates the
+    /// selected automation points at the snapped playhead preserving
+    /// their relative beats, selects the new points and reports the count.
+    fn duplicate_selected_auto_points_to_playhead_keyboard(&self) -> bool {
         if self.arrange_locked.get() {
             self.set_transport_feedback("Arrange is locked".to_owned());
             return false;
         }
-        let clipboard = self.auto_clipboard.get();
-        if clipboard.is_empty() {
-            self.set_transport_feedback("No automation points copied".to_owned());
+        let effective = effective_auto_points(self.auto_point.get(), &self.auto_points.get());
+        if effective.is_empty() {
+            self.set_transport_feedback("No automation point selected".to_owned());
+            return false;
+        }
+        let track_id = self.auto_track.get();
+        let lane = self.auto_lane.get();
+        let tracks = self.tracks.get();
+        let Some(track) = tracks.iter().find(|track| track.id == track_id) else {
+            self.set_transport_feedback("No automation lane selected".to_owned());
+            return false;
+        };
+        let points: &[crate::ui_shared::arrange_model::AutomationPoint] = match lane {
+            0 => &track.volume_automation,
+            1 => &track.pan_automation,
+            lane_index => {
+                let Some(lane_data) = track.plugin_automation.get((lane_index - 2) as usize) else {
+                    self.set_transport_feedback("No automation lane selected".to_owned());
+                    return false;
+                };
+                &lane_data.points
+            }
+        };
+        if effective.iter().any(|index| *index >= points.len()) {
+            self.set_transport_feedback("No automation point selected".to_owned());
+            return false;
+        }
+        let mut selected: Vec<_> = effective
+            .iter()
+            .filter_map(|index| points.get(*index))
+            .collect();
+        selected.sort_by(|a, b| a.beat.total_cmp(&b.beat));
+        let base_beat = selected.first().map_or(0.0, |point| point.beat);
+        let entries: Vec<AutoClipboardPoint> = selected
+            .iter()
+            .take(512)
+            .map(|point| AutoClipboardPoint {
+                offset_beats: (point.beat - base_beat).max(0.0),
+                value: point.value,
+                curve: point.curve,
+            })
+            .collect();
+        let base = self.clipboard_snapped_playhead();
+        let count = self.insert_auto_points_at_base_keyboard(base, &entries);
+        if count > 0 {
+            self.status
+                .set(format!("{count} AUTOMATION POINTS DUPLICATED TO PLAYHEAD"));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Ctrl/Cmd+Alt+Shift+M in ARRANGE automation mode: moves the
+    /// selected automation points as one group so the earliest point lands
+    /// on the snapped playhead, replacing unselected points that collide
+    /// with moved targets inside one Move Automation Points undo step.
+    fn move_selected_auto_points_to_playhead_keyboard(&self) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let effective = effective_auto_points(self.auto_point.get(), &self.auto_points.get());
+        if effective.is_empty() {
+            self.set_transport_feedback("No automation point selected".to_owned());
             return false;
         }
         let Some(core) = &self.core else {
@@ -6775,14 +6967,161 @@ impl HirariAmeApp {
                 lane_data.points.clone()
             }
         };
-        let base = f64::from(self.playhead_beats.get().max(0.0));
+        if effective.iter().any(|index| *index >= points.len()) {
+            self.set_transport_feedback("No automation point selected".to_owned());
+            return false;
+        }
+        let min_beat = effective
+            .iter()
+            .map(|index| points[*index].beat)
+            .fold(f32::INFINITY, f32::min);
+        if !min_beat.is_finite() {
+            self.set_transport_feedback("No automation point selected".to_owned());
+            return false;
+        }
+        let origin = self.clipboard_snapped_playhead() as f32;
+        let delta = origin - min_beat;
+        if delta.abs() < 1.0e-5 {
+            self.status.set(if effective.len() == 1 {
+                "AUTOMATION POINT ALREADY AT PLAYHEAD".to_owned()
+            } else {
+                format!("{} AUTOMATION POINTS ALREADY AT PLAYHEAD", effective.len())
+            });
+            return true;
+        }
+        let target_beats: Vec<f32> = effective
+            .iter()
+            .map(|index| (points[*index].beat + delta).max(0.0))
+            .collect();
+        let mut kept: Vec<crate::ui_shared::arrange_model::AutomationPoint> = Vec::new();
+        let mut moved: Vec<crate::ui_shared::arrange_model::AutomationPoint> = Vec::new();
+        for (index, point) in points.iter().enumerate() {
+            if effective.contains(&index) {
+                let mut next = point.clone();
+                next.beat = (next.beat + delta).max(0.0);
+                moved.push(next);
+            } else if target_beats
+                .iter()
+                .any(|beat| (point.beat - *beat).abs() < 1.0e-3)
+            {
+                continue;
+            } else {
+                kept.push(point.clone());
+            }
+        }
+        let expected: Vec<(f32, f32)> = moved
+            .iter()
+            .map(|point| (point.beat, point.value))
+            .collect();
+        let moved_count = moved.len();
+        kept.extend(moved);
+        points = kept;
+        points.sort_by(|a, b| a.beat.total_cmp(&b.beat));
+        let native = crate::ui_shared::arrange_model::pack_automation_points(&points, |beat| {
+            core.beats_to_samples(beat) as f64
+        });
+        core.begin_undo_transaction("Move Automation Points to Playhead");
+        let accepted = if let Some((plugin_index, parameter_id)) = plugin_lane {
+            core.set_plugin_automation(track_id, plugin_index, parameter_id, native)
+        } else {
+            core.set_automation_data(track_id, lane, native)
+        };
+        if engine_checked(accepted, "Automation edit", |msg| {
+            self.set_transport_feedback(msg)
+        }) {
+            let ended = end_undo_checked(core, "Move automation points", |msg| {
+                self.set_transport_feedback(msg)
+            });
+            self.refresh_arrange_state(core);
+            if ended {
+                let refreshed = self.tracks.get();
+                let lane_points: Vec<crate::ui_shared::arrange_model::AutomationPoint> = refreshed
+                    .iter()
+                    .find(|track| track.id == track_id)
+                    .map(|track| match lane {
+                        0 => track.volume_automation.clone(),
+                        1 => track.pan_automation.clone(),
+                        lane_index => track
+                            .plugin_automation
+                            .get((lane_index - 2) as usize)
+                            .map(|lane_data| lane_data.points.clone())
+                            .unwrap_or_default(),
+                    })
+                    .unwrap_or_default();
+                let mut located: Vec<usize> = Vec::new();
+                for (beat, value) in &expected {
+                    if let Some(index) = lane_points.iter().position(|point| {
+                        (point.beat - beat).abs() < 0.02 && (point.value - value).abs() < 1.0e-4
+                    }) {
+                        if !located.contains(&index) {
+                            located.push(index);
+                        }
+                    }
+                }
+                if let Some(primary) = located.first().copied() {
+                    self.auto_point.set(Some(primary));
+                    self.auto_points
+                        .set(located.iter().skip(1).copied().collect());
+                }
+                self.status.set(if moved_count == 1 {
+                    format!("AUTOMATION POINT MOVED TO PLAYHEAD @ {origin:.2} BEATS")
+                } else {
+                    format!("{moved_count} AUTOMATION POINTS MOVED TO PLAYHEAD @ {origin:.2} BEATS")
+                });
+            }
+            true
+        } else {
+            abort_undo_checked(core, "Move automation points", |msg| {
+                self.set_transport_feedback(msg)
+            });
+            self.refresh_arrange_state(core);
+            false
+        }
+    }
+
+    fn insert_auto_points_at_base_keyboard(
+        &self,
+        base: f64,
+        entries: &[AutoClipboardPoint],
+    ) -> usize {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return 0;
+        }
+        if entries.is_empty() {
+            return 0;
+        }
+        let Some(core) = &self.core else {
+            self.set_transport_feedback("Automation edit FAILED".to_owned());
+            return 0;
+        };
+        let track_id = self.auto_track.get();
+        let lane = self.auto_lane.get();
+        let tracks = self.tracks.get();
+        let Some(track) = tracks.iter().find(|track| track.id == track_id) else {
+            self.set_transport_feedback("No automation lane selected".to_owned());
+            return 0;
+        };
+        let mut plugin_lane: Option<(u32, u32)> = None;
+        let mut points: Vec<crate::ui_shared::arrange_model::AutomationPoint> = match lane {
+            0 => track.volume_automation.clone(),
+            1 => track.pan_automation.clone(),
+            lane_index => {
+                let Some(lane_data) = track.plugin_automation.get((lane_index - 2) as usize) else {
+                    self.set_transport_feedback("No automation lane selected".to_owned());
+                    return 0;
+                };
+                plugin_lane = Some((lane_data.plugin_index, lane_data.parameter_id));
+                lane_data.points.clone()
+            }
+        };
         let (lower, upper) = match lane {
             0 => (0.0_f32, 2.0_f32),
             1 => (-1.0_f32, 1.0_f32),
             _ => (0.0_f32, 1.0_f32),
         };
         let mut pasted_beats: Vec<f32> = Vec::new();
-        for entry in clipboard.iter().take(512) {
+        for entry in entries.iter().take(512) {
             let beat = (base + f64::from(entry.offset_beats)) as f32;
             let value = entry.value.clamp(lower, upper);
             if let Some(existing) = points
@@ -6849,16 +7188,16 @@ impl HirariAmeApp {
                     self.auto_points
                         .set(located.iter().skip(1).copied().collect());
                 }
-                self.status
-                    .set(format!("{count} AUTOMATION POINTS PASTED @ {base:.2}"));
+                count
+            } else {
+                0
             }
-            true
         } else {
             abort_undo_checked(core, "Paste automation", |msg| {
                 self.set_transport_feedback(msg)
             });
             self.refresh_arrange_state(core);
-            false
+            0
         }
     }
 
@@ -11725,6 +12064,7 @@ impl HirariAmeApp {
             })
             .collect();
         self.piano_notes_clipboard.set(copied);
+        self.piano_notes_clipboard_origin.set(min_start);
         self.status.set(format!("{count} NOTES COPIED"));
         true
     }
@@ -11764,23 +12104,35 @@ impl HirariAmeApp {
     }
 
     /// Ctrl+V in the piano roll: pastes the clipboard notes at the
-    /// snapped playhead through `keyboard_replace_notes`, then selects
+    /// snapped playhead through , then selects
     /// the pasted notes (primary = first pasted index).
     fn paste_notes_clipboard_keyboard(&self) {
+        let origin = self.clipboard_snapped_playhead() as f32;
+        let _ = self.paste_notes_clipboard_at_origin_keyboard(origin, "NOTES PASTED");
+    }
+
+    /// Ctrl+Shift+V in the MIDI editor / Edit menu: pastes the clipboard
+    /// notes back at the earliest start beat captured when they were
+    /// copied, selecting the pasted notes.
+    fn paste_notes_at_original_keyboard(&self) -> bool {
+        let origin = self.piano_notes_clipboard_origin.get();
+        self.paste_notes_clipboard_at_origin_keyboard(origin, "NOTES PASTED AT ORIGINAL POSITION")
+    }
+
+    fn paste_notes_clipboard_at_origin_keyboard(&self, origin: f32, suffix: &str) -> bool {
         if self.arrange_locked.get() {
             self.set_transport_feedback("Arrange is locked".to_owned());
-            return;
+            return false;
         }
         let clipboard = self.piano_notes_clipboard.get();
         if clipboard.is_empty() {
             self.set_transport_feedback("Clipboard empty".to_owned());
-            return;
+            return false;
         }
         if self.core.is_none() {
             self.set_transport_feedback("MIDI edit FAILED".to_owned());
-            return;
+            return false;
         }
-        let origin = self.clipboard_snapped_playhead() as f32;
         let pasted: Vec<PianoNote> = clipboard
             .iter()
             .map(|note| {
@@ -11793,8 +12145,6 @@ impl HirariAmeApp {
         let mut notes = self.piano_notes.get();
         notes.extend(pasted.iter().cloned());
         if self.keyboard_replace_notes(notes) {
-            // The replace republishes sorted by track/start/pitch, so
-            // locate each pasted note by value (claiming matches).
             let republished = self.piano_notes.get();
             let mut claimed = vec![false; republished.len()];
             let mut found: Vec<usize> = Vec::new();
@@ -11818,7 +12168,10 @@ impl HirariAmeApp {
                 self.selected_note.set(found.first().copied());
                 self.selected_notes.set(found);
             }
-            self.status.set(format!("{count} NOTES PASTED"));
+            self.status.set(format!("{count} {suffix}"));
+            true
+        } else {
+            false
         }
     }
 
@@ -12039,11 +12392,49 @@ impl HirariAmeApp {
     /// duplicate_region, MIDI groups via reposition_midi_notes copy),
     /// then selects the pasted copies.
     fn paste_clip_group_keyboard(&self, snapshot: &ArrangeClipClipboard) -> bool {
+        let origin = self.clipboard_snapped_playhead();
+        self.paste_clip_group_at_origin_keyboard(snapshot, origin)
+    }
+
+    /// Ctrl+Shift+V in ARRANGE / Edit menu: pastes the copied clip group
+    /// back at its original earliest start beat, selecting the copies.
+    fn paste_clips_at_original_keyboard(&self) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let Some(snapshot) = self.arrange_clip_clipboard.get() else {
+            self.set_transport_feedback("Clipboard empty".to_owned());
+            return false;
+        };
+        let count = snapshot.group.len().max(1);
+        let min_start = snapshot
+            .group
+            .iter()
+            .map(|entry| f64::from(entry.start_beat))
+            .fold(f64::INFINITY, f64::min);
+        if !min_start.is_finite() {
+            self.set_transport_feedback("Clipboard empty".to_owned());
+            return false;
+        }
+        if self.paste_clip_group_at_origin_keyboard(&snapshot, min_start) {
+            self.status
+                .set(format!("{count} CLIPS PASTED AT ORIGINAL POSITION"));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn paste_clip_group_at_origin_keyboard(
+        &self,
+        snapshot: &ArrangeClipClipboard,
+        origin: f64,
+    ) -> bool {
         let Some(core) = self.core.clone() else {
             self.set_transport_feedback("Paste clip FAILED".to_owned());
             return false;
         };
-        let origin = self.clipboard_snapped_playhead();
         let min_start = snapshot
             .group
             .iter()
@@ -12731,6 +13122,11 @@ impl App for HirariAmeApp {
                 }
                 "edit.paste" => {
                     if !self.edit_paste_action() {
+                        self.status.set("NOTHING TO PASTE".to_owned());
+                    }
+                }
+                "edit.paste_original" => {
+                    if !self.paste_at_original_keyboard() {
                         self.status.set("NOTHING TO PASTE".to_owned());
                     }
                 }
@@ -13455,6 +13851,26 @@ impl App for HirariAmeApp {
             if modifiers.shift
                 && matches!(key, "m" | "M")
                 && self.workspace_screen.get() == "ARRANGE"
+                && self.auto_mode.get()
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let _ = self.move_selected_auto_points_to_playhead_keyboard();
+                return true;
+            }
+            if modifiers.shift
+                && matches!(key, "n" | "N")
+                && self.workspace_screen.get() == "ARRANGE"
+                && self.auto_mode.get()
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let _ = self.duplicate_selected_auto_points_to_playhead_keyboard();
+                return true;
+            }
+            if modifiers.shift
+                && matches!(key, "m" | "M")
+                && self.workspace_screen.get() == "ARRANGE"
                 && !self.show_spotlight.get()
                 && !self.close_confirm.get()
             {
@@ -13617,6 +14033,30 @@ impl App for HirariAmeApp {
                 return true;
             }
             if modifiers.shift
+                && matches!(
+                    key,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "0"
+                )
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let digit = match key {
+                    "1" => 1,
+                    "2" => 2,
+                    "3" => 3,
+                    "4" => 4,
+                    "5" => 5,
+                    "6" => 6,
+                    "7" => 7,
+                    "8" => 8,
+                    "9" => 9,
+                    _ => 10,
+                };
+                if self.toggle_workspace_panel_keyboard(digit) {
+                    return true;
+                }
+            }
+            if modifiers.shift
                 && matches!(key, "u" | "U")
                 && self.workspace_screen.get() == "MIDI"
                 && !self.show_spotlight.get()
@@ -13757,6 +14197,15 @@ impl App for HirariAmeApp {
                 && !self.close_confirm.get()
             {
                 let _ = self.extract_groove_piano_track_keyboard();
+                return true;
+            }
+            if modifiers.shift
+                && matches!(key, "t" | "T")
+                && matches!(self.workspace_screen.get().as_str(), "ARRANGE" | "MIXER")
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let _ = self.toggle_selected_track_freeze_keyboard();
                 return true;
             }
             if modifiers.shift
@@ -14220,6 +14669,18 @@ impl App for HirariAmeApp {
                 self.duplicate_selected_clip_keyboard();
                 return true;
             }
+        }
+        // Ctrl/Cmd+Shift+V: paste at the original captured position in
+        // MIDI, ARRANGE automation mode or ARRANGE clips.
+        if (modifiers.control || modifiers.super_key)
+            && modifiers.shift
+            && !modifiers.alt
+            && matches!(key, "v" | "V")
+            && !self.show_spotlight.get()
+            && !self.close_confirm.get()
+        {
+            let _ = self.paste_at_original_keyboard();
+            return true;
         }
         // Ctrl/Cmd+C/X/V: the note clipboard in the piano roll, the
         // clip clipboard in the arrangement.
@@ -17873,6 +18334,234 @@ mod keyboard_shortcut_tests {
     }
 
     #[test]
+    fn ctrl_alt_shift_digits_toggle_workspace_panels() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        let combo = ctrl_alt_shift_combo();
+        app.workspace_screen.set("MIXER".to_owned());
+        app.show_sends.set(false);
+        assert!(press(&mut app, "1", combo));
+        assert!(app.show_sends.get());
+        assert_eq!(app.status.get(), "SENDS PANEL ON");
+        assert!(press(&mut app, "1", combo));
+        assert!(!app.show_sends.get());
+        assert_eq!(app.status.get(), "SENDS PANEL OFF");
+        app.show_native_mixer_controls.set(false);
+        assert!(press(&mut app, "5", combo));
+        assert!(app.show_native_mixer_controls.get());
+        assert_eq!(app.status.get(), "CHANNEL CONTROLS PANEL ON");
+        app.workspace_screen.set("MIDI".to_owned());
+        app.show_notation.set(false);
+        assert!(press(&mut app, "4", combo));
+        assert!(app.show_notation.get());
+        assert_eq!(app.status.get(), "NOTATION PANEL ON");
+        app.show_sampler.set(false);
+        assert!(press(&mut app, "0", combo));
+        assert!(app.show_sampler.get());
+        assert_eq!(app.status.get(), "SMPL PANEL ON");
+        app.workspace_screen.set("MASTER".to_owned());
+        app.show_spectrum.set(false);
+        assert!(press(&mut app, "1", combo));
+        assert!(app.show_spectrum.get());
+        assert_eq!(app.status.get(), "SPECTRUM PANEL ON");
+        app.workspace_screen.set("PROJECT".to_owned());
+        app.show_diagnostics.set(false);
+        app.show_moufu.set(false);
+        assert!(press(&mut app, "1", combo));
+        assert!(app.show_diagnostics.get());
+        assert_eq!(app.status.get(), "SYSTEMS PANEL ON");
+        assert!(press(&mut app, "2", combo));
+        assert!(app.show_moufu.get());
+        assert_eq!(app.status.get(), "MOUFU HUB PANEL ON");
+        app.workspace_screen.set("ARRANGE".to_owned());
+        assert!(!press(&mut app, "1", combo));
+    }
+
+    #[test]
+    fn ctrl_alt_shift_t_toggles_selected_track_freeze_path() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        let core = app.core.clone().expect("headless core must exist");
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        app.refresh_arrange_state(&core);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        let combo = ctrl_alt_shift_combo();
+        app.piano_track.set(0);
+        assert!(press(&mut app, "t", combo));
+        assert_eq!(app.status.get(), "No track selected");
+        app.piano_track.set(track);
+        app.recording_active.set(true);
+        app.transport_feedback.set(None);
+        assert!(press(&mut app, "t", combo));
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Stop playback, recording or export before changing track freeze")
+        );
+        assert!(app.freeze_track_name.get().is_none());
+        app.recording_active.set(false);
+    }
+
+    #[test]
+    fn ctrl_shift_v_pastes_notes_and_automation_at_original_position() {
+        let (mut app, core, _track) = app_with_notes(&[60, 64]);
+        let ctrl = KeyModifiers {
+            control: true,
+            ..Default::default()
+        };
+        let ctrl_shift = KeyModifiers {
+            control: true,
+            shift: true,
+            ..Default::default()
+        };
+        app.selected_note.set(Some(0));
+        app.selected_notes.set(vec![1]);
+        assert!(press(&mut app, "c", ctrl));
+        assert_eq!(app.status.get(), "2 NOTES COPIED");
+        assert!(press(&mut app, "x", ctrl));
+        assert_eq!(app.piano_notes.get().len(), 0);
+        assert!(press(&mut app, "v", ctrl_shift));
+        assert_eq!(app.status.get(), "2 NOTES PASTED AT ORIGINAL POSITION");
+        let starts = |app: &HirariAmeApp| {
+            let mut values: Vec<f32> = app
+                .piano_notes
+                .get()
+                .iter()
+                .map(|note| note.start_beat)
+                .collect();
+            values.sort_by(|a, b| a.total_cmp(b));
+            values
+        };
+        assert_eq!(starts(&app).len(), 2);
+        assert!((starts(&app)[0] - 0.0).abs() < 0.01);
+        assert!((starts(&app)[1] - 1.0).abs() < 0.01);
+        app.selected_note.set(Some(0));
+        app.selected_notes.set(vec![1]);
+        assert!(press(&mut app, "x", ctrl));
+        assert_eq!(app.piano_notes.get().len(), 0);
+        ame_ui::app::App::on_native_menu_action(&mut app, "edit.paste_original");
+        assert_eq!(app.piano_notes.get().len(), 2);
+
+        let auto_track = core.add_audio_track();
+        assert_ne!(auto_track, 0);
+        let mut native = Vec::new();
+        for (beat, value, curve) in [(0.0, 0.5, 0.0), (2.0, 1.0, 0.0), (4.0, 1.5, 0.0)] {
+            native.extend_from_slice(&[core.beats_to_samples(beat) as f64, value, curve]);
+        }
+        assert!(core.set_automation_data(auto_track, 0, native));
+        app.refresh_arrange_state(&core);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        app.auto_mode.set(true);
+        app.auto_track.set(auto_track);
+        app.auto_lane.set(0);
+        app.auto_point.set(Some(0));
+        app.auto_points.set(vec![1]);
+        assert!(press(&mut app, "x", ctrl));
+        assert_eq!(app.status.get(), "2 AUTOMATION POINTS CUT");
+        let lane_len = |app: &HirariAmeApp| {
+            app.tracks.with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|candidate| candidate.id == auto_track)
+                    .map(|candidate| candidate.volume_automation.len())
+                    .unwrap_or(0)
+            })
+        };
+        assert_eq!(lane_len(&app), 1);
+        assert!(press(&mut app, "v", ctrl_shift));
+        assert_eq!(
+            app.status.get(),
+            "2 AUTOMATION POINTS PASTED AT ORIGINAL POSITION"
+        );
+        assert_eq!(lane_len(&app), 3);
+        let beats: Vec<f32> = app.tracks.with(|tracks| {
+            tracks
+                .iter()
+                .find(|candidate| candidate.id == auto_track)
+                .map(|candidate| {
+                    candidate
+                        .volume_automation
+                        .iter()
+                        .map(|point| point.beat)
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
+        assert!(beats.iter().any(|beat| (*beat - 0.0).abs() < 0.01));
+        assert!(beats.iter().any(|beat| (*beat - 2.0).abs() < 0.01));
+    }
+
+    #[test]
+    fn ctrl_alt_shift_m_and_n_move_and_duplicate_automation_to_playhead() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        let mut native = Vec::new();
+        for (beat, value, curve) in [(0.0, 0.5, 0.0), (2.0, 1.0, 0.0), (4.0, 1.5, 0.0)] {
+            native.extend_from_slice(&[core.beats_to_samples(beat) as f64, value, curve]);
+        }
+        assert!(core.set_automation_data(track, 0, native));
+        app.refresh_arrange_state(&core);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        app.auto_mode.set(true);
+        app.auto_track.set(track);
+        app.auto_lane.set(0);
+        app.playhead_beats.set(10.0);
+        let beats = |app: &HirariAmeApp| {
+            let mut values: Vec<f32> = app.tracks.with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|candidate| candidate.id == track)
+                    .map(|candidate| {
+                        candidate
+                            .volume_automation
+                            .iter()
+                            .map(|point| point.beat)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            });
+            values.sort_by(|a, b| a.total_cmp(b));
+            values
+        };
+        let combo = ctrl_alt_shift_combo();
+        app.auto_point.set(Some(1));
+        app.auto_points.set(Vec::new());
+        assert!(press(&mut app, "m", combo));
+        assert_eq!(
+            app.status.get(),
+            "AUTOMATION POINT MOVED TO PLAYHEAD @ 10.00 BEATS"
+        );
+        let moved = beats(&app);
+        assert_eq!(moved.len(), 3);
+        assert!(moved.iter().any(|beat| (*beat - 10.0).abs() < 0.01));
+        assert!(!moved.iter().any(|beat| (*beat - 2.0).abs() < 0.01));
+        core.undo();
+        app.refresh_arrange_state(&core);
+        assert!(beats(&app).iter().any(|beat| (*beat - 2.0).abs() < 0.01));
+
+        app.auto_point.set(Some(0));
+        app.auto_points.set(vec![1]);
+        assert!(press(&mut app, "n", combo));
+        assert_eq!(
+            app.status.get(),
+            "2 AUTOMATION POINTS DUPLICATED TO PLAYHEAD"
+        );
+        let duplicated = beats(&app);
+        assert_eq!(duplicated.len(), 5);
+        assert!(duplicated.iter().any(|beat| (*beat - 10.0).abs() < 0.01));
+        assert!(duplicated.iter().any(|beat| (*beat - 12.0).abs() < 0.01));
+        core.undo();
+        app.refresh_arrange_state(&core);
+        assert_eq!(beats(&app).len(), 3);
+    }
+
+    #[test]
     fn r_queues_record_toggle_and_ctrl_alt_shift_a_cycles_auto_lane() {
         let (mut app, _core, _track) = app_with_notes(&[60]);
         app.transport_commands.borrow_mut().clear();
@@ -19459,7 +20148,7 @@ mod menu_table_tests {
         assert!(!find(&table, "View", "workspace.arrange").checked);
         let freeze = find(&table, "Track", "inspector.freeze.7");
         assert!(freeze.checked && !freeze.disabled);
-        assert_eq!(freeze.label, "Unfreeze selected track");
+        assert_eq!(freeze.label, "Unfreeze selected track  Ctrl+Alt+Shift+T");
         // Freeze-all rides the same table: disabled while the snapshot
         // says no live freezable track exists, enabled when one does.
         assert!(find(&table, "Track", "track.freeze_all").disabled);
@@ -21001,6 +21690,7 @@ mod shell_ux_tests {
             "Play / Stop",
             "Cycle start / end",
             "Toggle edit lock",
+            "Toggle workspace panels",
             "Toggle vertical workspaces",
             "Command palette",
             "Duplicate selection",
@@ -22194,6 +22884,95 @@ mod shell_ux_tests {
                     .any(|item| item.action_id == "arrange.duplicate_to_playhead")),
             "Arrange menu must carry arrange.duplicate_to_playhead"
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ctrl_shift_v_pastes_clips_at_original_position() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.apply_audio_config(48_000, 512));
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        let path = std::env::temp_dir().join(format!(
+            "hirari-paste-original-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        write_sine_wav(&path, 220.0, 4_800);
+        assert!(core.add_region_at_beat(track, path.to_str().expect("path"), 0.0));
+        assert!(core.add_region_at_beat(track, path.to_str().expect("path"), 6.0));
+        app.refresh_arrange_state(&core);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        let clips = |app: &HirariAmeApp| {
+            let mut values: Vec<(u32, i32, f32)> = app.tracks.with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|candidate| candidate.id == track)
+                    .map(|candidate| {
+                        candidate
+                            .clips
+                            .iter()
+                            .map(|clip| (track, clip.id, clip.start_beat))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            });
+            values.sort_by(|a, b| a.2.total_cmp(&b.2));
+            values
+        };
+        let before = clips(&app);
+        assert_eq!(before.len(), 2);
+        app.selected_clip.set(Some((before[0].0, before[0].1)));
+        app.selected_clips.set(vec![(before[1].0, before[1].1)]);
+        let ctrl = KeyModifiers {
+            control: true,
+            ..Default::default()
+        };
+        let ctrl_shift = KeyModifiers {
+            control: true,
+            shift: true,
+            ..Default::default()
+        };
+        let table = HirariAmeApp::build_menu_table(&app.menu_snapshot());
+        assert!(
+            table.iter().any(|(name, items)| name == "Edit"
+                && items
+                    .iter()
+                    .any(|item| item.action_id == "edit.paste_original")),
+            "Edit menu must carry edit.paste_original"
+        );
+        assert!(press(&mut app, "c", ctrl));
+        assert_eq!(app.status.get(), "2 CLIPS COPIED");
+        let combo = KeyModifiers {
+            control: true,
+            alt: true,
+            shift: true,
+            ..Default::default()
+        };
+        app.playhead_beats.set(20.0);
+        assert!(press(&mut app, "h", combo));
+        assert_eq!(app.status.get(), "2 CLIPS MOVED TO PLAYHEAD @ 20.00 BEATS");
+        let moved = clips(&app);
+        assert_eq!(moved.len(), 2);
+        assert!(moved.iter().all(|clip| clip.2 >= 19.95));
+        assert!(press(&mut app, "v", ctrl_shift));
+        assert_eq!(app.status.get(), "2 CLIPS PASTED AT ORIGINAL POSITION");
+        let restored = clips(&app);
+        assert_eq!(restored.len(), 4);
+        assert!(restored.iter().any(|clip| (clip.2 - 0.0).abs() < 0.05));
+        assert!(restored.iter().any(|clip| (clip.2 - 6.0).abs() < 0.05));
+        core.undo();
+        app.refresh_arrange_state(&core);
+        assert_eq!(clips(&app).len(), 2);
+        ame_ui::app::App::on_native_menu_action(&mut app, "edit.paste_original");
+        assert_eq!(clips(&app).len(), 4);
+        assert_eq!(app.status.get(), "2 CLIPS PASTED AT ORIGINAL POSITION");
         let _ = std::fs::remove_file(&path);
     }
 

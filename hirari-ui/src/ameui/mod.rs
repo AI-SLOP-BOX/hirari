@@ -1136,6 +1136,8 @@ pub struct HirariAmeApp {
     /// Automation points copied with Ctrl+C in automation mode; pasted
     /// at the playhead on the active lane with Ctrl+V.
     auto_clipboard: State<Vec<AutoClipboardPoint>>,
+    /// Earliest beat of the last copied automation selection, used by paste at original position.
+    auto_clipboard_origin: State<f32>,
     /// Export format (engine native numbering: 0=PCM16, 1=Wave64,
     /// 2=Float32, 3=PCM24).
     export_format: State<u32>,
@@ -1478,6 +1480,8 @@ pub struct HirariAmeApp {
     /// Piano-note clipboard (Ctrl+C/X/V in the roll): clones with beats
     /// relative to the copied selection's minimum start.
     piano_notes_clipboard: State<Vec<PianoNote>>,
+    /// Earliest start beat of the last copied note selection, used by paste at original position.
+    piano_notes_clipboard_origin: State<f32>,
     /// Drum mode: the roll shows GM drum lanes instead of pitch rows.
     drum_mode: State<bool>,
     /// Notation input voice (batch 459): voice 0..=3 stamped on
@@ -2150,6 +2154,7 @@ pub fn create_app(
         auto_points: context.state(Vec::new()),
         auto_track: context.state(0u32),
         auto_clipboard: context.state(Vec::new()),
+        auto_clipboard_origin: context.state(0.0f32),
         export_format: context.state(0u32),
         export_auto_separate: context.state(false),
         export_tail_index: context.state(2u32),
@@ -2305,6 +2310,7 @@ pub fn create_app(
         add_track_kind: context.state(0u32),
         piano_notes: context.state(Vec::<PianoNote>::new()),
         piano_notes_clipboard: context.state(Vec::<PianoNote>::new()),
+        piano_notes_clipboard_origin: context.state(0.0f32),
         drum_mode: context.state(false),
         notation_input_voice: context.state(0u8),
         chord_root: context.state(60u32),
