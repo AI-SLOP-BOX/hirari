@@ -182,6 +182,8 @@ pub(crate) struct MenuSnapshot {
     pub(crate) selected_track_color: Option<[u8; 3]>,
     pub(crate) selected_track_armed: bool,
     pub(crate) selected_track_phase_inverted: bool,
+    pub(crate) can_move_track_up: bool,
+    pub(crate) can_move_track_down: bool,
     pub(crate) mixer_show_hidden: bool,
     pub(crate) hidden_track_count: u32,
     pub(crate) strip_clipboard_empty: bool,
@@ -284,6 +286,16 @@ enum CtxMenuAction {
     TrackStripCopy(u32),
     TrackStripPaste(u32),
     TrackStripPasteAll(u32),
+    TrackMoveUp(u32),
+    TrackMoveDown(u32),
+    ClipFillCycle {
+        track_id: u32,
+        clip_id: i32,
+    },
+    ClipRippleDelete {
+        track_id: u32,
+        clip_id: i32,
+    },
 }
 
 fn parse_ctx_menu_action(action_id: &str) -> Option<CtxMenuAction> {
@@ -387,6 +399,18 @@ fn parse_ctx_menu_action(action_id: &str) -> Option<CtxMenuAction> {
         ["ctx", "track", "strip_paste_all", track] => {
             Some(CtxMenuAction::TrackStripPasteAll(track.parse().ok()?))
         }
+        ["ctx", "track", "move_up", track] => Some(CtxMenuAction::TrackMoveUp(track.parse().ok()?)),
+        ["ctx", "track", "move_down", track] => {
+            Some(CtxMenuAction::TrackMoveDown(track.parse().ok()?))
+        }
+        ["ctx", "clip", "fill_cycle", track, clip] => Some(CtxMenuAction::ClipFillCycle {
+            track_id: track.parse().ok()?,
+            clip_id: clip.parse().ok()?,
+        }),
+        ["ctx", "clip", "ripple_delete", track, clip] => Some(CtxMenuAction::ClipRippleDelete {
+            track_id: track.parse().ok()?,
+            clip_id: clip.parse().ok()?,
+        }),
         _ => None,
     }
 }
@@ -555,6 +579,13 @@ impl HirariAmeApp {
             })
             .unwrap_or((0, 0, String::new(), String::new()));
         let selected_track = self.piano_track.get();
+        let (can_move_track_up, can_move_track_down) = self.tracks.with(|tracks| {
+            tracks
+                .iter()
+                .position(|track| track.id == selected_track)
+                .map(|index| (index > 0, index + 1 < tracks.len()))
+                .unwrap_or((false, false))
+        });
         let selected = self.tracks.with(|tracks| {
             tracks
                 .iter()
@@ -635,6 +666,8 @@ impl HirariAmeApp {
             selected_track_phase_inverted: selected
                 .as_ref()
                 .is_some_and(|track| track.phase_inverted),
+            can_move_track_up,
+            can_move_track_down,
             mixer_show_hidden: self.mixer_show_hidden.get(),
             hidden_track_count: self
                 .tracks
@@ -716,6 +749,13 @@ impl HirariAmeApp {
                 "Duplicate Selected Track  Ctrl+Alt+D",
             )
             .disabled(locked || snapshot.selected_track == 0),
+            item("track.move_up", "Move Selected Track Up  Ctrl+Alt+Shift+Up")
+                .disabled(locked || !snapshot.can_move_track_up),
+            item(
+                "track.move_down",
+                "Move Selected Track Down  Ctrl+Alt+Shift+Down",
+            )
+            .disabled(locked || !snapshot.can_move_track_down),
             item("track.mute_selected", "Mute Selected Track  M")
                 .disabled(snapshot.selected_track == 0),
             item("track.solo_selected", "Solo Selected Track  S")
@@ -854,6 +894,16 @@ impl HirariAmeApp {
                     || !snapshot.selected_clip_audio
                     || snapshot.arrange_locked,
             ),
+            item("arrange.fill_cycle", "Fill Cycle with Clip").disabled(
+                !snapshot.has_selected_clip
+                    || !snapshot.selected_clip_audio
+                    || snapshot.arrange_locked,
+            ),
+            item(
+                "arrange.ripple_delete",
+                "Ripple Delete Selected Clips  Shift+Delete",
+            )
+            .disabled(!snapshot.has_selected_clip || snapshot.arrange_locked),
             item("arrange.auto_scroll_toggle", "Auto-Scroll Playhead")
                 .checked(snapshot.arrange_auto_scroll),
             item(
@@ -7095,7 +7145,10 @@ impl HirariAmeApp {
     /// Splits the selected audio clip at the playhead beat (Ctrl+E /
     /// Arrange menu) when the playhead lies strictly inside the clip,
     /// using the same Core split_region call as the context menu.
-    fn split_selected_clip_at_playhead_action(&self) -> bool {
+    /// Arrange menu / context clip fill: repeats the primary selected
+    /// audio clip forward by its own length until the cycle end,
+    /// inside one undo transaction (max 256 copies).
+    fn fill_cycle_with_selected_clip_action(&self) -> bool {
         if self.arrange_locked.get() {
             self.set_transport_feedback("Arrange is locked".to_owned());
             return false;
@@ -7104,29 +7157,226 @@ impl HirariAmeApp {
             self.set_transport_feedback("No clip selected".to_owned());
             return false;
         };
-        let clip = self.tracks.with(|tracks| {
+        let Some((midi, start_beat, length_beats, locked)) = self.tracks.with(|tracks| {
             tracks
                 .iter()
                 .find(|track| track.id == track_id)
                 .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
-                .map(|clip| {
-                    (
-                        clip.midi,
-                        f64::from(clip.start_beat),
-                        f64::from(clip.start_beat + clip.length_beats),
-                    )
-                })
-        });
-        let Some((midi, start, end)) = clip else {
+                .map(|clip| (clip.midi, clip.start_beat, clip.length_beats, clip.locked))
+        }) else {
             self.set_transport_feedback("No clip selected".to_owned());
             return false;
         };
         if midi || clip_id <= 0 {
-            self.set_transport_feedback("Split clip supports audio clips".to_owned());
+            self.set_transport_feedback("Fill cycle supports audio clips".to_owned());
+            return false;
+        }
+        if locked {
+            self.set_transport_feedback("Selected clip is locked".to_owned());
+            return false;
+        }
+        let cycle_start = self.cycle_start_beats.get();
+        let cycle_end = self.cycle_end_beats.get();
+        if cycle_end <= cycle_start + 1.0e-4 {
+            self.set_transport_feedback("Set the cycle range first".to_owned());
+            return false;
+        }
+        let length = f64::from(length_beats);
+        if !length.is_finite() || length <= 1.0e-4 {
+            self.set_transport_feedback("Clip has no length to repeat".to_owned());
+            return false;
+        }
+        let mut cursor = f64::from(start_beat) + length;
+        let mut positions = Vec::new();
+        while cursor < f64::from(cycle_end) - 1.0e-4 && positions.len() < 256 {
+            positions.push(cursor as f32);
+            cursor += length;
+        }
+        if positions.is_empty() {
+            self.set_transport_feedback("Clip starts after cycle end".to_owned());
+            return false;
+        }
+        let Some(core) = &self.core else { return false };
+        core.begin_undo_transaction("Fill Cycle with Clip");
+        let mut made = 0usize;
+        for position in positions {
+            if core.duplicate_region(track_id, clip_id as u32, f64::from(position)) == 0 {
+                let _ = core.abort_undo_transaction();
+                self.refresh_arrange_state(core);
+                self.set_transport_feedback("FILL CYCLE FAILED".to_owned());
+                return false;
+            }
+            made += 1;
+        }
+        let ended = end_undo_checked(core, "Fill cycle", |msg| self.set_transport_feedback(msg));
+        self.refresh_arrange_state(core);
+        if ended {
+            self.status.set(format!("FILLED CYCLE WITH {made} COPIES"));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Shift+Delete in ARRANGE / Arrange menu / context: removes every
+    /// selected unlocked audio clip and pulls later clips on the same
+    /// track left by the removed durations, inside one undo transaction.
+    fn ripple_delete_selected_clips_action(&self) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let effective = self.effective_selected_clips();
+        if effective.is_empty() {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return false;
+        }
+        let tracks_snapshot = self.tracks.get();
+        let mut plans: Vec<(u32, Vec<u32>, Vec<(u32, f64)>)> = Vec::new();
+        let mut removed_total = 0usize;
+        let mut skipped_locked = 0usize;
+        let mut skipped_midi = 0usize;
+        for track in &tracks_snapshot {
+            let mut removed_ranges: Vec<(f32, f32)> = Vec::new();
+            let mut removed_ids: Vec<u32> = Vec::new();
+            for (track_id, clip_id) in &effective {
+                if *track_id != track.id {
+                    continue;
+                }
+                let Some(clip) = track.clips.iter().find(|clip| clip.id == *clip_id) else {
+                    continue;
+                };
+                if clip.locked {
+                    skipped_locked += 1;
+                    continue;
+                }
+                if clip.midi || clip.id <= 0 {
+                    skipped_midi += 1;
+                    continue;
+                }
+                removed_ranges.push((clip.start_beat, clip.length_beats.max(0.0)));
+                removed_ids.push(clip.id as u32);
+            }
+            if removed_ids.is_empty() {
+                continue;
+            }
+            let mut moves: Vec<(u32, f64)> = Vec::new();
+            for clip in &track.clips {
+                if removed_ids.contains(&(clip.id as u32)) {
+                    continue;
+                }
+                if clip.locked || clip.midi || clip.id <= 0 {
+                    continue;
+                }
+                let shift: f32 = removed_ranges
+                    .iter()
+                    .filter(|(start, _)| *start < clip.start_beat - 1.0e-4)
+                    .map(|(_, length)| *length)
+                    .sum();
+                if shift > 1.0e-4 {
+                    let new_start = (clip.start_beat - shift).max(0.0);
+                    if (new_start - clip.start_beat).abs() > 1.0e-4 {
+                        moves.push((clip.id as u32, f64::from(new_start)));
+                    }
+                }
+            }
+            moves.sort_by(|a, b| a.1.total_cmp(&b.1));
+            removed_total += removed_ids.len();
+            plans.push((track.id, removed_ids, moves));
+        }
+        if removed_total == 0 {
+            self.set_transport_feedback(
+                if skipped_locked > 0 {
+                    "Ripple delete skipped locked clips"
+                } else if skipped_midi > 0 {
+                    "Ripple delete supports audio clips"
+                } else {
+                    "No clip selected"
+                }
+                .to_owned(),
+            );
+            return false;
+        }
+        let Some(core) = &self.core else { return false };
+        core.begin_undo_transaction("Ripple Delete Clips");
+        for (track_id, removed_ids, moves) in &plans {
+            for clip_id in removed_ids {
+                if !core.remove_region(*track_id, *clip_id) {
+                    abort_undo_checked(core, "Ripple delete", |msg| {
+                        self.set_transport_feedback(msg)
+                    });
+                    self.refresh_arrange_state(core);
+                    return false;
+                }
+            }
+            for (clip_id, new_start) in moves {
+                if !core.move_region(*track_id, *clip_id, *new_start) {
+                    abort_undo_checked(core, "Ripple delete", |msg| {
+                        self.set_transport_feedback(msg)
+                    });
+                    self.refresh_arrange_state(core);
+                    return false;
+                }
+            }
+        }
+        let ended = end_undo_checked(core, "Ripple delete", |msg| {
+            self.set_transport_feedback(msg)
+        });
+        self.refresh_arrange_state(core);
+        if ended {
+            self.selected_clip.set(None);
+            self.selected_clips.set(Vec::new());
+            self.selected_midi_onsets.set(None);
+            self.status.set(if removed_total == 1 {
+                "CLIP RIPPLE DELETED".to_owned()
+            } else {
+                format!("{removed_total} CLIPS RIPPLE DELETED")
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Splits the selected audio clip(s) at the playhead beat (Ctrl+E /
+    /// Arrange menu). One clip keeps the single-clip status; multiple
+    /// selected clips split inside one undo transaction.
+    fn split_selected_clip_at_playhead_action(&self) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let effective = self.effective_selected_clips();
+        if effective.is_empty() {
+            self.set_transport_feedback("No clip selected".to_owned());
             return false;
         }
         let beat = f64::from(self.playhead_beats.get());
-        if beat <= start + 1.0e-4 || beat >= end - 1.0e-4 {
+        let mut targets: Vec<(u32, i32)> = Vec::new();
+        let mut skipped = 0usize;
+        self.tracks.with(|tracks| {
+            for (track_id, clip_id) in &effective {
+                let Some(clip) = tracks
+                    .iter()
+                    .find(|track| track.id == *track_id)
+                    .and_then(|track| track.clips.iter().find(|clip| clip.id == *clip_id))
+                else {
+                    continue;
+                };
+                if clip.midi || clip.id <= 0 || clip.locked {
+                    skipped += 1;
+                    continue;
+                }
+                let start = f64::from(clip.start_beat);
+                let end = f64::from(clip.start_beat + clip.length_beats);
+                if beat > start + 1.0e-4 && beat < end - 1.0e-4 {
+                    targets.push((*track_id, *clip_id));
+                } else {
+                    skipped += 1;
+                }
+            }
+        });
+        if targets.is_empty() {
             self.set_transport_feedback("Playhead must be inside the selected clip".to_owned());
             return false;
         }
@@ -7134,18 +7384,86 @@ impl HirariAmeApp {
             self.set_transport_feedback("CLIP SPLIT FAILED".to_owned());
             return false;
         };
-        if !core.split_region(track_id, clip_id as u32, beat) {
-            self.set_transport_feedback("CLIP SPLIT FAILED".to_owned());
-            return false;
+        if targets.len() == 1 && effective.len() == 1 {
+            let (track_id, clip_id) = targets[0];
+            if !core.split_region(track_id, clip_id as u32, beat) {
+                self.set_transport_feedback("CLIP SPLIT FAILED".to_owned());
+                return false;
+            }
+            self.refresh_arrange_state(core);
+            self.status.set(format!("CLIP SPLIT AT {beat:.2} BEATS"));
+            return true;
         }
+        core.begin_undo_transaction("Split Selected Clips");
+        for (track_id, clip_id) in &targets {
+            if !core.split_region(*track_id, *clip_id as u32, beat) {
+                abort_undo_checked(core, "Split clips", |msg| self.set_transport_feedback(msg));
+                self.refresh_arrange_state(core);
+                return false;
+            }
+        }
+        let ended = end_undo_checked(core, "Split clips", |msg| self.set_transport_feedback(msg));
         self.refresh_arrange_state(core);
-        self.status.set(format!("CLIP SPLIT AT {beat:.2} BEATS"));
-        true
+        if ended {
+            let mut message = format!("{} CLIPS SPLIT AT {beat:.2} BEATS", targets.len());
+            if skipped > 0 {
+                message.push_str(&format!(" · {skipped} SKIPPED"));
+            }
+            self.status.set(message);
+            true
+        } else {
+            false
+        }
     }
 
     /// Record-arm toggle for the selected track (A key / Track menu),
     /// using the same Core setter as the context menu and mirroring
     /// the applied state in the status line.
+    /// Ctrl/Cmd+Alt+Shift+Up/Down (Track menu Move Selected Track):
+    /// reorders the selected track in the engine table with one undo
+    /// entry that restores the previous order.
+    fn move_selected_track_action(&self, direction: i32) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let selected = self.piano_track.get();
+        if selected == 0 {
+            self.status.set("No track selected".to_owned());
+            return false;
+        }
+        let tracks = self.tracks.get();
+        let Some(index) = tracks.iter().position(|track| track.id == selected) else {
+            self.set_transport_feedback("Track not found".to_owned());
+            return false;
+        };
+        let target = index as i32 + direction.signum();
+        if target < 0 {
+            self.status.set("TRACK AT TOP".to_owned());
+            return true;
+        }
+        if target >= tracks.len() as i32 {
+            self.status.set("TRACK AT BOTTOM".to_owned());
+            return true;
+        }
+        let Some(core) = &self.core else { return false };
+        if core.move_track(selected, target as usize) {
+            self.refresh_arrange_state(core);
+            self.status.set(
+                if direction < 0 {
+                    "TRACK MOVED UP"
+                } else {
+                    "TRACK MOVED DOWN"
+                }
+                .to_owned(),
+            );
+            true
+        } else {
+            self.set_transport_feedback("Could not move track".to_owned());
+            false
+        }
+    }
+
     fn toggle_selected_track_arm(&self) {
         let selected = self.piano_track.get();
         if selected == 0 {
@@ -8936,6 +9254,12 @@ impl App for HirariAmeApp {
                         self.status.set("No track selected".to_owned());
                     }
                 }
+                "track.move_up" => {
+                    let _ = self.move_selected_track_action(-1);
+                }
+                "track.move_down" => {
+                    let _ = self.move_selected_track_action(1);
+                }
                 "mix.reset_volume_selected" => self.reset_selected_mixer_volume(),
                 "mix.reset_pan_selected" => self.reset_selected_mixer_pan(),
                 "track.arm_selected" => self.toggle_selected_track_arm(),
@@ -9026,6 +9350,12 @@ impl App for HirariAmeApp {
                 }
                 "arrange.reset_clip_trim" => {
                     let _ = self.reset_selected_clip_trim_action();
+                }
+                "arrange.fill_cycle" => {
+                    let _ = self.fill_cycle_with_selected_clip_action();
+                }
+                "arrange.ripple_delete" => {
+                    let _ = self.ripple_delete_selected_clips_action();
                 }
                 "track.show_all_hidden" => {
                     let _ = self.show_all_hidden_tracks_action();
@@ -9247,6 +9577,34 @@ impl App for HirariAmeApp {
                                 self.selected_clip.set(Some((track_id, clip_id)));
                                 let _ = self.reset_selected_clip_trim_action();
                             }
+                            CtxMenuAction::ClipFillCycle { track_id, clip_id } => {
+                                self.selected_clips.set(Vec::new());
+                                self.selected_clip.set(Some((track_id, clip_id)));
+                                let _ = self.fill_cycle_with_selected_clip_action();
+                            }
+                            CtxMenuAction::ClipRippleDelete { track_id, clip_id } => {
+                                let onsets = self.tracks.with(|tracks| {
+                                    tracks
+                                        .iter()
+                                        .find(|track| track.id == track_id)
+                                        .and_then(|track| {
+                                            track.clips.iter().find(|clip| clip.id == clip_id)
+                                        })
+                                        .and_then(|clip| clip.midi_onsets)
+                                });
+                                self.selected_clips.set(Vec::new());
+                                self.selected_clip.set(Some((track_id, clip_id)));
+                                self.selected_midi_onsets.set(onsets);
+                                let _ = self.ripple_delete_selected_clips_action();
+                            }
+                            CtxMenuAction::TrackMoveUp(track_id) => {
+                                self.piano_track.set(track_id);
+                                let _ = self.move_selected_track_action(-1);
+                            }
+                            CtxMenuAction::TrackMoveDown(track_id) => {
+                                self.piano_track.set(track_id);
+                                let _ = self.move_selected_track_action(1);
+                            }
                             CtxMenuAction::ClipCut { track_id, clip_id } => {
                                 let onsets = self.tracks.with(|tracks| {
                                     tracks.iter().find(|track| track.id == track_id).and_then(
@@ -9430,6 +9788,15 @@ impl App for HirariAmeApp {
                     self.status.set(format!("WORKSPACE {screen}"));
                     return true;
                 }
+            }
+            if modifiers.shift
+                && matches!(key, "Named(Up)" | "Named(Down)")
+                && matches!(self.workspace_screen.get().as_str(), "ARRANGE" | "MIXER")
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let _ = self.move_selected_track_action(if key == "Named(Up)" { -1 } else { 1 });
+                return true;
             }
             if !modifiers.shift && matches!(key, "b" | "B") {
                 let next = !self.vertical_rail.get();
@@ -9938,6 +10305,16 @@ impl App for HirariAmeApp {
         }
         if modifiers.control || modifiers.alt || modifiers.super_key {
             return false;
+        }
+        if matches!(key, "Named(Delete)" | "Named(Backspace)")
+            && modifiers.shift
+            && self.workspace_screen.get() == "ARRANGE"
+            && !self.auto_mode.get()
+            && !self.show_spotlight.get()
+            && !self.close_confirm.get()
+        {
+            let _ = self.ripple_delete_selected_clips_action();
+            return true;
         }
         if matches!(key, "Named(Delete)" | "Named(Backspace)")
             && self.workspace_screen.get() == "ARRANGE"
@@ -10993,6 +11370,21 @@ impl App for HirariAmeApp {
             items.push(
                 Item::new(format!("ctx.track.rename.{track_id}"), "Rename track").disabled(locked),
             );
+            let (can_move_up, can_move_down) = self.tracks.with(|tracks| {
+                tracks
+                    .iter()
+                    .position(|candidate| candidate.id == track_id)
+                    .map(|index| (index > 0, index + 1 < tracks.len()))
+                    .unwrap_or((false, false))
+            });
+            items.push(
+                Item::new(format!("ctx.track.move_up.{track_id}"), "Move track up")
+                    .disabled(locked || !can_move_up),
+            );
+            items.push(
+                Item::new(format!("ctx.track.move_down.{track_id}"), "Move track down")
+                    .disabled(locked || !can_move_down),
+            );
             for (label, color) in crate::ui_shared::arrange_model::TRACK_COLOR_PALETTE {
                 items.push(
                     Item::new(
@@ -11104,6 +11496,16 @@ impl App for HirariAmeApp {
             Item::new(
                 format!("ctx.clip.loop_cycle.{track_id}.{clip_id}"),
                 "Cycle clip loop",
+            )
+            .disabled(locked || clip.locked || clip.midi || clip_id <= 0),
+            Item::new(
+                format!("ctx.clip.fill_cycle.{track_id}.{clip_id}"),
+                "Fill cycle with clip",
+            )
+            .disabled(locked || clip.locked || clip.midi || clip_id <= 0),
+            Item::new(
+                format!("ctx.clip.ripple_delete.{track_id}.{clip_id}"),
+                "Ripple delete clip",
             )
             .disabled(locked || clip.locked || clip.midi || clip_id <= 0),
             Item::new(
@@ -11926,6 +12328,74 @@ mod keyboard_shortcut_tests {
         assert!(press(&mut app, "q", ctrl_alt_shift));
         assert_eq!(app.status.get(), "QUANTIZE STRENGTH 100%");
         assert_eq!(app.quantize_strength.get(), 0);
+    }
+
+    #[test]
+    fn ctrl_alt_shift_arrows_reorder_the_selected_track_with_undo() {
+        let (mut app, core, track_a) = app_with_notes(&[60]);
+        let track_b = core.add_audio_track();
+        let track_c = core.add_audio_track();
+        assert_ne!(track_b, 0);
+        assert_ne!(track_c, 0);
+        app.refresh_arrange_state(&core);
+        let order = |app: &HirariAmeApp| -> Vec<u32> {
+            app.tracks.get().iter().map(|track| track.id).collect()
+        };
+        let index = |app: &HirariAmeApp, id: u32| {
+            app.tracks
+                .get()
+                .iter()
+                .position(|track| track.id == id)
+                .expect("track present")
+        };
+        let start = order(&app);
+        app.piano_track.set(track_b);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        let ctrl_alt_shift = KeyModifiers {
+            control: true,
+            alt: true,
+            shift: true,
+            ..Default::default()
+        };
+        let moved = index(&app, track_b) - 1;
+        assert!(press(&mut app, "Named(Up)", ctrl_alt_shift));
+        assert_eq!(app.status.get(), "TRACK MOVED UP");
+        assert_eq!(
+            index(&app, track_b),
+            moved,
+            "selected track moved up one slot"
+        );
+        assert_eq!(
+            app.piano_track.get(),
+            track_b,
+            "selection follows the track id"
+        );
+        assert_ne!(order(&app), start);
+        core.undo();
+        app.refresh_arrange_state(&core);
+        assert_eq!(order(&app), start, "undo restores the previous track order");
+        core.redo();
+        app.refresh_arrange_state(&core);
+        assert_eq!(index(&app, track_b), moved, "redo reapplies the reorder");
+        let before_down = index(&app, track_b);
+        assert!(press(&mut app, "Named(Down)", ctrl_alt_shift));
+        assert_eq!(app.status.get(), "TRACK MOVED DOWN");
+        assert_eq!(index(&app, track_b), before_down + 1);
+        app.on_event(&ame_ui::event::AmeEvent::ActionInvoked {
+            target: ame_ui::view::ViewId(0),
+            action_id: format!("ctx.track.move_up.{track_b}"),
+            value: None,
+        });
+        assert_eq!(app.status.get(), "TRACK MOVED UP");
+        assert_eq!(index(&app, track_b), before_down);
+        app.on_event(&ame_ui::event::AmeEvent::ActionInvoked {
+            target: ame_ui::view::ViewId(0),
+            action_id: format!("ctx.track.move_down.{track_b}"),
+            value: None,
+        });
+        assert_eq!(app.status.get(), "TRACK MOVED DOWN");
+        assert_eq!(index(&app, track_b), before_down + 1);
+        let _ = track_a;
     }
 
     #[test]
@@ -15688,6 +16158,8 @@ mod shell_ux_tests {
             "arrange.clip_pitch_down",
             "arrange.reset_clip_pitch",
             "arrange.reset_clip_trim",
+            "arrange.fill_cycle",
+            "arrange.ripple_delete",
             "arrange.zoom_cycle",
             "arrange.delete_marker",
             "arrange.auto_scroll_toggle",
@@ -17006,6 +17478,187 @@ mod shell_ux_tests {
         );
         assert!(app.on_canvas_scroll("notation", wheel(0.0, -100.0, true)));
         assert_eq!(app.status.get(), "SCORE ZOOM 32 BEATS");
+    }
+
+    #[test]
+    fn fill_cycle_repeats_clip_and_batch_split_handles_multiple_clips() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.apply_audio_config(48_000, 512));
+        let track_a = core.add_audio_track();
+        let track_b = core.add_audio_track();
+        assert_ne!(track_a, 0);
+        assert_ne!(track_b, 0);
+        let path = std::env::temp_dir().join(format!(
+            "hirari-fill-cycle-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        write_sine_wav(&path, 440.0, 48_000);
+        assert!(core.add_region(track_a, path.to_str().expect("path"), 0.0));
+        assert!(core.add_region(track_b, path.to_str().expect("path"), 0.0));
+        app.refresh_arrange_state(&core);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        let clip_a = app
+            .tracks
+            .with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|track| track.id == track_a)
+                    .and_then(|track| track.clips.first())
+                    .map(|clip| (clip.id, clip.start_beat, clip.length_beats))
+            })
+            .expect("track A region publishes a clip");
+        let clip_b = app
+            .tracks
+            .with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|track| track.id == track_b)
+                    .and_then(|track| track.clips.first())
+                    .map(|clip| (clip.id, clip.start_beat, clip.length_beats))
+            })
+            .expect("track B region publishes a clip");
+        assert!(
+            clip_a.2 > 0.5,
+            "seeded wav must publish a measurable clip length: {:?}",
+            clip_a
+        );
+        app.cycle_start_beats.set(clip_a.1);
+        app.cycle_end_beats.set(clip_a.1 + clip_a.2 * 3.0);
+        app.selected_clip.set(Some((track_a, clip_a.0)));
+        app.selected_clips.set(Vec::new());
+        invoke(&mut app, "arrange.fill_cycle");
+        assert_eq!(app.status.get(), "FILLED CYCLE WITH 2 COPIES");
+        let count_a = |app: &HirariAmeApp| {
+            app.tracks.with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|track| track.id == track_a)
+                    .map_or(0, |track| track.clips.len())
+            })
+        };
+        assert_eq!(count_a(&app), 3, "fill cycle adds two copies of the clip");
+        core.undo();
+        app.refresh_arrange_state(&core);
+        assert_eq!(count_a(&app), 1, "one undo removes every fill copy");
+
+        app.playhead_beats.set(f64::from(clip_b.1 + clip_b.2 * 0.5));
+        app.selected_clip.set(Some((track_a, clip_a.0)));
+        app.selected_clips.set(vec![(track_b, clip_b.0)]);
+        let ctrl_e = KeyModifiers {
+            control: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "e", ctrl_e));
+        assert!(
+            app.status.get().starts_with("2 CLIPS SPLIT AT "),
+            "Ctrl+E splits both selected clips: {}",
+            app.status.get()
+        );
+        let total_clips = app
+            .tracks
+            .with(|tracks| tracks.iter().map(|track| track.clips.len()).sum::<usize>());
+        assert_eq!(total_clips, 4, "both audio clips split into two halves");
+        core.undo();
+        app.refresh_arrange_state(&core);
+        let total_after_undo = app
+            .tracks
+            .with(|tracks| tracks.iter().map(|track| track.clips.len()).sum::<usize>());
+        assert_eq!(total_after_undo, 2, "one undo restores both unsplit clips");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn shift_delete_ripples_clips_and_closes_the_gap() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.apply_audio_config(48_000, 512));
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        let path = std::env::temp_dir().join(format!(
+            "hirari-ripple-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        write_sine_wav(&path, 440.0, 48_000);
+        let path_text = path.to_str().expect("path");
+        assert!(core.add_region_at_beat(track, path_text, 0.0));
+        assert!(core.add_region_at_beat(track, path_text, 6.0));
+        assert!(core.add_region_at_beat(track, path_text, 12.0));
+        app.refresh_arrange_state(&core);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        let clips = app.tracks.with(|tracks| {
+            let mut clips = tracks
+                .iter()
+                .find(|t| t.id == track)
+                .map(|t| t.clips.clone())
+                .unwrap_or_default();
+            clips.sort_by(|a, b| a.start_beat.total_cmp(&b.start_beat));
+            clips
+        });
+        assert_eq!(clips.len(), 3, "three seeded regions publish three clips");
+        let middle = clips[1].clone();
+        let tail_before = clips[2].start_beat;
+        let length = middle.length_beats;
+        assert!(length > 0.5);
+        app.selected_clip.set(Some((track, middle.id)));
+        app.selected_clips.set(Vec::new());
+        assert!(press(
+            &mut app,
+            "Named(Delete)",
+            KeyModifiers {
+                shift: true,
+                ..Default::default()
+            }
+        ));
+        assert_eq!(app.status.get(), "CLIP RIPPLE DELETED");
+        let after = app.tracks.with(|tracks| {
+            let mut clips = tracks
+                .iter()
+                .find(|t| t.id == track)
+                .map(|t| t.clips.clone())
+                .unwrap_or_default();
+            clips.sort_by(|a, b| a.start_beat.total_cmp(&b.start_beat));
+            clips
+        });
+        assert_eq!(after.len(), 2, "ripple delete removes the selected clip");
+        assert!(
+            (after[1].start_beat - (tail_before - length)).abs() < 0.05,
+            "the later clip pulls left by the removed length: {} -> {}",
+            tail_before,
+            after[1].start_beat
+        );
+        assert_eq!(app.selected_clip.get(), None);
+        core.undo();
+        app.refresh_arrange_state(&core);
+        let restored = app.tracks.with(|tracks| {
+            let mut clips = tracks
+                .iter()
+                .find(|t| t.id == track)
+                .map(|t| t.clips.clone())
+                .unwrap_or_default();
+            clips.sort_by(|a, b| a.start_beat.total_cmp(&b.start_beat));
+            clips
+        });
+        assert_eq!(restored.len(), 3, "one undo restores the rippled clip");
+        assert!(
+            (restored[2].start_beat - tail_before).abs() < 0.05,
+            "undo restores the following clip position: {} vs {}",
+            restored[2].start_beat,
+            tail_before
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

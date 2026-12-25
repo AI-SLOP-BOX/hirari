@@ -127,6 +127,36 @@ impl Stores {
         owner
     }
 
+    /// Moves an existing track to `to_index` (clamped by the table),
+    /// keeping every store, route and connection attached to it. Locks
+    /// the graph for the reorder, marks the layout dirty and republishes
+    /// the audio-thread snapshot.
+    pub(crate) fn move_track_to(&self, track_id: u32, to_index: usize) -> bool {
+        let Some(_guard) = self.lock() else {
+            return false;
+        };
+        let track = self.find(track_id);
+        if track.is_null() {
+            return false;
+        }
+        let count = unsafe { hirari_engine_track_count(self.table) };
+        if count == 0 {
+            return false;
+        }
+        let target = to_index.min(count - 1);
+        let owner = unsafe { hirari_engine_track_detach(self.table, track_id) };
+        if owner.is_null() {
+            return false;
+        }
+        if unsafe { hirari_engine_track_insert(self.table, target, owner) } {
+            unsafe { track_session::mark_layout(track) };
+            self.publish(false);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Puts a captured track back at its index, then runs the same protocol.
     /// Restoring an id that is already in the graph is a no-op, and the table
     /// clamps an out-of-range index to the end.
@@ -262,6 +292,13 @@ pub(crate) enum TrackEditKind {
     },
     /// A track was removed; undo restores it with its links, redo removes it.
     Removed { track: CapturedTrack },
+    /// A track was moved to a new table index; undo moves it back, redo
+    /// moves it forward again.
+    Moved {
+        track_id: u32,
+        from: usize,
+        to: usize,
+    },
 }
 
 /// One lifecycle undo entry. The host table is copied in so replay never
@@ -289,6 +326,9 @@ unsafe extern "C" fn replay_track_undo(edit: *mut c_void) {
             ..
         } => remove_captured(&stores, track, *drop_sidechain_links, false),
         TrackEditKind::Removed { track } => restore_captured(&stores, track, false),
+        TrackEditKind::Moved { track_id, from, .. } => {
+            stores.move_track_to(*track_id, *from);
+        }
     }
 }
 
@@ -307,6 +347,9 @@ unsafe extern "C" fn replay_track_redo(edit: *mut c_void) {
             ..
         } => restore_captured(&stores, track, *stamp_generation),
         TrackEditKind::Removed { track } => remove_captured(&stores, track, true, true),
+        TrackEditKind::Moved { track_id, to, .. } => {
+            stores.move_track_to(*track_id, *to);
+        }
     }
 }
 

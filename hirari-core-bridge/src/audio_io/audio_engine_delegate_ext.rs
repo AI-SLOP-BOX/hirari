@@ -27,7 +27,9 @@ use crate::routing_edit_host::{
     hirari_routing_edit_set_send_route, hirari_routing_edit_set_sidechain_link,
     hirari_routing_edit_set_track_armed, hirari_routing_edit_set_track_delay_samples,
 };
-use crate::track_edit_host::{hirari_track_add, hirari_track_duplicate, hirari_track_remove};
+use crate::track_edit_host::{
+    hirari_track_add, hirari_track_duplicate, hirari_track_move, hirari_track_remove,
+};
 use crate::undo_edit_host::hirari_engine_sync_structural_changes;
 
 // Scalar field ids shared with the C++ mirror in rust_ffi.hpp.
@@ -112,6 +114,12 @@ impl crate::AudioEngine {
 
     pub fn remove_track(&self, id: u32) -> bool {
         unsafe { hirari_track_remove(host(self), id) }
+    }
+
+    /// Moves an existing track to `to_index` (0-based engine table index),
+    /// clamped by the table, with one undo entry that restores the order.
+    pub fn move_track(&self, id: u32, to_index: usize) -> bool {
+        unsafe { hirari_track_move(host(self), id, to_index) }
     }
 
     pub fn duplicate_track(&self, id: u32) -> u32 {

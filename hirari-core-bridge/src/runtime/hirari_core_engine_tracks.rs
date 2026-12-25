@@ -631,6 +631,17 @@ impl HirariCore {
         )
         .unwrap_or_else(|_| "{\"code\":\"diagnostic_serialization_failed\"}".to_owned())
     }
+    /// Moves a track to `to_index` (0-based engine table index) with
+    /// one undo entry restoring the previous order.
+    pub fn move_track(&self, id: u32, to_index: usize) -> bool {
+        let _project_transaction = self
+            .project_transaction
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.engine_opt()
+            .is_some_and(|engine| engine.move_track(id, to_index))
+    }
+
     pub fn remove_track(&self, id: u32) -> bool {
         // Input-assignment setters validate against this same graph while
         // holding the project transaction. Serialize removal so a route cannot

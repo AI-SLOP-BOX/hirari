@@ -356,6 +356,73 @@ pub unsafe extern "C" fn hirari_track_remove(host: *mut c_void, track_id: u32) -
 }
 /// Reads one processor state out of a chain, which the caller owns once copied.
 
+/// Moves a track to `to_index` (0-based in the engine's track table) and
+/// records one `Move Track` entry whose undo restores the previous index.
+/// Returns false, recording nothing, when the track is missing or the
+/// index does not change.
+///
+/// # Safety
+/// `host` must be the engine pointer the installed callbacks expect.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_track_move(
+    host: *mut c_void,
+    track_id: u32,
+    to_index: usize,
+) -> bool {
+    match host_ops() {
+        Some(ops) => move_track_impl(&ops, host, track_id, to_index),
+        None => false,
+    }
+}
+
+fn move_track_impl(
+    ops: &HirariTrackEditHostOps,
+    host: *mut c_void,
+    track_id: u32,
+    to_index: usize,
+) -> bool {
+    let Some(stores) = Stores::new(ops, host) else {
+        return false;
+    };
+    let (from, to) = {
+        let Some(_guard) = stores.lock() else {
+            return false;
+        };
+        let count = unsafe { hirari_engine_track_count(stores.table) };
+        if count == 0 {
+            return false;
+        }
+        let from = unsafe { hirari_engine_track_index_of(stores.table, track_id) };
+        if from == usize::MAX {
+            return false;
+        }
+        let to = to_index.min(count - 1);
+        if from == to {
+            return false;
+        }
+        (from, to)
+    };
+    if !stores.move_track_to(track_id, to) {
+        return false;
+    }
+    record_track_edit(
+        ops,
+        host,
+        "Move Track",
+        TrackEdit {
+            ops: *ops,
+            host,
+            kind: TrackEditKind::Moved {
+                track_id,
+                from,
+                to,
+            },
+        },
+    );
+    sync_structural_changes(ops, host);
+    true
+}
+
 #[cfg(test)]
 #[path = "track_edit_host_tests.rs"]
 mod tests;
