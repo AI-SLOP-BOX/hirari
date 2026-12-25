@@ -487,6 +487,11 @@ impl HirariAmeApp {
                     std::collections::HashMap::new()
                 };
                 let plugin_count = track.plugin_types.len();
+                if plugin_count == 0 {
+                    rows.push(readable_caption(
+                        "No effects inserted — use + below to add one.",
+                    ));
+                }
                 for (index, plugin_type) in track.plugin_types.iter().enumerate() {
                     let bypassed = track.plugin_bypass.get(index).copied().unwrap_or(false);
                     let plugin_icon_name = match *plugin_type {

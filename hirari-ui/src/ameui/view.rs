@@ -807,13 +807,70 @@ impl HirariAmeApp {
             )
             .disabled(snapshot.arrange_locked || !snapshot.has_midi_selection),
             Item::separator(),
-            item("edit.select_notes_in_scale", "Select Notes in Scale")
-                .disabled(snapshot.arrange_locked),
             item(
-                "edit.select_notes_out_of_scale",
-                "Select Notes Out of Scale",
+                "edit.select_notes_in_scale",
+                "Select Notes in Scale  Ctrl+Alt+Shift+Home",
             )
             .disabled(snapshot.arrange_locked),
+            item(
+                "edit.select_notes_out_of_scale",
+                "Select Notes Out of Scale  Ctrl+Alt+Shift+End",
+            )
+            .disabled(snapshot.arrange_locked),
+            Item::separator(),
+            item("edit.chord_root_down", "Chord Root Down  Alt+Shift+,"),
+            item("edit.chord_root_up", "Chord Root Up  Alt+Shift+."),
+            item(
+                "edit.chord_quality_cycle",
+                "Cycle Chord Quality  Alt+Shift+Q",
+            ),
+            item(
+                "edit.chord_add_at_playhead",
+                "Add Chord at Playhead  Alt+Shift+C",
+            )
+            .disabled(snapshot.arrange_locked),
+            item(
+                "edit.chord_clear_track",
+                "Clear Chord Track  Alt+Shift+Backspace",
+            )
+            .disabled(snapshot.arrange_locked),
+            Item::separator(),
+            item(
+                "edit.auto_crossfade_clips",
+                "Auto-Crossfade Selected Clips  Alt+Shift+X",
+            )
+            .disabled(
+                snapshot.arrange_locked
+                    || !snapshot.has_selected_clip
+                    || !snapshot.selected_clip_audio,
+            ),
+            item(
+                "edit.clip_warp_up",
+                "Increase Clip Warp +0.05  Ctrl+Alt+Shift+PageUp",
+            )
+            .disabled(
+                snapshot.arrange_locked
+                    || !snapshot.has_selected_clip
+                    || !snapshot.selected_clip_audio,
+            ),
+            item(
+                "edit.clip_warp_down",
+                "Decrease Clip Warp -0.05  Ctrl+Alt+Shift+PageDown",
+            )
+            .disabled(
+                snapshot.arrange_locked
+                    || !snapshot.has_selected_clip
+                    || !snapshot.selected_clip_audio,
+            ),
+            item(
+                "edit.reset_clip_warp",
+                "Reset Clip Warp to 1.00x  Ctrl+Alt+Shift+Home",
+            )
+            .disabled(
+                snapshot.arrange_locked
+                    || !snapshot.has_selected_clip
+                    || !snapshot.selected_clip_audio,
+            ),
         ];
         let freeze_label = if snapshot.selected_track_frozen {
             "Unfreeze selected track"
@@ -6513,6 +6570,330 @@ impl HirariAmeApp {
             true
         } else {
             self.set_transport_feedback("Apply chord follow FAILED".to_owned());
+            false
+        }
+    }
+
+    /// Alt+Shift+,/. in ARRANGE/MIDI and Edit menu: steps the chord root
+    /// picked for ADD CHORD down/up by one semitone.
+    fn step_chord_root_keyboard(&self, delta: i32) -> bool {
+        let root = self.chord_root.get();
+        let next = if delta < 0 {
+            root.saturating_sub(1)
+        } else {
+            (root + 1).min(127)
+        };
+        self.chord_root.set(next);
+        const ROOT_NAMES: [&str; 12] = [
+            "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+        ];
+        let message = format!(
+            "CHORD ROOT {} {}",
+            ROOT_NAMES[(next % 12) as usize],
+            i32::try_from(next / 12).unwrap_or(0) - 1
+        );
+        self.status.set(message.clone());
+        self.transport_feedback.set(Some(message));
+        true
+    }
+
+    /// Alt+Shift+Q in ARRANGE/MIDI and Edit menu: cycles the chord
+    /// quality picked for ADD CHORD (maj -> min -> 7 -> sus4).
+    fn cycle_chord_quality_keyboard(&self) -> bool {
+        let next = (self.chord_quality.get() + 1) % 4;
+        self.chord_quality.set(next);
+        let label = match next {
+            1 => "MIN",
+            2 => "7TH",
+            3 => "SUS4",
+            _ => "MAJ",
+        };
+        let message = format!("CHORD QUALITY {label}");
+        self.status.set(message.clone());
+        self.transport_feedback.set(Some(message));
+        true
+    }
+
+    /// Alt+Shift+C in ARRANGE/MIDI and Edit menu: upserts the chord picked
+    /// by chord_root / chord_quality at the snapped playhead tick.
+    fn add_chord_at_playhead_keyboard(&self) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let Some(core) = &self.core else {
+            self.set_transport_feedback("Add chord at playhead FAILED".to_owned());
+            return false;
+        };
+        let root = self.chord_root.get().min(127);
+        let quality = self.chord_quality.get();
+        if quality > 3 {
+            return false;
+        }
+        let beat = self.clipboard_snapped_playhead();
+        let tick = (beat * 960.0).round() as u64;
+        const ROOT_NAMES: [&str; 12] = [
+            "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+        ];
+        let (intervals, suffix): (&[u8], &str) = match quality {
+            1 => (&[0, 3, 7], "m"),
+            2 => (&[0, 4, 7, 10], "7"),
+            3 => (&[0, 5, 7], "sus4"),
+            _ => (&[0, 4, 7], ""),
+        };
+        let name = format!("{}{suffix}", ROOT_NAMES[(root % 12) as usize]);
+        if core.upsert_chord_event(tick, root as u8, intervals.to_vec(), &name) {
+            let message = format!("CHORD {name} @ {beat:.1}");
+            self.status.set(message.clone());
+            self.transport_feedback.set(Some(message));
+            self.dirty_layout
+                .set(self.dirty_layout.get().wrapping_add(1));
+            true
+        } else {
+            self.set_transport_feedback("Add chord at playhead FAILED".to_owned());
+            false
+        }
+    }
+
+    /// Alt+Shift+Backspace in ARRANGE/MIDI and Edit menu: clears every
+    /// chord-track event (one undoable history entry).
+    fn clear_chord_track_keyboard(&self) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let Some(core) = &self.core else {
+            self.set_transport_feedback("Clear chord lane FAILED".to_owned());
+            return false;
+        };
+        let was_empty = serde_json::from_str::<Vec<serde_json::Value>>(&core.chord_track_json())
+            .map(|events| events.is_empty())
+            .unwrap_or(false);
+        if was_empty {
+            self.status.set("CHORD TRACK ALREADY EMPTY".to_owned());
+            return true;
+        }
+        let removed = core.clear_chord_track();
+        if removed > 0 {
+            let message = format!("CHORD TRACK CLEARED · {removed} EVENT(S)");
+            self.status.set(message.clone());
+            self.transport_feedback.set(Some(message));
+            self.dirty_layout
+                .set(self.dirty_layout.get().wrapping_add(1));
+            true
+        } else {
+            self.status.set("CHORD TRACK ALREADY EMPTY".to_owned());
+            true
+        }
+    }
+
+    /// Alt+Shift+X in ARRANGE and Edit menu: sets matching crossfade fades
+    /// on every overlapping pair of selected unlocked audio clips on the
+    /// same track (overlap / clip length, clamped 0..1) in one undo step.
+    fn auto_crossfade_selected_clips_keyboard(&self) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let effective = self.effective_selected_clips();
+        if effective.len() < 2 {
+            self.set_transport_feedback("Select at least two clips".to_owned());
+            return false;
+        }
+        let tracks = self.tracks.get();
+        let mut grouped: std::collections::HashMap<u32, Vec<(i32, f32, f32, f32, f32)>> =
+            std::collections::HashMap::new();
+        let mut skipped = 0usize;
+        for (track_id, clip_id) in &effective {
+            let Some(clip) = tracks
+                .iter()
+                .find(|track| track.id == *track_id)
+                .and_then(|track| track.clips.iter().find(|clip| clip.id == *clip_id))
+            else {
+                continue;
+            };
+            if clip.midi || clip.id <= 0 || clip.locked || clip.length_beats <= 0.0 {
+                skipped += 1;
+                continue;
+            }
+            grouped.entry(*track_id).or_default().push((
+                clip.id,
+                clip.start_beat,
+                clip.length_beats,
+                clip.fade_in,
+                clip.fade_out,
+            ));
+        }
+        let mut fades: std::collections::HashMap<(u32, i32), (f32, f32)> =
+            std::collections::HashMap::new();
+        let mut original: std::collections::HashMap<(u32, i32), (f32, f32)> =
+            std::collections::HashMap::new();
+        for (track_id, clips) in &grouped {
+            for &(clip_id, _, _, fade_in, fade_out) in clips {
+                original.insert((*track_id, clip_id), (fade_in, fade_out));
+                fades.insert((*track_id, clip_id), (fade_in, fade_out));
+            }
+        }
+        let mut overlaps = 0usize;
+        for (track_id, clips) in &mut grouped {
+            clips.sort_by(|left, right| {
+                left.1
+                    .total_cmp(&right.1)
+                    .then_with(|| left.0.cmp(&right.0))
+            });
+            for i in 0..clips.len() {
+                for j in (i + 1)..clips.len() {
+                    let (id_a, start_a, len_a, _, _) = clips[i];
+                    let (id_b, start_b, len_b, _, _) = clips[j];
+                    let end_a = start_a + len_a;
+                    let end_b = start_b + len_b;
+                    let overlap = end_a.min(end_b) - start_a.max(start_b);
+                    if overlap <= 1.0e-4 {
+                        continue;
+                    }
+                    overlaps += 1;
+                    let fade_out_a = (overlap / len_a).clamp(0.0, 1.0);
+                    let fade_in_b = (overlap / len_b).clamp(0.0, 1.0);
+                    if let Some(entry) = fades.get_mut(&(*track_id, id_a)) {
+                        entry.1 = entry.1.max(fade_out_a);
+                    }
+                    if let Some(entry) = fades.get_mut(&(*track_id, id_b)) {
+                        entry.0 = entry.0.max(fade_in_b);
+                    }
+                }
+            }
+        }
+        if overlaps == 0 {
+            if skipped > 0 && grouped.values().all(Vec::is_empty) {
+                self.set_transport_feedback("Clip crossfade supports audio clips".to_owned());
+            } else {
+                self.status.set("NO OVERLAPPING SELECTED CLIPS".to_owned());
+            }
+            return true;
+        }
+        let plans: Vec<(u32, u32, f32, f32)> = fades
+            .iter()
+            .filter_map(|(key, &(fade_in, fade_out))| {
+                let &(old_in, old_out) = original.get(key)?;
+                if (fade_in - old_in).abs() < 1.0e-4 && (fade_out - old_out).abs() < 1.0e-4 {
+                    None
+                } else {
+                    Some((key.0, key.1 as u32, fade_in, fade_out))
+                }
+            })
+            .collect();
+        if plans.is_empty() {
+            self.status.set("CLIPS ALREADY CROSSFADED".to_owned());
+            return true;
+        }
+        let Some(core) = &self.core else { return false };
+        core.begin_undo_transaction("Auto-Crossfade Clips");
+        for (track_id, clip_id, fade_in, fade_out) in &plans {
+            if !core.set_region_fades(*track_id, *clip_id, *fade_in, *fade_out) {
+                abort_undo_checked(core, "Auto-crossfade clips", |msg| {
+                    self.set_transport_feedback(msg)
+                });
+                self.refresh_arrange_state(core);
+                self.set_transport_feedback("CLIP CROSSFADE REJECTED".to_owned());
+                return false;
+            }
+        }
+        let ended = end_undo_checked(core, "Auto-crossfade clips", |msg| {
+            self.set_transport_feedback(msg)
+        });
+        self.refresh_arrange_state(core);
+        if ended {
+            let mut message = if overlaps == 1 {
+                "CLIP CROSSFADE SET · 1 OVERLAP".to_owned()
+            } else {
+                format!("{overlaps} OVERLAPS CROSSFADED · {} CLIPS", plans.len())
+            };
+            if skipped > 0 {
+                message.push_str(&format!(" · {skipped} SKIPPED"));
+            }
+            self.status.set(message);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Ctrl/Cmd+Alt+Shift+Home in ARRANGE and Edit menu: resets the warp
+    /// ratio of every selected unlocked audio clip to 1.00x in one undo.
+    fn reset_selected_clip_warp_keyboard(&self) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let effective = self.effective_selected_clips();
+        if effective.is_empty() {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return false;
+        }
+        let tracks = self.tracks.get();
+        let mut plans: Vec<(u32, u32)> = Vec::new();
+        let mut skipped = 0usize;
+        let mut already = 0usize;
+        for (track_id, clip_id) in &effective {
+            let Some(clip) = tracks
+                .iter()
+                .find(|track| track.id == *track_id)
+                .and_then(|track| track.clips.iter().find(|clip| clip.id == *clip_id))
+            else {
+                continue;
+            };
+            if clip.midi || clip.id <= 0 || clip.locked {
+                skipped += 1;
+                continue;
+            }
+            if (clip.warp_ratio - 1.0).abs() < 1.0e-4 {
+                already += 1;
+                continue;
+            }
+            plans.push((*track_id, clip.id as u32));
+        }
+        if plans.is_empty() {
+            if already > 0 {
+                self.status.set(if already == 1 && effective.len() == 1 {
+                    "CLIP WARP ALREADY 1.00x".to_owned()
+                } else {
+                    format!("{already} CLIPS WARP ALREADY 1.00x")
+                });
+            } else if skipped > 0 {
+                self.set_transport_feedback("Clip warp supports audio clips".to_owned());
+            } else {
+                self.set_transport_feedback("No clip selected".to_owned());
+            }
+            return true;
+        }
+        let Some(core) = &self.core else { return false };
+        core.begin_undo_transaction("Reset Clip Warp");
+        for (track_id, clip_id) in &plans {
+            if !core.set_region_warp_ratio(*track_id, *clip_id, 1.0) {
+                abort_undo_checked(core, "Reset clip warp", |msg| {
+                    self.set_transport_feedback(msg)
+                });
+                self.refresh_arrange_state(core);
+                self.set_transport_feedback("CLIP WARP RESET REJECTED".to_owned());
+                return false;
+            }
+        }
+        let ended = end_undo_checked(core, "Reset clip warp", |msg| {
+            self.set_transport_feedback(msg)
+        });
+        self.refresh_arrange_state(core);
+        if ended {
+            let mut message = if plans.len() == 1 && effective.len() == 1 {
+                "CLIP WARP RESET".to_owned()
+            } else {
+                format!("{} CLIPS WARP RESET", plans.len())
+            };
+            if skipped > 0 {
+                message.push_str(&format!(" · {skipped} SKIPPED"));
+            }
+            self.status.set(message);
+            true
+        } else {
             false
         }
     }
@@ -14902,6 +15283,33 @@ impl App for HirariAmeApp {
                 "edit.select_notes_out_of_scale" => {
                     let _ = self.select_notes_by_scale_keyboard(false);
                 }
+                "edit.chord_root_down" => {
+                    let _ = self.step_chord_root_keyboard(-1);
+                }
+                "edit.chord_root_up" => {
+                    let _ = self.step_chord_root_keyboard(1);
+                }
+                "edit.chord_quality_cycle" => {
+                    let _ = self.cycle_chord_quality_keyboard();
+                }
+                "edit.chord_add_at_playhead" => {
+                    let _ = self.add_chord_at_playhead_keyboard();
+                }
+                "edit.chord_clear_track" => {
+                    let _ = self.clear_chord_track_keyboard();
+                }
+                "edit.auto_crossfade_clips" => {
+                    let _ = self.auto_crossfade_selected_clips_keyboard();
+                }
+                "edit.clip_warp_up" => {
+                    let _ = self.adjust_selected_clip_warp_keyboard(1.0);
+                }
+                "edit.clip_warp_down" => {
+                    let _ = self.adjust_selected_clip_warp_keyboard(-1.0);
+                }
+                "edit.reset_clip_warp" => {
+                    let _ = self.reset_selected_clip_warp_keyboard();
+                }
                 "track.mute_selected" => self.toggle_selected_track_flag(false),
                 "track.solo_selected" => self.toggle_selected_track_flag(true),
                 "track.solo_exclusive_selected" => {
@@ -15662,14 +16070,27 @@ impl App for HirariAmeApp {
                 return true;
             }
             if modifiers.shift
-                && matches!(key, "Named(PageUp)" | "Named(PageDown)")
+                && matches!(key, "Named(Home)" | "Named(End)")
+                && self.workspace_screen.get() == "MIDI"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let _ = self.select_notes_by_scale_keyboard(key == "Named(Home)");
+                return true;
+            }
+            if modifiers.shift
+                && matches!(key, "Named(PageUp)" | "Named(PageDown)" | "Named(Home)")
                 && self.workspace_screen.get() == "ARRANGE"
                 && !self.auto_mode.get()
                 && !self.show_spotlight.get()
                 && !self.close_confirm.get()
             {
-                let direction = if key == "Named(PageUp)" { 1.0 } else { -1.0 };
-                let _ = self.adjust_selected_clip_warp_keyboard(direction);
+                if key == "Named(Home)" {
+                    let _ = self.reset_selected_clip_warp_keyboard();
+                } else {
+                    let direction = if key == "Named(PageUp)" { 1.0 } else { -1.0 };
+                    let _ = self.adjust_selected_clip_warp_keyboard(direction);
+                }
                 return true;
             }
             // PROJECT time signature navigation: PageUp/PageDown seeks
@@ -16947,6 +17368,65 @@ impl App for HirariAmeApp {
             } else {
                 let _ = self.apply_selected_track_chord_follow_keyboard();
             }
+            return true;
+        }
+        // Alt+Shift+,/. / Q / C in ARRANGE/MIDI: chord-lane authoring
+        // controls (root step, quality cycle, add chord at snapped playhead).
+        if modifiers.alt
+            && modifiers.shift
+            && !modifiers.control
+            && !modifiers.super_key
+            && matches!(
+                key,
+                "," | "." | "Named(Comma)" | "Named(Period)" | "q" | "Q" | "c" | "C"
+            )
+            && matches!(self.workspace_screen.get().as_str(), "ARRANGE" | "MIDI")
+            && !self.show_spotlight.get()
+            && !self.close_confirm.get()
+        {
+            match key {
+                "q" | "Q" => {
+                    let _ = self.cycle_chord_quality_keyboard();
+                }
+                "c" | "C" => {
+                    let _ = self.add_chord_at_playhead_keyboard();
+                }
+                "," | "Named(Comma)" => {
+                    let _ = self.step_chord_root_keyboard(-1);
+                }
+                _ => {
+                    let _ = self.step_chord_root_keyboard(1);
+                }
+            }
+            return true;
+        }
+        // Alt+Shift+Backspace/Delete in ARRANGE/MIDI: clears the chord
+        // track (one undoable history entry).
+        if modifiers.alt
+            && modifiers.shift
+            && !modifiers.control
+            && !modifiers.super_key
+            && matches!(key, "Named(Backspace)" | "Named(Delete)")
+            && matches!(self.workspace_screen.get().as_str(), "ARRANGE" | "MIDI")
+            && !self.show_spotlight.get()
+            && !self.close_confirm.get()
+        {
+            let _ = self.clear_chord_track_keyboard();
+            return true;
+        }
+        // Alt+Shift+X in ARRANGE (outside automation): auto-crossfade the
+        // overlapping pairs of selected audio clips.
+        if modifiers.alt
+            && modifiers.shift
+            && !modifiers.control
+            && !modifiers.super_key
+            && matches!(key, "x" | "X")
+            && self.workspace_screen.get() == "ARRANGE"
+            && !self.auto_mode.get()
+            && !self.show_spotlight.get()
+            && !self.close_confirm.get()
+        {
+            let _ = self.auto_crossfade_selected_clips_keyboard();
             return true;
         }
         // Alt+Shift+Left/Right in ARRANGE (outside AUTO): slips the
@@ -21663,6 +22143,13 @@ mod keyboard_shortcut_tests {
         ame_ui::app::App::on_native_menu_action(&mut app, "edit.select_notes_in_scale");
         assert_eq!(app.status.get(), "2 NOTES IN SCALE SELECTED");
         assert_eq!(selected_pitches(&app), vec![60, 64]);
+        let combo = ctrl_alt_shift_combo();
+        assert!(press(&mut app, "Named(End)", combo));
+        assert_eq!(app.status.get(), "2 NOTES OUT OF SCALE SELECTED");
+        assert_eq!(selected_pitches(&app), vec![61, 66]);
+        assert!(press(&mut app, "Named(Home)", combo));
+        assert_eq!(app.status.get(), "2 NOTES IN SCALE SELECTED");
+        assert_eq!(selected_pitches(&app), vec![60, 64]);
 
         let context = StateContext::default();
         let mut app = create_app(&context, None, None);
@@ -21748,6 +22235,63 @@ mod keyboard_shortcut_tests {
         assert_eq!(app.status.get(), "4 AUTOMATION POINTS SELECTED");
         assert_eq!(app.auto_point.get(), Some(0));
         assert_eq!(app.auto_points.get(), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn chord_lane_keyboard_authors_chords_at_playhead() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("MIDI".to_owned());
+        let core = app.core.clone().expect("headless core must exist");
+        let alt_shift = KeyModifiers {
+            alt: true,
+            shift: true,
+            ..Default::default()
+        };
+        let table = HirariAmeApp::build_menu_table(&app.menu_snapshot());
+        for id in [
+            "edit.chord_root_down",
+            "edit.chord_root_up",
+            "edit.chord_quality_cycle",
+            "edit.chord_add_at_playhead",
+            "edit.chord_clear_track",
+            "edit.auto_crossfade_clips",
+            "edit.clip_warp_up",
+            "edit.clip_warp_down",
+            "edit.reset_clip_warp",
+        ] {
+            assert!(
+                table
+                    .iter()
+                    .any(|(name, items)| name == "Edit"
+                        && items.iter().any(|item| item.action_id == id)),
+                "Edit menu must carry {id}"
+            );
+        }
+        assert_eq!(app.chord_root.get(), 60);
+        assert!(press(&mut app, "Named(Period)", alt_shift));
+        assert_eq!(app.chord_root.get(), 61);
+        assert!(app.status.get().starts_with("CHORD ROOT C#"));
+        assert!(press(&mut app, "Named(Comma)", alt_shift));
+        assert_eq!(app.chord_root.get(), 60);
+        assert!(press(&mut app, "q", alt_shift));
+        assert_eq!(app.chord_quality.get(), 1);
+        assert_eq!(app.status.get(), "CHORD QUALITY MIN");
+        assert!(press(&mut app, "c", alt_shift));
+        assert_eq!(app.status.get(), "CHORD Cm @ 0.0");
+        let chords: Vec<serde_json::Value> =
+            serde_json::from_str(&core.chord_track_json()).unwrap_or_default();
+        assert_eq!(chords.len(), 1);
+        assert_eq!(chords[0]["name"], "Cm");
+        assert_eq!(chords[0]["tick"], 0);
+        assert!(press(&mut app, "Named(Backspace)", alt_shift));
+        assert_eq!(app.status.get(), "CHORD TRACK CLEARED · 1 EVENT(S)");
+        let chords: Vec<serde_json::Value> =
+            serde_json::from_str(&core.chord_track_json()).unwrap_or_default();
+        assert!(chords.is_empty());
+        assert!(press(&mut app, "Named(Backspace)", alt_shift));
+        assert_eq!(app.status.get(), "CHORD TRACK ALREADY EMPTY");
     }
 
     #[test]
@@ -25925,9 +26469,87 @@ mod shell_ux_tests {
         assert!((warp(&app) - 1.0).abs() < 1.0e-4);
         assert!(press(&mut app, "Named(PageDown)", combo));
         assert_eq!(app.status.get(), "CLIP WARP 0.95x");
+        assert!(press(&mut app, "Named(Home)", combo));
+        assert_eq!(app.status.get(), "CLIP WARP RESET");
+        assert!((warp(&app) - 1.0).abs() < 1.0e-4);
+        core.undo();
+        app.refresh_arrange_state(&core);
+        assert!((warp(&app) - 0.95).abs() < 1.0e-4);
         core.undo();
         app.refresh_arrange_state(&core);
         assert!((warp(&app) - 1.0).abs() < 1.0e-4);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn alt_shift_x_auto_crossfades_overlapping_selected_clips() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.apply_audio_config(48_000, 512));
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        let path = std::env::temp_dir().join(format!(
+            "hirari-clip-xfade-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        write_sine_wav(&path, 220.0, 48_000);
+        assert!(core.add_region_at_beat(track, path.to_str().expect("path"), 0.0));
+        assert!(core.add_region_at_beat(track, path.to_str().expect("path"), 1.0));
+        app.refresh_arrange_state(&core);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        let clips = app.tracks.with(|tracks| {
+            tracks
+                .iter()
+                .find(|candidate| candidate.id == track)
+                .map(|candidate| {
+                    let mut clips = candidate.clips.clone();
+                    clips.sort_by(|a, b| a.start_beat.total_cmp(&b.start_beat));
+                    clips
+                        .into_iter()
+                        .map(|clip| (clip.id, clip.start_beat, clip.length_beats))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        });
+        assert!(clips.len() >= 2, "two seeded regions must publish clips");
+        let (first_id, first_start, first_len) = clips[0];
+        let (second_id, second_start, second_len) = clips[1];
+        let overlap = (first_start + first_len) - second_start;
+        assert!(overlap > 0.05);
+        app.selected_clip.set(Some((track, first_id)));
+        app.selected_clips.set(vec![(track, second_id)]);
+        app.refresh_arrange_state(&core);
+        let fades = |app: &HirariAmeApp, id: i32| {
+            app.tracks.with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|candidate| candidate.id == track)
+                    .and_then(|candidate| candidate.clips.iter().find(|clip| clip.id == id))
+                    .map(|clip| (clip.fade_in, clip.fade_out))
+                    .unwrap_or((0.0, 0.0))
+            })
+        };
+        let alt_shift = KeyModifiers {
+            alt: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "X", alt_shift));
+        assert_eq!(app.status.get(), "CLIP CROSSFADE SET · 1 OVERLAP");
+        let expected_out = (overlap / first_len).clamp(0.0, 1.0);
+        let expected_in = (overlap / second_len).clamp(0.0, 1.0);
+        assert!((fades(&app, first_id).1 - expected_out).abs() < 0.01);
+        assert!((fades(&app, second_id).0 - expected_in).abs() < 0.01);
+        core.undo();
+        app.refresh_arrange_state(&core);
+        assert!(fades(&app, first_id).1.abs() < 1.0e-4);
+        assert!(fades(&app, second_id).0.abs() < 1.0e-4);
         let _ = std::fs::remove_file(&path);
     }
 
