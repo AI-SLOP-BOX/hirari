@@ -733,6 +733,7 @@ impl HirariAmeApp {
             item("edit.select_all", "Select All  Ctrl+A"),
             item("edit.duplicate", "Duplicate  Ctrl+D"),
             item("edit.delete", "Delete  Del"),
+            item("edit.invert_selection", "Invert Selection  Ctrl+Shift+I"),
             Item::separator(),
             item("edit.cut", "Cut  Ctrl+X"),
             item("edit.copy", "Copy  Ctrl+C"),
@@ -842,6 +843,15 @@ impl HirariAmeApp {
                 "Split Clip at Playhead  Ctrl+E",
             )
             .disabled(!snapshot.has_selected_clip || snapshot.arrange_locked),
+            item(
+                "arrange.split_crossfade",
+                "Split Clip at Playhead with Crossfade  Ctrl+Alt+Shift+E",
+            )
+            .disabled(
+                !snapshot.has_selected_clip
+                    || !snapshot.selected_clip_audio
+                    || snapshot.arrange_locked,
+            ),
             item(
                 "arrange.mute_selected_clip",
                 "Mute Selected Clip  Ctrl+Shift+M",
@@ -1029,8 +1039,11 @@ impl HirariAmeApp {
         let mix = vec![
             item("workspace.mixer", "Show Mixer").checked(snapshot.workspace_screen == "MIXER"),
             Item::separator(),
-            item("mix.center_selected", "Center Selected Strip")
-                .disabled(snapshot.selected_track == 0),
+            item(
+                "mix.center_selected",
+                "Center Selected Strip  Ctrl+Alt+Shift+C",
+            )
+            .disabled(snapshot.selected_track == 0),
             item(
                 "mix.reset_volume_selected",
                 "Reset Selected Volume to 0 dB  Alt+Shift+Up",
@@ -5614,6 +5627,104 @@ impl HirariAmeApp {
     /// `duplicate_region` for audio regions).
     /// Edit-menu Select All: the same selection as Ctrl/Cmd+A, shared
     /// by the menu and palette dispatch. Returns false off ARRANGE/MIDI.
+    /// Ctrl/Cmd+Shift+I / Edit menu: inverts the effective selection in
+    /// the active workspace (clips in ARRANGE, automation points in AUTO,
+    /// notes in MIDI), selecting the remaining items and clearing when
+    /// everything was already selected.
+    fn invert_selection_action(&self) -> bool {
+        if self.workspace_screen.get() == "MIDI" {
+            let count = self.piano_notes.get().len();
+            let effective: Vec<usize> = self
+                .keyboard_effective_selected_notes()
+                .into_iter()
+                .filter(|index| *index < count)
+                .collect();
+            let inverted: Vec<usize> = (0..count)
+                .filter(|index| !effective.contains(index))
+                .collect();
+            let selected_count = inverted.len();
+            if let Some(primary) = inverted.first().copied() {
+                self.selected_note.set(Some(primary));
+                self.selected_notes
+                    .set(inverted.into_iter().skip(1).collect());
+            } else {
+                self.selected_note.set(None);
+                self.selected_notes.set(Vec::new());
+            }
+            self.status
+                .set(format!("{selected_count} NOTES SELECTION INVERTED"));
+            return true;
+        }
+        if self.workspace_screen.get() == "ARRANGE" {
+            if self.auto_mode.get() {
+                let track_id = self.auto_track.get();
+                let lane = self.auto_lane.get();
+                let points_len = self
+                    .tracks
+                    .get()
+                    .iter()
+                    .find(|track| track.id == track_id)
+                    .map(|track| match lane {
+                        0 => track.volume_automation.len(),
+                        1 => track.pan_automation.len(),
+                        lane_index => track
+                            .plugin_automation
+                            .get((lane_index - 2) as usize)
+                            .map(|lane_data| lane_data.points.len())
+                            .unwrap_or(0),
+                    })
+                    .unwrap_or(0);
+                if points_len == 0 {
+                    self.auto_point.set(None);
+                    self.auto_points.set(Vec::new());
+                    self.status.set("NO AUTOMATION POINTS".to_owned());
+                    return true;
+                }
+                let effective =
+                    effective_auto_points(self.auto_point.get(), &self.auto_points.get());
+                let inverted: Vec<usize> = (0..points_len)
+                    .filter(|index| !effective.contains(index))
+                    .collect();
+                let selected_count = inverted.len();
+                if let Some(primary) = inverted.first().copied() {
+                    self.auto_point.set(Some(primary));
+                    self.auto_points.set(inverted.into_iter().skip(1).collect());
+                } else {
+                    self.auto_point.set(None);
+                    self.auto_points.set(Vec::new());
+                }
+                self.status.set(format!(
+                    "{selected_count} AUTOMATION POINTS SELECTION INVERTED"
+                ));
+                return true;
+            }
+            let all: Vec<(u32, i32)> = self
+                .tracks
+                .get()
+                .iter()
+                .flat_map(|track| track.clips.iter().map(|clip| (track.id, clip.id)))
+                .collect();
+            let effective = self.effective_selected_clips();
+            let inverted: Vec<(u32, i32)> = all
+                .into_iter()
+                .filter(|pair| !effective.contains(pair))
+                .collect();
+            let selected_count = inverted.len();
+            if let Some(primary) = inverted.first().copied() {
+                self.selected_clip.set(Some(primary));
+                self.selected_clips
+                    .set(inverted.into_iter().skip(1).collect());
+            } else {
+                self.selected_clip.set(None);
+                self.selected_clips.set(Vec::new());
+            }
+            self.status
+                .set(format!("{selected_count} CLIPS SELECTION INVERTED"));
+            return true;
+        }
+        false
+    }
+
     fn edit_select_all_action(&self) -> bool {
         if self.workspace_screen.get() == "MIDI" {
             let count = self.piano_notes.get().len();
@@ -7103,6 +7214,164 @@ impl HirariAmeApp {
                 });
                 false
             }
+        }
+    }
+
+    /// Ctrl/Cmd+Alt+Shift+K in the MIDI editor: converts the current
+    /// track clip controller lanes (pitch bend and enabled CC lanes) into
+    /// per-note expression curves through the Core Cubase-default setup,
+    /// then republishes the roll and reports the converted summary.
+    fn convert_controllers_to_note_expression_keyboard(&self) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let Some(core) = &self.core else {
+            self.set_transport_feedback("NOTE EXPRESSION CONVERT FAILED".to_owned());
+            return false;
+        };
+        let track_id = self.piano_track.get();
+        if track_id == 0 {
+            self.set_transport_feedback("No track selected".to_owned());
+            return false;
+        }
+        let summary: Option<serde_json::Value> = serde_json::from_str(
+            &core.convert_midi_controllers_to_note_expression_json(track_id, ""),
+        )
+        .ok();
+        let Some(summary) = summary.filter(|summary| summary["ok"] == serde_json::json!(true))
+        else {
+            self.set_transport_feedback("NOTE EXPRESSION CONVERT FAILED".to_owned());
+            return false;
+        };
+        let converted = summary["converted_points"].as_u64().unwrap_or(0);
+        let remaining = summary["remaining_events"].as_u64().unwrap_or(0);
+        let updated = summary["updated_notes"].as_u64().unwrap_or(0);
+        republish_notes_from_engine(core, &self.piano_notes);
+        self.dirty_piano
+            .set((track_id, self.dirty_piano.get().1.wrapping_add(1)));
+        self.piano_scene_revision
+            .set(self.piano_scene_revision.get().wrapping_add(1));
+        self.status.set(format!(
+            "NOTE EXPRESSION: {converted} POINTS ON {updated} NOTES ({remaining} LEFT)"
+        ));
+        true
+    }
+
+    /// Ctrl/Cmd+Alt+Shift+J in the MIDI editor: deterministic seeded
+    /// timing and velocity humanize scoped to the effective selected
+    /// notes only (one keyboard_replace_notes undo entry), leaving
+    /// unselected notes untouched and reporting N NOTES HUMANIZED.
+    fn humanize_selected_notes_keyboard(&self) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        if self.core.is_none() {
+            self.set_transport_feedback("MIDI edit FAILED".to_owned());
+            return false;
+        }
+        let track_id = self.piano_track.get();
+        if track_id == 0 {
+            self.set_transport_feedback("No note selected".to_owned());
+            return false;
+        }
+        let existing = self.piano_notes.get();
+        let valid: Vec<usize> = self
+            .keyboard_effective_selected_notes()
+            .into_iter()
+            .filter(|index| *index < existing.len() && existing[*index].track_id == track_id)
+            .collect();
+        if valid.is_empty() {
+            self.set_transport_feedback("No note selected".to_owned());
+            return false;
+        }
+        const TIMING_STEPS: [f32; 7] = [-1.0, 0.0, 1.0, 0.0, -1.0, 1.0, 0.0];
+        const VELOCITY_STEPS: [i32; 7] = [-3, 2, -1, 3, -2, 1, 0];
+        let mut notes = existing.clone();
+        let mut changed = 0usize;
+        for (ordinal, index) in valid.iter().enumerate() {
+            let note = &mut notes[*index];
+            let start = (note.start_beat + TIMING_STEPS[ordinal % 7] * 0.01).max(0.0);
+            let velocity =
+                (i32::from(note.velocity) + VELOCITY_STEPS[ordinal % 7]).clamp(1, 127) as u8;
+            if (start - note.start_beat).abs() > 1.0e-6 || velocity != note.velocity {
+                note.start_beat = start;
+                note.velocity = velocity;
+                changed += 1;
+            }
+        }
+        if changed == 0 {
+            self.status.set("NO VELOCITY CHANGE".to_owned());
+            return true;
+        }
+        if self.keyboard_replace_notes(notes) {
+            self.status.set(format!("{changed} NOTES HUMANIZED"));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Ctrl/Cmd+Alt+Shift+Y in the MIDI editor: copies the primary
+    /// selected note expression curves onto every other selected note on
+    /// the same track (Core copy_midi_note_expression, one undo step),
+    /// then republishes the roll and reports the copied note count.
+    fn copy_note_expression_to_selected_keyboard(&self) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let Some(core) = &self.core else {
+            self.set_transport_feedback("NOTE EXPRESSION COPY FAILED".to_owned());
+            return false;
+        };
+        let track_id = self.piano_track.get();
+        let existing = self.piano_notes.get();
+        let Some(index) = self.selected_note.get() else {
+            self.set_transport_feedback("NOTE EXPRESSION NEEDS A SELECTED NOTE".to_owned());
+            return false;
+        };
+        let Some(source) = existing
+            .get(index)
+            .cloned()
+            .filter(|note| note.track_id == track_id)
+        else {
+            self.set_transport_feedback("NOTE EXPRESSION NEEDS A SELECTED NOTE".to_owned());
+            return false;
+        };
+        let targets: Vec<(u64, u8)> = self
+            .keyboard_effective_selected_notes()
+            .into_iter()
+            .filter(|selected| *selected != index)
+            .filter_map(|selected| existing.get(selected).cloned())
+            .filter(|note| note.track_id == track_id)
+            .map(|note| {
+                (
+                    core.beats_to_samples(f64::from(note.start_beat.max(0.0))),
+                    note.pitch,
+                )
+            })
+            .collect();
+        if targets.is_empty() {
+            self.set_transport_feedback("NOTE EXPRESSION NEEDS ANOTHER SELECTED NOTE".to_owned());
+            return false;
+        }
+        let start = core.beats_to_samples(f64::from(source.start_beat.max(0.0)));
+        let copied =
+            core.copy_midi_note_expression(source.track_id, start, source.pitch, targets, None);
+        if copied > 0 {
+            republish_notes_from_engine(core, &self.piano_notes);
+            self.dirty_piano
+                .set((track_id, self.dirty_piano.get().1.wrapping_add(1)));
+            self.piano_scene_revision
+                .set(self.piano_scene_revision.get().wrapping_add(1));
+            self.status
+                .set(format!("NOTE EXPRESSION COPIED TO {copied} NOTES"));
+            true
+        } else {
+            self.set_transport_feedback("NOTE EXPRESSION COPY FAILED".to_owned());
+            false
         }
     }
 
@@ -9206,6 +9475,90 @@ impl HirariAmeApp {
         } else {
             false
         }
+    }
+
+    /// Ctrl/Cmd+Alt+Shift+E / Arrange menu: splits every selected audio
+    /// clip that straddles the playhead at that beat with an automatic 5
+    /// percent symmetric crossfade on the new boundary, all inside one
+    /// Split Clips with Crossfade undo transaction.
+    fn split_selected_clip_with_crossfade_action(&self) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let effective = self.effective_selected_clips();
+        if effective.is_empty() {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return false;
+        }
+        let beat = f64::from(self.playhead_beats.get());
+        let mut targets: Vec<(u32, i32)> = Vec::new();
+        let mut skipped = 0usize;
+        self.tracks.with(|tracks| {
+            for (track_id, clip_id) in &effective {
+                let Some(clip) = tracks
+                    .iter()
+                    .find(|track| track.id == *track_id)
+                    .and_then(|track| track.clips.iter().find(|clip| clip.id == *clip_id))
+                else {
+                    skipped += 1;
+                    continue;
+                };
+                if clip.midi || clip.id <= 0 || clip.locked {
+                    skipped += 1;
+                    continue;
+                }
+                let start = f64::from(clip.start_beat);
+                let end = f64::from(clip.start_beat + clip.length_beats);
+                if beat > start + 1.0e-4 && beat < end - 1.0e-4 {
+                    targets.push((*track_id, *clip_id));
+                } else {
+                    skipped += 1;
+                }
+            }
+        });
+        if targets.is_empty() {
+            self.set_transport_feedback(if skipped == effective.len() {
+                "Playhead must be inside the selected audio clip".to_owned()
+            } else {
+                "No splittable audio clip at playhead".to_owned()
+            });
+            return false;
+        }
+        let Some(core) = &self.core else {
+            self.set_transport_feedback("Split with crossfade FAILED".to_owned());
+            return false;
+        };
+        core.begin_undo_transaction("Split Clips with Crossfade");
+        let mut failed = false;
+        for (track_id, clip_id) in &targets {
+            if !core.split_region_with_auto_crossfade(*track_id, *clip_id as u32, beat, 0.05) {
+                failed = true;
+                break;
+            }
+        }
+        if failed {
+            abort_undo_checked(core, "Split with crossfade", |msg| {
+                self.set_transport_feedback(msg)
+            });
+            self.refresh_arrange_state(core);
+            return false;
+        }
+        let ended = end_undo_checked(core, "Split with crossfade", |msg| {
+            self.set_transport_feedback(msg)
+        });
+        self.refresh_arrange_state(core);
+        if ended {
+            self.status.set(if targets.len() == 1 {
+                format!("CLIP SPLIT AT {beat:.2} BEATS WITH CROSSFADE")
+            } else {
+                format!(
+                    "{} CLIPS SPLIT AT {beat:.2} BEATS WITH CROSSFADE",
+                    targets.len()
+                )
+            });
+        }
+        ended
     }
 
     /// Splits the selected audio clip(s) at the playhead beat (Ctrl+E /
@@ -11389,6 +11742,12 @@ impl App for HirariAmeApp {
                         self.status.set("SELECT ALL: NOTHING TO SELECT".to_owned());
                     }
                 }
+                "edit.invert_selection" => {
+                    if !self.invert_selection_action() {
+                        self.status
+                            .set("INVERT SELECTION: NOTHING TO INVERT".to_owned());
+                    }
+                }
                 "edit.duplicate" => {
                     if !self.edit_duplicate_action() {
                         self.status.set("NOTHING TO DUPLICATE".to_owned());
@@ -11498,6 +11857,9 @@ impl App for HirariAmeApp {
                 }
                 "arrange.split_at_playhead" => {
                     let _ = self.split_selected_clip_at_playhead_action();
+                }
+                "arrange.split_crossfade" => {
+                    let _ = self.split_selected_clip_with_crossfade_action();
                 }
                 "arrange.auto_scroll_toggle" => {
                     let _ = self.toggle_arrange_auto_scroll_action();
@@ -12114,6 +12476,53 @@ impl App for HirariAmeApp {
                 return true;
             }
             if modifiers.shift
+                && matches!(key, "c" | "C")
+                && self.workspace_screen.get() == "MIXER"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                self.on_mixer_header_action(
+                    crate::ameui::shell::draw_mixer::MixerHeaderAction::CenterSelected,
+                );
+                return true;
+            }
+            if modifiers.shift
+                && matches!(key, "e" | "E")
+                && self.workspace_screen.get() == "ARRANGE"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let _ = self.split_selected_clip_with_crossfade_action();
+                return true;
+            }
+            if modifiers.shift
+                && matches!(key, "k" | "K")
+                && self.workspace_screen.get() == "MIDI"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let _ = self.convert_controllers_to_note_expression_keyboard();
+                return true;
+            }
+            if modifiers.shift
+                && matches!(key, "j" | "J")
+                && self.workspace_screen.get() == "MIDI"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let _ = self.humanize_selected_notes_keyboard();
+                return true;
+            }
+            if modifiers.shift
+                && matches!(key, "y" | "Y")
+                && self.workspace_screen.get() == "MIDI"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let _ = self.copy_note_expression_to_selected_keyboard();
+                return true;
+            }
+            if modifiers.shift
                 && matches!(key, "Named(Delete)" | "Named(Backspace)")
                 && self.workspace_screen.get() == "ARRANGE"
                 && !self.show_spotlight.get()
@@ -12438,6 +12847,22 @@ impl App for HirariAmeApp {
             && !self.close_confirm.get()
         {
             let _ = self.toggle_selected_clip_mute_action();
+            return true;
+        }
+        // Ctrl/Cmd+Shift+I inverts clips (ARRANGE), notes (MIDI) or
+        // automation points (ARRANGE AUTO).
+        if (modifiers.control || modifiers.super_key)
+            && modifiers.shift
+            && !modifiers.alt
+            && matches!(key, "i" | "I")
+            && matches!(self.workspace_screen.get().as_str(), "ARRANGE" | "MIDI")
+            && !self.show_spotlight.get()
+            && !self.close_confirm.get()
+        {
+            if !self.invert_selection_action() {
+                self.status
+                    .set("INVERT SELECTION: NOTHING TO INVERT".to_owned());
+            }
             return true;
         }
         // Ctrl/Cmd+Up/Down adjusts the selected MIDI note velocity by 1.
@@ -15624,6 +16049,208 @@ mod keyboard_shortcut_tests {
         ame_ui::app::App::on_native_menu_action(&mut app, "arrange.auto_mode_cycle");
         assert_eq!(app.auto_record_mode.get(), 1);
         assert_eq!(app.status.get(), "AUTO WRITE");
+    }
+
+    #[test]
+    fn ctrl_shift_i_inverts_note_selection_and_automation_points() {
+        let (mut app, core, _track) = app_with_notes(&[60, 62, 64]);
+        let ctrl_shift = KeyModifiers {
+            control: true,
+            shift: true,
+            ..Default::default()
+        };
+        let effective_notes = |app: &HirariAmeApp| {
+            let mut values = app.keyboard_effective_selected_notes();
+            values.sort_unstable();
+            values
+        };
+        let middle = note_index(&app, 62);
+        app.selected_note.set(Some(middle));
+        app.selected_notes.set(Vec::new());
+        assert!(press(&mut app, "i", ctrl_shift));
+        assert_eq!(app.status.get(), "2 NOTES SELECTION INVERTED");
+        let selected_pitches: Vec<u8> = effective_notes(&app)
+            .into_iter()
+            .map(|index| app.piano_notes.get()[index].pitch)
+            .collect();
+        assert_eq!(selected_pitches, vec![60, 64]);
+        assert!(press(&mut app, "i", ctrl_shift));
+        assert_eq!(app.status.get(), "1 NOTES SELECTION INVERTED");
+        let selected_pitches: Vec<u8> = effective_notes(&app)
+            .into_iter()
+            .map(|index| app.piano_notes.get()[index].pitch)
+            .collect();
+        assert_eq!(selected_pitches, vec![62]);
+
+        let auto_track = core.add_audio_track();
+        assert_ne!(auto_track, 0);
+        let mut native = Vec::new();
+        for (beat, value, curve) in [(0.0, 0.5, 0.0), (2.0, 1.0, 0.0), (4.0, 1.5, 0.0)] {
+            native.extend_from_slice(&[core.beats_to_samples(beat) as f64, value, curve]);
+        }
+        assert!(core.set_automation_data(auto_track, 0, native));
+        app.refresh_arrange_state(&core);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        app.auto_mode.set(true);
+        app.auto_track.set(auto_track);
+        app.auto_lane.set(0);
+        app.auto_point.set(Some(1));
+        app.auto_points.set(Vec::new());
+        assert!(press(&mut app, "i", ctrl_shift));
+        assert_eq!(app.status.get(), "2 AUTOMATION POINTS SELECTION INVERTED");
+        assert_eq!(app.auto_point.get(), Some(0));
+        assert_eq!(app.auto_points.get(), vec![2]);
+        assert!(press(&mut app, "i", ctrl_shift));
+        assert_eq!(app.status.get(), "1 AUTOMATION POINTS SELECTION INVERTED");
+        assert_eq!(app.auto_point.get(), Some(1));
+        assert!(app.auto_points.get().is_empty());
+    }
+
+    #[test]
+    fn mixer_center_selected_shortcut_reports_selection() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.apply_audio_config(48_000, 512));
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        app.refresh_arrange_state(&core);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("MIXER".to_owned());
+        app.piano_track.set(track);
+        let combo = ctrl_alt_shift_combo();
+        assert!(press(&mut app, "c", combo));
+        let status = app.status.get();
+        assert!(
+            status.starts_with("CENTERED SELECTED STRIP")
+                || status.starts_with("SELECTED STRIP ALREADY VISIBLE"),
+            "center selected status: {status}"
+        );
+        app.piano_track.set(0);
+        assert!(press(&mut app, "c", combo));
+        assert_eq!(app.status.get(), "NO TRACK SELECTED");
+    }
+
+    #[test]
+    fn ctrl_alt_shift_k_converts_controllers_to_note_expression() {
+        use hirari_core_bridge::project_contracts::{
+            ClipControllerEventContract, ClipControllerKind,
+        };
+        let (mut app, core, track) = app_with_notes(&[60]);
+        let sample = core.beats_to_samples(0.25);
+        assert!(core.set_clip_controller_events(
+            track,
+            0,
+            ClipControllerKind::PitchBend,
+            vec![ClipControllerEventContract {
+                track_id: track,
+                region_id: 0,
+                kind: ClipControllerKind::PitchBend,
+                sample,
+                value: 4096,
+            }],
+        ));
+        app.refresh_arrange_state(&core);
+        assert!(press(&mut app, "k", ctrl_alt_shift_combo()));
+        assert!(
+            app.status.get().starts_with("NOTE EXPRESSION:"),
+            "convert status: {}",
+            app.status.get()
+        );
+        let start = core.beats_to_samples(0.0);
+        assert_ne!(
+            core.midi_note_expression_json(track, start, 60),
+            "[]",
+            "pitch bend controller must convert into a note expression curve"
+        );
+    }
+
+    #[test]
+    fn ctrl_alt_shift_j_humanizes_only_selected_notes() {
+        let (mut app, core, _track) = app_with_notes(&[60, 64, 67]);
+        let snapshot = |app: &HirariAmeApp| {
+            let mut values: Vec<(u8, f32, u8)> = app
+                .piano_notes
+                .get()
+                .iter()
+                .map(|note| (note.pitch, note.start_beat, note.velocity))
+                .collect();
+            values.sort_by_key(|(pitch, _, _)| *pitch);
+            values
+        };
+        let before = snapshot(&app);
+        let first = note_index(&app, 60);
+        let second = note_index(&app, 64);
+        app.selected_note.set(Some(first));
+        app.selected_notes.set(vec![second]);
+        assert!(press(&mut app, "j", ctrl_alt_shift_combo()));
+        assert_eq!(app.status.get(), "2 NOTES HUMANIZED");
+        let after = snapshot(&app);
+        assert_ne!(
+            after, before,
+            "humanize must shift selected note timing or velocity"
+        );
+        let untouched_before = before.iter().find(|(pitch, _, _)| *pitch == 67).copied();
+        let untouched_after = after.iter().find(|(pitch, _, _)| *pitch == 67).copied();
+        assert_eq!(
+            untouched_before, untouched_after,
+            "the unselected note must stay untouched"
+        );
+        core.undo();
+        app.refresh_arrange_state(&core);
+        assert_eq!(
+            snapshot(&app),
+            before,
+            "one undo restores the humanized selected notes"
+        );
+    }
+
+    #[test]
+    fn ctrl_alt_shift_y_copies_note_expression_to_selected() {
+        use hirari_core_bridge::mpe::{NoteExpressionParameter, NoteExpressionPoint};
+        let (mut app, core, track) = app_with_notes(&[60, 64]);
+        let start60 = core.beats_to_samples(0.0);
+        let start64 = core.beats_to_samples(1.0);
+        let len = core.beats_to_samples(0.125);
+        assert!(core.set_midi_note_expression(
+            track,
+            start60,
+            60,
+            NoteExpressionParameter::Pitch,
+            vec![
+                NoteExpressionPoint {
+                    offset_samples: 0,
+                    value: 0.25,
+                },
+                NoteExpressionPoint {
+                    offset_samples: len,
+                    value: 0.75,
+                },
+            ],
+        ));
+        app.refresh_arrange_state(&core);
+        let first = note_index(&app, 60);
+        let second = note_index(&app, 64);
+        app.selected_note.set(Some(first));
+        app.selected_notes.set(vec![second]);
+        assert!(press(&mut app, "y", ctrl_alt_shift_combo()));
+        assert_eq!(app.status.get(), "NOTE EXPRESSION COPIED TO 1 NOTES");
+        assert_ne!(
+            core.midi_note_expression_json(track, start64, 64),
+            "[]",
+            "target note must receive the source expression curves"
+        );
+        core.undo();
+        assert_eq!(
+            core.midi_note_expression_json(track, start64, 64),
+            "[]",
+            "one undo removes the copied curves from the target"
+        );
+        assert_ne!(
+            core.midi_note_expression_json(track, start60, 60),
+            "[]",
+            "source note keeps its curves"
+        );
     }
 
     #[test]
@@ -19518,6 +20145,161 @@ mod shell_ux_tests {
         core.undo();
         app.refresh_arrange_state(&core);
         assert_eq!(clip_count(&app), 2, "one undo restores the deleted section");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn edit_invert_selection_inverts_clips_and_menu_exposes_invert() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.apply_audio_config(48_000, 512));
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        let path = std::env::temp_dir().join(format!(
+            "hirari-invert-clips-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        write_sine_wav(&path, 220.0, 4_800);
+        assert!(core.add_region_at_beat(track, path.to_str().expect("path"), 0.0));
+        assert!(core.add_region_at_beat(track, path.to_str().expect("path"), 6.0));
+        app.refresh_arrange_state(&core);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        let clips: Vec<(u32, i32)> = app.tracks.with(|tracks| {
+            tracks
+                .iter()
+                .find(|candidate| candidate.id == track)
+                .map(|candidate| {
+                    candidate
+                        .clips
+                        .iter()
+                        .map(|clip| (track, clip.id))
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
+        assert_eq!(clips.len(), 2);
+        app.selected_clip.set(Some(clips[0]));
+        app.selected_clips.set(Vec::new());
+        let table = HirariAmeApp::build_menu_table(&app.menu_snapshot());
+        assert!(
+            table.iter().any(|(name, items)| name == "Edit"
+                && items
+                    .iter()
+                    .any(|item| item.action_id == "edit.invert_selection")),
+            "Edit menu must carry edit.invert_selection"
+        );
+        let ctrl_shift = KeyModifiers {
+            control: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "i", ctrl_shift));
+        assert_eq!(app.status.get(), "1 CLIPS SELECTION INVERTED");
+        assert_eq!(app.effective_selected_clips(), vec![clips[1]]);
+        invoke(&mut app, "edit.invert_selection");
+        assert_eq!(app.status.get(), "1 CLIPS SELECTION INVERTED");
+        assert_eq!(app.effective_selected_clips(), vec![clips[0]]);
+        app.selected_clip.set(None);
+        app.selected_clips.set(Vec::new());
+        assert!(press(&mut app, "i", ctrl_shift));
+        assert_eq!(app.status.get(), "2 CLIPS SELECTION INVERTED");
+        let mut selected = app.effective_selected_clips();
+        selected.sort_unstable();
+        let mut expected = clips.clone();
+        expected.sort_unstable();
+        assert_eq!(selected, expected);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ctrl_alt_shift_e_splits_clips_with_crossfade_in_one_undo() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.apply_audio_config(48_000, 512));
+        let track_a = core.add_audio_track();
+        let track_b = core.add_audio_track();
+        assert_ne!(track_a, 0);
+        assert_ne!(track_b, 0);
+        let path = std::env::temp_dir().join(format!(
+            "hirari-crossfade-split-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        write_sine_wav(&path, 220.0, 48_000);
+        assert!(core.add_region_at_beat(track_a, path.to_str().expect("path"), 0.0));
+        assert!(core.add_region_at_beat(track_b, path.to_str().expect("path"), 0.0));
+        app.refresh_arrange_state(&core);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        let clip_for = |app: &HirariAmeApp, track: u32| {
+            app.tracks.with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|candidate| candidate.id == track)
+                    .and_then(|candidate| candidate.clips.first())
+                    .map(|clip| (track, clip.id, clip.start_beat, clip.length_beats))
+            })
+        };
+        let clip_a = clip_for(&app, track_a).expect("track A must publish a clip");
+        let clip_b = clip_for(&app, track_b).expect("track B must publish a clip");
+        app.selected_clip.set(Some((clip_a.0, clip_a.1)));
+        app.selected_clips.set(vec![(clip_b.0, clip_b.1)]);
+        app.playhead_beats.set(f64::from(clip_a.2 + clip_a.3 * 0.5));
+        let table = HirariAmeApp::build_menu_table(&app.menu_snapshot());
+        assert!(
+            table.iter().any(|(name, items)| name == "Arrange"
+                && items
+                    .iter()
+                    .any(|item| item.action_id == "arrange.split_crossfade")),
+            "Arrange menu must carry arrange.split_crossfade"
+        );
+        let clip_count = |app: &HirariAmeApp, track: u32| {
+            app.tracks.with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|candidate| candidate.id == track)
+                    .map(|candidate| candidate.clips.len())
+                    .unwrap_or(0)
+            })
+        };
+        assert_eq!(clip_count(&app, track_a), 1);
+        assert_eq!(clip_count(&app, track_b), 1);
+        let combo = KeyModifiers {
+            control: true,
+            alt: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "e", combo));
+        assert!(
+            app.status.get().starts_with("2 CLIPS SPLIT AT")
+                && app.status.get().ends_with("WITH CROSSFADE"),
+            "batch crossfade split status: {}",
+            app.status.get()
+        );
+        assert_eq!(clip_count(&app, track_a), 2);
+        assert_eq!(clip_count(&app, track_b), 2);
+        core.undo();
+        app.refresh_arrange_state(&core);
+        assert_eq!(clip_count(&app, track_a), 1, "one undo restores track A");
+        assert_eq!(clip_count(&app, track_b), 1, "one undo restores track B");
+        app.selected_clip.set(None);
+        app.selected_clips.set(Vec::new());
+        assert!(press(&mut app, "e", combo));
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("No clip selected")
+        );
         let _ = std::fs::remove_file(&path);
     }
 
