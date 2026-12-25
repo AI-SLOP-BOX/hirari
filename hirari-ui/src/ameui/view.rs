@@ -772,9 +772,12 @@ impl HirariAmeApp {
             item("track.arm_selected", "Record Arm Selected Track  A")
                 .checked(snapshot.selected_track_armed)
                 .disabled(snapshot.selected_track == 0),
-            item("track.phase_selected", "Phase Invert Selected Track")
-                .checked(snapshot.selected_track_phase_inverted)
-                .disabled(snapshot.selected_track == 0),
+            item(
+                "track.phase_selected",
+                "Phase Invert Selected Track  Ctrl+Alt+Shift+P",
+            )
+            .checked(snapshot.selected_track_phase_inverted)
+            .disabled(snapshot.selected_track == 0),
             item(
                 "track.hide_selected",
                 if snapshot.selected_track_hidden {
@@ -869,6 +872,34 @@ impl HirariAmeApp {
                     || !snapshot.selected_clip_audio
                     || snapshot.arrange_locked,
             ),
+            item("arrange.clip_fade_in_up", "Increase Clip Fade In  ]").disabled(
+                !snapshot.has_selected_clip
+                    || !snapshot.selected_clip_audio
+                    || snapshot.arrange_locked,
+            ),
+            item("arrange.clip_fade_in_down", "Decrease Clip Fade In  [").disabled(
+                !snapshot.has_selected_clip
+                    || !snapshot.selected_clip_audio
+                    || snapshot.arrange_locked,
+            ),
+            item(
+                "arrange.clip_fade_out_up",
+                "Increase Clip Fade Out  Shift+]",
+            )
+            .disabled(
+                !snapshot.has_selected_clip
+                    || !snapshot.selected_clip_audio
+                    || snapshot.arrange_locked,
+            ),
+            item(
+                "arrange.clip_fade_out_down",
+                "Decrease Clip Fade Out  Shift+[",
+            )
+            .disabled(
+                !snapshot.has_selected_clip
+                    || !snapshot.selected_clip_audio
+                    || snapshot.arrange_locked,
+            ),
             item("arrange.cycle_clip_loop", "Cycle Clip Loop").disabled(
                 !snapshot.has_selected_clip
                     || !snapshot.selected_clip_audio
@@ -940,7 +971,11 @@ impl HirariAmeApp {
                 "Cycle Automation Record Mode  Ctrl+Alt+Shift+O",
             )
             .disabled(snapshot.arrange_locked),
-            item("arrange.audio_normalize", "Normalize Selected Clip Peaks").disabled(
+            item(
+                "arrange.audio_normalize",
+                "Normalize Selected Clip Peaks  Ctrl+Alt+Shift+N",
+            )
+            .disabled(
                 snapshot.arrange_locked
                     || !snapshot.has_selected_clip
                     || !snapshot.selected_clip_audio,
@@ -984,7 +1019,7 @@ impl HirariAmeApp {
             ),
             item(
                 "arrange.audio_split_silence",
-                "Split Selected Clip at Silence",
+                "Split Selected Clip at Silence  Ctrl+Alt+Shift+S",
             )
             .disabled(
                 snapshot.arrange_locked
@@ -7375,6 +7410,192 @@ impl HirariAmeApp {
         }
     }
 
+    /// Ctrl/Cmd+Alt+Shift+O in the MIDI editor: trims same-pitch
+    /// overlaps between selected on-track notes so an earlier note ends
+    /// at the next note start, inside one keyboard_replace_notes undo
+    /// entry, leaving unselected notes untouched.
+    fn delete_selected_note_overlaps_keyboard(&self) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        if self.core.is_none() {
+            self.set_transport_feedback("MIDI edit FAILED".to_owned());
+            return false;
+        }
+        let track_id = self.piano_track.get();
+        if track_id == 0 {
+            self.set_transport_feedback("No note selected".to_owned());
+            return false;
+        }
+        let existing = self.piano_notes.get();
+        let valid: Vec<usize> = self
+            .keyboard_effective_selected_notes()
+            .into_iter()
+            .filter(|index| *index < existing.len() && existing[*index].track_id == track_id)
+            .collect();
+        if valid.is_empty() {
+            self.set_transport_feedback("No note selected".to_owned());
+            return false;
+        }
+        let mut notes = existing.clone();
+        let mut groups: std::collections::BTreeMap<u8, Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for index in &valid {
+            groups.entry(notes[*index].pitch).or_default().push(*index);
+        }
+        let mut trimmed = 0usize;
+        for indexes in groups.values_mut() {
+            indexes.sort_by(|a, b| {
+                notes[*a]
+                    .start_beat
+                    .total_cmp(&notes[*b].start_beat)
+                    .then_with(|| a.cmp(b))
+            });
+            for pair in indexes.windows(2) {
+                let (earlier, later) = (pair[0], pair[1]);
+                let earlier_start = notes[earlier].start_beat;
+                let next_start = notes[later].start_beat;
+                if earlier_start >= next_start - 1.0e-4 {
+                    continue;
+                }
+                let max_length = (next_start - earlier_start).max(0.015625);
+                if notes[earlier].length_beats > max_length + 1.0e-4 {
+                    notes[earlier].length_beats = max_length;
+                    trimmed += 1;
+                }
+            }
+        }
+        if trimmed == 0 {
+            self.status.set("NO NOTE OVERLAPS".to_owned());
+            return true;
+        }
+        if self.keyboard_replace_notes(notes) {
+            self.status.set(format!("{trimmed} NOTE OVERLAPS REMOVED"));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Ctrl/Cmd+Alt+Shift+V in the MIDI editor: ramps the selected
+    /// on-track note velocities linearly from 40 to 120 in start-beat
+    /// order through one keyboard_replace_notes undo entry.
+    fn ramp_selected_note_velocity_keyboard(&self) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        if self.core.is_none() {
+            self.set_transport_feedback("MIDI edit FAILED".to_owned());
+            return false;
+        }
+        let track_id = self.piano_track.get();
+        if track_id == 0 {
+            self.set_transport_feedback("No note selected".to_owned());
+            return false;
+        }
+        let existing = self.piano_notes.get();
+        let valid: Vec<usize> = self
+            .keyboard_effective_selected_notes()
+            .into_iter()
+            .filter(|index| *index < existing.len() && existing[*index].track_id == track_id)
+            .collect();
+        if valid.is_empty() {
+            self.set_transport_feedback("No note selected".to_owned());
+            return false;
+        }
+        let mut order = valid;
+        order.sort_by(|a, b| {
+            existing[*a]
+                .start_beat
+                .total_cmp(&existing[*b].start_beat)
+                .then_with(|| existing[*a].pitch.cmp(&existing[*b].pitch))
+                .then_with(|| a.cmp(b))
+        });
+        let count = order.len();
+        let mut notes = existing.clone();
+        let mut changed = 0usize;
+        for (position, index) in order.into_iter().enumerate() {
+            let target = if count <= 1 {
+                80.0_f32
+            } else {
+                40.0 + 80.0 * (position as f32) / ((count - 1) as f32)
+            };
+            let next = target.round().clamp(1.0, 127.0) as u8;
+            if notes[index].velocity != next {
+                notes[index].velocity = next;
+                changed += 1;
+            }
+        }
+        if changed == 0 {
+            self.status.set("VELOCITY ALREADY RAMPED".to_owned());
+            return true;
+        }
+        if self.keyboard_replace_notes(notes) {
+            self.status.set(if count == 1 {
+                "NOTE VELOCITY 80".to_owned()
+            } else {
+                format!("{count} NOTES VELOCITY RAMPED 40→120")
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Ctrl/Cmd+Alt+Shift+F in the MIDI editor: sets every selected
+    /// on-track note length to the current snap step through one
+    /// keyboard_replace_notes undo entry.
+    fn set_selected_note_fixed_length_keyboard(&self) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        if self.core.is_none() {
+            self.set_transport_feedback("MIDI edit FAILED".to_owned());
+            return false;
+        }
+        let track_id = self.piano_track.get();
+        if track_id == 0 {
+            self.set_transport_feedback("No note selected".to_owned());
+            return false;
+        }
+        let existing = self.piano_notes.get();
+        let valid: Vec<usize> = self
+            .keyboard_effective_selected_notes()
+            .into_iter()
+            .filter(|index| *index < existing.len() && existing[*index].track_id == track_id)
+            .collect();
+        if valid.is_empty() {
+            self.set_transport_feedback("No note selected".to_owned());
+            return false;
+        }
+        let length = self.clipboard_snap_step().max(0.015625);
+        let mut notes = existing.clone();
+        let mut changed = 0usize;
+        for index in valid {
+            if (notes[index].length_beats - length).abs() > 1.0e-4 {
+                notes[index].length_beats = length;
+                changed += 1;
+            }
+        }
+        if changed == 0 {
+            self.status.set("NOTE LENGTHS ALREADY SET".to_owned());
+            return true;
+        }
+        if self.keyboard_replace_notes(notes) {
+            self.status.set(if changed == 1 {
+                format!("NOTE LENGTH {length:.2} BEATS")
+            } else {
+                format!("{changed} NOTES LENGTH SET TO {length:.2} BEATS")
+            });
+            true
+        } else {
+            false
+        }
+    }
+
     /// Ctrl/Cmd+Alt+Shift+X in the MIDI editor: clears every expression
     /// curve on the effective note selection inside one undo
     /// transaction, then republishes the roll.
@@ -7955,6 +8176,111 @@ impl HirariAmeApp {
 
     /// Arrange menu / context clip reset: clears both fade handles
     /// (audio clips only) as one undo transaction.
+    /// ARRANGE [ / ] (fade in) and Shift+[ / Shift+] (fade out): adjusts
+    /// the chosen fade edge of every selected unlocked audio clip by
+    /// +/-0.05 as a fraction of clip length (clamped 0..1) inside one
+    /// Adjust Clip Fades undo transaction, reporting the single clip
+    /// percentage or the multi-clip adjusted count.
+    fn adjust_selected_clip_fades_action(&self, fade_in: bool, delta: f32) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let effective = self.effective_selected_clips();
+        if effective.is_empty() {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return false;
+        }
+        let tracks = self.tracks.get();
+        let mut plans: Vec<(u32, u32, f32, f32, u32)> = Vec::new();
+        let mut skipped = 0usize;
+        let mut at_limit = 0usize;
+        for (track_id, clip_id) in &effective {
+            let Some(clip) = tracks
+                .iter()
+                .find(|track| track.id == *track_id)
+                .and_then(|track| track.clips.iter().find(|clip| clip.id == *clip_id))
+            else {
+                continue;
+            };
+            if clip.midi || clip.id <= 0 || clip.locked {
+                skipped += 1;
+                continue;
+            }
+            let current = if fade_in { clip.fade_in } else { clip.fade_out };
+            let next = (current + delta).clamp(0.0, 1.0);
+            if (next - current).abs() < 1.0e-5 {
+                let at_edge = if delta > 0.0 {
+                    next >= 1.0 - 1.0e-5
+                } else {
+                    next <= 1.0e-5
+                };
+                if at_edge {
+                    at_limit += 1;
+                }
+                continue;
+            }
+            let (new_in, new_out) = if fade_in {
+                (next, clip.fade_out)
+            } else {
+                (clip.fade_in, next)
+            };
+            plans.push((
+                *track_id,
+                clip.id as u32,
+                new_in,
+                new_out,
+                (next * 100.0).round() as u32,
+            ));
+        }
+        let edge = if fade_in { "IN" } else { "OUT" };
+        if plans.is_empty() {
+            if at_limit > 0 {
+                let limit = if delta > 0.0 { "MAXIMUM" } else { "MINIMUM" };
+                self.status.set(if at_limit == 1 && effective.len() == 1 {
+                    format!("CLIP FADE {edge} AT {limit}")
+                } else {
+                    format!("{at_limit} CLIPS FADE {edge} AT {limit}")
+                });
+            } else if skipped > 0 {
+                self.set_transport_feedback("Clip fades support audio clips".to_owned());
+            } else {
+                self.set_transport_feedback("No clip selected".to_owned());
+            }
+            return true;
+        }
+        let Some(core) = &self.core else { return false };
+        core.begin_undo_transaction("Adjust Clip Fades");
+        for (track_id, clip_id, new_in, new_out, _) in &plans {
+            if !core.set_region_fades(*track_id, *clip_id, *new_in, *new_out) {
+                abort_undo_checked(core, "Adjust clip fades", |msg| {
+                    self.set_transport_feedback(msg)
+                });
+                self.refresh_arrange_state(core);
+                self.set_transport_feedback("CLIP FADE CHANGE REJECTED".to_owned());
+                return false;
+            }
+        }
+        let ended = end_undo_checked(core, "Adjust clip fades", |msg| {
+            self.set_transport_feedback(msg)
+        });
+        self.refresh_arrange_state(core);
+        if ended {
+            let mut message = if plans.len() == 1 && effective.len() == 1 {
+                format!("CLIP FADE {edge} {}%", plans[0].4)
+            } else {
+                format!("{} CLIPS FADE {edge} ADJUSTED", plans.len())
+            };
+            if skipped > 0 {
+                message.push_str(&format!(" · {skipped} SKIPPED"));
+            }
+            self.status.set(message);
+            true
+        } else {
+            false
+        }
+    }
+
     fn reset_selected_clip_fades_action(&self) -> bool {
         if self.arrange_locked.get() {
             self.set_transport_feedback("Arrange is locked".to_owned());
@@ -11885,6 +12211,18 @@ impl App for HirariAmeApp {
                 "arrange.reset_clip_fades" => {
                     let _ = self.reset_selected_clip_fades_action();
                 }
+                "arrange.clip_fade_in_up" => {
+                    let _ = self.adjust_selected_clip_fades_action(true, 0.05);
+                }
+                "arrange.clip_fade_in_down" => {
+                    let _ = self.adjust_selected_clip_fades_action(true, -0.05);
+                }
+                "arrange.clip_fade_out_up" => {
+                    let _ = self.adjust_selected_clip_fades_action(false, 0.05);
+                }
+                "arrange.clip_fade_out_down" => {
+                    let _ = self.adjust_selected_clip_fades_action(false, -0.05);
+                }
                 "arrange.cycle_clip_loop" => {
                     let _ = self.cycle_selected_clip_loop_action();
                 }
@@ -12520,6 +12858,60 @@ impl App for HirariAmeApp {
                 && !self.close_confirm.get()
             {
                 let _ = self.copy_note_expression_to_selected_keyboard();
+                return true;
+            }
+            if modifiers.shift
+                && matches!(key, "o" | "O")
+                && self.workspace_screen.get() == "MIDI"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let _ = self.delete_selected_note_overlaps_keyboard();
+                return true;
+            }
+            if modifiers.shift
+                && matches!(key, "v" | "V")
+                && self.workspace_screen.get() == "MIDI"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let _ = self.ramp_selected_note_velocity_keyboard();
+                return true;
+            }
+            if modifiers.shift
+                && matches!(key, "f" | "F")
+                && self.workspace_screen.get() == "MIDI"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let _ = self.set_selected_note_fixed_length_keyboard();
+                return true;
+            }
+            if modifiers.shift
+                && matches!(key, "p" | "P")
+                && matches!(self.workspace_screen.get().as_str(), "ARRANGE" | "MIXER")
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                self.toggle_selected_track_phase();
+                return true;
+            }
+            if modifiers.shift
+                && matches!(key, "n" | "N")
+                && self.workspace_screen.get() == "ARRANGE"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let _ = self.selected_audio_clip_process_action("normalize");
+                return true;
+            }
+            if modifiers.shift
+                && matches!(key, "s" | "S")
+                && self.workspace_screen.get() == "ARRANGE"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let _ = self.selected_audio_clip_process_action("split_silence");
                 return true;
             }
             if modifiers.shift
@@ -13333,13 +13725,13 @@ impl App for HirariAmeApp {
         // [ / ] scroll the piano window by 16 beats (the header < > buttons).
         if matches!(
             key,
-            "[" | "]" | "Named(BracketLeft)" | "Named(BracketRight)"
+            "[" | "]" | "{" | "}" | "Named(BracketLeft)" | "Named(BracketRight)"
         ) {
             if self.workspace_screen.get() == "MIDI"
                 && !self.show_spotlight.get()
                 && !self.close_confirm.get()
             {
-                let delta = if matches!(key, "[" | "Named(BracketLeft)") {
+                let delta = if matches!(key, "[" | "{" | "Named(BracketLeft)") {
                     -16.0
                 } else {
                     16.0
@@ -13359,11 +13751,20 @@ impl App for HirariAmeApp {
                 && !self.show_spotlight.get()
                 && !self.close_confirm.get()
             {
-                self.on_mixer_header_action(if matches!(key, "[" | "Named(BracketLeft)") {
+                self.on_mixer_header_action(if matches!(key, "[" | "{" | "Named(BracketLeft)") {
                     crate::ameui::shell::draw_mixer::MixerHeaderAction::StripWidthMinus
                 } else {
                     crate::ameui::shell::draw_mixer::MixerHeaderAction::StripWidthPlus
                 });
+                return true;
+            }
+            if self.workspace_screen.get() == "ARRANGE"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let increasing = matches!(key, "]" | "}" | "Named(BracketRight)");
+                let delta = if increasing { 0.05 } else { -0.05 };
+                let _ = self.adjust_selected_clip_fades_action(!modifiers.shift, delta);
                 return true;
             }
             return false;
@@ -16251,6 +16652,139 @@ mod keyboard_shortcut_tests {
             "[]",
             "source note keeps its curves"
         );
+    }
+
+    #[test]
+    fn ctrl_alt_shift_o_removes_same_pitch_note_overlaps() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        let core = app.core.clone().expect("offline engine");
+        let track = core.add_midi_track();
+        assert_ne!(track, 0);
+        core.set_midi_note(
+            track,
+            60,
+            100,
+            core.beats_to_samples(0.0),
+            core.beats_to_samples(1.0),
+        );
+        core.set_midi_note(
+            track,
+            60,
+            100,
+            core.beats_to_samples(0.5),
+            core.beats_to_samples(0.5),
+        );
+        app.workspace_screen.set("MIDI".to_owned());
+        app.piano_track.set(track);
+        app.refresh_arrange_state(&core);
+        assert_eq!(app.piano_notes.get().len(), 2);
+        app.selected_note.set(Some(0));
+        app.selected_notes.set(vec![1]);
+        assert!(press(&mut app, "o", ctrl_alt_shift_combo()));
+        assert_eq!(app.status.get(), "1 NOTE OVERLAPS REMOVED");
+        let lengths: Vec<f32> = app
+            .piano_notes
+            .get()
+            .iter()
+            .map(|note| note.length_beats)
+            .collect();
+        assert!(
+            lengths.iter().all(|length| (*length - 0.5).abs() < 0.01),
+            "earlier overlapping note must be trimmed to the next start: {lengths:?}"
+        );
+        core.undo();
+        app.refresh_arrange_state(&core);
+        let longest = app
+            .piano_notes
+            .get()
+            .iter()
+            .map(|note| note.length_beats)
+            .fold(0.0_f32, f32::max);
+        assert!(
+            (longest - 1.0).abs() < 0.01,
+            "one undo restores the original overlap: {longest}"
+        );
+    }
+
+    #[test]
+    fn ctrl_alt_shift_v_ramps_selected_note_velocity() {
+        let (mut app, core, _track) = app_with_notes(&[60, 64, 67]);
+        app.selected_note.set(Some(note_index(&app, 60)));
+        app.selected_notes
+            .set(vec![note_index(&app, 64), note_index(&app, 67)]);
+        assert!(press(&mut app, "v", ctrl_alt_shift_combo()));
+        assert_eq!(app.status.get(), "3 NOTES VELOCITY RAMPED 40→120");
+        let velocity_of = |app: &HirariAmeApp, pitch: u8| {
+            app.piano_notes
+                .get()
+                .iter()
+                .find(|note| note.pitch == pitch)
+                .map(|note| note.velocity)
+                .expect("seeded note must exist")
+        };
+        assert_eq!(velocity_of(&app, 60), 40);
+        assert_eq!(velocity_of(&app, 64), 80);
+        assert_eq!(velocity_of(&app, 67), 120);
+        core.undo();
+        app.refresh_arrange_state(&core);
+        assert_eq!(
+            velocity_of(&app, 60),
+            100,
+            "one undo restores the pre-ramp velocities"
+        );
+    }
+
+    #[test]
+    fn ctrl_alt_shift_f_sets_selected_note_fixed_length() {
+        let (mut app, core, _track) = app_with_notes(&[60, 64]);
+        app.arrange_snap_division.set(16.0);
+        app.selected_note.set(Some(note_index(&app, 60)));
+        app.selected_notes.set(vec![note_index(&app, 64)]);
+        assert!(press(&mut app, "f", ctrl_alt_shift_combo()));
+        assert_eq!(app.status.get(), "2 NOTES LENGTH SET TO 0.25 BEATS");
+        assert!(
+            app.piano_notes
+                .get()
+                .iter()
+                .all(|note| (note.length_beats - 0.25).abs() < 0.001),
+            "every selected note must take the 1/16 snap length"
+        );
+        core.undo();
+        app.refresh_arrange_state(&core);
+        assert!(
+            app.piano_notes
+                .get()
+                .iter()
+                .all(|note| (note.length_beats - 0.5).abs() < 0.001),
+            "one undo restores the original lengths"
+        );
+    }
+
+    #[test]
+    fn ctrl_alt_shift_p_phase_inverts_selected_track() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        app.refresh_arrange_state(&core);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("MIXER".to_owned());
+        app.piano_track.set(track);
+        let combo = ctrl_alt_shift_combo();
+        assert!(press(&mut app, "p", combo));
+        assert_eq!(app.status.get(), "TRACK PHASE INVERTED ON");
+        assert!(
+            app.tracks.with(|tracks| tracks
+                .iter()
+                .find(|candidate| candidate.id == track)
+                .is_some_and(|candidate| candidate.phase_inverted)),
+            "phase invert must reach the arrange mirror"
+        );
+        assert!(press(&mut app, "p", combo));
+        assert_eq!(app.status.get(), "TRACK PHASE INVERTED OFF");
     }
 
     #[test]
@@ -20059,11 +20593,22 @@ mod shell_ux_tests {
             );
         }
         let depth = core.undo_depth();
-        invoke(&mut app, "arrange.audio_normalize");
+        let combo = KeyModifiers {
+            control: true,
+            alt: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "n", combo));
         assert_eq!(app.status.get(), "CLIP NORMALIZED");
         assert!(
             core.undo_depth() > depth,
             "normalize must record one undo step"
+        );
+        assert!(press(&mut app, "s", combo));
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("No silence found in clip")
         );
         invoke(&mut app, "arrange.audio_gain_plus_3db");
         assert_eq!(app.status.get(), "CLIP GAIN +3 dB");
@@ -20299,6 +20844,92 @@ mod shell_ux_tests {
         assert_eq!(
             app.transport_feedback.get().as_deref(),
             Some("No clip selected")
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn bracket_keys_adjust_selected_clip_fades_and_menu() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.apply_audio_config(48_000, 512));
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        let path = std::env::temp_dir().join(format!(
+            "hirari-clip-fade-keys-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        write_sine_wav(&path, 220.0, 48_000);
+        assert!(core.add_region_at_beat(track, path.to_str().expect("path"), 0.0));
+        app.refresh_arrange_state(&core);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        let clip = app
+            .tracks
+            .with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|candidate| candidate.id == track)
+                    .and_then(|candidate| candidate.clips.first())
+                    .map(|clip| (track, clip.id))
+            })
+            .expect("seeded region must publish a clip");
+        app.selected_clip.set(Some(clip));
+        app.refresh_arrange_state(&core);
+        let fades = |app: &HirariAmeApp| {
+            app.tracks.with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|candidate| candidate.id == track)
+                    .and_then(|candidate| candidate.clips.first())
+                    .map(|clip| (clip.fade_in, clip.fade_out))
+                    .unwrap_or((0.0, 0.0))
+            })
+        };
+        let table = HirariAmeApp::build_menu_table(&app.menu_snapshot());
+        for id in [
+            "arrange.clip_fade_in_up",
+            "arrange.clip_fade_in_down",
+            "arrange.clip_fade_out_up",
+            "arrange.clip_fade_out_down",
+        ] {
+            assert!(
+                table.iter().any(|(name, items)| name == "Arrange"
+                    && items.iter().any(|item| item.action_id == id)),
+                "Arrange menu must carry {id}"
+            );
+        }
+        assert!(press(&mut app, "]", KeyModifiers::default()));
+        assert_eq!(app.status.get(), "CLIP FADE IN 5%");
+        assert!((fades(&app).0 - 0.05).abs() < 1.0e-3);
+        assert!(press(&mut app, "]", KeyModifiers::default()));
+        assert_eq!(app.status.get(), "CLIP FADE IN 10%");
+        assert!((fades(&app).0 - 0.10).abs() < 1.0e-3);
+        assert!(press(&mut app, "[", KeyModifiers::default()));
+        assert_eq!(app.status.get(), "CLIP FADE IN 5%");
+        let shift = KeyModifiers {
+            shift: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "]", shift));
+        assert_eq!(app.status.get(), "CLIP FADE OUT 5%");
+        assert!((fades(&app).1 - 0.05).abs() < 1.0e-3);
+        invoke(&mut app, "arrange.clip_fade_out_down");
+        assert_eq!(app.status.get(), "CLIP FADE OUT 0%");
+        assert!(fades(&app).1.abs() < 1.0e-3);
+        invoke(&mut app, "arrange.clip_fade_in_up");
+        assert_eq!(app.status.get(), "CLIP FADE IN 10%");
+        core.undo();
+        app.refresh_arrange_state(&core);
+        assert!(
+            (fades(&app).0 - 0.05).abs() < 1.0e-3,
+            "one undo restores the previous fade: {:?}",
+            fades(&app)
         );
         let _ = std::fs::remove_file(&path);
     }
