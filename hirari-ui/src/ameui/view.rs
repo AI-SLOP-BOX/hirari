@@ -734,6 +734,7 @@ impl HirariAmeApp {
             item("edit.duplicate", "Duplicate  Ctrl+D"),
             item("edit.delete", "Delete  Del"),
             item("edit.invert_selection", "Invert Selection  Ctrl+Shift+I"),
+            item("edit.lock_toggle", "Toggle Edit Lock  Ctrl+Alt+L"),
             Item::separator(),
             item("edit.cut", "Cut  Ctrl+X"),
             item("edit.copy", "Copy  Ctrl+C"),
@@ -1779,6 +1780,7 @@ impl HirariAmeApp {
                     row("Ctrl+Alt+R", "Rename selected track"),
                     row("Ctrl+Alt+D", "Duplicate selected track"),
                     row("Ctrl+Alt+H", "Undo history"),
+                    row("Ctrl+Alt+L", "Toggle edit lock"),
                 ],
             ),
         ])
@@ -6232,6 +6234,24 @@ impl HirariAmeApp {
         })
     }
 
+    /// Ctrl/Cmd+Alt+L / Edit menu: toggles the arrangement edit lock and
+    /// reports ARRANGE LOCKED/UNLOCKED while bumping the layout repaint.
+    fn toggle_arrange_lock_keyboard(&self) -> bool {
+        let next = !self.arrange_locked.get();
+        self.arrange_locked.set(next);
+        self.dirty_layout
+            .set(self.dirty_layout.get().wrapping_add(1));
+        self.status.set(
+            if next {
+                "ARRANGE LOCKED"
+            } else {
+                "ARRANGE UNLOCKED"
+            }
+            .to_owned(),
+        );
+        true
+    }
+
     /// Ctrl/Cmd+Alt+Shift+A in ARRANGE: cycles the active automation
     /// lane through VOL, PAN and every persisted plugin-parameter lane.
     fn cycle_auto_lane_keyboard(&self) {
@@ -7661,6 +7681,109 @@ impl HirariAmeApp {
         } else {
             false
         }
+    }
+
+    /// Ctrl/Cmd+Alt+Shift+S in the MIDI editor: snaps every selected
+    /// on-track note to the nearest pitch in the project tonal scale
+    /// through one keyboard_replace_notes undo entry, mirroring the
+    /// SNAP TO SCALE toolbar button.
+    fn snap_selected_notes_to_scale_keyboard(&self) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let Some(core) = &self.core else {
+            self.set_transport_feedback("SCALE SNAP FAILED".to_owned());
+            return false;
+        };
+        let track_id = self.piano_track.get();
+        if track_id == 0 {
+            self.set_transport_feedback("No note selected".to_owned());
+            return false;
+        }
+        let existing = self.piano_notes.get();
+        let valid: Vec<usize> = self
+            .keyboard_effective_selected_notes()
+            .into_iter()
+            .filter(|index| *index < existing.len() && existing[*index].track_id == track_id)
+            .collect();
+        if valid.is_empty() {
+            self.set_transport_feedback("No note selected".to_owned());
+            return false;
+        }
+        let mut notes = existing.clone();
+        let mut changed = 0usize;
+        for index in valid {
+            let snapped = core
+                .nearest_tonal_scale_pitch(i32::from(notes[index].pitch))
+                .clamp(0, 127) as u8;
+            if snapped != notes[index].pitch {
+                notes[index].pitch = snapped;
+                changed += 1;
+            }
+        }
+        if changed == 0 {
+            self.status.set("SCALE SNAP: ALL IN SCALE".to_owned());
+            return true;
+        }
+        if self.keyboard_replace_notes(notes) {
+            self.status.set(format!("SCALE SNAP: {changed} NOTES"));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Ctrl/Cmd+Alt+Shift+B in the MIDI editor: toggles the ghost-notes
+    /// display (other tracks faint behind the edited track), bumps the
+    /// piano repaint and reports GHOST NOTES ON/OFF.
+    fn toggle_ghost_notes_keyboard(&self) -> bool {
+        let on = crate::ameui::shell::draw_piano::toggle_ghost_notes();
+        self.status.set(if on {
+            "GHOST NOTES ON".to_owned()
+        } else {
+            "GHOST NOTES OFF".to_owned()
+        });
+        self.dirty_piano.set((
+            self.piano_track.get(),
+            self.dirty_piano.get().1.wrapping_add(1),
+        ));
+        self.piano_scene_revision
+            .set(self.piano_scene_revision.get().wrapping_add(1));
+        true
+    }
+
+    /// Ctrl/Cmd+Alt+Shift+D in the MIDI editor: toggles DRUM mode on the
+    /// piano roll and reports DRUM MODE ON/OFF while bumping the repaint.
+    fn toggle_drum_mode_keyboard(&self) -> bool {
+        let next = !self.drum_mode.get();
+        self.drum_mode.set(next);
+        self.dirty_drum_mode.set(true);
+        self.status.set(if next {
+            "DRUM MODE ON".to_owned()
+        } else {
+            "DRUM MODE OFF".to_owned()
+        });
+        self.dirty_piano.set((
+            self.piano_track.get(),
+            self.dirty_piano.get().1.wrapping_add(1),
+        ));
+        self.piano_scene_revision
+            .set(self.piano_scene_revision.get().wrapping_add(1));
+        true
+    }
+
+    /// Ctrl/Cmd+Alt+Shift+I in the MIDI editor: toggles input quantize on
+    /// MIDI recording takes and reports INPUT QUANTIZE ON/OFF.
+    fn toggle_input_quantize_midi_keyboard(&self) -> bool {
+        let next = !self.input_quantize_midi.get();
+        self.input_quantize_midi.set(next);
+        self.status.set(if next {
+            "INPUT QUANTIZE ON".to_owned()
+        } else {
+            "INPUT QUANTIZE OFF".to_owned()
+        });
+        true
     }
 
     /// Ctrl/Cmd+Alt+Shift+X in the MIDI editor: clears every expression
@@ -12269,6 +12392,9 @@ impl App for HirariAmeApp {
                             .set("INVERT SELECTION: NOTHING TO INVERT".to_owned());
                     }
                 }
+                "edit.lock_toggle" => {
+                    let _ = self.toggle_arrange_lock_keyboard();
+                }
                 "edit.duplicate" => {
                     if !self.edit_duplicate_action() {
                         self.status.set("NOTHING TO DUPLICATE".to_owned());
@@ -13126,6 +13252,51 @@ impl App for HirariAmeApp {
                 && !self.close_confirm.get()
             {
                 let _ = self.arranger_section_action("copy");
+                return true;
+            }
+            if modifiers.shift
+                && matches!(key, "s" | "S")
+                && self.workspace_screen.get() == "MIDI"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let _ = self.snap_selected_notes_to_scale_keyboard();
+                return true;
+            }
+            if modifiers.shift
+                && matches!(key, "b" | "B")
+                && self.workspace_screen.get() == "MIDI"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                self.toggle_ghost_notes_keyboard();
+                return true;
+            }
+            if modifiers.shift
+                && matches!(key, "d" | "D")
+                && self.workspace_screen.get() == "MIDI"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                self.toggle_drum_mode_keyboard();
+                return true;
+            }
+            if modifiers.shift
+                && matches!(key, "i" | "I")
+                && self.workspace_screen.get() == "MIDI"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                self.toggle_input_quantize_midi_keyboard();
+                return true;
+            }
+            if !modifiers.shift
+                && matches!(key, "l" | "L")
+                && matches!(self.workspace_screen.get().as_str(), "ARRANGE" | "MIXER")
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let _ = self.toggle_arrange_lock_keyboard();
                 return true;
             }
             if modifiers.shift
@@ -17108,6 +17279,107 @@ mod keyboard_shortcut_tests {
     }
 
     #[test]
+    fn ctrl_alt_shift_s_snaps_selected_notes_to_project_scale() {
+        let (mut app, core, _track) = app_with_notes(&[61, 64, 66]);
+        app.selected_note.set(Some(0));
+        app.selected_notes.set(vec![1, 2]);
+        assert!(press(&mut app, "s", ctrl_alt_shift_combo()));
+        assert_eq!(app.status.get(), "SCALE SNAP: 2 NOTES");
+        let pitches = |app: &HirariAmeApp| {
+            let mut values: Vec<u8> = app
+                .piano_notes
+                .get()
+                .iter()
+                .map(|note| note.pitch)
+                .collect();
+            values.sort_unstable();
+            values
+        };
+        assert_eq!(pitches(&app), vec![60, 64, 65]);
+        core.undo();
+        app.refresh_arrange_state(&core);
+        assert_eq!(pitches(&app), vec![61, 64, 66]);
+    }
+
+    #[test]
+    fn ctrl_alt_shift_b_toggles_ghost_notes_display() {
+        let (mut app, _core, _track) = app_with_notes(&[60]);
+        let initial = crate::ameui::shell::draw_piano::ghost_notes_enabled();
+        assert!(press(&mut app, "b", ctrl_alt_shift_combo()));
+        let toggled = crate::ameui::shell::draw_piano::ghost_notes_enabled();
+        assert_ne!(toggled, initial, "ghost notes display must toggle");
+        assert_eq!(
+            app.status.get(),
+            if toggled {
+                "GHOST NOTES ON"
+            } else {
+                "GHOST NOTES OFF"
+            }
+        );
+        assert!(press(&mut app, "b", ctrl_alt_shift_combo()));
+        assert_eq!(
+            crate::ameui::shell::draw_piano::ghost_notes_enabled(),
+            initial,
+            "second press restores the original ghost-notes state"
+        );
+    }
+
+    #[test]
+    fn ctrl_alt_shift_d_toggles_drum_mode() {
+        let (mut app, _core, _track) = app_with_notes(&[60]);
+        app.drum_mode.set(false);
+        assert!(press(&mut app, "d", ctrl_alt_shift_combo()));
+        assert!(app.drum_mode.get());
+        assert_eq!(app.status.get(), "DRUM MODE ON");
+        assert!(press(&mut app, "d", ctrl_alt_shift_combo()));
+        assert!(!app.drum_mode.get());
+        assert_eq!(app.status.get(), "DRUM MODE OFF");
+    }
+
+    #[test]
+    fn ctrl_alt_shift_i_toggles_input_quantize_midi() {
+        let (mut app, _core, _track) = app_with_notes(&[60]);
+        app.input_quantize_midi.set(false);
+        assert!(press(&mut app, "i", ctrl_alt_shift_combo()));
+        assert!(app.input_quantize_midi.get());
+        assert_eq!(app.status.get(), "INPUT QUANTIZE ON");
+        assert!(press(&mut app, "i", ctrl_alt_shift_combo()));
+        assert!(!app.input_quantize_midi.get());
+        assert_eq!(app.status.get(), "INPUT QUANTIZE OFF");
+    }
+
+    #[test]
+    fn ctrl_alt_l_toggles_arrange_lock_and_edit_menu() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        app.arrange_locked.set(false);
+        let ctrl_alt = KeyModifiers {
+            control: true,
+            alt: true,
+            ..Default::default()
+        };
+        let table = HirariAmeApp::build_menu_table(&app.menu_snapshot());
+        assert!(
+            table.iter().any(|(name, items)| name == "Edit"
+                && items
+                    .iter()
+                    .any(|item| item.action_id == "edit.lock_toggle")),
+            "Edit menu must carry edit.lock_toggle"
+        );
+        assert!(press(&mut app, "l", ctrl_alt));
+        assert!(app.arrange_locked.get());
+        assert_eq!(app.status.get(), "ARRANGE LOCKED");
+        assert!(press(&mut app, "l", ctrl_alt));
+        assert!(!app.arrange_locked.get());
+        assert_eq!(app.status.get(), "ARRANGE UNLOCKED");
+        ame_ui::app::App::on_native_menu_action(&mut app, "edit.lock_toggle");
+        assert!(app.arrange_locked.get());
+        assert_eq!(app.status.get(), "ARRANGE LOCKED");
+    }
+
+    #[test]
     fn r_queues_record_toggle_and_ctrl_alt_shift_a_cycles_auto_lane() {
         let (mut app, _core, _track) = app_with_notes(&[60]);
         app.transport_commands.borrow_mut().clear();
@@ -20235,6 +20507,7 @@ mod shell_ux_tests {
             "Keyboard Shortcuts",
             "Play / Stop",
             "Cycle start / end",
+            "Toggle edit lock",
             "Toggle vertical workspaces",
             "Command palette",
             "Duplicate selection",
