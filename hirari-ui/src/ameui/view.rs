@@ -461,6 +461,7 @@ fn menu_id_is_checkable(action_id: &str) -> bool {
 fn native_shortcut_for(action_id: &str) -> Option<&'static str> {
     // Mirrors the existing `on_shortcut` bindings only; no new keys.
     match action_id {
+        "project.new" => Some("Primary+N"),
         "project.open" => Some("Primary+O"),
         "project.save" => Some("Primary+S"),
         "project.save_as" => Some("Primary+Shift+S"),
@@ -728,7 +729,7 @@ impl HirariAmeApp {
         let item = |id: &str, label: &str| Item::new(id.to_owned(), label.to_owned());
         let locked = snapshot.arrange_locked;
         let file = vec![
-            item("project.new", "New"),
+            item("project.new", "New  Ctrl+N"),
             item("project.open", "Open…  Ctrl+O"),
             item("project.import_midi", "Import MIDI…"),
             item("project.import_musicxml", "Import MusicXML…"),
@@ -835,13 +836,19 @@ impl HirariAmeApp {
                     })
                     .collect(),
             ),
-            item("track.strip_copy_selected", "Copy Strip Settings")
-                .disabled(snapshot.selected_track == 0),
-            item("track.strip_paste_selected", "Paste Strip Settings")
-                .disabled(locked || snapshot.strip_clipboard_empty || snapshot.selected_track == 0),
+            item(
+                "track.strip_copy_selected",
+                "Copy Strip Settings  Mixer Ctrl+C",
+            )
+            .disabled(snapshot.selected_track == 0),
+            item(
+                "track.strip_paste_selected",
+                "Paste Strip Settings  Mixer Ctrl+V",
+            )
+            .disabled(locked || snapshot.strip_clipboard_empty || snapshot.selected_track == 0),
             item(
                 "track.strip_paste_all_selected",
-                "Paste Strip Settings to All Other Tracks",
+                "Paste Strip Settings to All Other Tracks  Mixer Ctrl+Shift+V",
             )
             .disabled(locked || snapshot.strip_clipboard_empty || snapshot.selected_track == 0),
             item("track.show_all_hidden", "Show All Hidden Tracks")
@@ -896,6 +903,20 @@ impl HirariAmeApp {
             item("arrange.reset_clip_gain", "Reset Clip Gain")
                 .disabled(!snapshot.has_selected_clip || snapshot.arrange_locked),
             item("arrange.reset_clip_fades", "Reset Clip Fades").disabled(
+                !snapshot.has_selected_clip
+                    || !snapshot.selected_clip_audio
+                    || snapshot.arrange_locked,
+            ),
+            item("arrange.clip_slip_left", "Slip Clip Left  Alt+Shift+Left").disabled(
+                !snapshot.has_selected_clip
+                    || !snapshot.selected_clip_audio
+                    || snapshot.arrange_locked,
+            ),
+            item(
+                "arrange.clip_slip_right",
+                "Slip Clip Right  Alt+Shift+Right",
+            )
+            .disabled(
                 !snapshot.has_selected_clip
                     || !snapshot.selected_clip_audio
                     || snapshot.arrange_locked,
@@ -1006,6 +1027,13 @@ impl HirariAmeApp {
             item(
                 "arrange.auto_quantize_points",
                 "Quantize Automation Points to Grid  Ctrl+Alt+Shift+Q",
+            )
+            .disabled(
+                !snapshot.auto_mode || !snapshot.has_auto_selection || snapshot.arrange_locked,
+            ),
+            item(
+                "arrange.auto_reset_values",
+                "Reset Automation Values to Default  Ctrl+Alt+Shift+0",
             )
             .disabled(
                 !snapshot.auto_mode || !snapshot.has_auto_selection || snapshot.arrange_locked,
@@ -7232,6 +7260,92 @@ impl HirariAmeApp {
         }
     }
 
+    /// Ctrl/Cmd+Alt+Shift+0 in ARRANGE automation mode: resets every
+    /// selected point to its lane default (volume 1.0, pan 0.0,
+    /// plug-in 0.0) inside the lane clamp, in one undo transaction.
+    fn reset_selected_auto_values_keyboard(&self) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let effective = effective_auto_points(self.auto_point.get(), &self.auto_points.get());
+        if effective.is_empty() {
+            self.set_transport_feedback("No automation point selected".to_owned());
+            return false;
+        }
+        let Some(core) = &self.core else { return false };
+        let track_id = self.auto_track.get();
+        let lane = self.auto_lane.get();
+        let tracks = self.tracks.get();
+        let Some(track) = tracks.iter().find(|track| track.id == track_id) else {
+            self.set_transport_feedback("No automation lane selected".to_owned());
+            return false;
+        };
+        let mut plugin_lane: Option<(u32, u32)> = None;
+        let mut points: Vec<crate::ui_shared::arrange_model::AutomationPoint> = match lane {
+            0 => track.volume_automation.clone(),
+            1 => track.pan_automation.clone(),
+            lane_index => {
+                let Some(lane_data) = track.plugin_automation.get((lane_index - 2) as usize) else {
+                    self.set_transport_feedback("No automation lane selected".to_owned());
+                    return false;
+                };
+                plugin_lane = Some((lane_data.plugin_index, lane_data.parameter_id));
+                lane_data.points.clone()
+            }
+        };
+        if effective.iter().any(|index| *index >= points.len()) {
+            self.set_transport_feedback("No automation point selected".to_owned());
+            return false;
+        }
+        let default_value = if lane == 0 { 1.0_f32 } else { 0.0_f32 };
+        let mut changed = 0usize;
+        for index in &effective {
+            if let Some(point) = points.get_mut(*index) {
+                if (point.value - default_value).abs() > 1.0e-5 {
+                    point.value = default_value;
+                    changed += 1;
+                }
+            }
+        }
+        if changed == 0 {
+            self.status
+                .set("AUTOMATION VALUES ALREADY DEFAULT".to_owned());
+            return true;
+        }
+        let native = crate::ui_shared::arrange_model::pack_automation_points(&points, |beat| {
+            core.beats_to_samples(beat) as f64
+        });
+        core.begin_undo_transaction("Reset Automation Values");
+        let accepted = if let Some((plugin_index, parameter_id)) = plugin_lane {
+            core.set_plugin_automation(track_id, plugin_index, parameter_id, native)
+        } else {
+            core.set_automation_data(track_id, lane, native)
+        };
+        if engine_checked(accepted, "Automation edit", |msg| {
+            self.set_transport_feedback(msg)
+        }) {
+            let ended = end_undo_checked(core, "Automation reset", |msg| {
+                self.set_transport_feedback(msg)
+            });
+            self.refresh_arrange_state(core);
+            if ended {
+                self.status.set(if changed == 1 {
+                    "AUTOMATION VALUE RESET TO DEFAULT".to_owned()
+                } else {
+                    format!("{changed} POINTS RESET TO DEFAULT")
+                });
+            }
+            true
+        } else {
+            abort_undo_checked(core, "Automation reset", |msg| {
+                self.set_transport_feedback(msg)
+            });
+            self.refresh_arrange_state(core);
+            false
+        }
+    }
+
     /// Alt+Shift+Up/Down in ARRANGE automation mode: scales the effective
     /// selected automation values by 1.10 or 0.90 through the shared
     /// transform helper (one undo transaction, lane-clamped) and mirrors
@@ -9573,6 +9687,80 @@ impl HirariAmeApp {
             } else {
                 format!("{moved} CLIPS MOVED TO PLAYHEAD @ {origin:.2} BEATS")
             });
+        }
+        ended
+    }
+
+    /// Alt+Shift+Left/Right in ARRANGE (outside automation mode): slips
+    /// every selected unlocked audio clip source window by one snap step
+    /// in the given direction inside one Slip Selected Clips undo
+    /// transaction while the timeline placement stays fixed.
+    fn slip_selected_clips_keyboard(&self, direction: f32) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let effective = self.effective_selected_clips();
+        if effective.is_empty() {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return false;
+        }
+        let Some(core) = &self.core else {
+            self.set_transport_feedback("Clip slip FAILED".to_owned());
+            return false;
+        };
+        let step = self.clipboard_snap_step() * direction;
+        let magnitude = core.beats_to_samples(f64::from(step.abs())) as f64;
+        let delta_samples = if step < 0.0 { -magnitude } else { magnitude };
+        let tracks = self.tracks.get();
+        let mut plans: Vec<(u32, u32)> = Vec::new();
+        let mut skipped = 0usize;
+        for (track_id, clip_id) in &effective {
+            let Some(clip) = tracks
+                .iter()
+                .find(|track| track.id == *track_id)
+                .and_then(|track| track.clips.iter().find(|clip| clip.id == *clip_id))
+            else {
+                continue;
+            };
+            if clip.midi || clip.id <= 0 || clip.locked {
+                skipped += 1;
+                continue;
+            }
+            plans.push((*track_id, clip.id as u32));
+        }
+        if plans.is_empty() {
+            self.set_transport_feedback(
+                if skipped > 0 {
+                    "Clip slip supports unlocked audio clips"
+                } else {
+                    "No clip selected"
+                }
+                .to_owned(),
+            );
+            return false;
+        }
+        core.begin_undo_transaction("Slip Selected Clips");
+        for (track_id, clip_id) in &plans {
+            if !core.slip_region(*track_id, *clip_id, delta_samples) {
+                abort_undo_checked(core, "Clip slip", |msg| self.set_transport_feedback(msg));
+                self.refresh_arrange_state(core);
+                self.set_transport_feedback("CLIP SLIP REJECTED".to_owned());
+                return false;
+            }
+        }
+        let ended = end_undo_checked(core, "Clip slip", |msg| self.set_transport_feedback(msg));
+        self.refresh_arrange_state(core);
+        if ended {
+            let mut message = if plans.len() == 1 && effective.len() == 1 {
+                format!("CLIP SLIPPED {step:+.2} BEATS")
+            } else {
+                format!("{} CLIPS SLIPPED {:+.2} BEATS", plans.len(), step)
+            };
+            if skipped > 0 {
+                message.push_str(&format!(" · {skipped} SKIPPED"));
+            }
+            self.status.set(message);
         }
         ended
     }
@@ -13725,6 +13913,9 @@ impl App for HirariAmeApp {
                 "arrange.auto_quantize_points" => {
                     let _ = self.quantize_selected_auto_points_to_grid_keyboard();
                 }
+                "arrange.auto_reset_values" => {
+                    let _ = self.reset_selected_auto_values_keyboard();
+                }
                 "arrange.duplicate_to_playhead" => {
                     let _ = self.duplicate_selected_clips_to_playhead_action();
                 }
@@ -13751,6 +13942,12 @@ impl App for HirariAmeApp {
                 }
                 "arrange.reset_clip_fades" => {
                     let _ = self.reset_selected_clip_fades_action();
+                }
+                "arrange.clip_slip_left" => {
+                    let _ = self.slip_selected_clips_keyboard(-1.0);
+                }
+                "arrange.clip_slip_right" => {
+                    let _ = self.slip_selected_clips_keyboard(1.0);
                 }
                 "arrange.clip_fade_in_up" => {
                     let _ = self.adjust_selected_clip_fades_action(true, 0.05);
@@ -14623,6 +14820,16 @@ impl App for HirariAmeApp {
             if modifiers.shift
                 && matches!(key, "0")
                 && self.workspace_screen.get() == "ARRANGE"
+                && self.auto_mode.get()
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let _ = self.reset_selected_auto_values_keyboard();
+                return true;
+            }
+            if modifiers.shift
+                && matches!(key, "0")
+                && self.workspace_screen.get() == "ARRANGE"
                 && !self.show_spotlight.get()
                 && !self.close_confirm.get()
             {
@@ -15117,6 +15324,16 @@ impl App for HirariAmeApp {
             self.open_project_dialog();
             return true;
         }
+        if (modifiers.control || modifiers.super_key)
+            && !modifiers.shift
+            && !modifiers.alt
+            && matches!(key, "n" | "N")
+            && !self.show_spotlight.get()
+            && !self.close_confirm.get()
+        {
+            self.request_project_transition(ProjectTransition::New);
+            return true;
+        }
         if (modifiers.control || modifiers.super_key) && matches!(key, "s" | "S") {
             if modifiers.shift {
                 if !self.close_confirm.get() {
@@ -15359,6 +15576,7 @@ impl App for HirariAmeApp {
             && modifiers.shift
             && !modifiers.alt
             && matches!(key, "v" | "V")
+            && self.workspace_screen.get() != "MIXER"
             && !self.show_spotlight.get()
             && !self.close_confirm.get()
         {
@@ -15374,6 +15592,30 @@ impl App for HirariAmeApp {
             && !self.show_spotlight.get()
             && !self.close_confirm.get()
         {
+            if self.workspace_screen.get() == "MIXER" {
+                let selected = self.piano_track.get();
+                match key {
+                    "c" | "C" => {
+                        if selected == 0 {
+                            self.status.set("No track selected".to_owned());
+                        } else {
+                            self.copy_ctx_track_strip_settings(selected);
+                        }
+                        return true;
+                    }
+                    "v" | "V" => {
+                        if modifiers.shift {
+                            self.paste_strip_settings_to_all_other_tracks();
+                        } else if selected == 0 {
+                            self.status.set("No track selected".to_owned());
+                        } else {
+                            self.paste_ctx_track_strip_settings(&[selected]);
+                        }
+                        return true;
+                    }
+                    _ => return true,
+                }
+            }
             if self.workspace_screen.get() == "MIDI" {
                 match key {
                     "c" | "C" => self.copy_selected_notes_keyboard(),
@@ -15439,6 +15681,25 @@ impl App for HirariAmeApp {
                 return true;
             }
             self.reset_selected_mixer_track_keyboard(matches!(key, "Named(Up)" | "Named(Down)"));
+            return true;
+        }
+        // Alt+Shift+Left/Right in ARRANGE (outside AUTO): slips the
+        // selected audio clip source windows by one snap step.
+        if modifiers.alt
+            && modifiers.shift
+            && !modifiers.control
+            && !modifiers.super_key
+            && matches!(key, "Named(Left)" | "Named(Right)")
+            && self.workspace_screen.get() == "ARRANGE"
+            && !self.auto_mode.get()
+            && !self.show_spotlight.get()
+            && !self.close_confirm.get()
+        {
+            if self.recording_active.get() {
+                return true;
+            }
+            let direction = if key == "Named(Right)" { 1.0 } else { -1.0 };
+            let _ = self.slip_selected_clips_keyboard(direction);
             return true;
         }
         // Alt+Left/Right in the piano roll: shorten/lengthen the
@@ -16675,24 +16936,24 @@ impl App for HirariAmeApp {
             // Strip-settings clipboard: copy is read-only (never locked
             // out); the pastes apply the copied chain + strip to this
             // track, or to every track except the copied source, as one
-            // undo step with kind mismatches refused by name. No
-            // Ctrl+C/V binding: those keys already own the clip/note
-            // clipboards in ARRANGE/MIDI.
+            // undo step with kind mismatches refused by name. Ctrl+C /
+            // Ctrl+V / Ctrl+Shift+V drive the same clipboard from the
+            // Mixer page (ARRANGE/MIDI keep those keys for clips/notes).
             items.push(Item::new(
                 format!("ctx.track.strip_copy.{track_id}"),
-                "Copy Strip Settings",
+                "Copy Strip Settings  Mixer Ctrl+C",
             ));
             items.push(
                 Item::new(
                     format!("ctx.track.strip_paste.{track_id}"),
-                    "Paste Strip Settings",
+                    "Paste Strip Settings  Mixer Ctrl+V",
                 )
                 .disabled(locked || strip_clipboard_empty),
             );
             items.push(
                 Item::new(
                     format!("ctx.track.strip_paste_all.{track_id}"),
-                    "Paste Strip Settings to All Other Tracks",
+                    "Paste Strip Settings to All Other Tracks  Mixer Ctrl+Shift+V",
                 )
                 .disabled(locked || strip_clipboard_empty),
             );
@@ -19487,6 +19748,229 @@ mod keyboard_shortcut_tests {
         assert!(press(&mut app, "l", combo));
         assert_eq!(core.tonal_scale_type(), (scale + 1) % 11);
         assert!(app.status.get().starts_with("KEY "));
+    }
+
+    #[test]
+    fn ctrl_n_starts_new_project_from_keyboard() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        app.mark_project_clean();
+        let table = HirariAmeApp::build_menu_table(&app.menu_snapshot());
+        assert!(
+            table.iter().any(|(name, items)| name == "File"
+                && items
+                    .iter()
+                    .any(|item| item.action_id == "project.new" && item.label.contains("Ctrl+N"))),
+            "File menu New must show the Ctrl+N shortcut"
+        );
+        let ctrl = KeyModifiers {
+            control: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "n", ctrl));
+        assert_eq!(app.status.get(), "NEW PROJECT");
+        assert!(app.show_genesis.get());
+        assert!(app.project_path.borrow().is_none());
+    }
+
+    #[test]
+    fn ctrl_alt_shift_0_resets_selected_automation_values() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        let mut native = Vec::new();
+        for (beat, value, curve) in [(0.0, 0.75, 0.0), (2.0, 1.0, 0.0), (4.0, 0.5, 0.0)] {
+            native.extend_from_slice(&[core.beats_to_samples(beat) as f64, value, curve]);
+        }
+        assert!(core.set_automation_data(track, 0, native));
+        let mut pan = Vec::new();
+        for (beat, value, curve) in [(0.0, -0.4, 0.0), (2.0, 0.3, 0.0)] {
+            pan.extend_from_slice(&[core.beats_to_samples(beat) as f64, value, curve]);
+        }
+        assert!(core.set_automation_data(track, 1, pan));
+        app.refresh_arrange_state(&core);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        app.auto_mode.set(true);
+        app.auto_track.set(track);
+        app.auto_lane.set(0);
+        app.auto_point.set(Some(0));
+        app.auto_points.set(vec![2]);
+        let table = HirariAmeApp::build_menu_table(&app.menu_snapshot());
+        assert!(
+            table.iter().any(|(name, items)| name == "Arrange"
+                && items
+                    .iter()
+                    .any(|item| item.action_id == "arrange.auto_reset_values")),
+            "Arrange menu must carry arrange.auto_reset_values"
+        );
+        let combo = ctrl_alt_shift_combo();
+        assert!(press(&mut app, "0", combo));
+        assert_eq!(app.status.get(), "2 POINTS RESET TO DEFAULT");
+        let values = |app: &HirariAmeApp| {
+            app.tracks.with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|candidate| candidate.id == track)
+                    .map(|candidate| {
+                        candidate
+                            .volume_automation
+                            .iter()
+                            .map(|point| point.value)
+                            .collect::<Vec<f32>>()
+                    })
+                    .unwrap_or_default()
+            })
+        };
+        let reset = values(&app);
+        assert!((reset[0] - 1.0).abs() < 1.0e-4);
+        assert!((reset[1] - 1.0).abs() < 1.0e-4);
+        assert!((reset[2] - 1.0).abs() < 1.0e-4);
+        core.undo();
+        app.refresh_arrange_state(&core);
+        let restored = values(&app);
+        assert!((restored[0] - 0.75).abs() < 1.0e-4);
+        assert!((restored[2] - 0.5).abs() < 1.0e-4);
+        app.auto_point.set(Some(1));
+        app.auto_points.set(Vec::new());
+        let depth = core.undo_depth();
+        assert!(press(&mut app, "0", combo));
+        assert_eq!(app.status.get(), "AUTOMATION VALUES ALREADY DEFAULT");
+        assert_eq!(core.undo_depth(), depth);
+        app.auto_point.set(Some(0));
+        assert!(press(&mut app, "0", combo));
+        assert_eq!(app.status.get(), "AUTOMATION VALUE RESET TO DEFAULT");
+        app.auto_lane.set(1);
+        app.auto_point.set(Some(0));
+        app.auto_points.set(vec![1]);
+        assert!(press(&mut app, "0", combo));
+        assert_eq!(app.status.get(), "2 POINTS RESET TO DEFAULT");
+        let pan_values = app.tracks.with(|tracks| {
+            tracks
+                .iter()
+                .find(|candidate| candidate.id == track)
+                .map(|candidate| {
+                    candidate
+                        .pan_automation
+                        .iter()
+                        .map(|point| point.value)
+                        .collect::<Vec<f32>>()
+                })
+                .unwrap_or_default()
+        });
+        assert!(pan_values.iter().all(|value| value.abs() < 1.0e-4));
+    }
+
+    #[test]
+    fn mixer_ctrl_c_v_and_shift_v_copy_paste_strip_settings() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        let core = app.core.clone().expect("offline engine");
+        let source = core.add_audio_track();
+        assert_ne!(source, 0);
+        assert!(core.set_track_name(source, "Mixer Source"));
+        assert!(core.add_plugin(source, 1), "compressor must add");
+        assert!(core.set_plugin_parameter(source, 0, 0, 0.25));
+        core.set_track_fader(source, 0.42);
+        core.set_track_pan(source, -0.3);
+        core.set_mute(source, true);
+        let target_a = core.add_audio_track();
+        assert_ne!(target_a, 0);
+        assert!(core.set_track_name(target_a, "Mixer Target A"));
+        assert!(core.add_plugin(target_a, 2), "gate must add");
+        let target_b = core.add_audio_track();
+        assert_ne!(target_b, 0);
+        assert!(core.set_track_name(target_b, "Mixer Target B"));
+        app.workspace_screen.set("MIXER".to_owned());
+        app.refresh_arrange_state(&core);
+        let table = HirariAmeApp::build_menu_table(&app.menu_snapshot());
+        assert!(
+            table.iter().any(|(name, items)| name == "Track"
+                && items
+                    .iter()
+                    .any(|item| item.action_id == "track.strip_copy_selected"
+                        && item.label.contains("Mixer Ctrl+C"))
+                && items
+                    .iter()
+                    .any(|item| item.action_id == "track.strip_paste_selected"
+                        && item.label.contains("Mixer Ctrl+V"))
+                && items
+                    .iter()
+                    .any(|item| item.action_id == "track.strip_paste_all_selected"
+                        && item.label.contains("Mixer Ctrl+Shift+V"))),
+            "Track menu strip items must show their Mixer shortcuts"
+        );
+        let document_track = |track_id: u32| {
+            let document = core
+                .project_document_snapshot_v2("Mixer Strip Shortcut Test", core.get_tempo())
+                .expect("document snapshot must succeed");
+            document
+                .tracks
+                .into_iter()
+                .find(|track| track.id == track_id)
+                .expect("track must be in the document snapshot")
+        };
+        let ctrl = KeyModifiers {
+            control: true,
+            ..Default::default()
+        };
+        let ctrl_shift = KeyModifiers {
+            control: true,
+            shift: true,
+            ..Default::default()
+        };
+        app.piano_track.set(0);
+        assert!(press(&mut app, "c", ctrl));
+        assert_eq!(app.status.get(), "No track selected");
+        app.piano_track.set(source);
+        assert!(press(&mut app, "c", ctrl));
+        assert_eq!(
+            app.status.get(),
+            "STRIP SETTINGS COPIED · Mixer Source (Audio, 1 plugin(s))"
+        );
+        assert_eq!(
+            app.strip_settings_clipboard
+                .get()
+                .map(|snapshot| snapshot.source_track_id),
+            Some(source)
+        );
+        app.piano_track.set(target_a);
+        assert!(press(&mut app, "v", ctrl));
+        assert_eq!(
+            app.status.get(),
+            "STRIP SETTINGS PASTED · Mixer Source → Mixer Target A"
+        );
+        let after = document_track(target_a);
+        assert_eq!(
+            after.plugin_types,
+            vec![1],
+            "Ctrl+V pastes the source chain"
+        );
+        assert!(
+            (after.volume - 0.42).abs() < 1.0e-4,
+            "Ctrl+V pastes the fader"
+        );
+        core.undo();
+        app.refresh_arrange_state(&core);
+        assert_eq!(document_track(target_a).plugin_types, vec![2]);
+        assert!((document_track(target_a).volume - 0.42).abs() > 1.0e-3);
+        assert!(press(&mut app, "V", ctrl_shift));
+        assert_eq!(
+            app.status.get(),
+            "STRIP SETTINGS PASTED · Mixer Source → Mixer Target A, Mixer Target B"
+        );
+        for target in [target_a, target_b] {
+            let after = document_track(target);
+            assert_eq!(after.plugin_types, vec![1]);
+            assert!((after.volume - 0.42).abs() < 1.0e-4);
+            assert!((after.pan + 0.3).abs() < 1.0e-4);
+            assert!(after.muted);
+        }
     }
 
     #[test]
@@ -23993,6 +24477,81 @@ mod shell_ux_tests {
         let restored = clips(&app);
         assert!((restored[0].2 - 0.3).abs() < 0.02);
         assert!((restored[1].2 - 8.7).abs() < 0.02);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn alt_shift_arrows_slip_selected_clip_source_window() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.apply_audio_config(48_000, 512));
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        let path = std::env::temp_dir().join(format!(
+            "hirari-slip-keys-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        write_sine_wav(&path, 220.0, 48_000);
+        assert!(core.add_region_at_beat(track, path.to_str().expect("path"), 0.0));
+        app.refresh_arrange_state(&core);
+        let clip_id = app
+            .tracks
+            .with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|candidate| candidate.id == track)
+                    .and_then(|candidate| candidate.clips.first())
+                    .map(|clip| clip.id)
+            })
+            .expect("seeded clip");
+        assert!(core.set_region_trim(track, clip_id as u32, 0.0, 0.5));
+        app.refresh_arrange_state(&core);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        app.arrange_snap_division.set(16.0);
+        let clip_trim = |app: &HirariAmeApp| {
+            app.tracks.with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|candidate| candidate.id == track)
+                    .and_then(|candidate| candidate.clips.first())
+                    .map(|clip| (clip.trim_start, clip.trim_end))
+            })
+        };
+        let before = clip_trim(&app).expect("clip must exist");
+        app.selected_clip.set(Some((track, clip_id)));
+        let table = HirariAmeApp::build_menu_table(&app.menu_snapshot());
+        for id in ["arrange.clip_slip_left", "arrange.clip_slip_right"] {
+            assert!(
+                table.iter().any(|(name, items)| name == "Arrange"
+                    && items.iter().any(|item| item.action_id == id)),
+                "Arrange menu must carry {id}"
+            );
+        }
+        let alt_shift = KeyModifiers {
+            alt: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "Named(Right)", alt_shift));
+        assert_eq!(app.status.get(), "CLIP SLIPPED +0.25 BEATS");
+        let slipped = clip_trim(&app).expect("clip must exist");
+        assert!(
+            slipped.0 > before.0 + 0.01 || slipped.1 > before.1 + 0.01,
+            "source window must move: before={before:?} after={slipped:?}"
+        );
+        core.undo();
+        app.refresh_arrange_state(&core);
+        let restored = clip_trim(&app).expect("clip must exist");
+        assert!((restored.0 - before.0).abs() < 0.001);
+        assert!((restored.1 - before.1).abs() < 0.001);
+        invoke(&mut app, "arrange.clip_slip_right");
+        assert_eq!(app.status.get(), "CLIP SLIPPED +0.25 BEATS");
         let _ = std::fs::remove_file(&path);
     }
 
