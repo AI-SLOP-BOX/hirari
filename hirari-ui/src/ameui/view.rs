@@ -5168,26 +5168,110 @@ impl HirariAmeApp {
             self.set_transport_feedback("MIDI edit FAILED".to_owned());
             return;
         }
-        let Some(index) = self.selected_note.get() else {
-            self.set_transport_feedback("No note selected".to_owned());
-            return;
-        };
         let track_id = self.piano_track.get();
         if track_id == 0 {
             self.set_transport_feedback("No note selected".to_owned());
             return;
         }
-        let mut notes = self.piano_notes.get();
-        let Some(note) = notes.get_mut(index) else {
-            self.set_transport_feedback("No note selected".to_owned());
-            return;
-        };
-        if note.track_id != track_id {
-            self.set_transport_feedback("No note selected".to_owned());
+        let existing = self.piano_notes.get();
+        let valid: Vec<usize> = self
+            .keyboard_effective_selected_notes()
+            .into_iter()
+            .filter(|index| *index < existing.len())
+            .collect();
+        let on_track: Vec<usize> = valid
+            .iter()
+            .copied()
+            .filter(|index| existing[*index].track_id == track_id)
+            .collect();
+        let skipped = valid.len() - on_track.len();
+        if on_track.is_empty() {
+            let message = if skipped > 0 {
+                format!(
+                    "No selected note on this track; {skipped} selected on other tracks skipped"
+                )
+            } else {
+                "No note selected".to_owned()
+            };
+            self.set_transport_feedback(message);
             return;
         }
-        note.pitch = (i32::from(note.pitch) + delta).clamp(1, 127) as u8;
-        self.keyboard_replace_notes(notes);
+        let mut notes = existing.clone();
+        let mut changed = 0usize;
+        let mut expected: Vec<(usize, PianoNote)> = Vec::with_capacity(valid.len());
+        for index in &valid {
+            let mut want = existing[*index].clone();
+            if on_track.contains(index) {
+                let next = (i32::from(want.pitch) + delta).clamp(1, 127) as u8;
+                if next != want.pitch {
+                    notes[*index].pitch = next;
+                    want.pitch = next;
+                    changed += 1;
+                }
+            }
+            expected.push((*index, want));
+        }
+        if changed == 0 {
+            let mut message = if delta > 0 {
+                "NOTE AT TOP OF RANGE".to_owned()
+            } else {
+                "NOTE AT BOTTOM OF RANGE".to_owned()
+            };
+            if skipped > 0 {
+                message.push_str(&format!(" · {skipped} SELECTED ON OTHER TRACKS SKIPPED"));
+            }
+            self.status.set(message);
+            return;
+        }
+        let primary_before = self.selected_note.get();
+        let extras_before = self.selected_notes.get();
+        if self.keyboard_replace_notes(notes) {
+            let republished = self.piano_notes.get();
+            let mut claimed = vec![false; republished.len()];
+            let mut mapping: Vec<(usize, Option<usize>)> = Vec::new();
+            for (old_index, want) in &expected {
+                let hit = republished.iter().enumerate().find(|(index, note)| {
+                    !claimed[*index]
+                        && note.track_id == want.track_id
+                        && note.pitch == want.pitch
+                        && note.velocity == want.velocity
+                        && note.articulation == want.articulation
+                        && (note.start_beat - want.start_beat).abs() < 0.01
+                        && (note.length_beats - want.length_beats).abs() < 0.01
+                });
+                let new_index = if let Some((index, _)) = hit {
+                    claimed[index] = true;
+                    Some(index)
+                } else {
+                    None
+                };
+                mapping.push((*old_index, new_index));
+            }
+            let relocate = |old: usize| {
+                mapping
+                    .iter()
+                    .find(|(index, _)| *index == old)
+                    .and_then(|(_, new)| *new)
+            };
+            self.selected_note
+                .set(primary_before.and_then(relocate).or(primary_before));
+            let mut extras: Vec<usize> = extras_before
+                .iter()
+                .filter_map(|old| relocate(*old))
+                .collect();
+            extras.sort_unstable();
+            extras.dedup();
+            self.selected_notes.set(extras);
+            let mut message = if changed == 1 {
+                format!("NOTE TRANSPOSED {delta:+}")
+            } else {
+                format!("{changed} NOTES TRANSPOSED {delta:+}")
+            };
+            if skipped > 0 {
+                message.push_str(&format!(" · {skipped} SELECTED ON OTHER TRACKS SKIPPED"));
+            }
+            self.status.set(message);
+        }
     }
 
     /// Alt+Left/Right in the piano roll: shortens/lengthens every
@@ -5727,23 +5811,39 @@ impl HirariAmeApp {
     /// Sets the cycle range to the selected clip's span and enables the
     /// loop (Shift+L / Arrange menu), using the Core cycle range setter
     /// so the transport loop brace follows the clip exactly.
+    /// Bounding beat span of the effective clip selection, or None when
+    /// nothing is selected.
+    fn selected_clip_bounds(&self) -> Option<(f32, f32)> {
+        let effective = self.effective_selected_clips();
+        if effective.is_empty() {
+            return None;
+        }
+        self.tracks.with(|tracks| {
+            let mut bounds: Option<(f32, f32)> = None;
+            for (track_id, clip_id) in &effective {
+                let Some(clip) = tracks
+                    .iter()
+                    .find(|track| track.id == *track_id)
+                    .and_then(|track| track.clips.iter().find(|clip| clip.id == *clip_id))
+                else {
+                    continue;
+                };
+                let start = clip.start_beat;
+                let end = clip.start_beat + clip.length_beats;
+                bounds = Some(match bounds {
+                    Some((lo, hi)) => (lo.min(start), hi.max(end)),
+                    None => (start, end),
+                });
+            }
+            bounds
+        })
+    }
+
     fn set_cycle_from_selection_action(&self) -> bool {
-        let Some((track_id, clip_id)) = self.selected_clip.get() else {
+        let Some((start, end)) = self.selected_clip_bounds() else {
             self.set_transport_feedback("No clip selected".to_owned());
             return false;
         };
-        let clip = self.tracks.with(|tracks| {
-            tracks
-                .iter()
-                .find(|track| track.id == track_id)
-                .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
-                .map(|clip| (clip.start_beat, clip.length_beats))
-        });
-        let Some((start, length)) = clip else {
-            self.set_transport_feedback("No clip selected".to_owned());
-            return false;
-        };
-        let end = start + length;
         if !(start.is_finite() && end.is_finite()) || end <= start {
             self.set_transport_feedback("Set loop range FAILED".to_owned());
             return false;
@@ -8178,47 +8278,102 @@ impl HirariAmeApp {
             self.set_transport_feedback("Clip nudge FAILED".to_owned());
             return;
         };
-        let Some((track_id, clip_id)) = self.selected_clip.get() else {
+        let effective = self.effective_selected_clips();
+        if effective.is_empty() {
             self.set_transport_feedback("No clip selected".to_owned());
             return;
-        };
+        }
         let tracks = self.tracks.get();
-        let Some(clip) = tracks
-            .iter()
-            .find(|track| track.id == track_id)
-            .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
-            .cloned()
-        else {
-            self.set_transport_feedback("No clip selected".to_owned());
-            return;
-        };
-        if clip.locked {
-            self.set_transport_feedback("Selected clip is locked".to_owned());
-            return;
-        }
         let step = f64::from(self.clipboard_snap_step());
-        let current = f64::from(clip.start_beat);
-        let target = (current + f64::from(direction) * step).max(0.0);
-        let delta = target - current;
-        if delta.abs() < 1.0e-6 {
-            self.set_transport_feedback("Clip is at the start".to_owned());
+        let signed_step = f64::from(direction) * step;
+        let multi = effective.len() > 1;
+        let mut plans: Vec<(u32, i32, bool, Option<(u64, u64)>, f64, f64)> = Vec::new();
+        let mut locked = 0usize;
+        let mut at_start = 0usize;
+        for (track_id, clip_id) in &effective {
+            let Some(clip) = tracks
+                .iter()
+                .find(|track| track.id == *track_id)
+                .and_then(|track| track.clips.iter().find(|clip| clip.id == *clip_id))
+            else {
+                continue;
+            };
+            if clip.locked {
+                locked += 1;
+                continue;
+            }
+            let current = f64::from(clip.start_beat);
+            let target = (current + signed_step).max(0.0);
+            let delta = target - current;
+            if delta.abs() < 1.0e-6 {
+                at_start += 1;
+                continue;
+            }
+            plans.push((
+                *track_id,
+                *clip_id,
+                clip.midi,
+                clip.midi_onsets,
+                target,
+                delta,
+            ));
+        }
+        if plans.is_empty() {
+            if at_start > 0 {
+                self.status.set(
+                    if direction < 0.0 {
+                        "CLIP AT START"
+                    } else {
+                        "CLIP NUDGE"
+                    }
+                    .to_owned(),
+                );
+            } else if locked > 0 {
+                self.set_transport_feedback("Selected clips are locked".to_owned());
+            } else {
+                self.set_transport_feedback("No clip selected".to_owned());
+            }
             return;
         }
-        let moved = if clip.midi {
-            if let Some((first, after)) = clip.midi_onsets {
-                core.reposition_midi_notes(track_id, first..after, delta, false)
-                    .is_some()
+        if multi {
+            core.begin_undo_transaction("Nudge Clips");
+        }
+        let mut moved = 0usize;
+        for (track_id, clip_id, midi, onsets, target, delta) in &plans {
+            let ok = if *midi {
+                if let Some((first, after)) = onsets {
+                    core.reposition_midi_notes(*track_id, *first..*after, *delta, false)
+                        .is_some()
+                } else {
+                    false
+                }
             } else {
-                false
+                core.move_region(*track_id, *clip_id as u32, *target)
+            };
+            if !ok {
+                if multi {
+                    abort_undo_checked(&core, "Nudge clips", |msg| {
+                        self.set_transport_feedback(msg)
+                    });
+                }
+                self.refresh_arrange_state(&core);
+                self.set_transport_feedback("CLIP NUDGE FAILED".to_owned());
+                return;
+            }
+            moved += 1;
+        }
+        if multi {
+            let ended =
+                end_undo_checked(&core, "Nudge clips", |msg| self.set_transport_feedback(msg));
+            self.refresh_arrange_state(&core);
+            if ended {
+                self.status
+                    .set(format!("{moved} CLIPS MOVED {signed_step:+.2} BEATS"));
             }
         } else {
-            core.move_region(track_id, clip_id as u32, target)
-        };
-        if moved {
             self.refresh_arrange_state(&core);
+            let target = plans[0].4;
             self.status.set(format!("CLIP MOVED TO {target:.2} BEATS"));
-        } else {
-            self.set_transport_feedback("CLIP NUDGE FAILED".to_owned());
         }
     }
 
@@ -8355,18 +8510,11 @@ impl HirariAmeApp {
     /// it, centered horizontally inside the scroll clamp. Reports on the
     /// feedback line when no clip is selected.
     fn zoom_arrange_to_selection_action(&self) -> bool {
-        let Some((track_id, clip_id)) = self.selected_clip.get() else {
-            self.set_transport_feedback("No clip selected".to_owned());
-            return false;
-        };
-        let clip = self.tracks.with(|tracks| {
-            tracks
-                .iter()
-                .find(|track| track.id == track_id)
-                .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
-                .map(|clip| (clip.start_beat, clip.length_beats))
-        });
-        let Some((start, length)) = clip else {
+        let count = self.effective_selected_clips().len();
+        let Some((start, length)) = self
+            .selected_clip_bounds()
+            .map(|(start, end)| (start, (end - start).max(0.25)))
+        else {
             self.set_transport_feedback("No clip selected".to_owned());
             return false;
         };
@@ -8383,7 +8531,12 @@ impl HirariAmeApp {
         self.arrange_zoom.set(zoom);
         self.arrange_scroll_beats
             .set(centered.clamp(0.0, max_scroll) as f32);
-        self.status.set(format!("ZOOM TO CLIP · {length:.2} BEATS"));
+        if count > 1 {
+            self.status
+                .set(format!("ZOOM TO {count} CLIPS · {length:.2} BEATS"));
+        } else {
+            self.status.set(format!("ZOOM TO CLIP · {length:.2} BEATS"));
+        }
         true
     }
 
@@ -8396,10 +8549,80 @@ impl HirariAmeApp {
             self.set_transport_feedback("Duplicate clip FAILED".to_owned());
             return;
         };
-        let Some((track_id, clip_id)) = self.selected_clip.get() else {
+        let effective = self.effective_selected_clips();
+        if effective.is_empty() {
             self.set_transport_feedback("No clip selected".to_owned());
             return;
-        };
+        }
+        if effective.len() > 1 {
+            let tracks = self.tracks.get();
+            let step = 4.0 / f64::from(self.arrange_snap_division.get().max(1.0));
+            let mut plans: Vec<(u32, u32, f64)> = Vec::new();
+            let mut skipped_locked = 0usize;
+            let mut skipped_midi = 0usize;
+            for (track_id, clip_id) in &effective {
+                let Some(clip) = tracks
+                    .iter()
+                    .find(|track| track.id == *track_id)
+                    .and_then(|track| track.clips.iter().find(|clip| clip.id == *clip_id))
+                else {
+                    continue;
+                };
+                if clip.locked {
+                    skipped_locked += 1;
+                    continue;
+                }
+                if clip.midi || clip.id <= 0 {
+                    skipped_midi += 1;
+                    continue;
+                }
+                let end = f64::from(clip.start_beat + clip.length_beats);
+                let target = (end / step).ceil() * step;
+                plans.push((*track_id, clip.id as u32, target));
+            }
+            if plans.is_empty() {
+                self.set_transport_feedback(
+                    if skipped_locked > 0 {
+                        "Selected clips are locked"
+                    } else {
+                        "Duplicate selection supports audio clips"
+                    }
+                    .to_owned(),
+                );
+                return;
+            }
+            core.begin_undo_transaction("Duplicate Clips");
+            let mut created: Vec<(u32, i32)> = Vec::new();
+            for (track_id, clip_id, target) in &plans {
+                let new_id = core.duplicate_region(*track_id, *clip_id, *target);
+                if new_id == 0 {
+                    abort_undo_checked(&core, "Duplicate clips", |msg| {
+                        self.set_transport_feedback(msg)
+                    });
+                    self.refresh_arrange_state(&core);
+                    self.set_transport_feedback("CLIP DUPLICATE FAILED".to_owned());
+                    return;
+                }
+                created.push((*track_id, new_id as i32));
+            }
+            let ended = end_undo_checked(&core, "Duplicate clips", |msg| {
+                self.set_transport_feedback(msg)
+            });
+            self.refresh_arrange_state(&core);
+            if ended {
+                self.selected_clip.set(created.first().copied());
+                self.selected_clips
+                    .set(created.iter().skip(1).copied().collect());
+                self.selected_midi_onsets.set(None);
+                let mut message = format!("{} CLIPS DUPLICATED", created.len());
+                if skipped_locked + skipped_midi > 0 {
+                    message.push_str(&format!(" · {} SKIPPED", skipped_locked + skipped_midi));
+                }
+                self.status.set(message);
+            }
+            return;
+        }
+        let (track_id, clip_id) = effective[0];
         let tracks = self.tracks.get();
         let Some(clip) = tracks
             .iter()
@@ -12396,6 +12619,28 @@ mod keyboard_shortcut_tests {
         assert_eq!(app.status.get(), "TRACK MOVED DOWN");
         assert_eq!(index(&app, track_b), before_down + 1);
         let _ = track_a;
+    }
+
+    #[test]
+    fn up_down_transposes_every_selected_note() {
+        let (mut app, core, _track) = app_with_notes(&[60, 64, 67]);
+        app.selected_note.set(Some(0));
+        app.selected_notes.set(vec![2]);
+        assert!(press(&mut app, "Named(Up)", KeyModifiers::default()));
+        assert_eq!(engine_pitches(&core), vec![61, 64, 68]);
+        assert_eq!(app.status.get(), "2 NOTES TRANSPOSED +1");
+        assert_eq!(app.selected_notes.get().len(), 1);
+        assert!(app.selected_note.get().is_some());
+        assert!(press(
+            &mut app,
+            "Named(Up)",
+            KeyModifiers {
+                shift: true,
+                ..Default::default()
+            }
+        ));
+        assert_eq!(engine_pitches(&core), vec![64, 73, 80]);
+        assert_eq!(app.status.get(), "2 NOTES TRANSPOSED +12");
     }
 
     #[test]
@@ -17658,6 +17903,114 @@ mod shell_ux_tests {
             restored[2].start_beat,
             tail_before
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn batch_clip_nudge_duplicate_zoom_and_cycle_use_selection_bounds() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.apply_audio_config(48_000, 512));
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        let path = std::env::temp_dir().join(format!(
+            "hirari-batch-clips-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        write_sine_wav(&path, 440.0, 48_000);
+        let path_text = path.to_str().expect("path");
+        assert!(core.add_region_at_beat(track, path_text, 0.0));
+        assert!(core.add_region_at_beat(track, path_text, 6.0));
+        app.refresh_arrange_state(&core);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        app.arrange_snap_division.set(4.0);
+        let clip_pairs = |app: &HirariAmeApp| -> Vec<(u32, i32, f32, f32)> {
+            let mut rows: Vec<(u32, i32, f32, f32)> = app.tracks.with(|tracks| {
+                tracks
+                    .iter()
+                    .filter(|t| t.id == track)
+                    .flat_map(|t| {
+                        t.clips
+                            .iter()
+                            .map(|c| (t.id, c.id, c.start_beat, c.length_beats))
+                    })
+                    .collect()
+            });
+            rows.sort_by(|a, b| a.2.total_cmp(&b.2));
+            rows
+        };
+        let start_rows = clip_pairs(&app);
+        assert_eq!(start_rows.len(), 2);
+        app.selected_clip
+            .set(Some((start_rows[1].0, start_rows[1].1)));
+        app.selected_clips
+            .set(vec![(start_rows[0].0, start_rows[0].1)]);
+        let alt_right = KeyModifiers {
+            alt: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "Named(Right)", alt_right));
+        assert_eq!(app.status.get(), "2 CLIPS MOVED +1.00 BEATS");
+        let nudged = clip_pairs(&app);
+        assert!(
+            (nudged[0].2 - (start_rows[0].2 + 1.0)).abs() < 0.05
+                && (nudged[1].2 - (start_rows[1].2 + 1.0)).abs() < 0.05,
+            "both selected clips nudge right by the snap step: {:?} -> {:?}",
+            start_rows,
+            nudged
+        );
+        core.undo();
+        app.refresh_arrange_state(&core);
+        app.selected_clip
+            .set(Some((start_rows[1].0, start_rows[1].1)));
+        app.selected_clips
+            .set(vec![(start_rows[0].0, start_rows[0].1)]);
+        let ctrl_d = KeyModifiers {
+            control: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "d", ctrl_d));
+        assert_eq!(app.status.get(), "2 CLIPS DUPLICATED");
+        assert_eq!(
+            clip_pairs(&app).len(),
+            4,
+            "batch duplicate copies both clips"
+        );
+        assert!(app.selected_clip.get().is_some());
+        core.undo();
+        app.refresh_arrange_state(&core);
+        assert_eq!(clip_pairs(&app).len(), 2, "one undo removes both copies");
+        app.selected_clip
+            .set(Some((start_rows[1].0, start_rows[1].1)));
+        app.selected_clips
+            .set(vec![(start_rows[0].0, start_rows[0].1)]);
+        let shift = KeyModifiers {
+            shift: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "l", shift));
+        let expected_end = start_rows[1].2 + start_rows[1].3;
+        assert!(
+            (app.cycle_start_beats.get() - 0.0).abs() < 0.05
+                && (app.cycle_end_beats.get() - expected_end).abs() < 0.05,
+            "cycle spans the whole multi-selection: {}..{} expected 0..{}",
+            app.cycle_start_beats.get(),
+            app.cycle_end_beats.get(),
+            expected_end
+        );
+        assert!(press(&mut app, "z", KeyModifiers::default()));
+        assert!(
+            app.status.get().starts_with("ZOOM TO 2 CLIPS"),
+            "zoom reports the multi-selection bounds: {}",
+            app.status.get()
+        );
+        assert!(app.arrange_zoom.get() > 1.0);
         let _ = std::fs::remove_file(&path);
     }
 
