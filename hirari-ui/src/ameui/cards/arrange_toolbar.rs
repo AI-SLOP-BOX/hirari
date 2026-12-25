@@ -606,6 +606,7 @@ impl HirariAmeApp {
                 ("section", "Sections"),
                 ("move", "Move cycle range right"),
                 ("repeat", "Repeat cycle range"),
+                ("copy", "Duplicate cycle range"),
                 ("delete", "Delete cycle range"),
                 ("bake", "Bake named sections to end"),
                 ("replace", "Bake sections and remove sources"),
@@ -652,6 +653,9 @@ impl HirariAmeApp {
                     }
                     "repeat" if core.arranger_section_repeat(start, end, 2) > 0 => {
                         "Section repeated".to_owned()
+                    }
+                    "copy" if core.arranger_section_copy(start, end, end) > 0 => {
+                        "Section duplicated".to_owned()
                     }
                     "delete" if core.arranger_section_delete(start, end) => {
                         "Section deleted".to_owned()

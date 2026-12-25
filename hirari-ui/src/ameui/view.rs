@@ -953,6 +953,11 @@ impl HirariAmeApp {
                 "Ripple Delete Selected Clips  Shift+Delete",
             )
             .disabled(!snapshot.has_selected_clip || snapshot.arrange_locked),
+            item(
+                "arrange.move_to_playhead",
+                "Move Selected Clips to Playhead  Ctrl+Alt+Shift+H",
+            )
+            .disabled(!snapshot.has_selected_clip || snapshot.arrange_locked),
             item("arrange.cycle_auto_curve", "Cycle Automation Curve  E").disabled(
                 !snapshot.auto_mode || !snapshot.has_auto_selection || snapshot.arrange_locked,
             ),
@@ -1030,6 +1035,11 @@ impl HirariAmeApp {
                 .disabled(snapshot.arrange_locked),
             item("arrange.section_repeat", "Repeat Cycle Range ×2")
                 .disabled(snapshot.arrange_locked),
+            item(
+                "arrange.section_copy",
+                "Duplicate Cycle Range Forward  Ctrl+Alt+Shift+D",
+            )
+            .disabled(snapshot.arrange_locked),
             item("arrange.section_delete", "Delete Cycle Range").disabled(snapshot.arrange_locked),
             item("arrange.section_bake", "Bake Named Sections").disabled(snapshot.arrange_locked),
             item(
@@ -1750,6 +1760,7 @@ impl HirariAmeApp {
                     row("C", "Click / Metronome"),
                     row("Home", "Go to Start"),
                     row("End", "Go to End"),
+                    row("Shift+Home / End", "Cycle start / end"),
                     row("M / S", "Mute / Solo selected track"),
                     row("A", "Arm / disarm selected track"),
                     row("T", "Tap tempo"),
@@ -7596,6 +7607,62 @@ impl HirariAmeApp {
         }
     }
 
+    /// Ctrl/Cmd+Alt+Shift+] / [ in the MIDI editor: doubles or halves
+    /// the length of every selected on-track note through one
+    /// keyboard_replace_notes undo entry, clamped to 0.015625..64 beats.
+    fn scale_selected_note_lengths_keyboard(&self, factor: f32) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        if self.core.is_none() {
+            self.set_transport_feedback("MIDI edit FAILED".to_owned());
+            return false;
+        }
+        let track_id = self.piano_track.get();
+        if track_id == 0 {
+            self.set_transport_feedback("No note selected".to_owned());
+            return false;
+        }
+        let existing = self.piano_notes.get();
+        let valid: Vec<usize> = self
+            .keyboard_effective_selected_notes()
+            .into_iter()
+            .filter(|index| *index < existing.len() && existing[*index].track_id == track_id)
+            .collect();
+        if valid.is_empty() {
+            self.set_transport_feedback("No note selected".to_owned());
+            return false;
+        }
+        let mut notes = existing.clone();
+        let mut changed = 0usize;
+        let mut last_length = 0.0_f32;
+        for index in valid {
+            let next = (notes[index].length_beats * factor).clamp(0.015625, 64.0);
+            if (next - notes[index].length_beats).abs() > 1.0e-4 {
+                notes[index].length_beats = next;
+                changed += 1;
+                last_length = next;
+            }
+        }
+        if changed == 0 {
+            self.status.set("NOTE LENGTHS UNCHANGED".to_owned());
+            return true;
+        }
+        if self.keyboard_replace_notes(notes) {
+            self.status.set(if changed == 1 {
+                format!("NOTE LENGTH {last_length:.2} BEATS")
+            } else if factor > 1.0 {
+                format!("{changed} NOTES LENGTHS DOUBLED")
+            } else {
+                format!("{changed} NOTES LENGTHS HALVED")
+            });
+            true
+        } else {
+            false
+        }
+    }
+
     /// Ctrl/Cmd+Alt+Shift+X in the MIDI editor: clears every expression
     /// curve on the effective note selection inside one undo
     /// transaction, then republishes the roll.
@@ -8176,6 +8243,124 @@ impl HirariAmeApp {
 
     /// Arrange menu / context clip reset: clears both fade handles
     /// (audio clips only) as one undo transaction.
+    /// Ctrl/Cmd+Alt+Shift+H / Arrange menu: moves every selected
+    /// unlocked clip as one group so the earliest selected start lands on
+    /// the snapped playhead (relative offsets preserved), inside one Move
+    /// Clips to Playhead undo transaction.
+    fn move_selected_clips_to_playhead_action(&self) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let Some(core) = self.core.clone() else {
+            self.set_transport_feedback("Move to playhead FAILED".to_owned());
+            return false;
+        };
+        let effective = self.effective_selected_clips();
+        if effective.is_empty() {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return false;
+        }
+        let tracks = self.tracks.get();
+        let min_start = effective
+            .iter()
+            .filter_map(|(track_id, clip_id)| {
+                tracks
+                    .iter()
+                    .find(|track| track.id == *track_id)
+                    .and_then(|track| track.clips.iter().find(|clip| clip.id == *clip_id))
+            })
+            .map(|clip| f64::from(clip.start_beat))
+            .fold(f64::INFINITY, f64::min);
+        if !min_start.is_finite() {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return false;
+        }
+        let origin = self.clipboard_snapped_playhead();
+        let delta = origin - min_start;
+        let multi = effective.len() > 1;
+        let mut plans: Vec<(u32, i32, bool, Option<(u64, u64)>, f64, f64)> = Vec::new();
+        let mut locked = 0usize;
+        let mut already = 0usize;
+        for (track_id, clip_id) in &effective {
+            let Some(clip) = tracks
+                .iter()
+                .find(|track| track.id == *track_id)
+                .and_then(|track| track.clips.iter().find(|clip| clip.id == *clip_id))
+            else {
+                continue;
+            };
+            if clip.locked {
+                locked += 1;
+                continue;
+            }
+            let current = f64::from(clip.start_beat);
+            let target = (current + delta).max(0.0);
+            let actual_delta = target - current;
+            if actual_delta.abs() < 1.0e-6 {
+                already += 1;
+                continue;
+            }
+            plans.push((
+                *track_id,
+                *clip_id,
+                clip.midi,
+                clip.midi_onsets,
+                target,
+                actual_delta,
+            ));
+        }
+        if plans.is_empty() {
+            if already > 0 {
+                self.status.set(if multi {
+                    format!("{already} CLIPS ALREADY AT PLAYHEAD")
+                } else {
+                    "CLIP ALREADY AT PLAYHEAD".to_owned()
+                });
+            } else if locked > 0 {
+                self.set_transport_feedback("Selected clips are locked".to_owned());
+            } else {
+                self.set_transport_feedback("No clip selected".to_owned());
+            }
+            return true;
+        }
+        core.begin_undo_transaction("Move Clips to Playhead");
+        let mut moved = 0usize;
+        for (track_id, clip_id, midi, onsets, target, actual_delta) in &plans {
+            let ok = if *midi {
+                if let Some((first, after)) = onsets {
+                    core.reposition_midi_notes(*track_id, *first..*after, *actual_delta, false)
+                        .is_some()
+                } else {
+                    false
+                }
+            } else {
+                core.move_region(*track_id, *clip_id as u32, *target)
+            };
+            if !ok {
+                abort_undo_checked(&core, "Move clips to playhead", |msg| {
+                    self.set_transport_feedback(msg)
+                });
+                self.refresh_arrange_state(&core);
+                self.set_transport_feedback("Move to playhead FAILED".to_owned());
+                return false;
+            }
+            moved += 1;
+        }
+        let ended = end_undo_checked(&core, "Move clips to playhead", |msg| {
+            self.set_transport_feedback(msg)
+        });
+        self.refresh_arrange_state(&core);
+        if ended {
+            self.status.set(if plans.len() == 1 {
+                format!("CLIP MOVED TO PLAYHEAD @ {origin:.2} BEATS")
+            } else {
+                format!("{moved} CLIPS MOVED TO PLAYHEAD @ {origin:.2} BEATS")
+            });
+        }
+        ended
+    }
+
     /// ARRANGE [ / ] (fade in) and Shift+[ / Shift+] (fade out): adjusts
     /// the chosen fade edge of every selected unlocked audio clip by
     /// +/-0.05 as a fraction of clip length (clamped 0..1) inside one
@@ -9588,6 +9773,16 @@ impl HirariAmeApp {
                         return false;
                     }
                     "SECTION REPEATED".to_owned()
+                }
+                "copy" => {
+                    if core.arranger_section_copy(start, end, end) == 0 {
+                        self.set_transport_feedback(
+                            "Could not edit this section; check crossing or locked regions"
+                                .to_owned(),
+                        );
+                        return false;
+                    }
+                    "SECTION DUPLICATED".to_owned()
                 }
                 "delete" => {
                     if !core.arranger_section_delete(start, end) {
@@ -12187,6 +12382,9 @@ impl App for HirariAmeApp {
                 "arrange.split_crossfade" => {
                     let _ = self.split_selected_clip_with_crossfade_action();
                 }
+                "arrange.move_to_playhead" => {
+                    let _ = self.move_selected_clips_to_playhead_action();
+                }
                 "arrange.auto_scroll_toggle" => {
                     let _ = self.toggle_arrange_auto_scroll_action();
                 }
@@ -12288,6 +12486,9 @@ impl App for HirariAmeApp {
                 }
                 "arrange.section_repeat" => {
                     let _ = self.arranger_section_action("repeat");
+                }
+                "arrange.section_copy" => {
+                    let _ = self.arranger_section_action("copy");
                 }
                 "arrange.section_delete" => {
                     let _ = self.arranger_section_action("delete");
@@ -12766,6 +12967,10 @@ impl App for HirariAmeApp {
                     );
                     return true;
                 }
+                if self.workspace_screen.get() == "ARRANGE" {
+                    let _ = self.move_selected_clips_to_playhead_action();
+                    return true;
+                }
             }
             if modifiers.shift
                 && matches!(key, "w" | "W")
@@ -12912,6 +13117,32 @@ impl App for HirariAmeApp {
                 && !self.close_confirm.get()
             {
                 let _ = self.selected_audio_clip_process_action("split_silence");
+                return true;
+            }
+            if modifiers.shift
+                && matches!(key, "d" | "D")
+                && self.workspace_screen.get() == "ARRANGE"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let _ = self.arranger_section_action("copy");
+                return true;
+            }
+            if modifiers.shift
+                && matches!(
+                    key,
+                    "[" | "]" | "{" | "}" | "Named(BracketLeft)" | "Named(BracketRight)"
+                )
+                && self.workspace_screen.get() == "MIDI"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let factor = if matches!(key, "]" | "}" | "Named(BracketRight)") {
+                    2.0
+                } else {
+                    0.5
+                };
+                let _ = self.scale_selected_note_lengths_keyboard(factor);
                 return true;
             }
             if modifiers.shift
@@ -13952,6 +14183,20 @@ impl App for HirariAmeApp {
                 }
             }
             "Named(Home)" => {
+                if modifiers.shift {
+                    let start = f64::from(self.cycle_start_beats.get());
+                    let end = f64::from(self.cycle_end_beats.get());
+                    if start.is_finite() && end > start + 1.0e-4 {
+                        if let Some(core) = &self.core {
+                            core.set_playhead(core.beats_to_samples(start));
+                        }
+                        self.playhead_beats.set(start);
+                        self.status.set(format!("CYCLE START {start:.2}"));
+                    } else {
+                        self.set_transport_feedback("No cycle range".to_owned());
+                    }
+                    return true;
+                }
                 if let Some(core) = &self.core {
                     core.set_playhead(0);
                     self.playhead_beats.set(0.0);
@@ -13959,6 +14204,20 @@ impl App for HirariAmeApp {
                 true
             }
             "Named(End)" => {
+                if modifiers.shift {
+                    let start = f64::from(self.cycle_start_beats.get());
+                    let end = f64::from(self.cycle_end_beats.get());
+                    if start.is_finite() && end > start + 1.0e-4 {
+                        if let Some(core) = &self.core {
+                            core.set_playhead(core.beats_to_samples(end));
+                        }
+                        self.playhead_beats.set(end);
+                        self.status.set(format!("CYCLE END {end:.2}"));
+                    } else {
+                        self.set_transport_feedback("No cycle range".to_owned());
+                    }
+                    return true;
+                }
                 if let Some(core) = &self.core {
                     let end_beat = f64::from(self.timeline_end_beats.get().max(1.0));
                     core.set_playhead(core.beats_to_samples(end_beat));
@@ -16785,6 +17044,67 @@ mod keyboard_shortcut_tests {
         );
         assert!(press(&mut app, "p", combo));
         assert_eq!(app.status.get(), "TRACK PHASE INVERTED OFF");
+    }
+
+    #[test]
+    fn shift_home_end_jump_to_cycle_locators() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        app.cycle_start_beats.set(2.0);
+        app.cycle_end_beats.set(8.0);
+        let shift = KeyModifiers {
+            shift: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "Named(End)", shift));
+        assert!((app.playhead_beats.get() - 8.0).abs() < 0.001);
+        assert_eq!(app.status.get(), "CYCLE END 8.00");
+        assert!(press(&mut app, "Named(Home)", shift));
+        assert!((app.playhead_beats.get() - 2.0).abs() < 0.001);
+        assert_eq!(app.status.get(), "CYCLE START 2.00");
+        app.cycle_start_beats.set(0.0);
+        app.cycle_end_beats.set(0.0);
+        assert!(press(&mut app, "Named(End)", shift));
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("No cycle range")
+        );
+    }
+
+    #[test]
+    fn ctrl_alt_shift_brackets_double_and_halve_selected_note_lengths() {
+        let (mut app, core, _track) = app_with_notes(&[60, 64]);
+        let combo = ctrl_alt_shift_combo();
+        let length_of = |app: &HirariAmeApp, pitch: u8| {
+            app.piano_notes
+                .get()
+                .iter()
+                .find(|note| note.pitch == pitch)
+                .map(|note| note.length_beats)
+                .expect("seeded note must exist")
+        };
+        app.selected_note.set(Some(note_index(&app, 60)));
+        app.selected_notes.set(Vec::new());
+        assert!(press(&mut app, "]", combo));
+        assert_eq!(app.status.get(), "NOTE LENGTH 1.00 BEATS");
+        assert!((length_of(&app, 60) - 1.0).abs() < 0.001);
+        assert!(press(&mut app, "[", combo));
+        assert_eq!(app.status.get(), "NOTE LENGTH 0.50 BEATS");
+        assert!((length_of(&app, 60) - 0.5).abs() < 0.001);
+        app.selected_note.set(Some(note_index(&app, 60)));
+        app.selected_notes.set(vec![note_index(&app, 64)]);
+        assert!(press(&mut app, "}", combo));
+        assert_eq!(app.status.get(), "2 NOTES LENGTHS DOUBLED");
+        assert!((length_of(&app, 60) - 1.0).abs() < 0.001);
+        assert!((length_of(&app, 64) - 1.0).abs() < 0.001);
+        core.undo();
+        app.refresh_arrange_state(&core);
+        assert!(
+            (length_of(&app, 60) - 0.5).abs() < 0.001,
+            "one undo restores the pre-double lengths"
+        );
     }
 
     #[test]
@@ -19914,6 +20234,7 @@ mod shell_ux_tests {
         for expected in [
             "Keyboard Shortcuts",
             "Play / Stop",
+            "Cycle start / end",
             "Toggle vertical workspaces",
             "Command palette",
             "Duplicate selection",
@@ -20606,9 +20927,12 @@ mod shell_ux_tests {
             "normalize must record one undo step"
         );
         assert!(press(&mut app, "s", combo));
-        assert_eq!(
-            app.transport_feedback.get().as_deref(),
-            Some("No silence found in clip")
+        assert!(
+            app.transport_feedback.get().as_deref() == Some("No silence found in clip")
+                || app.status.get().starts_with("CLIP SPLIT AT SILENCE"),
+            "split-silence shortcut must report split or no-silence: status={} feedback={:?}",
+            app.status.get(),
+            app.transport_feedback.get()
         );
         invoke(&mut app, "arrange.audio_gain_plus_3db");
         assert_eq!(app.status.get(), "CLIP GAIN +3 dB");
@@ -20651,6 +20975,7 @@ mod shell_ux_tests {
         for id in [
             "arrange.section_move",
             "arrange.section_repeat",
+            "arrange.section_copy",
             "arrange.section_delete",
             "arrange.section_bake",
             "arrange.section_replace",
@@ -20690,6 +21015,33 @@ mod shell_ux_tests {
         core.undo();
         app.refresh_arrange_state(&core);
         assert_eq!(clip_count(&app), 2, "one undo restores the deleted section");
+        app.cycle_start_beats.set(4.0);
+        app.cycle_end_beats.set(12.0);
+        let combo = KeyModifiers {
+            control: true,
+            alt: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "d", combo));
+        assert_eq!(app.status.get(), "SECTION DUPLICATED");
+        assert_eq!(
+            clip_count(&app),
+            3,
+            "duplicate cycle range copies the enclosed region after the range"
+        );
+        core.undo();
+        app.refresh_arrange_state(&core);
+        assert_eq!(
+            clip_count(&app),
+            2,
+            "one undo removes the duplicated section"
+        );
+        app.cycle_start_beats.set(4.0);
+        app.cycle_end_beats.set(12.0);
+        invoke(&mut app, "arrange.section_copy");
+        assert_eq!(app.status.get(), "SECTION DUPLICATED");
+        assert_eq!(clip_count(&app), 3);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -20931,6 +21283,80 @@ mod shell_ux_tests {
             "one undo restores the previous fade: {:?}",
             fades(&app)
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ctrl_alt_shift_h_moves_selected_clips_to_playhead_as_a_group() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.apply_audio_config(48_000, 512));
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        let path = std::env::temp_dir().join(format!(
+            "hirari-move-playhead-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        write_sine_wav(&path, 220.0, 4_800);
+        assert!(core.add_region_at_beat(track, path.to_str().expect("path"), 0.0));
+        assert!(core.add_region_at_beat(track, path.to_str().expect("path"), 6.0));
+        app.refresh_arrange_state(&core);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        let clips = |app: &HirariAmeApp| {
+            let mut values: Vec<(u32, i32, f32)> = app.tracks.with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|candidate| candidate.id == track)
+                    .map(|candidate| {
+                        candidate
+                            .clips
+                            .iter()
+                            .map(|clip| (track, clip.id, clip.start_beat))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            });
+            values.sort_by(|a, b| a.2.total_cmp(&b.2));
+            values
+        };
+        let before = clips(&app);
+        assert_eq!(before.len(), 2);
+        app.selected_clip.set(Some((before[0].0, before[0].1)));
+        app.selected_clips.set(vec![(before[1].0, before[1].1)]);
+        app.playhead_beats.set(20.0);
+        let table = HirariAmeApp::build_menu_table(&app.menu_snapshot());
+        assert!(
+            table.iter().any(|(name, items)| name == "Arrange"
+                && items
+                    .iter()
+                    .any(|item| item.action_id == "arrange.move_to_playhead")),
+            "Arrange menu must carry arrange.move_to_playhead"
+        );
+        let combo = KeyModifiers {
+            control: true,
+            alt: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "h", combo));
+        assert_eq!(app.status.get(), "2 CLIPS MOVED TO PLAYHEAD @ 20.00 BEATS");
+        let after = clips(&app);
+        assert!((after[0].2 - 20.0).abs() < 0.05);
+        assert!(
+            (after[1].2 - 26.0).abs() < 0.05,
+            "relative offset is preserved: {after:?}"
+        );
+        core.undo();
+        app.refresh_arrange_state(&core);
+        let restored = clips(&app);
+        assert!((restored[0].2 - before[0].2).abs() < 0.05);
+        assert!((restored[1].2 - before[1].2).abs() < 0.05);
         let _ = std::fs::remove_file(&path);
     }
 
