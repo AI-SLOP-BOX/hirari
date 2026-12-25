@@ -488,6 +488,15 @@ pub(in crate::ameui) fn effective_auto_points(
     effective
 }
 
+/// One automation point on the internal automation clipboard: its
+/// offset in beats from the earliest copied point, value and curve.
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::ameui) struct AutoClipboardPoint {
+    pub offset_beats: f32,
+    pub value: f32,
+    pub curve: hirari_core_bridge::project_contracts::Curve,
+}
+
 /// Checked engine result: on failure, warn and report `"{what} FAILED"`
 /// through `report`; on success the report closure is never called.
 pub(in crate::ameui) fn engine_checked(ok: bool, what: &str, report: impl FnOnce(String)) -> bool {
@@ -1124,6 +1133,9 @@ pub struct HirariAmeApp {
     auto_points: State<Vec<usize>>,
     /// Track of the selected automation point (for DELETE).
     auto_track: State<u32>,
+    /// Automation points copied with Ctrl+C in automation mode; pasted
+    /// at the playhead on the active lane with Ctrl+V.
+    auto_clipboard: State<Vec<AutoClipboardPoint>>,
     /// Export format (engine native numbering: 0=PCM16, 1=Wave64,
     /// 2=Float32, 3=PCM24).
     export_format: State<u32>,
@@ -2137,6 +2149,7 @@ pub fn create_app(
         auto_point: context.state(None),
         auto_points: context.state(Vec::new()),
         auto_track: context.state(0u32),
+        auto_clipboard: context.state(Vec::new()),
         export_format: context.state(0u32),
         export_auto_separate: context.state(false),
         export_tail_index: context.state(2u32),

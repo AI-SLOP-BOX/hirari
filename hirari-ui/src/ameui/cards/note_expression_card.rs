@@ -236,7 +236,49 @@ impl HirariAmeApp {
                     copy_status.set("NOTE EXPRESSION COPY FAILED".to_owned());
                 }
             });
-        views.push(View::HStack(vec![copy_button.into()]));
+        let render_core = self.core.clone();
+        let render_track = self.piano_track.clone();
+        let render_locked = self.arrange_locked.clone();
+        let render_status = self.note_expr_status.clone();
+        let render_button = ButtonView::new("RENDER TO LANES")
+            .action_id("note_expr.render_lanes")
+            .secondary()
+            .disabled(self.arrange_locked.get())
+            .tooltip(
+                "Write this track note-expression curves into the clip controller lanes (pitch bend / CC74; lanes are not undoable)",
+            )
+            .on_press(move |_| {
+                if render_locked.get() {
+                    return;
+                }
+                let Some(core) = &render_core else {
+                    render_status.set("NOTE EXPRESSION RENDER FAILED".to_owned());
+                    return;
+                };
+                let summary: Option<serde_json::Value> = serde_json::from_str(
+                    &core.render_midi_note_expression_to_controller_lanes_json(
+                        render_track.get(),
+                    ),
+                )
+                .ok();
+                let Some(summary) =
+                    summary.filter(|summary| summary["ok"] == serde_json::json!(true))
+                else {
+                    render_status.set("NOTE EXPRESSION RENDER FAILED".to_owned());
+                    return;
+                };
+                let points = summary["converted_points"].as_u64().unwrap_or(0);
+                let lanes = summary["lanes_written"].as_u64().unwrap_or(0);
+                let unmapped = summary["unmapped_curves"].as_u64().unwrap_or(0);
+                render_status.set(if unmapped > 0 {
+                    format!(
+                        "NOTE EXPRESSION RENDERED: {points} POINTS / {lanes} LANES / {unmapped} UNMAPPED"
+                    )
+                } else {
+                    format!("NOTE EXPRESSION RENDERED: {points} POINTS / {lanes} LANES")
+                });
+            });
+        views.push(View::HStack(vec![copy_button.into(), render_button.into()]));
         views.push(View::Caption(self.note_expr_status.get()));
         views.push(View::Caption(
             "Each curve ramps 0.0 -> 1.0 across the selected note as one undo step; CLEAR removes every curve on the note.".to_owned(),
@@ -452,6 +494,76 @@ mod tests {
                 assert_eq!(contracts[0].note_expression.len(), 1);
                 assert_eq!(contracts[0].note_expression[0].1.len(), 1);
                 assert_eq!(contracts[0].note_expression[0].1[0].value, 0.0);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn note_expression_card_renders_curves_to_controller_lanes() {
+        use hirari_core_bridge::project_contracts::ClipControllerKind;
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let track = core.add_midi_track();
+                assert_ne!(track, 0);
+                let start = core.beats_to_samples(0.0);
+                let length = core.beats_to_samples(1.0) - start;
+                core.set_midi_note(track, 60, 100, start, length);
+                assert!(core.set_midi_note_expression(
+                    track,
+                    start,
+                    60,
+                    NoteExpressionParameter::Pitch,
+                    vec![
+                        NoteExpressionPoint {
+                            offset_samples: 0,
+                            value: 0.0,
+                        },
+                        NoteExpressionPoint {
+                            offset_samples: length,
+                            value: 1.0,
+                        },
+                    ],
+                ));
+                app.show_genesis.set(false);
+                app.workspace_screen.set("MIDI".to_owned());
+                app.piano_track.set(track);
+                app.refresh_arrange_state(&core);
+                let index = app
+                    .piano_notes
+                    .get()
+                    .iter()
+                    .position(|note| note.pitch == 60)
+                    .expect("seeded note must mirror into the roll");
+                app.selected_note.set(Some(index));
+                app.show_note_expr.set(true);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1400,
+                    },
+                )
+                .unwrap();
+                let render = harness
+                    .find_button_by_action("note_expr.render_lanes")
+                    .expect("render button must paint");
+                assert!(harness.click_button(render).unwrap());
+                assert_eq!(
+                    harness.app().note_expr_status.get(),
+                    "NOTE EXPRESSION RENDERED: 2 POINTS / 1 LANES"
+                );
+                assert!(
+                    core.clip_controller_events_lane(track, 0, ClipControllerKind::PitchBend)
+                        .len()
+                        >= 2,
+                    "pitch curve points must land in the pitch-bend lane"
+                );
             })
             .unwrap()
             .join()
