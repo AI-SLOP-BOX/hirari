@@ -76,6 +76,24 @@ fn stereo_output_meter(width: u32, left: f32, right: f32) -> View {
     )
 }
 
+/// Keyboard shortcut digit for a workspace panel toggle action, shown in
+/// the panel button tooltip and matching Ctrl/Cmd+Alt+Shift+<digit>.
+fn panel_shortcut_hint(action: &str) -> Option<&str> {
+    match action {
+        "sends.toggle" | "chords.toggle" | "spectrum.toggle" | "diagnostics.toggle" => Some("1"),
+        "control_room.toggle" | "step_seq.toggle" | "moufu.toggle" => Some("2"),
+        "vca.toggle" | "midi.toggle" => Some("3"),
+        "mixer_snapshots.toggle" | "notation.toggle" => Some("4"),
+        "mixer.controls.toggle" | "mpe.panel" => Some("5"),
+        "note_expr.panel" => Some("6"),
+        "midi_mod.toggle" => Some("7"),
+        "chord_pads.toggle" => Some("8"),
+        "arpeggiator.panel" => Some("9"),
+        "sampler.panel" => Some("0"),
+        _ => None,
+    }
+}
+
 fn panel_toggle(label: &str, glyph: &str, action: &str, active: bool, state: State<bool>) -> View {
     let content = View::AlignedStack {
         axis: ame_ui::view::StackAxis::Horizontal,
@@ -92,9 +110,13 @@ fn panel_toggle(label: &str, glyph: &str, action: &str, active: bool, state: Sta
         top: 0,
         bottom: 0,
     });
+    let tooltip = match panel_shortcut_hint(action) {
+        Some(digit) => format!("{label}  Ctrl+Alt+Shift+{digit}"),
+        None => label.to_owned(),
+    };
     let button = ButtonView::new(label)
         .content(ame_kit::button_glyph(content))
-        .tooltip(label)
+        .tooltip(tooltip)
         .action_id(action)
         .press_scale(0.96)
         .on_press(move |_| state.set(!state.get()));
@@ -439,6 +461,7 @@ fn menu_id_is_checkable(action_id: &str) -> bool {
 fn native_shortcut_for(action_id: &str) -> Option<&'static str> {
     // Mirrors the existing `on_shortcut` bindings only; no new keys.
     match action_id {
+        "project.open" => Some("Primary+O"),
         "project.save" => Some("Primary+S"),
         "project.save_as" => Some("Primary+Shift+S"),
         "project.undo" => Some("Primary+Z"),
@@ -706,12 +729,12 @@ impl HirariAmeApp {
         let locked = snapshot.arrange_locked;
         let file = vec![
             item("project.new", "New"),
-            item("project.open", "Open…"),
+            item("project.open", "Open…  Ctrl+O"),
             item("project.import_midi", "Import MIDI…"),
             item("project.import_musicxml", "Import MusicXML…"),
             item("project.import_reaper", "Import REAPER Project…"),
-            item("project.save", "Save"),
-            item("project.save_as", "Save As…"),
+            item("project.save", "Save  Ctrl+S"),
+            item("project.save_as", "Save As…  Ctrl+Shift+S"),
             item("project.save_as_template", "Save as Template…"),
             item("project.archive", "Archive Project…").disabled(!snapshot.has_project_path),
             Item::separator(),
@@ -1001,14 +1024,18 @@ impl HirariAmeApp {
             ),
             item(
                 "arrange.audio_normalize_minus1db",
-                "Normalize Selected Clip to -1 dBFS",
+                "Normalize Selected Clip to -1 dBFS  Ctrl+Alt+Shift+0",
             )
             .disabled(
                 snapshot.arrange_locked
                     || !snapshot.has_selected_clip
                     || !snapshot.selected_clip_audio,
             ),
-            item("arrange.audio_remove_dc", "Remove Selected Clip DC Offset").disabled(
+            item(
+                "arrange.audio_remove_dc",
+                "Remove Selected Clip DC Offset  Ctrl+Alt+Shift+B",
+            )
+            .disabled(
                 snapshot.arrange_locked
                     || !snapshot.has_selected_clip
                     || !snapshot.selected_clip_audio,
@@ -1031,7 +1058,11 @@ impl HirariAmeApp {
                     || !snapshot.has_selected_clip
                     || !snapshot.selected_clip_audio,
             ),
-            item("arrange.audio_silence", "Silence Selected Clip").disabled(
+            item(
+                "arrange.audio_silence",
+                "Silence Selected Clip  Ctrl+Alt+Shift+X",
+            )
+            .disabled(
                 snapshot.arrange_locked
                     || !snapshot.has_selected_clip
                     || !snapshot.selected_clip_audio,
@@ -6347,6 +6378,158 @@ impl HirariAmeApp {
             return self.paste_clips_at_original_keyboard();
         }
         false
+    }
+
+    /// Ctrl/Cmd+Alt+Shift+M in MIXER: cycles the selected track input
+    /// monitor mode AUTO -> IN -> OFF through Core and reports it.
+    fn cycle_selected_track_monitor_keyboard(&self) -> bool {
+        let selected = self.piano_track.get();
+        if selected == 0 {
+            self.status.set("No track selected".to_owned());
+            return true;
+        }
+        let Some(core) = &self.core else {
+            self.set_transport_feedback("Could not set input monitor".to_owned());
+            return false;
+        };
+        let mode = core.track_input_monitor_mode(selected).unwrap_or(0);
+        let next = (mode + 1) % 3;
+        if core.set_track_input_monitor_mode(selected, next) {
+            let label = match next {
+                0 => "AUTO",
+                1 => "IN",
+                _ => "OFF",
+            };
+            self.status.set(format!("INPUT MONITOR {label}"));
+            true
+        } else {
+            self.set_transport_feedback("Could not set input monitor".to_owned());
+            false
+        }
+    }
+
+    /// Returns the current tempo events as (beat, bpm, ramp) triples read
+    /// from the engine flat stream.
+    fn tempo_events_flat(&self) -> Vec<(f64, f64, bool)> {
+        self.core
+            .as_ref()
+            .map(|core| {
+                core.get_tempo_events()
+                    .chunks_exact(3)
+                    .map(|chunk| (chunk[0], chunk[1], chunk[2] != 0.0))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Ctrl/Cmd+Alt+Shift+Left/Right in PROJECT: selects the previous or
+    /// next tempo event, seeks the playhead to it and reports
+    /// TEMPO EVENT n/m @ beat BPM RAMP/STEP.
+    fn navigate_tempo_event_keyboard(&self, direction: i32) -> bool {
+        let events = self.tempo_events_flat();
+        if events.is_empty() {
+            self.status.set("NO TEMPO EVENTS".to_owned());
+            return true;
+        }
+        let current = self.tempo_event_selected.get() as i32;
+        let next = (current + direction).clamp(0, events.len() as i32 - 1);
+        self.tempo_event_selected.set(next as u32);
+        let (beat, bpm, ramp) = events[next as usize];
+        if let Some(core) = &self.core {
+            core.set_playhead(core.beats_to_samples(beat.max(0.0)));
+        }
+        self.playhead_beats.set(beat);
+        self.status.set(format!(
+            "TEMPO EVENT {}/{} @ {beat:.2} BEATS {bpm:.1} BPM {}",
+            next + 1,
+            events.len(),
+            if ramp { "RAMP" } else { "STEP" }
+        ));
+        true
+    }
+
+    /// Ctrl/Cmd+Alt+Shift+E in PROJECT: adds a tempo event at the playhead
+    /// with the current tempo and ramp priming mode, selects it and
+    /// reports TEMPO EVENT ADDED.
+    fn add_tempo_event_at_playhead_keyboard(&self) -> bool {
+        let Some(core) = &self.core else {
+            self.set_transport_feedback("Add tempo event FAILED".to_owned());
+            return false;
+        };
+        let beat = self.playhead_beats.get().max(0.0);
+        let bpm = f64::from(self.tempo.get());
+        let ramp = self.tempo_event_ramp.get();
+        if core.set_tempo_event(beat, bpm, ramp) {
+            let events = self.tempo_events_flat();
+            if let Some(index) = events
+                .iter()
+                .position(|(event_beat, _, _)| (event_beat - beat).abs() < 0.01)
+            {
+                self.tempo_event_selected.set(index as u32);
+            }
+            self.status.set(format!(
+                "TEMPO EVENT ADDED @ {beat:.2} BEATS {bpm:.1} BPM {}",
+                if ramp { "RAMP" } else { "STEP" }
+            ));
+            true
+        } else {
+            self.set_transport_feedback("Add tempo event FAILED".to_owned());
+            false
+        }
+    }
+
+    /// Ctrl/Cmd+Alt+Shift+Backspace in PROJECT: deletes the selected
+    /// tempo event (the base event at beat 0 is refused), clamping the
+    /// selection to the remaining events and reporting TEMPO EVENT DELETED.
+    fn delete_selected_tempo_event_keyboard(&self) -> bool {
+        let Some(core) = &self.core else {
+            self.set_transport_feedback("Delete tempo event FAILED".to_owned());
+            return false;
+        };
+        let events = self.tempo_events_flat();
+        let Some((beat, _, _)) = events
+            .get(self.tempo_event_selected.get() as usize)
+            .copied()
+        else {
+            self.set_transport_feedback("No tempo event selected".to_owned());
+            return false;
+        };
+        if beat <= 0.0 {
+            self.set_transport_feedback("Cannot delete base tempo event".to_owned());
+            return false;
+        }
+        if core.remove_tempo_event(beat) {
+            let remaining = events.len().saturating_sub(1);
+            let selected = self.tempo_event_selected.get();
+            if remaining == 0 {
+                self.tempo_event_selected.set(0);
+            } else if selected as usize >= remaining {
+                self.tempo_event_selected.set((remaining - 1) as u32);
+            }
+            self.status
+                .set(format!("TEMPO EVENT DELETED @ {beat:.2} BEATS"));
+            true
+        } else {
+            self.set_transport_feedback("Delete tempo event FAILED".to_owned());
+            false
+        }
+    }
+
+    /// Ctrl/Cmd+Alt+Shift+R in PROJECT: flips the selected tempo event
+    /// between RAMP and STEP (or primes the mode for new events when none
+    /// is selected) through the tempo card helper.
+    fn toggle_selected_tempo_event_ramp_keyboard(&self) -> bool {
+        let Some(core) = &self.core else {
+            self.set_transport_feedback("Tempo event ramp FAILED".to_owned());
+            return false;
+        };
+        crate::ameui::cards::tempo_card::apply_ramp_toggle(
+            core,
+            &self.tempo_event_selected,
+            &self.tempo_event_ramp,
+            &self.status,
+        );
+        true
     }
 
     /// Ctrl/Cmd+Alt+Shift+A in ARRANGE: cycles the active automation
@@ -13898,6 +14081,30 @@ impl App for HirariAmeApp {
                 return true;
             }
             if modifiers.shift
+                && matches!(key, "e" | "E")
+                && self.workspace_screen.get() == "MIDI"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                use crate::ameui::shell::draw_piano::{
+                    cycle_piano_note_expression_parameter, piano_note_expression_parameter_label,
+                };
+                let mut parameter = cycle_piano_note_expression_parameter();
+                parameter = cycle_piano_note_expression_parameter();
+                parameter = cycle_piano_note_expression_parameter();
+                self.status.set(format!(
+                    "NOTE EXPRESSION {}",
+                    piano_note_expression_parameter_label(parameter)
+                ));
+                self.dirty_piano.set((
+                    self.piano_track.get(),
+                    self.dirty_piano.get().1.wrapping_add(1),
+                ));
+                self.piano_scene_revision
+                    .set(self.piano_scene_revision.get().wrapping_add(1));
+                return true;
+            }
+            if modifiers.shift
                 && matches!(key, "k" | "K")
                 && self.workspace_screen.get() == "MIDI"
                 && !self.show_spotlight.get()
@@ -14072,6 +14279,79 @@ impl App for HirariAmeApp {
                 && !self.close_confirm.get()
             {
                 let _ = self.cycle_selected_clip_loop_action();
+                return true;
+            }
+            if modifiers.shift
+                && matches!(key, "m" | "M")
+                && self.workspace_screen.get() == "MIXER"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let _ = self.cycle_selected_track_monitor_keyboard();
+                return true;
+            }
+            if modifiers.shift
+                && matches!(key, "b" | "B")
+                && self.workspace_screen.get() == "ARRANGE"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let _ = self.selected_audio_clip_process_action("remove_dc");
+                return true;
+            }
+            if modifiers.shift
+                && matches!(key, "0")
+                && self.workspace_screen.get() == "ARRANGE"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let _ = self.selected_audio_clip_process_action("normalize_minus1");
+                return true;
+            }
+            if modifiers.shift
+                && matches!(key, "x" | "X")
+                && self.workspace_screen.get() == "ARRANGE"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let _ = self.selected_audio_clip_process_action("silence");
+                return true;
+            }
+            if modifiers.shift
+                && matches!(key, "Named(Left)" | "Named(Right)")
+                && self.workspace_screen.get() == "PROJECT"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let direction = if key == "Named(Right)" { 1 } else { -1 };
+                let _ = self.navigate_tempo_event_keyboard(direction);
+                return true;
+            }
+            if modifiers.shift
+                && matches!(key, "e" | "E")
+                && self.workspace_screen.get() == "PROJECT"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let _ = self.add_tempo_event_at_playhead_keyboard();
+                return true;
+            }
+            if modifiers.shift
+                && matches!(key, "Named(Backspace)" | "Named(Delete)")
+                && self.workspace_screen.get() == "PROJECT"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let _ = self.delete_selected_tempo_event_keyboard();
+                return true;
+            }
+            if modifiers.shift
+                && matches!(key, "r" | "R")
+                && self.workspace_screen.get() == "PROJECT"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let _ = self.toggle_selected_tempo_event_ramp_keyboard();
                 return true;
             }
             if modifiers.shift
@@ -14415,6 +14695,15 @@ impl App for HirariAmeApp {
             }
             if !self.show_spotlight.get() && !self.close_confirm.get() {
                 if self.workspace_screen.get() == "ARRANGE"
+                    && self.auto_mode.get()
+                    && (self.auto_point.get().is_some() || !self.auto_points.get().is_empty())
+                {
+                    self.auto_point.set(None);
+                    self.auto_points.set(Vec::new());
+                    self.status.set("AUTOMATION SELECTION CLEARED".to_owned());
+                    return true;
+                }
+                if self.workspace_screen.get() == "ARRANGE"
                     && (self.selected_clip.get().is_some() || !self.selected_clips.get().is_empty())
                 {
                     self.selected_clip.set(None);
@@ -14433,6 +14722,16 @@ impl App for HirariAmeApp {
                 }
             }
             return false;
+        }
+        if (modifiers.control || modifiers.super_key)
+            && !modifiers.shift
+            && !modifiers.alt
+            && matches!(key, "o" | "O")
+            && !self.show_spotlight.get()
+            && !self.close_confirm.get()
+        {
+            self.open_project_dialog();
+            return true;
         }
         if (modifiers.control || modifiers.super_key) && matches!(key, "s" | "S") {
             if modifiers.shift {
@@ -18562,6 +18861,165 @@ mod keyboard_shortcut_tests {
     }
 
     #[test]
+    fn panel_shortcut_hints_cover_workspace_panels() {
+        assert_eq!(panel_shortcut_hint("sends.toggle"), Some("1"));
+        assert_eq!(panel_shortcut_hint("control_room.toggle"), Some("2"));
+        assert_eq!(panel_shortcut_hint("vca.toggle"), Some("3"));
+        assert_eq!(panel_shortcut_hint("mixer_snapshots.toggle"), Some("4"));
+        assert_eq!(panel_shortcut_hint("mixer.controls.toggle"), Some("5"));
+        assert_eq!(panel_shortcut_hint("note_expr.panel"), Some("6"));
+        assert_eq!(panel_shortcut_hint("midi_mod.toggle"), Some("7"));
+        assert_eq!(panel_shortcut_hint("chord_pads.toggle"), Some("8"));
+        assert_eq!(panel_shortcut_hint("arpeggiator.panel"), Some("9"));
+        assert_eq!(panel_shortcut_hint("sampler.panel"), Some("0"));
+        assert_eq!(panel_shortcut_hint("spectrum.toggle"), Some("1"));
+        assert_eq!(panel_shortcut_hint("diagnostics.toggle"), Some("1"));
+        assert_eq!(panel_shortcut_hint("moufu.toggle"), Some("2"));
+        assert_eq!(panel_shortcut_hint("unknown.action"), None);
+    }
+
+    #[test]
+    fn mixer_monitor_shortcut_cycles_selected_track_mode() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        app.refresh_arrange_state(&core);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("MIXER".to_owned());
+        app.piano_track.set(track);
+        let combo = ctrl_alt_shift_combo();
+        assert!(press(&mut app, "m", combo));
+        assert_eq!(app.status.get(), "INPUT MONITOR IN");
+        assert_eq!(core.track_input_monitor_mode(track), Some(1));
+        assert!(press(&mut app, "m", combo));
+        assert_eq!(app.status.get(), "INPUT MONITOR OFF");
+        assert_eq!(core.track_input_monitor_mode(track), Some(2));
+        assert!(press(&mut app, "m", combo));
+        assert_eq!(app.status.get(), "INPUT MONITOR AUTO");
+        assert_eq!(core.track_input_monitor_mode(track), Some(0));
+        app.piano_track.set(0);
+        assert!(press(&mut app, "m", combo));
+        assert_eq!(app.status.get(), "No track selected");
+    }
+
+    #[test]
+    fn escape_clears_automation_point_selection_in_auto_mode() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        let mut native = Vec::new();
+        for (beat, value, curve) in [(0.0, 0.5, 0.0), (2.0, 1.0, 0.0)] {
+            native.extend_from_slice(&[core.beats_to_samples(beat) as f64, value, curve]);
+        }
+        assert!(core.set_automation_data(track, 0, native));
+        app.refresh_arrange_state(&core);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        app.auto_mode.set(true);
+        app.auto_track.set(track);
+        app.auto_lane.set(0);
+        app.auto_point.set(Some(0));
+        app.auto_points.set(vec![1]);
+        assert!(press(&mut app, "Named(Escape)", KeyModifiers::default()));
+        assert_eq!(app.status.get(), "AUTOMATION SELECTION CLEARED");
+        assert_eq!(app.auto_point.get(), None);
+        assert!(app.auto_points.get().is_empty());
+    }
+
+    #[test]
+    fn ctrl_alt_shift_tempo_shortcuts_edit_tempo_events() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.apply_audio_config(48_000, 512));
+        assert!(core.set_tempo_event(0.0, 120.0, false));
+        app.workspace_screen.set("PROJECT".to_owned());
+        let combo = ctrl_alt_shift_combo();
+        app.playhead_beats.set(4.0);
+        app.tempo.set(120.0);
+        app.tempo_event_ramp.set(false);
+        let bpm = f64::from(app.tempo.get());
+        assert!(press(&mut app, "e", combo));
+        assert_eq!(
+            app.status.get(),
+            format!("TEMPO EVENT ADDED @ 4.00 BEATS {bpm:.1} BPM STEP")
+        );
+        let events = |app: &HirariAmeApp| app.tempo_events_flat();
+        let all = events(&app);
+        let index = all
+            .iter()
+            .position(|(beat, _, _)| (*beat - 4.0).abs() < 0.01)
+            .expect("added tempo event must exist in the engine");
+        app.tempo_event_selected.set(index.saturating_sub(1) as u32);
+        app.playhead_beats.set(0.0);
+        assert!(press(&mut app, "Named(Right)", combo));
+        assert_eq!(app.tempo_event_selected.get() as usize, index);
+        assert!((app.playhead_beats.get() - 4.0).abs() < 0.01);
+        assert!(app.status.get().starts_with("TEMPO EVENT "));
+        assert!(press(&mut app, "r", combo));
+        let ramp_after = events(&app)
+            .get(index)
+            .map(|(_, _, ramp)| *ramp)
+            .unwrap_or(false);
+        assert!(ramp_after, "tempo ramp shortcut must flip STEP to RAMP");
+        app.tempo_event_selected.set(index as u32);
+        assert!(press(&mut app, "Named(Backspace)", combo));
+        assert_eq!(app.status.get(), "TEMPO EVENT DELETED @ 4.00 BEATS");
+        let remaining = events(&app);
+        assert!(remaining.len() < all.len());
+        app.tempo_event_selected.set(0);
+        app.transport_feedback.set(None);
+        assert!(press(&mut app, "Named(Backspace)", combo));
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Cannot delete base tempo event")
+        );
+    }
+
+    #[test]
+    fn ctrl_o_queues_open_project_dialog() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        ame_ui::platform::test_hooks::clear();
+        ame_ui::platform::test_hooks::set_next_file_dialog(
+            std::env::temp_dir().join("hirari-open-shortcut.hirari"),
+        );
+        let ctrl = KeyModifiers {
+            control: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "o", ctrl));
+        assert!(
+            !app.pending_open.borrow().is_empty(),
+            "Ctrl+O must queue the open project dialog handle"
+        );
+        ame_ui::platform::test_hooks::clear();
+    }
+
+    #[test]
+    fn ctrl_alt_shift_e_cycles_note_expression_parameter_backwards() {
+        use crate::ameui::shell::draw_piano::{
+            piano_note_expression_parameter, set_piano_note_expression_parameter,
+        };
+        use hirari_core_bridge::mpe::NoteExpressionParameter;
+        let (mut app, _core, _track) = app_with_notes(&[60]);
+        set_piano_note_expression_parameter(NoteExpressionParameter::Pitch);
+        assert!(press(&mut app, "e", ctrl_alt_shift_combo()));
+        assert_eq!(
+            piano_note_expression_parameter(),
+            NoteExpressionParameter::Controller(74)
+        );
+        assert_eq!(app.status.get(), "NOTE EXPRESSION CC74");
+        set_piano_note_expression_parameter(NoteExpressionParameter::Pitch);
+    }
+
+    #[test]
     fn r_queues_record_toggle_and_ctrl_alt_shift_a_cycles_auto_lane() {
         let (mut app, _core, _track) = app_with_notes(&[60]);
         app.transport_commands.borrow_mut().clear();
@@ -22382,6 +22840,14 @@ mod shell_ux_tests {
             core.undo_depth() > depth,
             "normalize must record one undo step"
         );
+        assert!(press(&mut app, "=", combo));
+        assert_eq!(app.status.get(), "CLIP GAIN +3 dB");
+        assert!(press(&mut app, "-", combo));
+        assert_eq!(app.status.get(), "CLIP GAIN -3 dB");
+        assert!(press(&mut app, "b", combo));
+        assert_eq!(app.status.get(), "CLIP DC REMOVED");
+        assert!(press(&mut app, "0", combo));
+        assert_eq!(app.status.get(), "CLIP NORMALIZED TO -1 dBFS");
         assert!(press(&mut app, "s", combo));
         assert!(
             app.transport_feedback.get().as_deref() == Some("No silence found in clip")
@@ -22390,14 +22856,12 @@ mod shell_ux_tests {
             app.status.get(),
             app.transport_feedback.get()
         );
-        assert!(press(&mut app, "=", combo));
-        assert_eq!(app.status.get(), "CLIP GAIN +3 dB");
-        assert!(press(&mut app, "-", combo));
-        assert_eq!(app.status.get(), "CLIP GAIN -3 dB");
         invoke(&mut app, "arrange.audio_gain_plus_3db");
         assert_eq!(app.status.get(), "CLIP GAIN +3 dB");
         invoke(&mut app, "arrange.audio_remove_dc");
         assert_eq!(app.status.get(), "CLIP DC REMOVED");
+        assert!(press(&mut app, "x", combo));
+        assert_eq!(app.status.get(), "CLIP SILENCED");
         invoke(&mut app, "arrange.audio_silence");
         assert_eq!(app.status.get(), "CLIP SILENCED");
         app.selected_clip.set(None);

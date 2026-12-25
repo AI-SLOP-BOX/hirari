@@ -182,7 +182,7 @@ fn apply_tempo_step(
 /// Applies the RAMP toggle: flips the selected event's ramp in place
 /// when a selection exists; otherwise primes the mode for NEW events
 /// (`tempo_event_ramp`, read by ADD EVT).
-fn apply_ramp_toggle(
+pub(in crate::ameui) fn apply_ramp_toggle(
     core: &HirariCore,
     selected: &ame_ui::app::State<u32>,
     priming: &ame_ui::app::State<bool>,
