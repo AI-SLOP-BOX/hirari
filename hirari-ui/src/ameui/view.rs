@@ -955,12 +955,20 @@ impl HirariAmeApp {
                     || !snapshot.selected_clip_audio
                     || snapshot.arrange_locked,
             ),
-            item("arrange.clip_pitch_up", "Raise Clip Pitch +1 semitone").disabled(
+            item(
+                "arrange.clip_pitch_up",
+                "Raise Clip Pitch +1 semitone  Ctrl+Alt+Shift+.",
+            )
+            .disabled(
                 !snapshot.has_selected_clip
                     || !snapshot.selected_clip_audio
                     || snapshot.arrange_locked,
             ),
-            item("arrange.clip_pitch_down", "Lower Clip Pitch -1 semitone").disabled(
+            item(
+                "arrange.clip_pitch_down",
+                "Lower Clip Pitch -1 semitone  Ctrl+Alt+Shift+,",
+            )
+            .disabled(
                 !snapshot.has_selected_clip
                     || !snapshot.selected_clip_audio
                     || snapshot.arrange_locked,
@@ -990,6 +998,18 @@ impl HirariAmeApp {
                 "Move Selected Clips to Playhead  Ctrl+Alt+Shift+H",
             )
             .disabled(!snapshot.has_selected_clip || snapshot.arrange_locked),
+            item(
+                "arrange.quantize_clips",
+                "Quantize Selected Clips to Grid  Ctrl+Alt+Shift+Q",
+            )
+            .disabled(!snapshot.has_selected_clip || snapshot.arrange_locked),
+            item(
+                "arrange.auto_quantize_points",
+                "Quantize Automation Points to Grid  Ctrl+Alt+Shift+Q",
+            )
+            .disabled(
+                !snapshot.auto_mode || !snapshot.has_auto_selection || snapshot.arrange_locked,
+            ),
             item(
                 "arrange.duplicate_to_playhead",
                 "Duplicate Selected Clips to Playhead  Ctrl+Alt+Shift+V",
@@ -6530,6 +6550,301 @@ impl HirariAmeApp {
             &self.status,
         );
         true
+    }
+
+    /// Ctrl/Cmd+Alt+Shift+Q in ARRANGE (non-automation): snaps every
+    /// selected unlocked clip start beat to the nearest current snap grid
+    /// line inside one Quantize Clips undo transaction.
+    fn quantize_selected_clips_to_grid_action(&self) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let effective = self.effective_selected_clips();
+        if effective.is_empty() {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return false;
+        }
+        let Some(core) = self.core.clone() else {
+            self.set_transport_feedback("Quantize clips FAILED".to_owned());
+            return false;
+        };
+        let step = self.clipboard_snap_step();
+        let tracks = self.tracks.get();
+        let mut plans: Vec<(u32, i32, bool, Option<(u64, u64)>, f64, f64, f64)> = Vec::new();
+        let mut locked = 0usize;
+        let mut already = 0usize;
+        for (track_id, clip_id) in &effective {
+            let Some(clip) = tracks
+                .iter()
+                .find(|track| track.id == *track_id)
+                .and_then(|track| track.clips.iter().find(|clip| clip.id == *clip_id))
+            else {
+                continue;
+            };
+            if clip.locked {
+                locked += 1;
+                continue;
+            }
+            let current = f64::from(clip.start_beat);
+            let target = f64::from(
+                crate::ui_shared::arrange_model::snap_beats(current as f32, step).max(0.0),
+            );
+            let delta = target - current;
+            if delta.abs() < 1.0e-5 {
+                already += 1;
+                continue;
+            }
+            plans.push((
+                *track_id,
+                *clip_id,
+                clip.midi,
+                clip.midi_onsets,
+                target,
+                delta,
+                current,
+            ));
+        }
+        if plans.is_empty() {
+            if already > 0 {
+                self.status.set(if already == 1 {
+                    "CLIP ALREADY QUANTIZED".to_owned()
+                } else {
+                    format!("{already} CLIPS ALREADY QUANTIZED")
+                });
+            } else if locked > 0 {
+                self.set_transport_feedback("Selected clips are locked".to_owned());
+            } else {
+                self.set_transport_feedback("No clip selected".to_owned());
+            }
+            return true;
+        }
+        core.begin_undo_transaction("Quantize Clips");
+        for (track_id, clip_id, midi, onsets, target, delta, _) in &plans {
+            let ok = if *midi {
+                if let Some((first, after)) = onsets {
+                    core.reposition_midi_notes(*track_id, *first..*after, *delta, false)
+                        .is_some()
+                } else {
+                    false
+                }
+            } else {
+                core.move_region(*track_id, *clip_id as u32, *target)
+            };
+            if !ok {
+                abort_undo_checked(&core, "Quantize clips", |msg| {
+                    self.set_transport_feedback(msg)
+                });
+                self.refresh_arrange_state(&core);
+                self.set_transport_feedback("Quantize clips FAILED".to_owned());
+                return false;
+            }
+        }
+        let ended = end_undo_checked(&core, "Quantize clips", |msg| {
+            self.set_transport_feedback(msg)
+        });
+        self.refresh_arrange_state(&core);
+        if ended {
+            self.status.set(if plans.len() == 1 {
+                format!("CLIP QUANTIZED TO {:.2} BEATS", plans[0].4)
+            } else {
+                format!("{} CLIPS QUANTIZED TO GRID", plans.len())
+            });
+        }
+        ended
+    }
+
+    /// Ctrl/Cmd+Alt+Shift+Q in ARRANGE automation mode: snaps every
+    /// selected automation point beat to the nearest current snap grid
+    /// line, replacing unselected colliding points, inside one Quantize
+    /// Automation Points undo transaction.
+    fn quantize_selected_auto_points_to_grid_keyboard(&self) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let effective = effective_auto_points(self.auto_point.get(), &self.auto_points.get());
+        if effective.is_empty() {
+            self.set_transport_feedback("No automation point selected".to_owned());
+            return false;
+        }
+        let Some(core) = &self.core else {
+            self.set_transport_feedback("Automation edit FAILED".to_owned());
+            return false;
+        };
+        let track_id = self.auto_track.get();
+        let lane = self.auto_lane.get();
+        let tracks = self.tracks.get();
+        let Some(track) = tracks.iter().find(|track| track.id == track_id) else {
+            self.set_transport_feedback("No automation lane selected".to_owned());
+            return false;
+        };
+        let mut plugin_lane: Option<(u32, u32)> = None;
+        let mut points: Vec<crate::ui_shared::arrange_model::AutomationPoint> = match lane {
+            0 => track.volume_automation.clone(),
+            1 => track.pan_automation.clone(),
+            lane_index => {
+                let Some(lane_data) = track.plugin_automation.get((lane_index - 2) as usize) else {
+                    self.set_transport_feedback("No automation lane selected".to_owned());
+                    return false;
+                };
+                plugin_lane = Some((lane_data.plugin_index, lane_data.parameter_id));
+                lane_data.points.clone()
+            }
+        };
+        if effective.iter().any(|index| *index >= points.len()) {
+            self.set_transport_feedback("No automation point selected".to_owned());
+            return false;
+        }
+        let step = self.clipboard_snap_step();
+        let target_for =
+            |beat: f32| crate::ui_shared::arrange_model::snap_beats(beat, step).max(0.0);
+        let moved_count = effective
+            .iter()
+            .filter(|index| {
+                (target_for(points[**index].beat) - points[**index].beat).abs() > 1.0e-5
+            })
+            .count();
+        if moved_count == 0 {
+            self.status.set(if effective.len() == 1 {
+                "AUTOMATION POINT ALREADY QUANTIZED".to_owned()
+            } else {
+                format!("{} AUTOMATION POINTS ALREADY QUANTIZED", effective.len())
+            });
+            return true;
+        }
+        let target_beats: Vec<f32> = effective
+            .iter()
+            .map(|index| target_for(points[*index].beat))
+            .collect();
+        let mut kept: Vec<crate::ui_shared::arrange_model::AutomationPoint> = Vec::new();
+        let mut moved: Vec<crate::ui_shared::arrange_model::AutomationPoint> = Vec::new();
+        for (index, point) in points.iter().enumerate() {
+            if effective.contains(&index) {
+                let mut next = point.clone();
+                next.beat = target_for(next.beat);
+                moved.push(next);
+            } else if target_beats
+                .iter()
+                .any(|beat| (point.beat - *beat).abs() < 1.0e-3)
+            {
+                continue;
+            } else {
+                kept.push(point.clone());
+            }
+        }
+        let expected: Vec<(f32, f32)> = moved
+            .iter()
+            .map(|point| (point.beat, point.value))
+            .collect();
+        let moved_total = moved.len();
+        kept.extend(moved);
+        points = kept;
+        points.sort_by(|a, b| a.beat.total_cmp(&b.beat));
+        let native = crate::ui_shared::arrange_model::pack_automation_points(&points, |beat| {
+            core.beats_to_samples(beat) as f64
+        });
+        core.begin_undo_transaction("Quantize Automation Points");
+        let accepted = if let Some((plugin_index, parameter_id)) = plugin_lane {
+            core.set_plugin_automation(track_id, plugin_index, parameter_id, native)
+        } else {
+            core.set_automation_data(track_id, lane, native)
+        };
+        if engine_checked(accepted, "Automation edit", |msg| {
+            self.set_transport_feedback(msg)
+        }) {
+            let ended = end_undo_checked(core, "Quantize automation points", |msg| {
+                self.set_transport_feedback(msg)
+            });
+            self.refresh_arrange_state(core);
+            if ended {
+                let refreshed = self.tracks.get();
+                let lane_points: Vec<crate::ui_shared::arrange_model::AutomationPoint> = refreshed
+                    .iter()
+                    .find(|track| track.id == track_id)
+                    .map(|track| match lane {
+                        0 => track.volume_automation.clone(),
+                        1 => track.pan_automation.clone(),
+                        lane_index => track
+                            .plugin_automation
+                            .get((lane_index - 2) as usize)
+                            .map(|lane_data| lane_data.points.clone())
+                            .unwrap_or_default(),
+                    })
+                    .unwrap_or_default();
+                let mut located: Vec<usize> = Vec::new();
+                for (beat, value) in &expected {
+                    if let Some(index) = lane_points.iter().position(|point| {
+                        (point.beat - beat).abs() < 0.02 && (point.value - value).abs() < 1.0e-4
+                    }) {
+                        if !located.contains(&index) {
+                            located.push(index);
+                        }
+                    }
+                }
+                if let Some(primary) = located.first().copied() {
+                    self.auto_point.set(Some(primary));
+                    self.auto_points
+                        .set(located.iter().skip(1).copied().collect());
+                }
+                self.status.set(if moved_total == 1 {
+                    "AUTOMATION POINT QUANTIZED".to_owned()
+                } else {
+                    format!("{moved_total} AUTOMATION POINTS QUANTIZED")
+                });
+            }
+            true
+        } else {
+            abort_undo_checked(core, "Quantize automation points", |msg| {
+                self.set_transport_feedback(msg)
+            });
+            self.refresh_arrange_state(core);
+            false
+        }
+    }
+
+    /// Ctrl/Cmd+Alt+Shift+= / - in PROJECT: nudges the project tempo or
+    /// selected tempo event by +/-1 BPM through the tempo card step
+    /// helper and syncs the displayed base tempo.
+    fn nudge_tempo_keyboard(&self, delta: f64) -> bool {
+        let Some(core) = &self.core else {
+            self.set_transport_feedback("Set tempo FAILED".to_owned());
+            return false;
+        };
+        let before_status = self.status.get();
+        crate::ameui::cards::tempo_card::apply_tempo_step(
+            core,
+            &self.tempo_event_selected,
+            &self.tempo,
+            delta,
+            &self.status,
+        );
+        let synced = core.get_tempo();
+        self.tempo.set(synced);
+        if self.status.get() == before_status {
+            self.status.set(format!("TEMPO {synced:.1} BPM"));
+        }
+        true
+    }
+
+    /// Ctrl/Cmd+Alt+Shift+K / L in PROJECT: cycles the project key root
+    /// or scale through the tempo card tonal helper.
+    fn cycle_tonal_key_keyboard(&self, scale: bool) -> bool {
+        let Some(core) = &self.core else {
+            self.set_transport_feedback("Set tonal scale FAILED".to_owned());
+            return false;
+        };
+        let root = if scale {
+            core.tonal_root().rem_euclid(12)
+        } else {
+            (core.tonal_root().rem_euclid(12) + 1) % 12
+        };
+        let scale_type = if scale {
+            (core.tonal_scale_type().min(10) + 1) % 11
+        } else {
+            core.tonal_scale_type().min(10)
+        };
+        crate::ameui::cards::tempo_card::apply_tonal_scale(core, root, scale_type, &self.status)
     }
 
     /// Ctrl/Cmd+Alt+Shift+A in ARRANGE: cycles the active automation
@@ -13404,6 +13719,12 @@ impl App for HirariAmeApp {
                 "arrange.move_to_playhead" => {
                     let _ = self.move_selected_clips_to_playhead_action();
                 }
+                "arrange.quantize_clips" => {
+                    let _ = self.quantize_selected_clips_to_grid_action();
+                }
+                "arrange.auto_quantize_points" => {
+                    let _ = self.quantize_selected_auto_points_to_grid_keyboard();
+                }
                 "arrange.duplicate_to_playhead" => {
                     let _ = self.duplicate_selected_clips_to_playhead_action();
                 }
@@ -14343,6 +14664,69 @@ impl App for HirariAmeApp {
                 && !self.close_confirm.get()
             {
                 let _ = self.delete_selected_tempo_event_keyboard();
+                return true;
+            }
+            if modifiers.shift
+                && matches!(key, "q" | "Q")
+                && self.workspace_screen.get() == "ARRANGE"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                if self.auto_mode.get() {
+                    let _ = self.quantize_selected_auto_points_to_grid_keyboard();
+                } else {
+                    let _ = self.quantize_selected_clips_to_grid_action();
+                }
+                return true;
+            }
+            if modifiers.shift
+                && matches!(key, "," | "." | "Named(Comma)" | "Named(Period)")
+                && self.workspace_screen.get() == "ARRANGE"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let delta = if matches!(key, "." | "Named(Period)") {
+                    1.0
+                } else {
+                    -1.0
+                };
+                let _ = self.adjust_selected_clip_pitch_action(Some(delta));
+                return true;
+            }
+            if modifiers.shift
+                && matches!(key, "=" | "+")
+                && self.workspace_screen.get() == "PROJECT"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let _ = self.nudge_tempo_keyboard(1.0);
+                return true;
+            }
+            if modifiers.shift
+                && matches!(key, "-" | "_")
+                && self.workspace_screen.get() == "PROJECT"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let _ = self.nudge_tempo_keyboard(-1.0);
+                return true;
+            }
+            if modifiers.shift
+                && matches!(key, "k" | "K")
+                && self.workspace_screen.get() == "PROJECT"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let _ = self.cycle_tonal_key_keyboard(false);
+                return true;
+            }
+            if modifiers.shift
+                && matches!(key, "l" | "L")
+                && self.workspace_screen.get() == "PROJECT"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let _ = self.cycle_tonal_key_keyboard(true);
                 return true;
             }
             if modifiers.shift
@@ -19020,6 +19404,92 @@ mod keyboard_shortcut_tests {
     }
 
     #[test]
+    fn ctrl_alt_shift_q_quantizes_automation_points_to_grid() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        let mut native = Vec::new();
+        for (beat, value, curve) in [(0.3, 0.5, 0.0), (2.7, 0.8, 0.0), (5.2, 1.2, 0.0)] {
+            native.extend_from_slice(&[core.beats_to_samples(beat) as f64, value, curve]);
+        }
+        assert!(core.set_automation_data(track, 0, native));
+        app.refresh_arrange_state(&core);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        app.auto_mode.set(true);
+        app.auto_track.set(track);
+        app.auto_lane.set(0);
+        app.arrange_snap_division.set(4.0);
+        app.auto_point.set(Some(0));
+        app.auto_points.set(vec![1, 2]);
+        let beats = |app: &HirariAmeApp| {
+            let mut values: Vec<f32> = app.tracks.with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|candidate| candidate.id == track)
+                    .map(|candidate| {
+                        candidate
+                            .volume_automation
+                            .iter()
+                            .map(|point| point.beat)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            });
+            values.sort_by(|a, b| a.total_cmp(b));
+            values
+        };
+        let table = HirariAmeApp::build_menu_table(&app.menu_snapshot());
+        assert!(
+            table.iter().any(|(name, items)| name == "Arrange"
+                && items
+                    .iter()
+                    .any(|item| item.action_id == "arrange.auto_quantize_points")),
+            "Arrange menu must carry arrange.auto_quantize_points"
+        );
+        assert!(press(&mut app, "q", ctrl_alt_shift_combo()));
+        assert_eq!(app.status.get(), "3 AUTOMATION POINTS QUANTIZED");
+        let snapped = beats(&app);
+        assert!((snapped[0] - 0.0).abs() < 0.01);
+        assert!((snapped[1] - 3.0).abs() < 0.01);
+        assert!((snapped[2] - 5.0).abs() < 0.01);
+        core.undo();
+        app.refresh_arrange_state(&core);
+        let restored = beats(&app);
+        assert!((restored[0] - 0.3).abs() < 0.02);
+        assert!((restored[1] - 2.7).abs() < 0.02);
+        assert!((restored[2] - 5.2).abs() < 0.02);
+    }
+
+    #[test]
+    fn project_tempo_and_tonal_key_shortcuts() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.apply_audio_config(48_000, 512));
+        app.workspace_screen.set("PROJECT".to_owned());
+        let combo = ctrl_alt_shift_combo();
+        let base_tempo = core.get_tempo();
+        assert!(app.tempo_events_flat().is_empty());
+        assert!(press(&mut app, "=", combo));
+        assert!((core.get_tempo() - (base_tempo + 1.0)).abs() < 0.01);
+        assert!(app.status.get().starts_with("TEMPO "));
+        assert!(press(&mut app, "-", combo));
+        assert!((core.get_tempo() - base_tempo).abs() < 0.01);
+        let root = core.tonal_root();
+        let scale = core.tonal_scale_type();
+        assert!(press(&mut app, "k", combo));
+        assert_eq!(core.tonal_root(), (root + 1).rem_euclid(12));
+        assert!(app.status.get().starts_with("KEY "));
+        assert!(press(&mut app, "l", combo));
+        assert_eq!(core.tonal_scale_type(), (scale + 1) % 11);
+        assert!(app.status.get().starts_with("KEY "));
+    }
+
+    #[test]
     fn r_queues_record_toggle_and_ctrl_alt_shift_a_cycles_auto_lane() {
         let (mut app, _core, _track) = app_with_notes(&[60]);
         app.transport_commands.borrow_mut().clear();
@@ -23254,6 +23724,21 @@ mod shell_ux_tests {
             })
             .unwrap_or(0);
         assert_eq!(loop_restored, 1, "one undo restores the loop count");
+        assert!(press(&mut app, ".", combo));
+        assert_eq!(app.status.get(), "CLIP PITCH +1.0 st");
+        let pitch_up = app
+            .tracks
+            .with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|candidate| candidate.id == track)
+                    .and_then(|candidate| candidate.clips.first())
+                    .map(|clip| clip.pitch_semitones)
+            })
+            .unwrap_or(0.0);
+        assert!((pitch_up - 1.0).abs() < 0.05);
+        assert!(press(&mut app, ",", combo));
+        assert_eq!(app.status.get(), "CLIP PITCH +0.0 st");
         let _ = std::fs::remove_file(&path);
     }
 
@@ -23437,6 +23922,77 @@ mod shell_ux_tests {
         ame_ui::app::App::on_native_menu_action(&mut app, "edit.paste_original");
         assert_eq!(clips(&app).len(), 4);
         assert_eq!(app.status.get(), "2 CLIPS PASTED AT ORIGINAL POSITION");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ctrl_alt_shift_q_quantizes_selected_clip_starts_to_grid() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.apply_audio_config(48_000, 512));
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        let path = std::env::temp_dir().join(format!(
+            "hirari-quantize-clips-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        write_sine_wav(&path, 220.0, 4_800);
+        assert!(core.add_region_at_beat(track, path.to_str().expect("path"), 0.3));
+        assert!(core.add_region_at_beat(track, path.to_str().expect("path"), 8.7));
+        app.refresh_arrange_state(&core);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        app.arrange_snap_division.set(4.0);
+        let clips = |app: &HirariAmeApp| {
+            let mut values: Vec<(u32, i32, f32)> = app.tracks.with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|candidate| candidate.id == track)
+                    .map(|candidate| {
+                        candidate
+                            .clips
+                            .iter()
+                            .map(|clip| (track, clip.id, clip.start_beat))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            });
+            values.sort_by(|a, b| a.2.total_cmp(&b.2));
+            values
+        };
+        let before = clips(&app);
+        assert_eq!(before.len(), 2);
+        app.selected_clip.set(Some((before[0].0, before[0].1)));
+        app.selected_clips.set(vec![(before[1].0, before[1].1)]);
+        let table = HirariAmeApp::build_menu_table(&app.menu_snapshot());
+        assert!(
+            table.iter().any(|(name, items)| name == "Arrange"
+                && items
+                    .iter()
+                    .any(|item| item.action_id == "arrange.quantize_clips")),
+            "Arrange menu must carry arrange.quantize_clips"
+        );
+        let combo = KeyModifiers {
+            control: true,
+            alt: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "q", combo));
+        assert_eq!(app.status.get(), "2 CLIPS QUANTIZED TO GRID");
+        let snapped = clips(&app);
+        assert!((snapped[0].2 - 0.0).abs() < 0.02);
+        assert!((snapped[1].2 - 9.0).abs() < 0.02);
+        core.undo();
+        app.refresh_arrange_state(&core);
+        let restored = clips(&app);
+        assert!((restored[0].2 - 0.3).abs() < 0.02);
+        assert!((restored[1].2 - 8.7).abs() < 0.02);
         let _ = std::fs::remove_file(&path);
     }
 

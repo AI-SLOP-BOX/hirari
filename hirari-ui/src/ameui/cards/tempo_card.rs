@@ -151,7 +151,7 @@ fn apply_signature_step(
 /// selection addresses one (base tempo untouched), otherwise writes
 /// the base tempo. Events/selection are read at press time so graph
 /// edits made since the view was built are honored.
-fn apply_tempo_step(
+pub(in crate::ameui) fn apply_tempo_step(
     core: &HirariCore,
     selected: &ame_ui::app::State<u32>,
     base_tempo: &ame_ui::app::State<f32>,
@@ -324,7 +324,7 @@ fn key_signature_label(root: i32, scale_type: u32) -> String {
 /// project loading does: the Core tonal copy (what piano ghosting, the
 /// transport KEY readout and save persistence read) and the native
 /// engine scale. If the engine rejects, the Core copy is rolled back.
-fn apply_tonal_scale(
+pub(in crate::ameui) fn apply_tonal_scale(
     core: &HirariCore,
     root: i32,
     scale_type: u32,
