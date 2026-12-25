@@ -57,7 +57,203 @@ fn next_mix_snapshot_name(existing: &[String]) -> String {
     }
 }
 
+/// Captures the live desk as the next free snapshot name into the engine
+/// store and mirrors the new row (shared by the card button and the Mixer
+/// keyboard shortcut).
+pub(in crate::ameui) fn capture_mix_snapshot_state(
+    core: &HirariCore,
+    tracks: &State<Vec<ArrangeTrack>>,
+    snapshots: &State<Vec<(String, String)>>,
+    status: &State<String>,
+) -> bool {
+    let mut states = std::collections::HashMap::<u32, f32>::new();
+    let mut plugins = Vec::<hirari_core_bridge::snapshots::PluginSnapshotState>::new();
+    for track in tracks.get() {
+        let base = track.id * 4;
+        states.insert(base, track.volume.clamp(0.0, 2.0));
+        states.insert(base + 1, track.pan.clamp(-1.0, 1.0));
+        states.insert(base + 2, if track.muted { 1.0 } else { 0.0 });
+        states.insert(base + 3, if track.solo { 1.0 } else { 0.0 });
+        for (index, &plugin_type) in track.plugin_types.iter().enumerate() {
+            plugins.push(hirari_core_bridge::snapshots::PluginSnapshotState {
+                track_id: track.id,
+                plugin_index: index as u32,
+                parameters: (0..16u32)
+                    .map(|parameter_id| {
+                        core.get_plugin_parameter(track.id, index as u32, parameter_id)
+                    })
+                    .collect(),
+                bypassed: track.plugin_bypass.get(index).copied().unwrap_or(false),
+            });
+            let _ = plugin_type;
+        }
+    }
+    let states_json = serde_json::to_string(&states).unwrap_or_default();
+    let plugins_json = serde_json::to_string(&plugins).unwrap_or_default();
+    let routing_json = core.audio_routes_json();
+    let name = next_mix_snapshot_name(&mix_snapshot_store_order_names(core));
+    let result = core.take_mix_snapshot_with_plugins_and_routing_json(
+        &name,
+        &states_json,
+        &plugins_json,
+        &routing_json,
+    );
+    let ok = serde_json::from_str::<serde_json::Value>(&result)
+        .ok()
+        .and_then(|value| value.get("ok").and_then(serde_json::Value::as_bool))
+        .unwrap_or(false);
+    if ok {
+        let mut list = snapshots.get();
+        list.push((name, String::new()));
+        snapshots.set(list);
+        status.set("MIXER SNAPSHOT CAPTURED".to_owned());
+    } else {
+        status.set(format!("MIXER SNAPSHOT FAILED: {result}"));
+    }
+    ok
+}
+
+/// Restores one engine snapshot by store index into the desk mirrors
+/// (shared by the card button and the Mixer keyboard shortcut).
+pub(in crate::ameui) fn restore_mix_snapshot_state(
+    core: &HirariCore,
+    tracks: &State<Vec<ArrangeTrack>>,
+    vca: &State<Vec<(u32, f32, Vec<u32>)>>,
+    status: &State<String>,
+    index: usize,
+) -> bool {
+    let result = core.apply_mix_snapshot_full_json(index);
+    let ok = serde_json::from_str::<serde_json::Value>(&result)
+        .ok()
+        .and_then(|value| value.get("ok").and_then(serde_json::Value::as_bool))
+        .unwrap_or(false);
+    if ok {
+        // Parse the VCA snapshot before touching either mirror: a bad
+        // payload keeps the current desk state and surfaces through the
+        // status line instead of blanking the groups.
+        match HirariAmeApp::try_parse_vca_groups(&core.get_vca_snapshot_json()) {
+            Ok(groups) => {
+                tracks.set(HirariAmeApp::read_arrange_tracks(core));
+                vca.set(groups);
+            }
+            Err(err) => {
+                status.set(format!("MIXER SNAPSHOT FAILED: vca groups: {err}"));
+                return false;
+            }
+        }
+    }
+    status.set(if ok {
+        format!("MIXER SNAPSHOT {index} RESTORED")
+    } else {
+        format!("MIXER SNAPSHOT FAILED: {result}")
+    });
+    ok
+}
+
+/// Removes one engine snapshot by store index and keeps the local mirror
+/// in step once the engine refuses nothing.
+pub(in crate::ameui) fn delete_mix_snapshot_state(
+    core: &HirariCore,
+    snapshots: &State<Vec<(String, String)>>,
+    status: &State<String>,
+    index: usize,
+) -> bool {
+    let result = core.remove_mix_snapshot_json(index);
+    let ok = serde_json::from_str::<serde_json::Value>(&result)
+        .ok()
+        .and_then(|value| value.get("ok").and_then(serde_json::Value::as_bool))
+        .unwrap_or(false);
+    if ok {
+        let mut list = snapshots.get();
+        if index < list.len() {
+            list.remove(index);
+            snapshots.set(list);
+        }
+        status.set(format!("MIXER SNAPSHOT {index} DELETED"));
+    } else {
+        status.set(format!("MIXER SNAPSHOT FAILED: {result}"));
+    }
+    ok
+}
+
 impl HirariAmeApp {
+    /// Ctrl/Cmd+Alt+Shift+S in MIXER: captures the live desk as the next
+    /// free snapshot through the same helper as the card button.
+    pub(in crate::ameui) fn capture_mix_snapshot_keyboard(&self) -> bool {
+        let Some(core) = &self.core else {
+            self.status
+                .set("MIXER SNAPSHOT FAILED: ENGINE UNAVAILABLE".to_owned());
+            return false;
+        };
+        capture_mix_snapshot_state(core, &self.tracks, &self.mixer_snapshots, &self.status)
+    }
+
+    /// Ctrl/Cmd+Alt+Shift+,/. in MIXER: recalls the previous or next
+    /// mixer snapshot (wrapping around the store), reporting NO MIXER
+    /// SNAPSHOTS when the store is empty.
+    pub(in crate::ameui) fn recall_mix_snapshot_keyboard(&self, direction: i32) -> bool {
+        let Some(core) = &self.core else {
+            self.status
+                .set("MIXER SNAPSHOT FAILED: ENGINE UNAVAILABLE".to_owned());
+            return false;
+        };
+        let count = mix_snapshot_store_order_names(core).len();
+        if count == 0 {
+            self.status.set("NO MIXER SNAPSHOTS".to_owned());
+            return false;
+        }
+        let len = count as i32;
+        let next = match (self.mixer_snapshot_recall_index.get(), direction.signum()) {
+            (None, 1) => 0,
+            (None, _) => len - 1,
+            (Some(index), 1) => (index as i32 + 1).rem_euclid(len),
+            (Some(index), _) => (index as i32 - 1).rem_euclid(len),
+        };
+        if restore_mix_snapshot_state(
+            core,
+            &self.tracks,
+            &self.vca_groups,
+            &self.status,
+            next as usize,
+        ) {
+            self.mixer_snapshot_recall_index.set(Some(next as u32));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Ctrl/Cmd+Alt+Shift+Backspace/Delete in MIXER: deletes the last
+    /// snapshot recalled with the keyboard shortcuts.
+    pub(in crate::ameui) fn delete_mix_snapshot_keyboard(&self) -> bool {
+        let Some(core) = &self.core else {
+            self.status
+                .set("MIXER SNAPSHOT FAILED: ENGINE UNAVAILABLE".to_owned());
+            return false;
+        };
+        let count = mix_snapshot_store_order_names(core).len();
+        let Some(index) = self.mixer_snapshot_recall_index.get() else {
+            self.status.set("NO MIXER SNAPSHOT SELECTED".to_owned());
+            return false;
+        };
+        if index as usize >= count {
+            self.mixer_snapshot_recall_index.set(None);
+            self.status.set("NO MIXER SNAPSHOT SELECTED".to_owned());
+            return false;
+        }
+        let removed =
+            delete_mix_snapshot_state(core, &self.mixer_snapshots, &self.status, index as usize);
+        if removed {
+            if count <= 1 {
+                self.mixer_snapshot_recall_index.set(None);
+            } else if index as usize >= count - 1 {
+                self.mixer_snapshot_recall_index
+                    .set(Some((index as usize - 1) as u32));
+            }
+        }
+        removed
+    }
+
     pub(crate) fn mixer_snapshots_card_view(&self) -> View {
         let snapshots = self.mixer_snapshots.get();
         // Engine rows win when an engine is attached: the store survives
@@ -87,33 +283,13 @@ impl HirariAmeApp {
                         restore_status.set("MIXER SNAPSHOT FAILED: ENGINE UNAVAILABLE".to_owned());
                         return;
                     };
-                    let result = core.apply_mix_snapshot_full_json(index);
-                    let ok = serde_json::from_str::<serde_json::Value>(&result)
-                        .ok()
-                        .and_then(|value| value.get("ok").and_then(serde_json::Value::as_bool))
-                        .unwrap_or(false);
-                    if ok {
-                        // Parse the VCA snapshot before touching either
-                        // mirror: a bad payload keeps the current desk
-                        // state and surfaces through the status line
-                        // instead of blanking the groups.
-                        match HirariAmeApp::try_parse_vca_groups(&core.get_vca_snapshot_json()) {
-                            Ok(groups) => {
-                                restore_tracks.set(HirariAmeApp::read_arrange_tracks(&core));
-                                restore_vca.set(groups);
-                            }
-                            Err(err) => {
-                                restore_status
-                                    .set(format!("MIXER SNAPSHOT FAILED: vca groups: {err}"));
-                                return;
-                            }
-                        }
-                    }
-                    restore_status.set(if ok {
-                        format!("MIXER SNAPSHOT {index} RESTORED")
-                    } else {
-                        format!("MIXER SNAPSHOT FAILED: {result}")
-                    });
+                    let _ = restore_mix_snapshot_state(
+                        core,
+                        &restore_tracks,
+                        &restore_vca,
+                        &restore_status,
+                        index,
+                    );
                 });
             let delete_core = self.core.clone();
             let delete_snapshots = self.mixer_snapshots.clone();
@@ -134,21 +310,8 @@ impl HirariAmeApp {
                     // drop once the engine row is gone too — otherwise
                     // the next restore would silently apply the wrong
                     // snapshot. Same ok-envelope parse as CAPTURE.
-                    let result = core.remove_mix_snapshot_json(index);
-                    let ok = serde_json::from_str::<serde_json::Value>(&result)
-                        .ok()
-                        .and_then(|value| value.get("ok").and_then(serde_json::Value::as_bool))
-                        .unwrap_or(false);
-                    if ok {
-                        let mut list = delete_snapshots.get();
-                        if index < list.len() {
-                            list.remove(index);
-                            delete_snapshots.set(list);
-                        }
-                        delete_status.set(format!("MIXER SNAPSHOT {index} DELETED"));
-                    } else {
-                        delete_status.set(format!("MIXER SNAPSHOT FAILED: {result}"));
-                    }
+                    let _ =
+                        delete_mix_snapshot_state(core, &delete_snapshots, &delete_status, index);
                 });
             rows.push(View::HStack(vec![
                 View::Text(name.clone()).font_size(12),
@@ -175,50 +338,12 @@ impl HirariAmeApp {
                 // The engine's own snapshot store keeps parameters, plugin
                 // states and routing (recall/apply/diff); the card feeds it
                 // the live desk values instead of keeping a parallel copy.
-                let mut states = std::collections::HashMap::<u32, f32>::new();
-                let mut plugins = Vec::<hirari_core_bridge::snapshots::PluginSnapshotState>::new();
-                for track in capture_tracks.get() {
-                    let base = track.id * 4;
-                    states.insert(base, track.volume.clamp(0.0, 2.0));
-                    states.insert(base + 1, track.pan.clamp(-1.0, 1.0));
-                    states.insert(base + 2, if track.muted { 1.0 } else { 0.0 });
-                    states.insert(base + 3, if track.solo { 1.0 } else { 0.0 });
-                    for (index, &plugin_type) in track.plugin_types.iter().enumerate() {
-                        plugins.push(hirari_core_bridge::snapshots::PluginSnapshotState {
-                            track_id: track.id,
-                            plugin_index: index as u32,
-                            parameters: (0..16u32)
-                                .map(|parameter_id| {
-                                    core.get_plugin_parameter(track.id, index as u32, parameter_id)
-                                })
-                                .collect(),
-                            bypassed: track.plugin_bypass.get(index).copied().unwrap_or(false),
-                        });
-                        let _ = plugin_type;
-                    }
-                }
-                let states_json = serde_json::to_string(&states).unwrap_or_default();
-                let plugins_json = serde_json::to_string(&plugins).unwrap_or_default();
-                let routing_json = core.audio_routes_json();
-                let name = next_mix_snapshot_name(&mix_snapshot_store_order_names(core));
-                let result = core.take_mix_snapshot_with_plugins_and_routing_json(
-                    &name,
-                    &states_json,
-                    &plugins_json,
-                    &routing_json,
+                let _ = capture_mix_snapshot_state(
+                    core,
+                    &capture_tracks,
+                    &capture_snapshots,
+                    &capture_status,
                 );
-                let ok = serde_json::from_str::<serde_json::Value>(&result)
-                    .ok()
-                    .and_then(|value| value.get("ok").and_then(serde_json::Value::as_bool))
-                    .unwrap_or(false);
-                if ok {
-                    let mut list = capture_snapshots.get();
-                    list.push((name, String::new()));
-                    capture_snapshots.set(list);
-                    capture_status.set("MIXER SNAPSHOT CAPTURED".to_owned());
-                } else {
-                    capture_status.set(format!("MIXER SNAPSHOT FAILED: {result}"));
-                }
             });
         let mut body = vec![View::HStack(vec![
             icon("save"),

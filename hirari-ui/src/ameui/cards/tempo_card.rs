@@ -147,6 +147,75 @@ fn apply_signature_step(
     }
 }
 
+/// Applies one signature step at the bar-snapped playhead from the
+/// live engine map (keyboard sibling of the tempo-card NUM/DEN controls).
+fn apply_signature_step_at_playhead(
+    core: &HirariCore,
+    playhead: f64,
+    step: SignatureStep,
+    status: &ame_ui::app::State<String>,
+) -> bool {
+    let events = valid_time_signatures(&core.get_time_signature_events());
+    let (num, den) = time_signature_at(&events, playhead.max(0.0) as f32);
+    let (next_num, next_den) = stepped_signature(num, den, step);
+    if next_num == num && next_den == den {
+        status.set(format!("TS {num}/{den} AT LIMIT"));
+        return true;
+    }
+    let beat = bar_snapped_beat(&events, playhead.max(0.0));
+    if core.set_time_signature_event(beat, next_num, next_den) {
+        status.set(format!("TS {next_num}/{next_den} @ BAR {beat:.1}"));
+        true
+    } else {
+        status.set("TS EDIT FAILED".to_owned());
+        false
+    }
+}
+
+/// Ctrl/Cmd+Alt+Shift+[ / ] in PROJECT: steps the active time signature
+/// numerator at the playhead bar.
+pub(in crate::ameui) fn time_signature_numerator_keyboard(
+    core: &HirariCore,
+    playhead: f64,
+    delta: i32,
+    status: &ame_ui::app::State<String>,
+) -> bool {
+    let step = if delta < 0 {
+        SignatureStep::NumDown
+    } else {
+        SignatureStep::NumUp
+    };
+    apply_signature_step_at_playhead(core, playhead, step, status)
+}
+
+/// Ctrl/Cmd+Alt+Shift+/ in PROJECT: cycles the active time signature
+/// denominator at the playhead bar through 1/2/4/8/16/32.
+pub(in crate::ameui) fn time_signature_denominator_keyboard(
+    core: &HirariCore,
+    playhead: f64,
+    status: &ame_ui::app::State<String>,
+) -> bool {
+    apply_signature_step_at_playhead(core, playhead, SignatureStep::DenCycle, status)
+}
+
+/// Ctrl/Cmd+Alt+Shift+X in PROJECT: removes the time signature event at
+/// the bar-snapped playhead and reports the shared TS status.
+pub(in crate::ameui) fn delete_time_signature_keyboard(
+    core: &HirariCore,
+    playhead: f64,
+    status: &ame_ui::app::State<String>,
+) -> bool {
+    let events = valid_time_signatures(&core.get_time_signature_events());
+    let beat = bar_snapped_beat(&events, playhead.max(0.0));
+    if core.remove_time_signature_event(beat) {
+        status.set(format!("TS EVENT REMOVED @ {beat:.1}"));
+        true
+    } else {
+        status.set(format!("NO TS EVENT AT BAR {beat:.1}"));
+        false
+    }
+}
+
 /// Applies a BPM± press: nudges the selected tempo event when the
 /// selection addresses one (base tempo untouched), otherwise writes
 /// the base tempo. Events/selection are read at press time so graph

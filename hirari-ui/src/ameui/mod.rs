@@ -1088,6 +1088,8 @@ pub struct HirariAmeApp {
     show_vca: State<bool>,
     /// Session-only mixer snapshots: (name, serialized Snapshot JSON).
     mixer_snapshots: State<Vec<(String, String)>>,
+    /// Last snapshot index recalled by the Mixer keyboard shortcuts.
+    mixer_snapshot_recall_index: State<Option<u32>>,
     show_snapshots: State<bool>,
     show_native_mixer_controls: State<bool>,
     master_gain: State<f32>,
@@ -2129,6 +2131,7 @@ pub fn create_app(
         vca_groups: context.state(Vec::<(u32, f32, Vec<u32>)>::new()),
         show_vca: context.state(false),
         mixer_snapshots: context.state(Vec::<(String, String)>::new()),
+        mixer_snapshot_recall_index: context.state(Option::<u32>::None),
         show_snapshots: context.state(false),
         show_native_mixer_controls: context.state(false),
         master_gain: context.state(1.0f32),
