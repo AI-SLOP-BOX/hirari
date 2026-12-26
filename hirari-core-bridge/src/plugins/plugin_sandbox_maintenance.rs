@@ -14,5 +14,5 @@
 //! Every entry point runs on the control thread. The observed-state map is
 //! keyed by engine address, and the engine forgets its entry when it is
 //! destroyed so a later engine that reuses the address starts clean.
-include!("plugin_sandbox_maintenance_parts/part_001.rs");
-include!("plugin_sandbox_maintenance_parts/part_002.rs");
+include!("plugin_sandbox_maintenance/hirari_plugin_sandbox_status.rs");
+include!("plugin_sandbox_maintenance/reports_failure_quarantine_and_dropped_midi_edges.rs");

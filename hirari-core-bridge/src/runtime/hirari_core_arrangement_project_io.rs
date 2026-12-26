@@ -1,2 +1,2 @@
-include!("hirari_core_arrangement_project_io_parts/part_003.rs");
-include!("hirari_core_arrangement_project_io_parts/part_004.rs");
+include!("hirari_core_arrangement_project_io/first_non_whitespace_byte.rs");
+include!("hirari_core_arrangement_project_io/legacy_load_success_clears_marker_and_chord_histories.rs");

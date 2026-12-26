@@ -1,3 +1,3 @@
 //! View cards for the AmeUI shell.
-include!("markers_card_parts/part_001.rs");
-include!("markers_card_parts/part_002.rs");
+include!("markers_card/marker_label_text.rs");
+include!("markers_card/color_button_cycles_marker_color_and_keeps_range.rs");

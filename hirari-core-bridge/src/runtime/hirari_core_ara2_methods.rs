@@ -1,1 +1,1 @@
-include!("hirari_core_ara2_methods_parts/part_004.rs");
+include!("hirari_core_ara2_methods/hirari_ara_sdk_packed_version.rs");

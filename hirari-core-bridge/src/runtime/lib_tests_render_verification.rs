@@ -1,3 +1,3 @@
-include!("lib_tests_render_verification_parts/part_001.rs");
-include!("lib_tests_render_verification_parts/part_002.rs");
-include!("lib_tests_render_verification_parts/part_003.rs");
+include!("lib_tests_render_verification/track_toggle_and_lifecycle_diagnostics_are_structured.rs");
+include!("lib_tests_render_verification/cli_render_stems_format_names_reach_the_engine_as_the_container_they.rs");
+include!("lib_tests_render_verification/plugin_parameters_snapshot_covers_all_tracks_and_live_values.rs");

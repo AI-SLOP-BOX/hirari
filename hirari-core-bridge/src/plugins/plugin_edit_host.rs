@@ -16,5 +16,5 @@
 //! its own session; the history resyncs the graph, which needs the tracks lock.
 //!
 //! Every entry point runs on the control thread.
-include!("plugin_edit_host_parts/part_001.rs");
-include!("plugin_edit_host_parts/part_002.rs");
+include!("plugin_edit_host/sync_structural_changes_fn.rs");
+include!("plugin_edit_host/hirari_plugin_edit_add_sandboxed_silent.rs");

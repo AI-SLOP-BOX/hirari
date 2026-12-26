@@ -39,6 +39,6 @@
 //!   byte strings no typed event can represent (running status, undefined
 //!   system statuses, data bytes ≥ 0x80, malformed SysEx framing) are
 //!   rejected with `false` instead of being forwarded raw as macOS would.
-include!("linux_midi_host_parts/part_001.rs");
-include!("linux_midi_host_parts/part_002.rs");
-include!("linux_midi_host_parts/part_003.rs");
+include!("linux_midi_host/alsa_seq_host.rs");
+include!("linux_midi_host/alsa_seq_events.rs");
+include!("linux_midi_host/queue_bound_drops_incoming_and_counts.rs");

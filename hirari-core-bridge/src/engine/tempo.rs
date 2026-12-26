@@ -1,2 +1,2 @@
-include!("tempo_parts/part_001.rs");
-include!("tempo_parts/part_002.rs");
+include!("tempo/tempo_event.rs");
+include!("tempo/hirari_time_signature_remove.rs");

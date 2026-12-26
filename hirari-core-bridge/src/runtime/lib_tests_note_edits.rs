@@ -1,2 +1,2 @@
-include!("lib_tests_note_edits_parts/part_001.rs");
-include!("lib_tests_note_edits_parts/part_002.rs");
+include!("lib_tests_note_edits/unique_tag.rs");
+include!("lib_tests_note_edits/processing_history_survives_the_v2_document_round_trip.rs");

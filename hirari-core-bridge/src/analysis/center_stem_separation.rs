@@ -43,5 +43,5 @@
 //! low-bin-gated kick-tail follower (mean 6.14 dB) and a
 //! sqrt onset drum mask (mean 6.18 dB) — both reverted, the
 //! shipped masks are unchanged from batch 582.
-include!("center_stem_separation_parts/part_001.rs");
-include!("center_stem_separation_parts/part_002.rs");
+include!("center_stem_separation/center_separation_options.rs");
+include!("center_stem_separation/center_tone_goes_to_vocal_side_tone_to_accompaniment.rs");

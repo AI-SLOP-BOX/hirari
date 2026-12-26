@@ -1,2 +1,2 @@
 //! View cards for the AmeUI shell.
-include!("clip_inspector_parts/part_007.rs");
+include!("clip_inspector/recording_input_id.rs");

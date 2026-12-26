@@ -60,6 +60,6 @@
 //! restarts its offline state at the render start and again at its end,
 //! so the capture is deterministic from playhead zero and no offline
 //! tail leaks into subsequent live playback.
-include!("track_freeze_host_parts/part_001.rs");
-include!("track_freeze_host_parts/part_002.rs");
-include!("track_freeze_host_parts/part_003.rs");
+include!("track_freeze_host/max_freeze_samples.rs");
+include!("track_freeze_host/publish_audio.rs");
+include!("track_freeze_host/edit_with_freeze_history_at_current_format.rs");

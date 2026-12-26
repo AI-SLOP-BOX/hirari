@@ -1,1 +1,1 @@
-include!("hirari_core_engine_control_room_parts/part_006.rs");
+include!("hirari_core_engine_control_room/sandbox_preset_injection_fault.rs");

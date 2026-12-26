@@ -1,1 +1,1 @@
-include!("export_tests_parts/part_004.rs");
+include!("export_tests/export_writer_contract_tests.rs");

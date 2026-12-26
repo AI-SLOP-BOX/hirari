@@ -21,5 +21,5 @@
 //! control-edit pair: drop the frozen render before it, bump the layout revision
 //! after it. Every tap buffer the walk reads is already bound in the track's
 //! [`TrackRuntime`].
-include!("engine_block_host_parts/part_003.rs");
-include!("engine_block_host_parts/part_004.rs");
+include!("engine_block_host/max_tracks.rs");
+include!("engine_block_host/manual_delay_at_render_start.rs");

@@ -7,5 +7,5 @@
 //! Rust storage, so the host contributes handle lifetimes and nothing else.
 //! Every entry point runs on the control thread. Nothing in this module is
 //! reachable from the audio callback.
-include!("audio_import_cache_parts/part_001.rs");
-include!("audio_import_cache_parts/part_002.rs");
+include!("audio_import_cache/hirari_import_empty_path.rs");
+include!("audio_import_cache/path_validation_rejects_empty_oversized_and_nul_paths.rs");

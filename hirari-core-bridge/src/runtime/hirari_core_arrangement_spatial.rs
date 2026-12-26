@@ -1,1 +1,1 @@
-include!("hirari_core_arrangement_spatial_parts/part_003.rs");
+include!("hirari_core_arrangement_spatial/module_root.rs");

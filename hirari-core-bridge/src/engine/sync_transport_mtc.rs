@@ -1,2 +1,2 @@
-include!("sync_transport_mtc_parts/part_001.rs");
-include!("sync_transport_mtc_parts/part_002.rs");
+include!("sync_transport_mtc/sync_protocol.rs");
+include!("sync_transport_mtc/converts_clock_and_validates_timecode.rs");

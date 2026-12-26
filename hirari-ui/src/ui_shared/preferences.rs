@@ -9,5 +9,5 @@
 //! snapshot consistency to preserve: each single-key merge is atomic on
 //! its own (temp file + rename + `sync_all`), and a crash can at worst
 //! leave a mix of per-key generations, never a torn document.
-include!("preferences_parts/part_001.rs");
-include!("preferences_parts/part_002.rs");
+include!("preferences/next_temp_id.rs");
+include!("preferences/store_at_preserves_unrelated_keys_and_leaves_no_temporary_file.rs");

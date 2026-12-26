@@ -1,4 +1,4 @@
 //! View cards for the AmeUI shell.
-include!("tempo_card_parts/part_001.rs");
-include!("tempo_card_parts/part_002.rs");
-include!("tempo_card_parts/part_003.rs");
+include!("tempo_card/bar_snapped_beat.rs");
+include!("tempo_card/tempo_card_view.rs");
+include!("tempo_card/bar_snapped_beat_follows_signature_segments.rs");

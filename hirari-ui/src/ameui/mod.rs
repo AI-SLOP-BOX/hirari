@@ -42,8 +42,8 @@
 //! HirariCore is deliberately not `Send` (its engine stores raw pointers), so
 //! every engine read happens on the UI thread. The framework tick (#104)
 //! drives the poll via `App::on_tick`.
-include!("mod_parts/part_001.rs");
-include!("mod_parts/part_002.rs");
-include!("mod_parts/part_003.rs");
-include!("mod_parts/part_004.rs");
-include!("mod_parts/part_005.rs");
+include!("mod/button_view.rs");
+include!("mod/fifo_drain_returns_outcomes_in_launch_order_and_drops_exhausted_handles.rs");
+include!("mod/hirari_ame_app.rs");
+include!("mod/core_for_headless.rs");
+include!("mod/workspace_tab_contents_are_centered_at_wide_and_compact_widths.rs");

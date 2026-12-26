@@ -22,5 +22,5 @@
 //!   (3) The arrange-canvas lane attach for MIDI clips is the
 //!   remaining follow-up (segment painting/swipe reaches the filter
 //!   above; `select_comp_take` already segments a lane take).
-include!("comping_parts/part_001.rs");
-include!("comping_parts/part_002.rs");
+include!("comping/legacy_comping_state.rs");
+include!("comping/accepts_non_overlapping_segments_and_resolves_fade.rs");

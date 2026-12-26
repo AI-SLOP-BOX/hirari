@@ -8,6 +8,6 @@
 //! here depends on a UI backend or on a
 //! live engine; the engine is reached only through the `samples_to_beats`
 //! closure passed to [`parse_arrange_tracks`], which keeps the parsers testable.
-include!("arrange_model_parts/part_001.rs");
-include!("arrange_model_parts/part_002.rs");
-include!("arrange_model_parts/part_003.rs");
+include!("arrange_model/measure_start.rs");
+include!("arrange_model/eased_amount.rs");
+include!("arrange_model/try_parse_repeat_sections.rs");

@@ -4,5 +4,5 @@
 //! `set_region_warp_markers` (which normalizes, refuses locked regions and
 //! records undo), and the release wraps the gesture as one undo entry the
 //! same way the fade/gain drags do.
-include!("warp_pointer_parts/part_001.rs");
-include!("warp_pointer_parts/part_002.rs");
+include!("warp_pointer/warp_drag.rs");
+include!("warp_pointer/warp_up_with_bogus_clip_reports_failure.rs");

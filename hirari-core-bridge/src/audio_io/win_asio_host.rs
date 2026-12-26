@@ -10,5 +10,5 @@
 //! engine's process callback and copies inputs into the existing lock-free
 //! SPSC input queue. Only one running host owns the ASIO callbacks, as
 //! ASIO drivers are single-client.
-include!("win_asio_host_parts/part_001.rs");
-include!("win_asio_host_parts/part_002.rs");
+include!("win_asio_host/handle.rs");
+include!("win_asio_host/is_running.rs");

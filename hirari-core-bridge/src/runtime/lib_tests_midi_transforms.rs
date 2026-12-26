@@ -322,3 +322,104 @@ fn legato_selected_notes_last_note_and_already_legato_are_no_change() {
     assert!(!core.legato_selected_notes(track_a, &[0]));
     assert_eq!(core.undo_depth(), depth_before + 1);
 }
+
+fn transform_seed_core() -> (crate::HirariCore, u32, u32) {
+    let core = crate::HirariCore::new().expect("core");
+    assert!(core.apply_audio_config(48_000, 1_024));
+    let track_a = core.add_midi_track();
+    let track_b = core.add_midi_track();
+    assert_ne!(track_a, 0);
+    assert_ne!(track_b, 0);
+    let note = |track_id, pitch, start_sample, length_samples| {
+        crate::project_contracts::MidiNoteContract {
+            length_samples,
+            grace: false,
+            stem_up: None,
+            ..midi_contract(track_id, pitch, start_sample, "")
+        }
+    };
+    let notes = vec![
+        note(track_a, 60, 0, 1_000),
+        note(track_a, 62, 4_000, 2_000),
+        note(track_a, 64, 10_000, 1_000),
+        note(track_b, 72, 5_000, 1_000),
+        note(track_b, 72, 9_000, 1_000),
+    ];
+    assert!(core.replace_midi_note_contracts(notes, true));
+    (core, track_a, track_b)
+}
+
+fn transform_snapshot(core: &crate::HirariCore) -> Vec<(u32, u8, u64, u64)> {
+    let mut rows: Vec<(u32, u8, u64, u64)> = core
+        .scheduled_midi_notes
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|note| (note.track_id, note.pitch, note.start_sample, note.length_samples))
+        .collect();
+    rows.sort();
+    rows
+}
+
+#[test]
+fn retrograde_selected_notes_mirrors_time_span_in_one_undo() {
+    let _guard = native_engine_test_guard();
+    let (core, track_a, track_b) = transform_seed_core();
+    let before = core.scheduled_midi_notes.lock().unwrap().clone();
+    let depth = core.undo_depth();
+
+    assert!(!core.retrograde_selected_notes(track_a, &[]));
+    assert!(!core.retrograde_selected_notes(track_a, &[0]));
+    assert_eq!(core.undo_depth(), depth);
+
+    assert!(core.retrograde_selected_notes(track_a, &[0, 1, 2]));
+    assert_eq!(core.undo_depth(), depth + 1);
+    assert_eq!(
+        transform_snapshot(&core),
+        vec![
+            (track_a, 60, 10_000, 1_000),
+            (track_a, 62, 5_000, 2_000),
+            (track_a, 64, 0, 1_000),
+            (track_b, 72, 5_000, 1_000),
+            (track_b, 72, 9_000, 1_000),
+        ]
+    );
+    core.undo();
+    assert_eq!(*core.scheduled_midi_notes.lock().unwrap(), before);
+    // A reversed selection is the identity reflection: no new undo entry.
+    let depth_after = core.undo_depth();
+    assert!(!core.retrograde_selected_notes(track_a, &[0]));
+    assert_eq!(core.undo_depth(), depth_after);
+}
+
+#[test]
+fn invert_selected_notes_pitch_mirrors_contour_in_one_undo() {
+    let _guard = native_engine_test_guard();
+    let (core, track_a, track_b) = transform_seed_core();
+    let before = core.scheduled_midi_notes.lock().unwrap().clone();
+    let depth = core.undo_depth();
+
+    assert!(!core.invert_selected_notes_pitch(track_a, &[]));
+    assert!(!core.invert_selected_notes_pitch(track_a, &[0]));
+    assert_eq!(core.undo_depth(), depth);
+
+    assert!(core.invert_selected_notes_pitch(track_a, &[0, 1, 2]));
+    assert_eq!(core.undo_depth(), depth + 1);
+    assert_eq!(
+        transform_snapshot(&core),
+        vec![
+            (track_a, 60, 10_000, 1_000),
+            (track_a, 62, 4_000, 2_000),
+            (track_a, 64, 0, 1_000),
+            (track_b, 72, 5_000, 1_000),
+            (track_b, 72, 9_000, 1_000),
+        ]
+    );
+    core.undo();
+    assert_eq!(*core.scheduled_midi_notes.lock().unwrap(), before);
+    // Equal-pitch selection is pitch-symmetric: no undo entry.
+    let depth_after = core.undo_depth();
+    assert!(!core.invert_selected_notes_pitch(track_b, &[3, 4]));
+    assert_eq!(core.undo_depth(), depth_after);
+}
+

@@ -8,5 +8,5 @@
 //!
 //! Every callback here runs on the control thread. Nothing in this module is
 //! reachable from the audio callback.
-include!("region_edit_host_parts/part_001.rs");
-include!("region_edit_host_parts/part_002.rs");
+include!("region_edit_host/hirari_region_edit_inplace.rs");
+include!("region_edit_host/edit_name.rs");

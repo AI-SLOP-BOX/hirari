@@ -11,5 +11,5 @@
 //! duration, placement falls back to [`FALLBACK_VIDEO_CLIP_SECONDS`]
 //! and the feedback says the duration is estimated; the generic
 //! region trim can shorten it afterwards.
-include!("video_card_parts/part_001.rs");
-include!("video_card_parts/part_002.rs");
+include!("video_card/fallback_video_clip_seconds.rs");
+include!("video_card/probes_mp4_mvhd_durations.rs");

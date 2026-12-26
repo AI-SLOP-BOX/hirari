@@ -5,5 +5,5 @@
 //! The C++ engine no longer wraps processors in a vtable; it addresses slots by
 //! index and this module answers with the same node it stores. Snapshot
 //! publication and the realtime reader rules live in `effect_chain.rs`.
-include!("effect_chain_host_parts/part_001.rs");
-include!("effect_chain_host_parts/part_002.rs");
+include!("effect_chain_host/timed_parameter_event.rs");
+include!("effect_chain_host/hirari_effect_chain_gr_amplitude.rs");

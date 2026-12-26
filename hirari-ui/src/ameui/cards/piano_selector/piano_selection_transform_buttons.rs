@@ -1,0 +1,175 @@
+use super::*;
+
+fn seeded_transform_app() -> (HirariAmeApp, std::rc::Rc<HirariCore>, u32) {
+    let context = ame_ui::app::StateContext::default();
+    let mut app = create_app(&context, None, None);
+    let core = app.core.clone().expect("headless core must exist");
+    let track = core.add_midi_track();
+    assert_ne!(track, 0);
+    for (pitch, start_beat, length_beats) in [
+        (60u8, 0.0f64, 0.25f64),
+        (62, 1.0, 0.5),
+        (64, 2.0, 0.25),
+    ] {
+        let start = core.beats_to_samples(start_beat);
+        let length = core.beats_to_samples(start_beat + length_beats) - start;
+        core.set_midi_note(track, pitch, 100, start, length);
+    }
+    app.show_genesis.set(false);
+    app.workspace_screen.set("MIDI".to_owned());
+    app.piano_track.set(track);
+    app.refresh_arrange_state(&core);
+    assert_eq!(
+        app.piano_notes
+            .get()
+            .iter()
+            .filter(|note| note.track_id == track)
+            .count(),
+        3,
+        "seeded notes must mirror into the piano roll"
+    );
+    app.selected_note.set(Some(0));
+    app.selected_notes.set(vec![1, 2]);
+    (app, core, track)
+}
+
+fn note_rows(app: &HirariAmeApp, track: u32) -> Vec<(u8, f32, f32)> {
+    let mut rows: Vec<(u8, f32, f32)> = app
+        .piano_notes
+        .get()
+        .iter()
+        .filter(|note| note.track_id == track)
+        .map(|note| (note.pitch, note.start_beat, note.length_beats))
+        .collect();
+    rows.sort_by(|a, b| {
+        a.1.total_cmp(&b.1)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    rows
+}
+
+#[test]
+fn retrograde_button_reverses_selected_notes_and_undoes() {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let (app, core, track) = seeded_transform_app();
+            let mut harness = ame_ui::testing::UiTestHarness::new(
+                app,
+                ame_ui::app::Viewport {
+                    width: 1600,
+                    height: 1200,
+                },
+            )
+            .unwrap();
+            let button = harness
+                .find_button_by_action("piano.retrograde_selection")
+                .expect("retrograde button must paint");
+            assert!(harness.click_button(button).unwrap());
+            harness.refresh().unwrap();
+            assert_eq!(harness.app().status.get(), "RETROGRADE APPLIED");
+            let rows = note_rows(harness.app(), track);
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[0].0, 64);
+            assert!((rows[0].1 - 0.0).abs() < 0.01);
+            assert_eq!(rows[1].0, 62);
+            assert!((rows[1].1 - 0.75).abs() < 0.01);
+            assert_eq!(rows[2].0, 60);
+            assert!((rows[2].1 - 2.0).abs() < 0.01);
+            core.undo();
+            harness.app().refresh_arrange_state(&core);
+            harness.refresh().unwrap();
+            let restored = note_rows(harness.app(), track);
+            assert_eq!(
+                restored
+                    .iter()
+                    .map(|row| (row.0, row.1))
+                    .collect::<Vec<_>>(),
+                vec![(60, 0.0), (62, 1.0), (64, 2.0)]
+            );
+            // Clearing the selection reports feedback instead of changing notes.
+            harness.app().selected_note.set(None);
+            harness.app().selected_notes.set(Vec::new());
+            let button = harness
+                .find_button_by_action("piano.retrograde_selection")
+                .expect("retrograde button must still paint");
+            assert!(harness.click_button(button).unwrap());
+            assert_eq!(
+                harness.app().transport_feedback.get().as_deref(),
+                Some("No note selected")
+            );
+            // Locked arrange refuses the transform.
+            harness.app().selected_note.set(Some(0));
+            harness.app().arrange_locked.set(true);
+            let button = harness
+                .find_button_by_action("piano.retrograde_selection")
+                .expect("retrograde button must still paint");
+            assert!(harness.click_button(button).unwrap());
+            assert_eq!(
+                harness.app().transport_feedback.get().as_deref(),
+                Some("Arrange is locked")
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn invert_button_mirrors_selected_pitch_contour_and_undoes() {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let (app, core, track) = seeded_transform_app();
+            let before = note_rows(&app, track);
+            let mut harness = ame_ui::testing::UiTestHarness::new(
+                app,
+                ame_ui::app::Viewport {
+                    width: 1600,
+                    height: 1200,
+                },
+            )
+            .unwrap();
+            let button = harness
+                .find_button_by_action("piano.invert_selection_pitch")
+                .expect("invert button must paint");
+            assert!(harness.click_button(button).unwrap());
+            harness.refresh().unwrap();
+            assert_eq!(harness.app().status.get(), "PITCH INVERTED");
+            let rows = note_rows(harness.app(), track);
+            assert_eq!(rows.len(), 3);
+            assert_eq!(
+                rows.iter().map(|row| row.0).collect::<Vec<_>>(),
+                vec![64, 62, 60]
+            );
+            assert!(rows
+                .iter()
+                .zip(&before)
+                .all(|(now, prior)| (now.1 - prior.1).abs() < 0.01
+                    && (now.2 - prior.2).abs() < 0.01));
+            core.undo();
+            harness.app().refresh_arrange_state(&core);
+            harness.refresh().unwrap();
+            let restored = note_rows(harness.app(), track);
+            assert_eq!(
+                restored.iter().map(|row| row.0).collect::<Vec<_>>(),
+                vec![60, 62, 64]
+            );
+            // A symmetric single-pitch selection refuses without undo.
+            harness.app().selected_note.set(Some(1));
+            harness.app().selected_notes.set(Vec::new());
+            let depth = core.undo_depth();
+            let button = harness
+                .find_button_by_action("piano.invert_selection_pitch")
+                .expect("invert button must still paint");
+            assert!(harness.click_button(button).unwrap());
+            assert_eq!(core.undo_depth(), depth);
+            assert_eq!(
+                harness.app().transport_feedback.get().as_deref(),
+                Some("Invert needs 2+ selected notes with different pitches on this track")
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

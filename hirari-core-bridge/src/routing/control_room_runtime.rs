@@ -1,3 +1,3 @@
 //! Rust-owned Control Room model and realtime publication state.
-include!("control_room_runtime_parts/part_001.rs");
-include!("control_room_runtime_parts/part_002.rs");
+include!("control_room_runtime/max_cues.rs");
+include!("control_room_runtime/hirari_control_room_cue_bus.rs");

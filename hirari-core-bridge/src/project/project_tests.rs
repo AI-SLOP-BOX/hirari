@@ -1,1 +1,1 @@
-include!("project_tests_parts/part_003.rs");
+include!("project_tests/module_root.rs");

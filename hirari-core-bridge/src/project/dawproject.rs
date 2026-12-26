@@ -4,4 +4,4 @@
 //! import/export families and the XML/JSON primitives were split into
 //! sibling modules; see dawproject_import.rs, dawproject_export.rs and
 //! dawproject_parse.rs.
-include!("dawproject_parts/part_003.rs");
+include!("dawproject/max_media_file_bytes.rs");

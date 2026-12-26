@@ -1,1 +1,1 @@
-include!("hirari_core_arrangement_scale_parts/part_003.rs");
+include!("hirari_core_arrangement_scale/chord_pads_build_diatonic_triads_for_the_project_key.rs");

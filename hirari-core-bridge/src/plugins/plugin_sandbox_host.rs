@@ -8,5 +8,5 @@
 //!
 //! The C++ side is the engine's `ProcessSandboxProcessor` DSP boundary only; it
 //! names this host directly instead of forwarding through another C++ wrapper.
-include!("plugin_sandbox_host_parts/part_001.rs");
-include!("plugin_sandbox_host_parts/part_002.rs");
+include!("plugin_sandbox_host/failure_none.rs");
+include!("plugin_sandbox_host/format_for_path.rs");

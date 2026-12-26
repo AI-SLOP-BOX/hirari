@@ -1,2 +1,2 @@
-include!("project_contracts_tests_parts/part_001.rs");
-include!("project_contracts_tests_parts/part_002.rs");
+include!("project_contracts_tests/contracts_reject_duplicate_plugin_ids_and_bad_midi_ranges.rs");
+include!("project_contracts_tests/hydration_stamps_registered_manifest_onto_derived_instance.rs");
