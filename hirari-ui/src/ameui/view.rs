@@ -1073,7 +1073,7 @@ impl HirariAmeApp {
             ),
             item(
                 "arrange.fade_in_to_playhead",
-                "Set Clip Fade In to Playhead",
+                "Set Clip Fade In to Playhead  Alt+Shift+PageUp",
             )
             .disabled(
                 !snapshot.has_selected_clip
@@ -1082,7 +1082,7 @@ impl HirariAmeApp {
             ),
             item(
                 "arrange.fade_out_from_playhead",
-                "Set Clip Fade Out from Playhead",
+                "Set Clip Fade Out from Playhead  Alt+Shift+PageDown",
             )
             .disabled(
                 !snapshot.has_selected_clip
@@ -1140,6 +1140,24 @@ impl HirariAmeApp {
                     || snapshot.arrange_locked,
             ),
             item("arrange.reset_clip_trim", "Reset Clip Trim").disabled(
+                !snapshot.has_selected_clip
+                    || !snapshot.selected_clip_audio
+                    || snapshot.arrange_locked,
+            ),
+            item(
+                "arrange.trim_clip_start_at_playhead",
+                "Trim Clip Start to Playhead  Alt+Shift+[",
+            )
+            .disabled(
+                !snapshot.has_selected_clip
+                    || !snapshot.selected_clip_audio
+                    || snapshot.arrange_locked,
+            ),
+            item(
+                "arrange.trim_clip_end_at_playhead",
+                "Trim Clip End to Playhead  Alt+Shift+]",
+            )
+            .disabled(
                 !snapshot.has_selected_clip
                     || !snapshot.selected_clip_audio
                     || snapshot.arrange_locked,
@@ -1295,31 +1313,42 @@ impl HirariAmeApp {
             .checked(snapshot.selected_clip_locked)
             .disabled(!snapshot.has_selected_clip),
             item("arrange.zoom_cycle", "Zoom to Cycle  Ctrl+Alt+Z"),
-            item("arrange.add_marker", "Add Marker at Playhead  Shift+M"),
-            item(
-                "arrange.add_marker_range",
-                "Add Marker Range from Cycle  Ctrl+Alt+Shift+R",
+            Item::submenu(
+                "Markers",
+                vec![
+                    item("arrange.add_marker", "Add Marker at Playhead  Shift+M"),
+                    item(
+                        "arrange.add_marker_range",
+                        "Add Marker Range from Cycle  Ctrl+Alt+Shift+R",
+                    ),
+                    item(
+                        "arrange.add_marker_range_selection",
+                        "Add Marker Range from Selection",
+                    )
+                    .disabled(
+                        locked
+                            || !(snapshot.has_selected_clip
+                                || snapshot.has_midi_selection
+                                || (snapshot.auto_mode && snapshot.has_auto_selection)),
+                    ),
+                    item(
+                        "arrange.rename_marker",
+                        "Rename Marker at Playhead  Ctrl+Alt+M",
+                    )
+                    .disabled(locked),
+                    item(
+                        "arrange.delete_marker",
+                        "Delete Marker at Playhead  Ctrl+Alt+Shift+Del",
+                    ),
+                    Item::separator(),
+                    item(
+                        "arrange.cycle_from_marker",
+                        "Cycle from Ranged Marker  Ctrl+Alt+Shift+M",
+                    ),
+                    item("arrange.prev_marker", "Previous Marker  Ctrl+Left"),
+                    item("arrange.next_marker", "Next Marker  Ctrl+Right"),
+                ],
             ),
-            item(
-                "arrange.add_marker_range_selection",
-                "Add Marker Range from Selection",
-            )
-            .disabled(
-                locked
-                    || !(snapshot.has_selected_clip
-                        || snapshot.has_midi_selection
-                        || (snapshot.auto_mode && snapshot.has_auto_selection)),
-            ),
-            item(
-                "arrange.cycle_from_marker",
-                "Cycle from Ranged Marker  Ctrl+Alt+Shift+M",
-            ),
-            item(
-                "arrange.delete_marker",
-                "Delete Marker at Playhead  Ctrl+Alt+Shift+Del",
-            ),
-            item("arrange.prev_marker", "Previous Marker  Ctrl+Left"),
-            item("arrange.next_marker", "Next Marker  Ctrl+Right"),
             item("transport.loop_toggle", "Cycle").checked(snapshot.loop_enabled),
         ];
         let mix = vec![
@@ -1991,6 +2020,125 @@ impl HirariAmeApp {
         }
     }
 
+    /// Marker rename modal, mirroring the track rename overlay: a
+    /// focused label field prefilled with the current label, Enter or
+    /// Rename commits through Core rename_marker, Cancel/Esc/backdrop
+    /// dismisses.
+    pub(in crate::ameui) fn with_marker_rename_overlay(&self, base: View) -> View {
+        let target = self.marker_rename_target.get();
+        if target == 0 {
+            return base;
+        }
+        let Some(current) = self
+            .markers
+            .get()
+            .into_iter()
+            .find(|marker| marker.id == target)
+        else {
+            return base;
+        };
+        let current_label = current.label.clone();
+        let beat = current.beat;
+        let text_initial = self.marker_rename_text.get();
+        let text_state = self.marker_rename_text.clone();
+        let submit_core = self.core.clone();
+        let submit_target = self.marker_rename_target.clone();
+        let submit_text = self.marker_rename_text.clone();
+        let submit_markers = self.markers.clone();
+        let submit_status = self.status.clone();
+        let submit_feedback = self.transport_feedback.clone();
+        let field: View = TextFieldView::new(text_initial.clone(), "Marker label")
+            .change_action_id("marker.rename.text")
+            .submit_action_id("marker.rename.submit")
+            .on_change(move |value| text_state.set(value))
+            .on_submit(move || {
+                let id = submit_target.get();
+                if id == 0 {
+                    return;
+                }
+                let label = submit_text.get().trim().to_owned();
+                if label.is_empty() {
+                    submit_feedback.set(Some("Marker name cannot be empty".to_owned()));
+                    return;
+                }
+                if label.len() > 128 {
+                    submit_feedback.set(Some("Marker name exceeds 128 bytes".to_owned()));
+                    return;
+                }
+                if label.contains('\0') {
+                    submit_feedback.set(Some("Marker name contains invalid characters".to_owned()));
+                    return;
+                }
+                let Some(core) = &submit_core else {
+                    submit_feedback.set(Some("Rename marker FAILED".to_owned()));
+                    return;
+                };
+                if core.rename_marker(id, &label) {
+                    submit_markers.set(parse_markers(&core.markers_json()));
+                    submit_target.set(0);
+                    submit_status.set(format!("MARKER RENAMED · {label}"));
+                } else {
+                    submit_feedback.set(Some("Could not rename marker".to_owned()));
+                }
+            })
+            .into();
+        let can_apply = !text_initial.trim().is_empty() && !self.arrange_locked.get();
+        let dialog = frosted_frame(
+            vec![
+                View::HStack(vec![
+                    icons::sized_icon("arrangement", 18),
+                    View::Text("Rename Marker".to_owned())
+                        .font_size(16)
+                        .weight(ame_ui::view::TextWeight::Bold),
+                    View::Spacer,
+                    View::Caption(format!("MARKER {target}")),
+                ]),
+                View::Caption(format!("Beat {beat:.2} · {current_label}")),
+                field,
+                View::HStack(vec![
+                    View::Spacer,
+                    ButtonView::new("Cancel")
+                        .content(
+                            View::Center(vec![View::Text("Cancel".to_owned())])
+                                .frame(Some(62), Some(22)),
+                        )
+                        .action_id("marker.rename.cancel")
+                        .secondary()
+                        .into(),
+                    ButtonView::new("Rename")
+                        .content(
+                            View::Center(vec![View::Text("Rename".to_owned())])
+                                .frame(Some(62), Some(22)),
+                        )
+                        .action_id("marker.rename.apply")
+                        .primary()
+                        .disabled(!can_apply)
+                        .into(),
+                ]),
+            ],
+            "#1B1728F5",
+            "#5C517A",
+            16.0,
+            16,
+            10,
+            12,
+        )
+        .frame(Some(460), None);
+        let dialog = View::Opacity {
+            opacity: self.modal_fade.get(),
+            animation: Some(ame_ui::view::AnimationSpec::new(
+                140,
+                ame_ui::view::Easing::EaseOutCubic,
+            )),
+            child: Box::new(dialog),
+        };
+        View::Overlay {
+            base: Box::new(base),
+            foreground: Box::new(View::Center(vec![dialog])),
+            dismiss_action_id: Some("marker.rename.cancel".to_owned()),
+        }
+    }
+
     pub(in crate::ameui) fn with_shortcut_help_overlay(&self, base: View) -> View {
         if !self.show_shortcut_help.get() {
             return base;
@@ -2308,7 +2456,8 @@ impl HirariAmeApp {
         let modal_open = self.about_open.get()
             || self.show_shortcut_help.get()
             || self.show_undo_history_overlay.get()
-            || self.track_rename_target.get() != 0;
+            || self.track_rename_target.get() != 0
+            || self.marker_rename_target.get() != 0;
         if modal_open && !self.modal_open_prev.get() {
             self.modal_fade.set(0.2);
         } else if modal_open && self.modal_fade.get() < 1.0 {
@@ -5519,7 +5668,8 @@ impl HirariAmeApp {
         let shell = self.with_about_overlay(shell);
         let shell = self.with_shortcut_help_overlay(shell);
         let shell = self.with_undo_history_overlay(shell);
-        self.with_track_rename_overlay(shell)
+        let shell = self.with_track_rename_overlay(shell);
+        self.with_marker_rename_overlay(shell)
     }
 }
 
@@ -11547,6 +11697,112 @@ impl HirariAmeApp {
         true
     }
 
+    /// Alt+Shift+[ / ] in ARRANGE and Arrange menu: trims the start or
+    /// end edge of every selected unlocked audio clip to the playhead
+    /// position inside its current source window, in one undo step.
+    fn trim_selected_clips_at_playhead_keyboard(&self, trim_start: bool) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let effective = self.effective_selected_clips();
+        if effective.is_empty() {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return false;
+        }
+        let playhead = f64::from(self.playhead_beats.get());
+        let tracks = self.tracks.get();
+        let mut plans: Vec<(u32, u32, f32, f32)> = Vec::new();
+        let mut skipped = 0usize;
+        let mut outside = 0usize;
+        let mut unchanged = 0usize;
+        for (track_id, clip_id) in &effective {
+            let Some(clip) = tracks
+                .iter()
+                .find(|track| track.id == *track_id)
+                .and_then(|track| track.clips.iter().find(|clip| clip.id == *clip_id))
+            else {
+                continue;
+            };
+            if clip.midi || clip.id <= 0 || clip.locked {
+                skipped += 1;
+                continue;
+            }
+            let start = f64::from(clip.start_beat);
+            let length = f64::from(clip.length_beats.max(0.0));
+            if length <= 1.0e-4 || playhead < start - 1.0e-4 || playhead > start + length + 1.0e-4 {
+                outside += 1;
+                continue;
+            }
+            let fraction = ((playhead - start) / length).clamp(0.0, 1.0) as f32;
+            let span = clip.trim_end - clip.trim_start;
+            let (new_start, new_end) = if trim_start {
+                (clip.trim_start + span * fraction, clip.trim_end)
+            } else {
+                (clip.trim_start, clip.trim_start + span * fraction)
+            };
+            if new_end - new_start < 1.0e-4
+                || ((new_start - clip.trim_start).abs() < 1.0e-4
+                    && (new_end - clip.trim_end).abs() < 1.0e-4)
+            {
+                unchanged += 1;
+                continue;
+            }
+            plans.push((*track_id, clip.id as u32, new_start, new_end));
+        }
+        let edge = if trim_start { "START" } else { "END" };
+        if plans.is_empty() {
+            if unchanged > 0 {
+                self.status.set(if unchanged == 1 && effective.len() == 1 {
+                    format!("CLIP {edge} ALREADY AT PLAYHEAD")
+                } else {
+                    format!("{unchanged} CLIPS {edge} ALREADY AT PLAYHEAD")
+                });
+            } else if outside > 0 {
+                self.set_transport_feedback("Playhead is outside selected clips".to_owned());
+            } else if skipped > 0 {
+                self.set_transport_feedback("Clip trim supports audio clips".to_owned());
+            } else {
+                self.set_transport_feedback("No clip selected".to_owned());
+            }
+            return true;
+        }
+        let Some(core) = &self.core else { return false };
+        core.begin_undo_transaction(if trim_start {
+            "Trim Clip Start to Playhead"
+        } else {
+            "Trim Clip End to Playhead"
+        });
+        for (track_id, clip_id, new_start, new_end) in &plans {
+            if !core.set_region_trim(*track_id, *clip_id, *new_start, *new_end) {
+                abort_undo_checked(core, "Trim clip at playhead", |msg| {
+                    self.set_transport_feedback(msg)
+                });
+                self.refresh_arrange_state(core);
+                self.set_transport_feedback("CLIP TRIM REJECTED".to_owned());
+                return false;
+            }
+        }
+        let ended = end_undo_checked(core, "Trim clip at playhead", |msg| {
+            self.set_transport_feedback(msg)
+        });
+        self.refresh_arrange_state(core);
+        if ended {
+            let mut message = if plans.len() == 1 && effective.len() == 1 {
+                format!("CLIP {edge} TRIMMED TO PLAYHEAD")
+            } else {
+                format!("{} CLIPS {edge} TRIMMED TO PLAYHEAD", plans.len())
+            };
+            if skipped > 0 {
+                message.push_str(&format!(" · {skipped} SKIPPED"));
+            }
+            self.status.set(message);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Arrange menu / context clip trim: resets the trim window to the
     /// full source (0..1) for an audio clip as one undo transaction.
     fn reset_selected_clip_trim_action(&self) -> bool {
@@ -13865,6 +14121,71 @@ impl HirariAmeApp {
         }
     }
 
+    /// Opens the marker rename overlay for the marker sitting at the
+    /// playhead (within 0.05 beat), seeding the draft with its current
+    /// label. Refuses while the arrangement is locked.
+    pub(in crate::ameui) fn open_marker_rename_dialog(&self) {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return;
+        }
+        let playhead = f64::from(self.playhead_beats.get());
+        let target = self.markers.get().into_iter().min_by(|a, b| {
+            (a.beat - playhead)
+                .abs()
+                .partial_cmp(&(b.beat - playhead).abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let Some(marker) = target else {
+            self.set_transport_feedback("No marker at playhead".to_owned());
+            return;
+        };
+        if (marker.beat - playhead).abs() > 0.05 {
+            self.set_transport_feedback("No marker at playhead".to_owned());
+            return;
+        }
+        self.marker_rename_target.set(marker.id);
+        self.marker_rename_text.set(marker.label);
+        self.status.set("RENAME MARKER".to_owned());
+    }
+
+    /// Applies the marker rename draft as one Core rename, refreshes
+    /// the marker mirror and closes the overlay.
+    fn apply_marker_rename(&self) {
+        let target = self.marker_rename_target.get();
+        if target == 0 {
+            return;
+        }
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return;
+        }
+        let label = self.marker_rename_text.get().trim().to_owned();
+        if label.is_empty() {
+            self.set_transport_feedback("Marker name cannot be empty".to_owned());
+            return;
+        }
+        if label.len() > 128 {
+            self.set_transport_feedback("Marker name exceeds 128 bytes".to_owned());
+            return;
+        }
+        if label.contains('\0') {
+            self.set_transport_feedback("Marker name contains invalid characters".to_owned());
+            return;
+        }
+        let Some(core) = &self.core else {
+            self.set_transport_feedback("Rename marker FAILED".to_owned());
+            return;
+        };
+        if !core.rename_marker(target, &label) {
+            self.set_transport_feedback("Could not rename marker".to_owned());
+            return;
+        }
+        self.markers.set(parse_markers(&core.markers_json()));
+        self.marker_rename_target.set(0);
+        self.status.set(format!("MARKER RENAMED · {label}"));
+    }
+
     /// Opens the track rename overlay for `track_id`, selecting the
     /// track first (clearing the clip selection so the inspector and
     /// overlay agree on the target) and seeding the draft with the
@@ -15337,6 +15658,8 @@ impl App for HirariAmeApp {
                 }
                 "track.rename.apply" | "track.rename.submit" => self.apply_track_rename(),
                 "track.rename.cancel" => self.track_rename_target.set(0),
+                "marker.rename.apply" | "marker.rename.submit" => self.apply_marker_rename(),
+                "marker.rename.cancel" => self.marker_rename_target.set(0),
                 "track.strip_copy_selected" => {
                     let selected = self.piano_track.get();
                     if selected != 0 {
@@ -15503,6 +15826,12 @@ impl App for HirariAmeApp {
                 "arrange.reset_clip_trim" => {
                     let _ = self.reset_selected_clip_trim_action();
                 }
+                "arrange.trim_clip_start_at_playhead" => {
+                    let _ = self.trim_selected_clips_at_playhead_keyboard(true);
+                }
+                "arrange.trim_clip_end_at_playhead" => {
+                    let _ = self.trim_selected_clips_at_playhead_keyboard(false);
+                }
                 "arrange.fill_cycle" => {
                     let _ = self.fill_cycle_with_selected_clip_action();
                 }
@@ -15578,6 +15907,9 @@ impl App for HirariAmeApp {
                 }
                 "arrange.cycle_from_marker" => {
                     let _ = self.set_cycle_from_marker_at_playhead_action();
+                }
+                "arrange.rename_marker" => {
+                    self.open_marker_rename_dialog();
                 }
                 "arrange.delete_marker" => {
                     let _ = self.delete_marker_at_playhead_action();
@@ -15953,6 +16285,12 @@ impl App for HirariAmeApp {
             }
             return true;
         }
+        if self.marker_rename_target.get() != 0 {
+            if key == "Named(Escape)" {
+                self.marker_rename_target.set(0);
+            }
+            return true;
+        }
         if self.show_undo_history_overlay.get() {
             match key {
                 "Named(Escape)" => self.show_undo_history_overlay.set(false),
@@ -16004,6 +16342,16 @@ impl App for HirariAmeApp {
                     self.workspace_screen.set(screen.to_owned());
                     self.show_spotlight.set(false);
                     self.status.set(format!("WORKSPACE {screen}"));
+                    return true;
+                }
+                // Ctrl/Cmd+Alt+M in ARRANGE: rename the marker sitting at
+                // the playhead through the marker rename modal.
+                if matches!(key, "m" | "M")
+                    && self.workspace_screen.get() == "ARRANGE"
+                    && !self.show_spotlight.get()
+                    && !self.close_confirm.get()
+                {
+                    self.open_marker_rename_dialog();
                     return true;
                 }
             }
@@ -17427,6 +17775,40 @@ impl App for HirariAmeApp {
             && !self.close_confirm.get()
         {
             let _ = self.auto_crossfade_selected_clips_keyboard();
+            return true;
+        }
+        // Alt+Shift+PageUp/PageDown in ARRANGE (outside AUTO): sets the
+        // selected audio clips' fade in to the playhead or fade out from it.
+        if modifiers.alt
+            && modifiers.shift
+            && !modifiers.control
+            && !modifiers.super_key
+            && matches!(key, "Named(PageUp)" | "Named(PageDown)")
+            && self.workspace_screen.get() == "ARRANGE"
+            && !self.auto_mode.get()
+            && !self.show_spotlight.get()
+            && !self.close_confirm.get()
+        {
+            let _ = self.set_selected_clip_fade_at_playhead_action(key == "Named(PageUp)");
+            return true;
+        }
+        // Alt+Shift+[ / ] in ARRANGE (outside AUTO): trims the selected
+        // audio clips' start or end edge to the playhead position.
+        if modifiers.alt
+            && modifiers.shift
+            && !modifiers.control
+            && !modifiers.super_key
+            && matches!(
+                key,
+                "[" | "]" | "{" | "}" | "Named(BracketLeft)" | "Named(BracketRight)"
+            )
+            && self.workspace_screen.get() == "ARRANGE"
+            && !self.auto_mode.get()
+            && !self.show_spotlight.get()
+            && !self.close_confirm.get()
+        {
+            let trim_start = matches!(key, "[" | "{" | "Named(BracketLeft)");
+            let _ = self.trim_selected_clips_at_playhead_keyboard(trim_start);
             return true;
         }
         // Alt+Shift+Left/Right in ARRANGE (outside AUTO): slips the
@@ -19096,6 +19478,21 @@ mod canvas_draw_error_tests {
 #[cfg(test)]
 mod keyboard_shortcut_tests {
     use super::*;
+
+    fn menu_has(
+        table: &[(String, Vec<ame_ui::view::ContextMenuItem>)],
+        menu: &str,
+        id: &str,
+    ) -> bool {
+        fn contains(items: &[ame_ui::view::ContextMenuItem], id: &str) -> bool {
+            items
+                .iter()
+                .any(|item| item.action_id == id || contains(&item.submenu, id))
+        }
+        table
+            .iter()
+            .any(|(name, items)| name == menu && contains(items, id))
+    }
     use std::rc::Rc;
 
     fn press(app: &mut HirariAmeApp, key: &str, modifiers: KeyModifiers) -> bool {
@@ -20318,10 +20715,7 @@ mod keyboard_shortcut_tests {
         assert_eq!(added.end_beat, Some(8.0));
         let table = HirariAmeApp::build_menu_table(&app.menu_snapshot());
         assert!(
-            table.iter().any(|(name, items)| name == "Arrange"
-                && items
-                    .iter()
-                    .any(|item| item.action_id == "arrange.add_marker_range")),
+            menu_has(&table, "Arrange", "arrange.add_marker_range"),
             "Arrange menu must carry arrange.add_marker_range"
         );
         app.playhead_beats.set(2.0);
@@ -21901,10 +22295,7 @@ mod keyboard_shortcut_tests {
         };
         let table = HirariAmeApp::build_menu_table(&app.menu_snapshot());
         assert!(
-            table.iter().any(|(name, items)| name == "Arrange"
-                && items
-                    .iter()
-                    .any(|item| item.action_id == "arrange.add_marker_range_selection")),
+            menu_has(&table, "Arrange", "arrange.add_marker_range_selection"),
             "Arrange menu must carry arrange.add_marker_range_selection"
         );
         assert!(press(&mut app, "L", shift));
@@ -25272,6 +25663,21 @@ mod shell_ux_tests {
         });
     }
 
+    fn menu_has(
+        table: &[(String, Vec<ame_ui::view::ContextMenuItem>)],
+        menu: &str,
+        id: &str,
+    ) -> bool {
+        fn contains(items: &[ame_ui::view::ContextMenuItem], id: &str) -> bool {
+            items
+                .iter()
+                .any(|item| item.action_id == id || contains(&item.submenu, id))
+        }
+        table
+            .iter()
+            .any(|(name, items)| name == menu && contains(items, id))
+    }
+
     fn write_sine_wav(path: &std::path::Path, frequency: f64, frames: u32) {
         let sample_rate = 48_000.0_f64;
         let mut wav = Vec::with_capacity(44 + frames as usize * 2);
@@ -25587,11 +25993,7 @@ mod shell_ux_tests {
         let mut app = create_app(&context, None, None);
         let snapshot = app.menu_snapshot();
         let table = HirariAmeApp::build_menu_table(&snapshot);
-        let has = |section: &str, id: &str| {
-            table.iter().any(|(name, items)| {
-                name == section && items.iter().any(|item| item.action_id == id)
-            })
-        };
+        let has = |section: &str, id: &str| menu_has(&table, section, id);
         for id in [
             "edit.select_all",
             "edit.duplicate",
@@ -26623,6 +27025,32 @@ mod shell_ux_tests {
             "one undo restores the previous fade out"
         );
         assert!((fades(&app).0 - 0.25).abs() < 0.01);
+        let alt_shift = KeyModifiers {
+            alt: true,
+            shift: true,
+            ..Default::default()
+        };
+        app.playhead_beats
+            .set(f64::from(clip_start) + f64::from(clip_len) * 0.5);
+        assert!(press(&mut app, "Named(PageUp)", alt_shift));
+        assert_eq!(app.status.get(), "CLIP FADE IN 50% TO PLAYHEAD");
+        assert!((fades(&app).0 - 0.5).abs() < 0.01);
+        assert!(press(&mut app, "Named(PageDown)", alt_shift));
+        assert_eq!(app.status.get(), "CLIP FADE OUT 50% FROM PLAYHEAD");
+        assert!((fades(&app).1 - 0.5).abs() < 0.01);
+        core.undo();
+        app.refresh_arrange_state(&core);
+        assert!(
+            fades(&app).1.abs() < 1.0e-4,
+            "one undo restores the shortcut fade out"
+        );
+        assert!((fades(&app).0 - 0.5).abs() < 0.01);
+        core.undo();
+        app.refresh_arrange_state(&core);
+        assert!(
+            (fades(&app).0 - 0.25).abs() < 0.01,
+            "a second undo restores the fade in"
+        );
         app.playhead_beats
             .set(f64::from(clip_start) + f64::from(clip_len) + 5.0);
         invoke(&mut app, "arrange.fade_in_to_playhead");
@@ -27111,6 +27539,251 @@ mod shell_ux_tests {
     }
 
     #[test]
+    fn alt_shift_brackets_trim_selected_clip_edges_to_playhead_and_undo() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.apply_audio_config(48_000, 512));
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        let path = std::env::temp_dir().join(format!(
+            "hirari-trim-playhead-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        write_sine_wav(&path, 220.0, 48_000);
+        assert!(core.add_region_at_beat(track, path.to_str().expect("path"), 0.0));
+        app.refresh_arrange_state(&core);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        let clip_state = |app: &HirariAmeApp| {
+            app.tracks.with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|candidate| candidate.id == track)
+                    .and_then(|candidate| candidate.clips.first())
+                    .map(|clip| {
+                        (
+                            clip.id,
+                            clip.start_beat,
+                            clip.length_beats,
+                            clip.trim_start,
+                            clip.trim_end,
+                        )
+                    })
+            })
+        };
+        let (clip_id, start, len, trim_start, trim_end) =
+            clip_state(&app).expect("seeded region must publish a clip");
+        assert!(trim_start.abs() < 1.0e-4);
+        assert!((trim_end - 1.0).abs() < 1.0e-4);
+        app.selected_clip.set(Some((track, clip_id)));
+        app.refresh_arrange_state(&core);
+        let table = HirariAmeApp::build_menu_table(&app.menu_snapshot());
+        for id in [
+            "arrange.trim_clip_start_at_playhead",
+            "arrange.trim_clip_end_at_playhead",
+        ] {
+            assert!(
+                menu_has(&table, "Arrange", id),
+                "Arrange menu must carry {id}"
+            );
+        }
+        let alt_shift = KeyModifiers {
+            alt: true,
+            shift: true,
+            ..Default::default()
+        };
+        app.playhead_beats
+            .set(f64::from(start) + f64::from(len) * 0.25);
+        assert!(press(&mut app, "[", alt_shift));
+        assert_eq!(app.status.get(), "CLIP START TRIMMED TO PLAYHEAD");
+        let (_, trimmed_start, trimmed_len, new_trim_start, new_trim_end) =
+            clip_state(&app).expect("clip must still exist");
+        assert!(
+            (trimmed_start - (start + len * 0.25)).abs() < 0.05,
+            "start should move to the playhead: {trimmed_start}"
+        );
+        assert!(
+            (trimmed_len - len * 0.75).abs() < 0.05,
+            "length should shrink to the remaining clip: {trimmed_len}"
+        );
+        assert!((new_trim_start - 0.25).abs() < 0.03);
+        assert!((new_trim_end - 1.0).abs() < 0.03);
+        core.undo();
+        app.refresh_arrange_state(&core);
+        let (_, restored_start, restored_len, restored_trim_start, restored_trim_end) =
+            clip_state(&app).expect("clip must exist after undo");
+        assert!((restored_start - start).abs() < 0.002);
+        assert!((restored_len - len).abs() < 0.002);
+        assert!((restored_trim_start - trim_start).abs() < 0.002);
+        assert!((restored_trim_end - trim_end).abs() < 0.002);
+
+        app.playhead_beats
+            .set(f64::from(start) + f64::from(len) * 0.75);
+        assert!(press(&mut app, "]", alt_shift));
+        assert_eq!(app.status.get(), "CLIP END TRIMMED TO PLAYHEAD");
+        let (_, end_start, end_len, end_trim_start, end_trim_end) =
+            clip_state(&app).expect("clip must still exist");
+        assert!((end_start - start).abs() < 0.002);
+        assert!((end_len - len * 0.75).abs() < 0.05);
+        assert!(end_trim_start.abs() < 0.03);
+        assert!((end_trim_end - 0.75).abs() < 0.03);
+        core.undo();
+        app.refresh_arrange_state(&core);
+
+        app.playhead_beats
+            .set(f64::from(start) + f64::from(len) * 0.5);
+        invoke(&mut app, "arrange.trim_clip_end_at_playhead");
+        assert_eq!(app.status.get(), "CLIP END TRIMMED TO PLAYHEAD");
+        let (_, _, _, _, menu_trim_end) = clip_state(&app).expect("clip must still exist");
+        assert!((menu_trim_end - 0.5).abs() < 0.04);
+        core.undo();
+        app.refresh_arrange_state(&core);
+
+        app.playhead_beats
+            .set(f64::from(start) + f64::from(len) + 5.0);
+        assert!(press(&mut app, "]", alt_shift));
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Playhead is outside selected clips")
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn marker_rename_shortcut_overlay_commits_and_validates() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.apply_audio_config(48_000, 512));
+        assert!(core.upsert_marker(1, "Verse A", 4.0, "#646496"));
+        app.markers.set(parse_markers(&core.markers_json()));
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        app.playhead_beats.set(4.0);
+        let table = HirariAmeApp::build_menu_table(&app.menu_snapshot());
+        assert!(
+            menu_has(&table, "Arrange", "arrange.rename_marker"),
+            "Arrange Markers submenu must carry arrange.rename_marker"
+        );
+        let ctrl_alt = KeyModifiers {
+            control: true,
+            alt: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "m", ctrl_alt));
+        assert_eq!(app.marker_rename_target.get(), 1);
+        assert_eq!(app.marker_rename_text.get(), "Verse A");
+        assert_eq!(app.status.get(), "RENAME MARKER");
+        app.modal_fade.set(1.0);
+        app.screen_fade_from.set("ARRANGE".to_owned());
+        app.screen_fade.set(1.0);
+        let viewport = ame_ui::app::Viewport {
+            width: 1440,
+            height: 900,
+        };
+        let mut harness = ame_ui::testing::UiTestHarness::new(app, viewport).unwrap();
+        harness.set_full_bleed(true).unwrap();
+        harness.resize(viewport).unwrap();
+        harness.app_mut().modal_fade.set(1.0);
+        let _ = harness.advance_time_by(std::time::Duration::from_millis(220));
+        let _ = harness.refresh();
+        assert!(
+            harness
+                .find_button_by_action("marker.rename.apply")
+                .is_some(),
+            "marker rename overlay must paint its Apply button"
+        );
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text == "Rename Marker"),
+            "marker rename overlay must paint its title: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "Beat 4.00 · Verse A"),
+            "marker rename overlay must show beat and current label: {texts:?}"
+        );
+        assert!(
+            harness.layout_overflows().is_empty(),
+            "marker rename overlay must fit: {:?}",
+            harness.layout_overflows()
+        );
+        if let Ok(path) = std::env::var("HIRARI_MARKER_RENAME_SHOT") {
+            let _ = harness.render_frame_png(std::path::Path::new(&path));
+        }
+        harness.app_mut().marker_rename_text.set("  ".to_owned());
+        invoke(harness.app_mut(), "marker.rename.apply");
+        assert_eq!(
+            harness.app().transport_feedback.get().as_deref(),
+            Some("Marker name cannot be empty")
+        );
+        assert_eq!(harness.app().marker_rename_target.get(), 1);
+        harness
+            .app_mut()
+            .marker_rename_text
+            .set("Chorus".to_owned());
+        invoke(harness.app_mut(), "marker.rename.apply");
+        assert_eq!(harness.app().marker_rename_target.get(), 0);
+        let renamed = harness
+            .app()
+            .markers
+            .get()
+            .into_iter()
+            .find(|marker| marker.id == 1)
+            .map(|marker| marker.label);
+        assert_eq!(renamed.as_deref(), Some("Chorus"));
+        assert!(
+            harness.app().status.get().contains("MARKER RENAMED"),
+            "marker rename must report success: {}",
+            harness.app().status.get()
+        );
+        core.undo();
+        harness
+            .app_mut()
+            .markers
+            .set(parse_markers(&core.markers_json()));
+        let reverted = harness
+            .app()
+            .markers
+            .get()
+            .into_iter()
+            .find(|marker| marker.id == 1)
+            .map(|marker| marker.label);
+        assert_eq!(reverted.as_deref(), Some("Verse A"));
+        assert!(press(harness.app_mut(), "m", ctrl_alt));
+        assert_eq!(harness.app().marker_rename_target.get(), 1);
+        assert!(press(
+            harness.app_mut(),
+            "Named(Escape)",
+            KeyModifiers::default()
+        ));
+        assert_eq!(harness.app().marker_rename_target.get(), 0);
+        harness.app_mut().playhead_beats.set(20.0);
+        assert!(press(harness.app_mut(), "m", ctrl_alt));
+        assert_eq!(
+            harness.app().transport_feedback.get().as_deref(),
+            Some("No marker at playhead")
+        );
+        assert_eq!(harness.app().marker_rename_target.get(), 0);
+        harness.app_mut().playhead_beats.set(4.0);
+        invoke(harness.app_mut(), "arrange.rename_marker");
+        assert_eq!(harness.app().marker_rename_target.get(), 1);
+        invoke(harness.app_mut(), "marker.rename.cancel");
+        assert_eq!(harness.app().marker_rename_target.get(), 0);
+        harness.app_mut().arrange_locked.set(true);
+        assert!(press(harness.app_mut(), "m", ctrl_alt));
+        assert_eq!(
+            harness.app().transport_feedback.get().as_deref(),
+            Some("Arrange is locked")
+        );
+        assert_eq!(harness.app().marker_rename_target.get(), 0);
+    }
+
+    #[test]
     fn marker_navigation_and_cycle_from_selection_shortcuts() {
         let context = StateContext::default();
         let mut app = create_app(&context, None, None);
@@ -27120,11 +27793,7 @@ mod shell_ux_tests {
         assert!(core.upsert_marker(2, "Chorus", 8.0, "#646496"));
         let snapshot = app.menu_snapshot();
         let table = HirariAmeApp::build_menu_table(&snapshot);
-        let arrange_has = |id: &str| {
-            table.iter().any(|(name, items)| {
-                name == "Arrange" && items.iter().any(|item| item.action_id == id)
-            })
-        };
+        let arrange_has = |id: &str| menu_has(&table, "Arrange", id);
         for id in [
             "arrange.add_marker",
             "arrange.prev_marker",
