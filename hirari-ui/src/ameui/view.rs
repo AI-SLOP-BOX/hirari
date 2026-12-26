@@ -986,6 +986,11 @@ impl HirariAmeApp {
                 "Apply Chord Follow to Selected Track  Alt+Shift+A",
             )
             .disabled(snapshot.selected_track == 0),
+            item(
+                "track.input_monitor_cycle",
+                "Cycle Input Monitor Mode  Alt+Shift+M",
+            )
+            .disabled(snapshot.selected_track == 0),
             item("track.arm_selected", "Record Arm Selected Track  A")
                 .checked(snapshot.selected_track_armed)
                 .disabled(snapshot.selected_track == 0),
@@ -1289,6 +1294,11 @@ impl HirariAmeApp {
             )
             .disabled(!snapshot.auto_mode || snapshot.arrange_locked),
             item(
+                "arrange.auto_delete_at_playhead",
+                "Delete Automation Point at Playhead  Ctrl+Alt+Shift+Backspace",
+            )
+            .disabled(!snapshot.auto_mode || snapshot.arrange_locked),
+            item(
                 "arrange.auto_lane_clear",
                 "Clear Automation Lane  Ctrl+Alt+Shift+L",
             )
@@ -1423,6 +1433,11 @@ impl HirariAmeApp {
                     item(
                         "arrange.marker_nudge_right",
                         "Nudge Marker Right  Ctrl+Alt+Shift+]",
+                    )
+                    .disabled(locked),
+                    item(
+                        "arrange.set_marker_range_start",
+                        "Set Ranged Marker Start to Playhead",
                     )
                     .disabled(locked),
                     item(
@@ -7747,6 +7762,48 @@ impl HirariAmeApp {
     }
 
     /// Arrange > Markers: trims the ranged marker spanning the playhead
+    /// so its range start lands on the playhead beat, keeping the end
+    /// fixed (one undo step).
+    fn set_marker_range_start_at_playhead_action(&self) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let playhead = f64::from(self.playhead_beats.get());
+        let target = self
+            .markers
+            .get()
+            .into_iter()
+            .filter(|marker| {
+                marker
+                    .end_beat
+                    .is_some_and(|end| marker.beat < playhead - 1.0e-3 && playhead < end - 1.0e-3)
+            })
+            .min_by(|a, b| a.beat.total_cmp(&b.beat));
+        let Some(marker) = target else {
+            self.set_transport_feedback("No ranged marker spans the playhead".to_owned());
+            return false;
+        };
+        let Some(end_beat) = marker.end_beat else {
+            return false;
+        };
+        let Some(core) = &self.core else {
+            self.set_transport_feedback("Set marker range FAILED".to_owned());
+            return false;
+        };
+        if !core.move_marker(marker.id, playhead, Some(end_beat)) {
+            self.set_transport_feedback("SET MARKER RANGE REJECTED".to_owned());
+            return false;
+        }
+        self.markers.set(parse_markers(&core.markers_json()));
+        self.status.set(format!(
+            "MARKER {} {:.2}..{:.2}",
+            marker.label, playhead, end_beat
+        ));
+        true
+    }
+
+    /// Arrange > Markers: trims the ranged marker spanning the playhead
     /// so its range end lands on the playhead beat (one undo step).
     fn set_marker_range_end_at_playhead_action(&self) -> bool {
         if self.arrange_locked.get() {
@@ -8786,6 +8843,88 @@ impl HirariAmeApp {
     /// Ctrl/Cmd+Alt+N in ARRANGE automation mode / Arrange menu:
     /// inserts a point at the playhead with the lane interpolated value,
     /// selects it, and commits one undo entry.
+    /// Ctrl/Cmd+Alt+Shift+Backspace in ARRANGE automation mode and Arrange
+    /// menu: removes the active-lane automation point sitting exactly on
+    /// the playhead (one undo step).
+    fn delete_automation_point_at_playhead_action(&self) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let Some(core) = &self.core else {
+            self.set_transport_feedback("Automation edit FAILED".to_owned());
+            return false;
+        };
+        let track_id = self.auto_track.get();
+        let lane = self.auto_lane.get();
+        if track_id == 0 {
+            self.set_transport_feedback("No automation lane selected".to_owned());
+            return false;
+        }
+        let beat = f64::from(self.playhead_beats.get().max(0.0));
+        let tracks = self.tracks.get();
+        let Some(track) = tracks.iter().find(|track| track.id == track_id) else {
+            self.set_transport_feedback("No automation lane selected".to_owned());
+            return false;
+        };
+        let mut plugin_lane: Option<(u32, u32)> = None;
+        let mut points: Vec<crate::ui_shared::arrange_model::AutomationPoint> = match lane {
+            0 => track.volume_automation.clone(),
+            1 => track.pan_automation.clone(),
+            lane_index => {
+                let Some(lane_data) = track.plugin_automation.get((lane_index - 2) as usize) else {
+                    self.set_transport_feedback("No automation lane selected".to_owned());
+                    return false;
+                };
+                plugin_lane = Some((lane_data.plugin_index, lane_data.parameter_id));
+                lane_data.points.clone()
+            }
+        };
+        let Some(index) = points
+            .iter()
+            .position(|point| (f64::from(point.beat) - beat).abs() < 1.0e-3)
+        else {
+            self.status
+                .set("NO AUTOMATION POINT AT PLAYHEAD".to_owned());
+            return true;
+        };
+        let removed_beat = points[index].beat;
+        points.remove(index);
+        let native = crate::ui_shared::arrange_model::pack_automation_points(&points, |beat| {
+            core.beats_to_samples(beat) as f64
+        });
+        core.begin_undo_transaction("Delete Automation Point");
+        let accepted = if let Some((plugin_index, parameter_id)) = plugin_lane {
+            core.set_plugin_automation(track_id, plugin_index, parameter_id, native)
+        } else {
+            core.set_automation_data(track_id, lane, native)
+        };
+        if engine_checked(accepted, "Automation edit", |msg| {
+            self.set_transport_feedback(msg)
+        }) {
+            let ended = end_undo_checked(core, "Delete automation point", |msg| {
+                self.set_transport_feedback(msg)
+            });
+            self.tracks.set(HirariAmeApp::read_arrange_tracks(core));
+            self.auto_point.set(None);
+            self.auto_points.set(Vec::new());
+            if ended {
+                self.status
+                    .set(format!("AUTOMATION POINT DELETED @ {removed_beat:.2}"));
+            }
+            ended
+        } else {
+            abort_undo_checked(core, "Automation edit", |msg| {
+                let current = self.transport_feedback.get();
+                self.transport_feedback.set(Some(match current {
+                    Some(existing) => format!("{existing} · UNDO ABORT FAILED"),
+                    None => msg,
+                }));
+            });
+            false
+        }
+    }
+
     fn add_automation_point_at_playhead_action(&self) -> bool {
         if self.arrange_locked.get() {
             self.set_transport_feedback("Arrange is locked".to_owned());
@@ -16532,6 +16671,9 @@ impl App for HirariAmeApp {
                 }
                 "mix.reset_volume_selected" => self.reset_selected_mixer_volume(),
                 "mix.reset_pan_selected" => self.reset_selected_mixer_pan(),
+                "track.input_monitor_cycle" => {
+                    let _ = self.cycle_selected_track_monitor_keyboard();
+                }
                 "track.arm_selected" => self.toggle_selected_track_arm(),
                 "track.phase_selected" => self.toggle_selected_track_phase(),
                 "mix.center_selected" => self.on_mixer_header_action(
@@ -16690,6 +16832,9 @@ impl App for HirariAmeApp {
                 "arrange.auto_add_point" => {
                     let _ = self.add_automation_point_at_playhead_action();
                 }
+                "arrange.auto_delete_at_playhead" => {
+                    let _ = self.delete_automation_point_at_playhead_action();
+                }
                 "arrange.auto_lane_clear" => {
                     let _ = self.clear_auto_lane_keyboard();
                 }
@@ -16762,6 +16907,9 @@ impl App for HirariAmeApp {
                 }
                 "arrange.marker_nudge_right" => {
                     let _ = self.nudge_marker_at_playhead_keyboard(1.0);
+                }
+                "arrange.set_marker_range_start" => {
+                    let _ = self.set_marker_range_start_at_playhead_action();
                 }
                 "arrange.set_marker_range_end" => {
                     let _ = self.set_marker_range_end_at_playhead_action();
@@ -17265,6 +17413,16 @@ impl App for HirariAmeApp {
                 && !self.close_confirm.get()
             {
                 let _ = self.delete_mix_snapshot_keyboard();
+                return true;
+            }
+            if modifiers.shift
+                && matches!(key, "Named(Backspace)")
+                && self.workspace_screen.get() == "ARRANGE"
+                && self.auto_mode.get()
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let _ = self.delete_automation_point_at_playhead_action();
                 return true;
             }
             // MIDI editor: Ctrl+Alt+Shift+,/. transposes selected notes
@@ -18705,6 +18863,20 @@ impl App for HirariAmeApp {
             && !self.close_confirm.get()
         {
             self.open_selected_clip_rename_dialog();
+            return true;
+        }
+        // Alt+Shift+M in ARRANGE/MIXER: cycles the selected track's input
+        // monitor mode (AUTO -> IN -> OFF).
+        if modifiers.alt
+            && modifiers.shift
+            && !modifiers.control
+            && !modifiers.super_key
+            && matches!(key, "m" | "M")
+            && matches!(self.workspace_screen.get().as_str(), "ARRANGE" | "MIXER")
+            && !self.show_spotlight.get()
+            && !self.close_confirm.get()
+        {
+            let _ = self.cycle_selected_track_monitor_keyboard();
             return true;
         }
         // Alt+Shift+K in ARRANGE/MIDI: cycles the color of the marker
@@ -22676,6 +22848,25 @@ mod keyboard_shortcut_tests {
         app.piano_track.set(0);
         assert!(press(&mut app, "m", combo));
         assert_eq!(app.status.get(), "No track selected");
+        app.workspace_screen.set("ARRANGE".to_owned());
+        app.piano_track.set(track);
+        let table = HirariAmeApp::build_menu_table(&app.menu_snapshot());
+        assert!(
+            menu_has(&table, "Track", "track.input_monitor_cycle"),
+            "Track menu must carry track.input_monitor_cycle"
+        );
+        let alt_shift = KeyModifiers {
+            alt: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "m", alt_shift));
+        assert_eq!(app.status.get(), "INPUT MONITOR IN");
+        assert_eq!(core.track_input_monitor_mode(track), Some(1));
+        assert!(press(&mut app, "m", alt_shift));
+        assert_eq!(app.status.get(), "INPUT MONITOR OFF");
+        assert!(press(&mut app, "m", alt_shift));
+        assert_eq!(app.status.get(), "INPUT MONITOR AUTO");
     }
 
     #[test]
@@ -28711,6 +28902,7 @@ mod shell_ux_tests {
         for id in [
             "arrange.marker_nudge_left",
             "arrange.marker_nudge_right",
+            "arrange.set_marker_range_start",
             "arrange.set_marker_range_end",
             "arrange.clear_marker_range",
         ] {
@@ -28759,6 +28951,17 @@ mod shell_ux_tests {
         assert!((restored.beat - 8.0).abs() < 0.02);
         assert!((restored.end_beat.unwrap_or(0.0) - 12.0).abs() < 0.02);
 
+        app.playhead_beats.set(10.0);
+        invoke(&mut app, "arrange.set_marker_range_start");
+        assert_eq!(app.status.get(), "MARKER Chorus 10.00..12.00");
+        let shifted = marker(&app, 2);
+        assert!((shifted.beat - 10.0).abs() < 0.02);
+        assert!((shifted.end_beat.unwrap_or(0.0) - 12.0).abs() < 0.02);
+        core.undo();
+        app.markers.set(parse_markers(&core.markers_json()));
+        let restored_start = marker(&app, 2);
+        assert!((restored_start.beat - 8.0).abs() < 0.02);
+        assert!((restored_start.end_beat.unwrap_or(0.0) - 12.0).abs() < 0.02);
         app.playhead_beats.set(10.0);
         invoke(&mut app, "arrange.set_marker_range_end");
         assert_eq!(app.status.get(), "MARKER Chorus 8.00..10.00");
@@ -29163,6 +29366,60 @@ mod shell_ux_tests {
             Some("No clip selected")
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn automation_delete_point_at_playhead_shortcut_and_undo() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        let mut native = Vec::new();
+        for (beat, value, curve) in [(0.0, 0.5, 0.0), (2.0, 1.0, 0.0), (4.0, 0.7, 0.0)] {
+            native.extend_from_slice(&[core.beats_to_samples(beat) as f64, value, curve]);
+        }
+        assert!(core.set_automation_data(track, 0, native));
+        app.refresh_arrange_state(&core);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        app.auto_mode.set(true);
+        app.auto_track.set(track);
+        app.auto_lane.set(0);
+        let table = HirariAmeApp::build_menu_table(&app.menu_snapshot());
+        assert!(
+            menu_has(&table, "Arrange", "arrange.auto_delete_at_playhead"),
+            "Arrange menu must carry arrange.auto_delete_at_playhead"
+        );
+        let lane_len = |app: &HirariAmeApp| {
+            app.tracks.with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|candidate| candidate.id == track)
+                    .map(|candidate| candidate.volume_automation.len())
+                    .unwrap_or(0)
+            })
+        };
+        let combo = KeyModifiers {
+            control: true,
+            alt: true,
+            shift: true,
+            ..Default::default()
+        };
+        app.playhead_beats.set(2.0);
+        assert!(press(&mut app, "Named(Backspace)", combo));
+        assert_eq!(app.status.get(), "AUTOMATION POINT DELETED @ 2.00");
+        assert_eq!(lane_len(&app), 2);
+        core.undo();
+        app.refresh_arrange_state(&core);
+        assert_eq!(lane_len(&app), 3);
+        app.playhead_beats.set(3.0);
+        assert!(press(&mut app, "Named(Backspace)", combo));
+        assert_eq!(app.status.get(), "NO AUTOMATION POINT AT PLAYHEAD");
+        app.playhead_beats.set(4.0);
+        invoke(&mut app, "arrange.auto_delete_at_playhead");
+        assert_eq!(app.status.get(), "AUTOMATION POINT DELETED @ 4.00");
+        assert_eq!(lane_len(&app), 2);
     }
 
     #[test]
