@@ -1474,6 +1474,25 @@ impl HirariAmeApp {
                 ],
             ),
             item("transport.loop_toggle", "Cycle").checked(snapshot.loop_enabled),
+            Item::submenu(
+                "Punch & Cycle",
+                vec![
+                    item("arrange.cycle_from_punch", "Cycle from Punch Locators")
+                        .disabled(snapshot.arrange_locked),
+                    item("arrange.punch_from_cycle", "Set Punch Locators from Cycle")
+                        .disabled(snapshot.arrange_locked),
+                    item(
+                        "arrange.punch_from_selection",
+                        "Set Punch Locators from Selection",
+                    )
+                    .disabled(
+                        snapshot.arrange_locked
+                            || !(snapshot.has_selected_clip
+                                || snapshot.has_midi_selection
+                                || (snapshot.auto_mode && snapshot.has_auto_selection)),
+                    ),
+                ],
+            ),
         ];
         let mix = vec![
             item("workspace.mixer", "Show Mixer").checked(snapshot.workspace_screen == "MIXER"),
@@ -7600,6 +7619,97 @@ impl HirariAmeApp {
             self.set_transport_feedback("Add marker range FAILED".to_owned());
             false
         }
+    }
+
+    /// Arrange menu: copies the cycle range onto the independent punch
+    /// locators in samples, keeping the current punch on/off state. A
+    /// missing/empty cycle reports Set a cycle range first.
+    fn set_punch_from_cycle_action(&self) -> bool {
+        let Some(core) = &self.core else {
+            self.set_transport_feedback("Set punch range FAILED".to_owned());
+            return false;
+        };
+        let start = core.cycle_start_sample();
+        let end = core.cycle_end_sample();
+        if end <= start {
+            self.set_transport_feedback("Set a cycle range first".to_owned());
+            return false;
+        }
+        if core.set_punch_points(Some(start), Some(end), core.is_punch_enabled()) {
+            self.set_transport_feedback(format!("Punch in {start} · out {end}"));
+            true
+        } else {
+            self.set_transport_feedback("Set punch range FAILED".to_owned());
+            false
+        }
+    }
+
+    /// Arrange menu: sets the punch locators to the bounds of the
+    /// current keyboard selection (selected clips, MIDI notes or
+    /// automation points), keeping the punch on/off state.
+    fn set_punch_from_selection_action(&self) -> bool {
+        let (start, end) = match self.selection_bounds_for_range() {
+            Ok(bounds) => bounds,
+            Err(message) => {
+                self.set_transport_feedback(message.to_owned());
+                return false;
+            }
+        };
+        if !(start.is_finite() && end.is_finite()) || end <= start + 1.0e-4 {
+            self.set_transport_feedback("No selection range".to_owned());
+            return false;
+        }
+        let Some(core) = &self.core else {
+            self.set_transport_feedback("Set punch range FAILED".to_owned());
+            return false;
+        };
+        let start_sample = core.beats_to_samples(f64::from(start.max(0.0)));
+        let end_sample = core.beats_to_samples(f64::from(end.max(0.0)));
+        if end_sample <= start_sample {
+            self.set_transport_feedback("No selection range".to_owned());
+            return false;
+        }
+        if core.set_punch_points(
+            Some(start_sample),
+            Some(end_sample),
+            core.is_punch_enabled(),
+        ) {
+            self.set_transport_feedback(format!("Punch in {start_sample} · out {end_sample}"));
+            true
+        } else {
+            self.set_transport_feedback("Set punch range FAILED".to_owned());
+            false
+        }
+    }
+
+    /// Arrange menu: engages the transport cycle over the independent
+    /// punch locators (enabling the loop and refreshing the local brace
+    /// mirror), mirroring the cycle-to-punch direction.
+    fn set_cycle_from_punch_action(&self) -> bool {
+        let Some(core) = &self.core else {
+            self.set_transport_feedback("Set loop range FAILED".to_owned());
+            return false;
+        };
+        let (Some(start), Some(end)) = (core.punch_start_sample(), core.punch_end_sample()) else {
+            self.set_transport_feedback("Set punch in and out first".to_owned());
+            return false;
+        };
+        if end <= start {
+            self.set_transport_feedback("Set punch in and out first".to_owned());
+            return false;
+        }
+        if !core.set_cycle_range(start, end, true) {
+            self.set_transport_feedback("Set loop range FAILED".to_owned());
+            return false;
+        }
+        let start_beat = core.samples_to_beats(start);
+        let end_beat = core.samples_to_beats(end);
+        self.loop_enabled.set(true);
+        self.cycle_start_beats.set(start_beat as f32);
+        self.cycle_end_beats.set(end_beat as f32);
+        self.status
+            .set(format!("CYCLE RANGE {start_beat:.2}–{end_beat:.2}"));
+        true
     }
 
     /// Ctrl/Cmd+Alt+Shift+O / Arrange menu: cycles the automation record
@@ -17006,6 +17116,15 @@ impl App for HirariAmeApp {
                 }
                 "arrange.cycle_from_selection" => {
                     let _ = self.set_cycle_from_selection_action();
+                }
+                "arrange.cycle_from_punch" => {
+                    let _ = self.set_cycle_from_punch_action();
+                }
+                "arrange.punch_from_cycle" => {
+                    let _ = self.set_punch_from_cycle_action();
+                }
+                "arrange.punch_from_selection" => {
+                    let _ = self.set_punch_from_selection_action();
                 }
                 "browser.search.clear" | "library.clear" => {
                     self.library_query.set(String::new());
@@ -29286,6 +29405,120 @@ mod shell_ux_tests {
         assert_eq!(
             app.transport_feedback.get().as_deref(),
             Some("No cycle range")
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn punch_locators_from_cycle_selection_and_cycle_from_punch_menu() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.apply_audio_config(48_000, 512));
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        let path = std::env::temp_dir().join(format!(
+            "hirari-punch-range-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        write_sine_wav(&path, 220.0, 48_000);
+        assert!(core.add_region_at_beat(track, path.to_str().expect("path"), 2.0));
+        app.refresh_arrange_state(&core);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        let table = HirariAmeApp::build_menu_table(&app.menu_snapshot());
+        for id in [
+            "arrange.punch_from_cycle",
+            "arrange.punch_from_selection",
+            "arrange.cycle_from_punch",
+        ] {
+            assert!(
+                menu_has(&table, "Arrange", id),
+                "Arrange menu must carry {id}"
+            );
+        }
+
+        // No cycle range yet: the action refuses with feedback.
+        invoke(&mut app, "arrange.punch_from_cycle");
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Set a cycle range first")
+        );
+
+        // Cycle -> punch keeps an armed punch state and copies the samples.
+        let cycle_start = core.beats_to_samples(2.0);
+        let cycle_end = core.beats_to_samples(6.0);
+        assert!(core.set_cycle_range(cycle_start, cycle_end, true));
+        assert!(core.set_punch_points(
+            Some(core.beats_to_samples(1.0)),
+            Some(core.beats_to_samples(1.5)),
+            true,
+        ));
+        invoke(&mut app, "arrange.punch_from_cycle");
+        assert_eq!(core.punch_start_sample(), Some(cycle_start));
+        assert_eq!(core.punch_end_sample(), Some(cycle_end));
+        assert!(core.is_punch_enabled());
+        assert!(
+            app.transport_feedback
+                .get()
+                .unwrap_or_default()
+                .starts_with("Punch in "),
+            "punch feedback must name the locators: {:?}",
+            app.transport_feedback.get()
+        );
+        assert!(core.set_punch_points(None, None, false));
+
+        // Punch -> cycle enables the loop and refreshes the local brace.
+        let punch_start = core.beats_to_samples(3.0);
+        let punch_end = core.beats_to_samples(5.0);
+        assert!(core.set_punch_points(Some(punch_start), Some(punch_end), false));
+        invoke(&mut app, "arrange.cycle_from_punch");
+        assert!(core.is_loop_enabled());
+        assert!(app.loop_enabled.get());
+        assert_eq!(core.cycle_start_sample(), punch_start);
+        assert_eq!(core.cycle_end_sample(), punch_end);
+        assert!((app.cycle_start_beats.get() - 3.0).abs() < 0.01);
+        assert!((app.cycle_end_beats.get() - 5.0).abs() < 0.01);
+        assert!(app.status.get().starts_with("CYCLE RANGE"));
+        assert!(core.set_punch_points(None, None, false));
+        invoke(&mut app, "arrange.cycle_from_punch");
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Set punch in and out first")
+        );
+
+        // Selection -> punch spans the selected clip.
+        let (clip_id, clip_start, clip_len) = app
+            .tracks
+            .with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|candidate| candidate.id == track)
+                    .and_then(|candidate| candidate.clips.first())
+                    .map(|clip| (clip.id, clip.start_beat, clip.length_beats))
+            })
+            .expect("seeded clip must exist");
+        app.selected_clip.set(Some((track, clip_id)));
+        app.refresh_arrange_state(&core);
+        invoke(&mut app, "arrange.punch_from_selection");
+        assert_eq!(
+            core.punch_start_sample(),
+            Some(core.beats_to_samples(f64::from(clip_start)))
+        );
+        assert_eq!(
+            core.punch_end_sample(),
+            Some(core.beats_to_samples(f64::from(clip_start + clip_len)))
+        );
+        app.selected_clip.set(None);
+        app.refresh_arrange_state(&core);
+        invoke(&mut app, "arrange.punch_from_selection");
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("No clip selected")
         );
         let _ = std::fs::remove_file(&path);
     }
