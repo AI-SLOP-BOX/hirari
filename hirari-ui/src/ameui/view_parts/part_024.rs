@@ -1,0 +1,445 @@
+(|| {
+
+                    // Harmonic toggle (batch 519): same button and
+                    // semantics as the piano-roll toolbar's.
+                    {
+                        let harmonic_core = self.core.clone();
+                        let harmonic_notes = self.piano_notes.clone();
+                        let harmonic_selected = self.selected_note.clone();
+                        let harmonic_multi = self.selected_notes.clone();
+                        let harmonic_track = self.piano_track.clone();
+                        let harmonic_locked = self.arrange_locked.clone();
+                        let harmonic_feedback = self.transport_feedback.clone();
+                        let harmonic_status = self.status.clone();
+                        notation_voice_views.push(
+                            ButtonView::new("HARMONIC")
+                                .small()
+                                .secondary()
+                                .tooltip("Mark the selected note(s) on this track as harmonic (diamond heads; press again to clear; one undo entry)")
+                                .action_id("notation.toggle_harmonic")
+                                .on_press(move |_| {
+                                    let Some(core) = &harmonic_core else { return };
+                                    crate::ameui::shell::draw_piano::toggle_harmonic_on_selected_notes(
+                                        core,
+                                        &harmonic_notes,
+                                        &harmonic_selected,
+                                        &harmonic_multi,
+                                        &harmonic_track,
+                                        &harmonic_locked,
+                                        &harmonic_feedback,
+                                        &harmonic_status,
+                                    );
+                                })
+                                .into(),
+                        );
+                    }
+                    // Fingering cycler (batch 522): same button
+                    // and semantics as the piano-roll toolbar's.
+                    {
+                        let fingering_core = self.core.clone();
+                        let fingering_notes = self.piano_notes.clone();
+                        let fingering_selected = self.selected_note.clone();
+                        let fingering_multi = self.selected_notes.clone();
+                        let fingering_track = self.piano_track.clone();
+                        let fingering_locked = self.arrange_locked.clone();
+                        let fingering_feedback = self.transport_feedback.clone();
+                        let fingering_status = self.status.clone();
+                        notation_voice_views.push(
+                            ButtonView::new("FINGERING")
+                                .small()
+                                .secondary()
+                                .tooltip("Cycle the fingering digit on the selected note(s) on this track: none, 1, 2, 3, 4, 5 (one undo entry)")
+                                .action_id("notation.cycle_fingering")
+                                .on_press(move |_| {
+                                    let Some(core) = &fingering_core else { return };
+                                    crate::ameui::shell::draw_piano::cycle_fingering_on_selected_notes(
+                                        core,
+                                        &fingering_notes,
+                                        &fingering_selected,
+                                        &fingering_multi,
+                                        &fingering_track,
+                                        &fingering_locked,
+                                        &fingering_feedback,
+                                        &fingering_status,
+                                    );
+                                })
+                                .into(),
+                        );
+                    }
+                    // Let-ring toggle (batch 526): same button and
+                    // semantics as the piano-roll toolbar's.
+                    {
+                        let let_ring_core = self.core.clone();
+                        let let_ring_notes = self.piano_notes.clone();
+                        let let_ring_selected = self.selected_note.clone();
+                        let let_ring_multi = self.selected_notes.clone();
+                        let let_ring_track = self.piano_track.clone();
+                        let let_ring_locked = self.arrange_locked.clone();
+                        let let_ring_feedback = self.transport_feedback.clone();
+                        let let_ring_status = self.status.clone();
+                        notation_voice_views.push(
+                            ButtonView::new("LET RING")
+                                .small()
+                                .secondary()
+                                .tooltip("Mark the selected note(s) on this track with laissez-vibrer arcs (press again to clear; one undo entry)")
+                                .action_id("notation.toggle_let_ring")
+                                .on_press(move |_| {
+                                    let Some(core) = &let_ring_core else { return };
+                                    crate::ameui::shell::draw_piano::toggle_let_ring_on_selected_notes(
+                                        core,
+                                        &let_ring_notes,
+                                        &let_ring_selected,
+                                        &let_ring_multi,
+                                        &let_ring_track,
+                                        &let_ring_locked,
+                                        &let_ring_feedback,
+                                        &let_ring_status,
+                                    );
+                                })
+                                .into(),
+                        );
+                    }
+                    // Slash-head toggle (batch 531): same button
+                    // and semantics as the piano-roll toolbar's.
+                    {
+                        let slash_core = self.core.clone();
+                        let slash_notes = self.piano_notes.clone();
+                        let slash_selected = self.selected_note.clone();
+                        let slash_multi = self.selected_notes.clone();
+                        let slash_track = self.piano_track.clone();
+                        let slash_locked = self.arrange_locked.clone();
+                        let slash_feedback = self.transport_feedback.clone();
+                        let slash_status = self.status.clone();
+                        notation_voice_views.push(
+                            ButtonView::new("SLASH")
+                                .small()
+                                .secondary()
+                                .tooltip("Mark the selected note(s) on this track with slash heads (press again to clear; one undo entry)")
+                                .action_id("notation.toggle_slash_head")
+                                .on_press(move |_| {
+                                    let Some(core) = &slash_core else { return };
+                                    crate::ameui::shell::draw_piano::toggle_slash_head_on_selected_notes(
+                                        core,
+                                        &slash_notes,
+                                        &slash_selected,
+                                        &slash_multi,
+                                        &slash_track,
+                                        &slash_locked,
+                                        &slash_feedback,
+                                        &slash_status,
+                                    );
+                                })
+                                .into(),
+                        );
+                    }
+                    // String-number cycler (batch 532): same
+                    // button and semantics as the piano-roll
+                    // toolbar's.
+                    {
+                        let string_core = self.core.clone();
+                        let string_notes = self.piano_notes.clone();
+                        let string_selected = self.selected_note.clone();
+                        let string_multi = self.selected_notes.clone();
+                        let string_track = self.piano_track.clone();
+                        let string_locked = self.arrange_locked.clone();
+                        let string_feedback = self.transport_feedback.clone();
+                        let string_status = self.status.clone();
+                        notation_voice_views.push(
+                            ButtonView::new("STRING")
+                                .small()
+                                .secondary()
+                                .tooltip("Cycle the string number on the selected note(s) on this track: none, 1, 2, 3, 4, 5, 6 (one undo entry)")
+                                .action_id("notation.cycle_string_number")
+                                .on_press(move |_| {
+                                    let Some(core) = &string_core else { return };
+                                    crate::ameui::shell::draw_piano::cycle_string_number_on_selected_notes(
+                                        core,
+                                        &string_notes,
+                                        &string_selected,
+                                        &string_multi,
+                                        &string_track,
+                                        &string_locked,
+                                        &string_feedback,
+                                        &string_status,
+                                    );
+                                })
+                                .into(),
+                        );
+                    }
+                    // Parenthesized toggle (batch 533): same
+                    // button and semantics as the piano-roll
+                    // toolbar's.
+                    {
+                        let paren_core = self.core.clone();
+                        let paren_notes = self.piano_notes.clone();
+                        let paren_selected = self.selected_note.clone();
+                        let paren_multi = self.selected_notes.clone();
+                        let paren_track = self.piano_track.clone();
+                        let paren_locked = self.arrange_locked.clone();
+                        let paren_feedback = self.transport_feedback.clone();
+                        let paren_status = self.status.clone();
+                        notation_voice_views.push(
+                            ButtonView::new("PAREN")
+                                .small()
+                                .secondary()
+                                .tooltip("Mark the selected note(s) on this track as parenthesized (press again to clear; one undo entry)")
+                                .action_id("notation.toggle_parenthesized")
+                                .on_press(move |_| {
+                                    let Some(core) = &paren_core else { return };
+                                    crate::ameui::shell::draw_piano::toggle_parenthesized_on_selected_notes(
+                                        core,
+                                        &paren_notes,
+                                        &paren_selected,
+                                        &paren_multi,
+                                        &paren_track,
+                                        &paren_locked,
+                                        &paren_feedback,
+                                        &paren_status,
+                                    );
+                                })
+                                .into(),
+                        );
+                    }
+                    let score_export_status = self.status.clone();
+                    let score_export_slot = self.pending_score_export.clone();
+                    let score_export_open = self.score_export_dialog_open.clone();
+                    let score_export_project_open = self.save_dialog_open.clone();
+                    let score_export_png_pdf = self.score_export_pdf.clone();
+                    let score_export_png_all = self.score_export_all_pages.clone();
+                    let score_export_png_vec = self.score_export_vector.clone();
+                    let score_export_button = ButtonView::new("PNG")
+                        .small()
+                        .secondary()
+                        .tooltip("Export the current notation window as a PNG image")
+                        .action_id("notation.export_png")
+                        .on_press(move |_| {
+                            if score_export_open.get() || score_export_project_open.get() {
+                                score_export_status
+                                    .set("SCORE EXPORT: ANOTHER FILE DIALOG IS OPEN".to_owned());
+                                return;
+                            }
+                            score_export_open.set(true);
+                            score_export_png_pdf.set(false);
+                            score_export_png_all.set(false);
+                            score_export_png_vec.set(false);
+                            let dialog = ame_ui::platform::NativeFileDialog::new()
+                                .set_file_name("score.png")
+                                .add_filter("PNG image", &["png"]);
+                            crate::ameui::store_dialog_handle(
+                                &score_export_slot,
+                                dialog.save_file_handle(),
+                            );
+                            score_export_status.set("CHOOSE SCORE PNG DESTINATION".to_owned());
+                        });
+                    let score_pdf_export_status = self.status.clone();
+                    let score_pdf_export_slot = self.pending_score_export.clone();
+                    let score_pdf_export_open = self.score_export_dialog_open.clone();
+                    let score_pdf_export_project_open = self.save_dialog_open.clone();
+                    let score_pdf_export_pdf = self.score_export_pdf.clone();
+                    let score_pdf_export_all = self.score_export_all_pages.clone();
+                    let score_pdf_export_vec = self.score_export_vector.clone();
+                    let score_pdf_export_button =
+                        ButtonView::new("PDF")
+                            .small()
+                            .secondary()
+                            .tooltip(
+                                "Export the current notation window as a printable PDF (raster image, 3x)",
+                            )
+                            .action_id("notation.export_pdf")
+                            .on_press(move |_| {
+                                if score_pdf_export_open.get()
+                                    || score_pdf_export_project_open.get()
+                                {
+                                    score_pdf_export_status.set(
+                                        "SCORE EXPORT: ANOTHER FILE DIALOG IS OPEN"
+                                            .to_owned(),
+                                    );
+                                    return;
+                                }
+                                score_pdf_export_open.set(true);
+                                score_pdf_export_pdf.set(true);
+                                score_pdf_export_all.set(false);
+                                score_pdf_export_vec.set(false);
+                                let dialog =
+                                    ame_ui::platform::NativeFileDialog::new()
+                                        .set_file_name("score.pdf")
+                                        .add_filter("PDF document", &["pdf"]);
+                                crate::ameui::store_dialog_handle(
+                                    &score_pdf_export_slot,
+                                    dialog.save_file_handle(),
+                                );
+                                score_pdf_export_status
+                                    .set("CHOOSE SCORE PDF DESTINATION".to_owned());
+                            });
+                    let score_all_status = self.status.clone();
+                    let score_all_slot = self.pending_score_export.clone();
+                    let score_all_open = self.score_export_dialog_open.clone();
+                    let score_all_project_open = self.save_dialog_open.clone();
+                    let score_all_pdf = self.score_export_pdf.clone();
+                    let score_all_pages = self.score_export_all_pages.clone();
+                    let score_all_vec = self.score_export_vector.clone();
+                    let score_all_button =
+                        ButtonView::new("PDF ALL")
+                            .small()
+                            .secondary()
+                            .tooltip(
+                                "Export the whole score as a multi-page PDF (one window-span page at a time, raster images, 3x)",
+                            )
+                            .action_id("notation.export_pdf_all")
+                            .on_press(move |_| {
+                                if score_all_open.get() || score_all_project_open.get() {
+                                    score_all_status.set(
+                                        "SCORE EXPORT: ANOTHER FILE DIALOG IS OPEN"
+                                            .to_owned(),
+                                    );
+                                    return;
+                                }
+                                score_all_open.set(true);
+                                score_all_pdf.set(true);
+                                score_all_pages.set(true);
+                                score_all_vec.set(false);
+                                let dialog =
+                                    ame_ui::platform::NativeFileDialog::new()
+                                        .set_file_name("score.pdf")
+                                        .add_filter("PDF document", &["pdf"]);
+                                crate::ameui::store_dialog_handle(
+                                    &score_all_slot,
+                                    dialog.save_file_handle(),
+                                );
+                                score_all_status
+                                    .set("CHOOSE SCORE PDF DESTINATION".to_owned());
+                            });
+                    let score_vec_status = self.status.clone();
+                    let score_vec_slot = self.pending_score_export.clone();
+                    let score_vec_open = self.score_export_dialog_open.clone();
+                    let score_vec_project_open = self.save_dialog_open.clone();
+                    let score_vec_pdf = self.score_export_pdf.clone();
+                    let score_vec_all = self.score_export_all_pages.clone();
+                    let score_vec_vector = self.score_export_vector.clone();
+                    let score_vec_button =
+                        ButtonView::new("PDF VEC")
+                            .small()
+                            .secondary()
+                            .tooltip(
+                                "Export the current notation window as a vector PDF (geometry + traced text outlines)",
+                            )
+                            .action_id("notation.export_pdf_vector")
+                            .on_press(move |_| {
+                                if score_vec_open.get() || score_vec_project_open.get() {
+                                    score_vec_status.set(
+                                        "SCORE EXPORT: ANOTHER FILE DIALOG IS OPEN"
+                                            .to_owned(),
+                                    );
+                                    return;
+                                }
+                                score_vec_open.set(true);
+                                score_vec_pdf.set(true);
+                                score_vec_all.set(false);
+                                score_vec_vector.set(true);
+                                let dialog =
+                                    ame_ui::platform::NativeFileDialog::new()
+                                        .set_file_name("score-vector.pdf")
+                                        .add_filter("PDF document", &["pdf"]);
+                                crate::ameui::store_dialog_handle(
+                                    &score_vec_slot,
+                                    dialog.save_file_handle(),
+                                );
+                                score_vec_status
+                                    .set("CHOOSE SCORE PDF DESTINATION".to_owned());
+                            });
+                    let score_vecall_status = self.status.clone();
+                    let score_vecall_slot = self.pending_score_export.clone();
+                    let score_vecall_open = self.score_export_dialog_open.clone();
+                    let score_vecall_project_open = self.save_dialog_open.clone();
+                    let score_vecall_pdf = self.score_export_pdf.clone();
+                    let score_vecall_pages = self.score_export_all_pages.clone();
+                    let score_vecall_vector = self.score_export_vector.clone();
+                    let score_vecall_button =
+                        ButtonView::new("VEC ALL")
+                            .small()
+                            .secondary()
+                            .tooltip(
+                                "Export the whole score as a multi-page vector PDF (geometry + traced text outlines)",
+                            )
+                            .action_id("notation.export_pdf_vector_all")
+                            .on_press(move |_| {
+                                if score_vecall_open.get() || score_vecall_project_open.get() {
+                                    score_vecall_status.set(
+                                        "SCORE EXPORT: ANOTHER FILE DIALOG IS OPEN"
+                                            .to_owned(),
+                                    );
+                                    return;
+                                }
+                                score_vecall_open.set(true);
+                                score_vecall_pdf.set(true);
+                                score_vecall_pages.set(true);
+                                score_vecall_vector.set(true);
+                                let dialog =
+                                    ame_ui::platform::NativeFileDialog::new()
+                                        .set_file_name("score-vector-all.pdf")
+                                        .add_filter("PDF document", &["pdf"]);
+                                crate::ameui::store_dialog_handle(
+                                    &score_vecall_slot,
+                                    dialog.save_file_handle(),
+                                );
+                                score_vecall_status
+                                    .set("CHOOSE SCORE PDF DESTINATION".to_owned());
+                            });
+                    let paper_status = self.status.clone();
+                    let paper_button = ButtonView::new(
+                        crate::ameui::shell::draw_notation::notation_pdf_paper_label(
+                            crate::ameui::shell::draw_notation::notation_view_snapshot()
+                                .pdf_paper,
+                        ),
+                    )
+                    .small()
+                    .secondary()
+                    .tooltip(
+                        "Score PDF paper size (click to cycle A4 landscape / A4 portrait / Letter landscape)",
+                    )
+                    .action_id("notation.pdf_paper_cycle")
+                    .on_press(move |_| {
+                        let index =
+                            crate::ameui::shell::draw_notation::notation_view_cycle_pdf_paper();
+                        paper_status.set(format!(
+                            "SCORE PDF PAPER: {}",
+                            crate::ameui::shell::draw_notation::notation_pdf_paper_label(index)
+                        ));
+                    });
+View::Card(vec![View::VStack(vec![
+                        View::HStack(vec![
+                            icon("note"),
+                            View::Text("MIDI NOTATION".to_owned()),
+                            View::Caption("EDITABLE".to_owned()),
+                            View::Spacer,
+                            scroll_left.into(),
+                            scroll_right.into(),
+                            follow_button,
+                            zoom_button.into(),
+                            key_caption,
+                            View::HStack(key_buttons),
+                        ]),
+                        // Notation editing buttons (voice, articulations,
+                        // repeat sections) get their own wrapping row so
+                        // the crowded header cannot clip trailing controls.
+                        View::Wrap {
+                            item_spacing: 4,
+                            line_spacing: 4,
+                            children: notation_voice_views,
+                        },
+                        // Batch 540: exports ride their own row —
+                        // the crowded notation header ellipsizes
+                        // trailing buttons to unreadable stubs.
+                        View::HStack(vec![
+                            View::Spacer,
+                            View::from(paper_button).frame(Some(84), Some(30)),
+                            View::from(score_export_button).frame(Some(84), Some(30)),
+                            View::from(score_pdf_export_button).frame(Some(84), Some(30)),
+                            View::from(score_all_button).frame(Some(96), Some(30)),
+                            View::from(score_vec_button).frame(Some(96), Some(30)),
+                            View::from(score_vecall_button).frame(Some(96), Some(30)),
+                        ]),
+                        View::canvas("notation").frame(None, Some(260)),
+                    ])])
+    
+})()

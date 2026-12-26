@@ -22,6 +22,8 @@ jobs:
         run: ./scripts/ensure_ameui_stub.sh
       - name: Verify formatting
         run: cargo fmt --all -- --check
+      - name: Audit first-party Rust source line limit (800)
+        run: ./scripts/audit_rust_source_size.sh
       - name: Check release shell syntax
         run: |
           for script in \

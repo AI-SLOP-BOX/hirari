@@ -1,0 +1,676 @@
+
+    use super::*;
+
+    #[test]
+    fn freeze_audio_detailed_distinguishes_completed_and_before_rename() {
+        // Round-35 P3: completed streams report Completed; a cancel
+        // before finish reports FailedBeforeRename and leaves a
+        // pre-existing output byte-identical (the writer's temp is
+        // cleaned, its rename never happens). FailedAfterRename
+        // (post-rename dir-sync failure) has no fault-injection seam
+        // for the parent-dir sync, so it is pinned by construction
+        // (consumed temp detection in finish_with_policy) only.
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let path = std::env::temp_dir().join(format!(
+            "hirari-freeze-audio-outcome-{}-{stamp}.wav",
+            std::process::id()
+        ));
+        let left = vec![0.25f32; 8192];
+        let right = vec![-0.25f32; 8192];
+
+        // Cancel on the first keep_writing call: before any rename.
+        std::fs::write(&path, b"previous-complete-freeze").unwrap();
+        assert_eq!(
+            write_freeze_audio_detailed(&path, 48_000, &left, &right, |_| false),
+            FreezeAudioWrite::FailedBeforeRename
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"previous-complete-freeze",
+            "a before-rename failure must preserve the pre-existing file"
+        );
+        assert!(
+            !write_freeze_audio(&path, 48_000, &left, &right, |_| false),
+            "legacy bool form reports the cancelled stream as false"
+        );
+
+        // Full run completes and replaces the file; the bool legacy
+        // form agrees.
+        assert_eq!(
+            write_freeze_audio_detailed(&path, 48_000, &left, &right, |_| true),
+            FreezeAudioWrite::Completed
+        );
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert!(write_freeze_audio(&path, 48_000, &left, &right, |_| true));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn writes_valid_pcm16_wav_atomically() {
+        let path = std::env::temp_dir().join(format!("hirari-export-{}.wav", std::process::id()));
+        write_wav_pcm16(&path, &[0.0, 0.5, -0.5, 1.0], 48_000, 2).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(&bytes[8..12], b"WAVE");
+        assert_eq!(&bytes[36..40], b"data");
+        assert_eq!(bytes.len(), 52);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn writes_valid_wave64_float_with_64_bit_chunk_sizes() {
+        let path = std::env::temp_dir().join(format!("hirari-export-{}.w64", std::process::id()));
+        write_wave64_float32(&path, &[0.0, 0.5, -0.5, 1.0], 48_000, 2).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(&bytes[24..28], b"WAVE");
+        assert_eq!(
+            u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
+            bytes.len() as u64
+        );
+        assert_eq!(&bytes[40..44], b"fmt ");
+        assert_eq!(&bytes[80..84], b"data");
+        assert_eq!(u64::from_le_bytes(bytes[96..104].try_into().unwrap()), 40);
+        assert_eq!(bytes.len(), 120);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn wave64_float_writer_round_trips_through_reader() {
+        let path = std::env::temp_dir().join(format!(
+            "hirari-export-roundtrip-{}.w64",
+            std::process::id()
+        ));
+        let source = vec![0.0, 0.5, -0.5, 1.0];
+        write_wave64_float32(&path, &source, 96_000, 2).unwrap();
+        let (rate, channels, decoded) = read_wave64_float32(&path).unwrap();
+        assert_eq!(rate, 96_000);
+        assert_eq!(channels, 2);
+        assert_eq!(decoded, source);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn wave64_reader_rejects_oversized_files_before_loading() {
+        let path = std::env::temp_dir().join(format!(
+            "hirari-export-oversized-{}.w64",
+            std::process::id()
+        ));
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(513 * 1024 * 1024 + 1).unwrap();
+        assert_eq!(
+            read_wave64_float32(&path),
+            Err(WavExportError::FileTooLarge)
+        );
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn writes_pcm24_and_pcm32_headers_and_payloads() {
+        for bit_depth in [24, 32] {
+            let path = std::env::temp_dir().join(format!(
+                "hirari-export-{}-{}.wav",
+                std::process::id(),
+                bit_depth
+            ));
+            write_wav_pcm(&path, &[0.0, 0.5, -0.5, 1.0], 48_000, 2, bit_depth).unwrap();
+            let bytes = fs::read(&path).unwrap();
+            assert_eq!(&bytes[0..4], b"RIFF");
+            assert_eq!(u16::from_le_bytes([bytes[34], bytes[35]]), bit_depth as u16);
+            assert_eq!(bytes.len(), 44 + 4 * (bit_depth as usize / 8));
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn preserves_interleaved_channel_order_for_multichannel_export() {
+        let path = std::env::temp_dir().join(format!(
+            "hirari-export-multichannel-{}-{}.wav",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        // Two frames in explicit L/R/C order. The payload must remain
+        // interleaved in that order rather than being silently downmixed.
+        write_wav_pcm16(&path, &[0.25, -0.25, 0.5, -0.5, 0.75, -0.75], 48_000, 3).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(u16::from_le_bytes([bytes[22], bytes[23]]), 3);
+        assert_eq!(u16::from_le_bytes([bytes[32], bytes[33]]), 6);
+        let payload = &bytes[44..];
+        let samples: Vec<i16> = payload
+            .chunks_exact(2)
+            .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
+            .collect();
+        assert_eq!(samples, vec![8192, -8192, 16384, -16384, 24575, -24575]);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn rejects_invalid_export_input() {
+        let path = std::env::temp_dir().join("hirari-invalid-export.wav");
+        assert_eq!(
+            write_wav_pcm16(&path, &[0.0, f32::NAN], 48_000, 1),
+            Err(WavExportError::NonFiniteSample)
+        );
+        assert_eq!(
+            write_wav_pcm16(&path, &[0.0], 48_000, 2),
+            Err(WavExportError::IncompleteFrame)
+        );
+        assert_eq!(
+            write_wav_pcm16(&path, &[], 48_000, 2),
+            Err(WavExportError::EmptyBuffer)
+        );
+        assert_eq!(
+            export_interleaved_buffer_to_wav(&path, &[0.0, 0.0], 48_000, 2, false),
+            Err(WavExportError::RendererNotConnected)
+        );
+        assert_eq!(
+            export_interleaved_buffer_to_wave64(&path, &[0.0, 0.0], 48_000, 2, false),
+            Err(WavExportError::RendererNotConnected)
+        );
+    }
+
+    #[test]
+    fn supports_unicode_path_and_rejects_empty_or_corrupt_wav() {
+        let dir = std::env::temp_dir().join(format!("hirari-音声-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("テイク-96k.wav");
+        write_wav_pcm(&path, &[0.0, 0.25, -0.25, 0.5], 96_000, 2, 32).unwrap();
+        assert!(path.is_file());
+        assert!(read_wave64_float32(&path).is_err());
+        let empty = dir.join("empty.wav");
+        fs::write(&empty, []).unwrap();
+        assert!(read_wave64_float32(&empty).is_err());
+        let corrupt = dir.join("corrupt.wav");
+        fs::write(&corrupt, b"not-a-wave").unwrap();
+        assert!(read_wave64_float32(&corrupt).is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn exports_multiple_sample_rates_without_cross_contamination() {
+        let root = std::env::temp_dir().join(format!("hirari-rates-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let rates = [44_100_u32, 48_000, 96_000];
+        let mut paths = Vec::new();
+        for rate in rates {
+            let path = root.join(format!("{rate}.wav"));
+            write_wav_pcm(&path, &[0.0, 0.25, -0.25, 0.5], rate, 1, 24).unwrap();
+            paths.push(path);
+        }
+        for (path, rate) in paths.iter().zip(rates) {
+            let bytes = fs::read(path).unwrap();
+            let stored = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
+            assert_eq!(stored, rate);
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn low_level_writers_share_the_same_sample_rate_floor() {
+        let path =
+            std::env::temp_dir().join(format!("hirari-invalid-rate-{}.wav", std::process::id()));
+        assert_eq!(
+            write_wav_pcm(&path, &[0.0, 0.0], 1, 1, 16),
+            Err(WavExportError::InvalidSampleRate)
+        );
+        assert_eq!(
+            write_wav_float32(&path, &[0.0, 0.0], 1, 1),
+            Err(WavExportError::InvalidSampleRate)
+        );
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn orchestrator_exposes_explicit_wave64_export() {
+        let path = std::env::temp_dir().join(format!(
+            "hirari-wave64-orchestrator-{}.w64",
+            std::process::id()
+        ));
+        let mut orchestrator = ExportOrchestrator::new();
+        orchestrator
+            .export_interleaved_buffer_to_wave64(&path, &[0.0, 0.25], 48_000, 2, true)
+            .unwrap();
+        let (_, channels, samples) = read_wave64_float32(&path).unwrap();
+        assert_eq!(channels, 2);
+        assert_eq!(samples, vec![0.0, 0.25]);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn orchestrator_exports_connected_interleaved_buffer() {
+        let path = std::env::temp_dir().join(format!(
+            "hirari-orchestrated-export-{}-{}.wav",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        let mut orchestrator = ExportOrchestrator::new();
+        assert!(orchestrator
+            .export_interleaved_buffer_to_wav(&path, &[0.0, 0.25], 48_000, 2, true)
+            .is_ok());
+        assert!(orchestrator.last_error.is_none());
+        assert_eq!(&fs::read(&path).unwrap()[0..4], b"RIFF");
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn orchestrator_keeps_pcm_and_float_encoding_explicit() {
+        let root =
+            std::env::temp_dir().join(format!("hirari-orchestrated-format-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let mut orchestrator = ExportOrchestrator::new();
+        let pcm = root.join("pcm24.wav");
+        let float = root.join("float32.wav");
+        assert!(orchestrator
+            .export_interleaved_buffer_to_wav_with_format(
+                &pcm,
+                &[0.25, -0.25],
+                48_000,
+                1,
+                24,
+                false,
+                true,
+            )
+            .is_ok());
+        assert!(orchestrator
+            .export_interleaved_buffer_to_wav_with_format(
+                &float,
+                &[0.25, -0.25],
+                48_000,
+                1,
+                32,
+                true,
+                true,
+            )
+            .is_ok());
+        let pcm_bytes = fs::read(&pcm).unwrap();
+        let float_bytes = fs::read(&float).unwrap();
+        assert_eq!(u16::from_le_bytes([pcm_bytes[20], pcm_bytes[21]]), 1);
+        assert_eq!(u16::from_le_bytes([pcm_bytes[34], pcm_bytes[35]]), 24);
+        assert_eq!(u16::from_le_bytes([float_bytes[20], float_bytes[21]]), 3);
+        assert_eq!(u16::from_le_bytes([float_bytes[34], float_bytes[35]]), 32);
+        assert_eq!(
+            orchestrator.export_interleaved_buffer_to_wav_with_format(
+                &root.join("invalid.wav"),
+                &[0.0],
+                48_000,
+                1,
+                24,
+                true,
+                true,
+            ),
+            Err(WavExportError::UnsupportedFormat)
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn accepts_bit_depths_supported_by_connected_writer() {
+        let mut orchestrator = ExportOrchestrator::new();
+        orchestrator.add_job(ExportJob {
+            name: "24-bit delivery".into(),
+            codec: Codec::WAV,
+            bit_depth: 24,
+            sample_rate: 48_000,
+            normalize: false,
+            lufs_target: -14.0,
+            bitrate_kbps: 0,
+        });
+        assert_eq!(orchestrator.jobs.len(), 1);
+        assert!(orchestrator.last_error.is_none());
+    }
+
+    #[test]
+    fn rejects_export_jobs_below_audio_sample_rate_floor() {
+        let mut orchestrator = ExportOrchestrator::new();
+        orchestrator.add_job(ExportJob {
+            name: "invalid-rate".into(),
+            codec: Codec::WAV,
+            bit_depth: 16,
+            sample_rate: 1,
+            normalize: false,
+            lufs_target: -14.0,
+            bitrate_kbps: 0,
+        });
+        assert!(orchestrator.jobs.is_empty());
+        assert_eq!(
+            orchestrator.last_error.as_deref(),
+            Some("invalid export job")
+        );
+        assert!(!orchestrator.audit_export());
+    }
+
+    #[test]
+    fn rejects_queue_codecs_and_depths_without_connected_writers() {
+        let mut orchestrator = ExportOrchestrator::new();
+        // MP3 without an in-range bitrate (0 = unset) is rejected at
+        // enqueue rather than failing asynchronously after queuing.
+        orchestrator.add_job(ExportJob {
+            name: "lossy-in-queue".into(),
+            codec: Codec::MP3,
+            bit_depth: 16,
+            sample_rate: 48_000,
+            normalize: false,
+            lufs_target: -14.0,
+            bitrate_kbps: 0,
+        });
+        orchestrator.add_job(ExportJob {
+            name: "wide-aiff".into(),
+            codec: Codec::AIFF,
+            bit_depth: 24,
+            sample_rate: 48_000,
+            normalize: false,
+            lufs_target: -14.0,
+            bitrate_kbps: 0,
+        });
+        orchestrator.add_job(ExportJob {
+            name: "wide-flac".into(),
+            codec: Codec::FLAC,
+            bit_depth: 24,
+            sample_rate: 48_000,
+            normalize: false,
+            lufs_target: -14.0,
+            bitrate_kbps: 0,
+        });
+        assert!(orchestrator.jobs.is_empty());
+        assert_eq!(
+            orchestrator.last_error.as_deref(),
+            Some("invalid export job")
+        );
+    }
+
+    #[test]
+    fn accepts_lossy_queue_jobs_with_valid_bitrates() {
+        let mut orchestrator = ExportOrchestrator::new();
+        orchestrator.add_job(ExportJob {
+            name: "mp3-in-queue".into(),
+            codec: Codec::MP3,
+            bit_depth: 16,
+            sample_rate: 48_000,
+            normalize: false,
+            lufs_target: -14.0,
+            bitrate_kbps: 320,
+        });
+        orchestrator.add_job(ExportJob {
+            name: "aac-in-queue".into(),
+            codec: Codec::AAC,
+            bit_depth: 16,
+            sample_rate: 48_000,
+            normalize: false,
+            lufs_target: -14.0,
+            bitrate_kbps: 256,
+        });
+        // 127 kbps is not an MP3-valid rate.
+        orchestrator.add_job(ExportJob {
+            name: "mp3-bad-bitrate".into(),
+            codec: Codec::MP3,
+            bit_depth: 16,
+            sample_rate: 48_000,
+            normalize: false,
+            lufs_target: -14.0,
+            bitrate_kbps: 127,
+        });
+        assert_eq!(orchestrator.jobs.len(), 2);
+        assert_eq!(orchestrator.jobs[0].bitrate_kbps, 320);
+        assert_eq!(orchestrator.jobs[1].bitrate_kbps, 256);
+    }
+
+    #[test]
+    fn selection_normalization_and_dither_are_deterministic() {
+        let source = [0.25_f32, -0.5, 0.75, -1.0, 0.5, 0.0];
+        assert_eq!(
+            select_frame_range(&source, 2, 1, 2).unwrap(),
+            vec![0.75, -1.0]
+        );
+        assert_eq!(
+            select_frame_range(&source, 2, 2, 4),
+            Err(WavExportError::InvalidTask)
+        );
+        let normalized = prepare_export_buffer(&source, 16, true, false).unwrap();
+        assert!(
+            (normalized
+                .iter()
+                .fold(0.0_f32, |peak, value| peak.max(value.abs()))
+                - 1.0)
+                .abs()
+                < 0.001
+        );
+        let first = prepare_export_buffer(&source, 16, false, true).unwrap();
+        let second = prepare_export_buffer(&source, 16, false, true).unwrap();
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn loudness_normalization_reaches_the_broadcast_target() {
+        let frames = 96_000usize;
+        let mut source = Vec::with_capacity(frames * 2);
+        for frame in 0..frames {
+            let sample =
+                0.5 * (2.0 * std::f32::consts::PI * 1000.0 * frame as f32 / 48_000.0).sin();
+            source.push(sample);
+            source.push(sample);
+        }
+        let before = integrated_lufs_for_export(&source, 2, 48_000).unwrap();
+        let normalized =
+            prepare_loudness_normalized_export_buffer(&source, 24, 48_000, 2, -23.0, false)
+                .unwrap();
+        let after = integrated_lufs_for_export(&normalized, 2, 48_000).unwrap();
+        assert!(before > after);
+        assert!(
+            (after - (-23.0)).abs() < 0.5,
+            "before {before}, after {after}"
+        );
+        assert!(normalized
+            .iter()
+            .all(|sample| sample.is_finite() && sample.abs() <= 1.0));
+    }
+
+    fn sine_programme(amplitude: f32) -> Vec<f32> {
+        let frames = 96_000usize;
+        let mut source = Vec::with_capacity(frames * 2);
+        for frame in 0..frames {
+            let sample =
+                amplitude * (2.0 * std::f32::consts::PI * 1000.0 * frame as f32 / 48_000.0).sin();
+            source.push(sample);
+            source.push(sample);
+        }
+        source
+    }
+
+    /// Independent oversampled-true-peak remeasurement for tests:
+    /// every channel is deinterleaved into its own plane and run
+    /// through a fresh shared FIR oversampler against silence, and
+    /// the per-channel maxima (each floored by its sample peak) are
+    /// combined for the whole interleaved buffer. Deliberately
+    /// channel-by-channel rather than the production path's
+    /// neighbour pairing, so a pairing/channel slip in the fallback
+    /// cannot hide behind the same grouping here.
+    fn oversampled_true_peak_db_for_test(samples: &[f32], channels: u16) -> f32 {
+        let channels = channels as usize;
+        let frames = samples.len() / channels;
+        let mut peak = 0.0_f32;
+        for channel in 0..channels {
+            let plane: Vec<f32> = (0..frames)
+                .map(|frame| samples[frame * channels + channel])
+                .collect();
+            let silence = vec![0.0_f32; frames];
+            let mut oversampler = crate::master_meter::TruePeakOversampler::new();
+            let (left, right) = oversampler.process_block(&plane, &silence);
+            peak = peak.max(left).max(right);
+        }
+        20.0 * peak.log10()
+    }
+
+    #[test]
+    fn loudness_normalization_rises_to_streaming_target_under_ceiling() {
+        // Quiet programme: normalization must gain UP to -14 LUFS while
+        // keeping the peak at or below the -1 dBTP export ceiling, and
+        // must leave the source buffer (the project render) untouched —
+        // the gain lands on the exported copy only.
+        let source = sine_programme(0.05);
+        let untouched = source.clone();
+        let before = integrated_lufs_for_export(&source, 2, 48_000).unwrap();
+        let normalized =
+            prepare_loudness_normalized_export_buffer(&source, 24, 48_000, 2, -14.0, false)
+                .unwrap();
+        let after = integrated_lufs_for_export(&normalized, 2, 48_000).unwrap();
+        assert!(after > before, "before {before}, after {after}");
+        assert!(
+            (after - (-14.0)).abs() < 0.5,
+            "before {before}, after {after}"
+        );
+        let ceiling = 10f32.powf(EXPORT_LOUDNESS_CEILING_DBTP / 20.0);
+        let peak = normalized.iter().fold(0.0_f32, |peak, s| peak.max(s.abs()));
+        assert!(peak <= ceiling + 1e-5, "peak {peak} over ceiling {ceiling}");
+        assert_eq!(source, untouched);
+    }
+
+    #[test]
+    fn loudness_normalization_turns_down_loud_programme_to_target() {
+        let source = sine_programme(0.5);
+        let before = integrated_lufs_for_export(&source, 2, 48_000).unwrap();
+        let normalized =
+            prepare_loudness_normalized_export_buffer(&source, 24, 48_000, 2, -23.0, false)
+                .unwrap();
+        let after = integrated_lufs_for_export(&normalized, 2, 48_000).unwrap();
+        assert!(after < before, "before {before}, after {after}");
+        assert!(
+            (after - (-23.0)).abs() < 0.5,
+            "before {before}, after {after}"
+        );
+    }
+
+    #[test]
+    fn loudness_normalization_ceiling_caps_gain_on_peaky_programme() {
+        // Quiet body with one hot peak: chasing -14 LUFS would drive the
+        // peak through the ceiling, so the applied gain stops at the
+        // ceiling and the result honestly stays below target.
+        let mut source = sine_programme(0.05);
+        source[2_000] = 0.9;
+        source[2_001] = 0.9;
+        let normalized =
+            prepare_loudness_normalized_export_buffer(&source, 24, 48_000, 2, -14.0, false)
+                .unwrap();
+        let ceiling = 10f32.powf(EXPORT_LOUDNESS_CEILING_DBTP / 20.0);
+        let peak = normalized.iter().fold(0.0_f32, |peak, s| peak.max(s.abs()));
+        assert!(peak <= ceiling + 1e-5, "peak {peak} over ceiling {ceiling}");
+        let after = integrated_lufs_for_export(&normalized, 2, 48_000).unwrap();
+        assert!(
+            after < -15.0,
+            "ceiling-bound result reached target: {after}"
+        );
+    }
+
+    #[test]
+    fn loudness_normalization_refuses_silence_honestly() {
+        let silence = vec![0.0f32; 48_000 * 2];
+        assert_eq!(
+            prepare_loudness_normalized_export_buffer(&silence, 16, 48_000, 2, -14.0, false),
+            Err(WavExportError::SilentBuffer)
+        );
+        assert_eq!(silence, vec![0.0f32; 48_000 * 2]);
+    }
+
+    #[test]
+    fn loudness_ceiling_for_target_reads_the_preset_table_strictest_first() {
+        use crate::loudness::LoudnessPreset;
+        // Every preset's own target resolves through the table; the
+        // shared −24 LUFS target takes ATSC's stricter −2 dBTP, never
+        // the Japanese Broadcast −1.0 (target-only callers must not
+        // publish over any ceiling their target names).
+        for preset in LoudnessPreset::ALL {
+            let (target, ceiling) = preset.limits();
+            let strictest = LoudnessPreset::ALL
+                .iter()
+                .filter(|candidate| candidate.limits().0 == target)
+                .map(|candidate| candidate.limits().1)
+                .fold(f32::INFINITY, f32::min);
+            assert_eq!(loudness_ceiling_for_target(target), strictest, "{preset:?}");
+            assert!(strictest <= ceiling);
+        }
+        assert_eq!(loudness_ceiling_for_target(-24.0), -2.0);
+        assert_eq!(loudness_ceiling_for_target(-14.0), -1.0);
+        // No preset names these targets: the −1 dBTP fallback applies.
+        assert_eq!(loudness_ceiling_for_target(-9.0), EXPORT_LOUDNESS_CEILING_DBTP);
+        assert_eq!(loudness_ceiling_for_target(-30.0), EXPORT_LOUDNESS_CEILING_DBTP);
+    }
+
+    #[test]
+    fn true_peak_measurement_sees_inter_sample_peaks() {
+        // 6 kHz sine at 48 kHz on a π/8-offset phase grid: the
+        // highest *sample* is A·cos(π/8) ≈ 0.924·A, but the waveform
+        // peak between samples is A. The cumulative true-peak measure
+        // must report the inter-sample peak, not the sample peak.
+        let amplitude = 0.8f32;
+        let frames = 48_000usize;
+        let mut source = Vec::with_capacity(frames * 2);
+        for frame in 0..frames {
+            let sample = amplitude
+                * (std::f32::consts::FRAC_PI_8 + std::f32::consts::FRAC_PI_4 * frame as f32)
+                    .cos();
+            source.push(sample);
+            source.push(sample);
+        }
+        let sample_peak_db = 20.0
+            * source
+                .iter()
+                .fold(0.0_f32, |peak, s| peak.max(s.abs()))
+                .log10();
+        let true_peak_db = true_peak_for_export(&source, 2, 48_000).unwrap();
+        let waveform_peak_db = 20.0 * amplitude.log10();
+        assert!(
+            true_peak_db > sample_peak_db + 0.3,
+            "true peak {true_peak_db} must exceed sample peak {sample_peak_db}"
+        );
+        assert!(
+            (true_peak_db - waveform_peak_db).abs() < 1.5,
+            "true peak {true_peak_db} vs waveform peak {waveform_peak_db}"
+        );
+    }
+
+    #[test]
+    fn loudness_normalization_caps_by_true_peak_not_sample_peak() {
+        // Quiet body (normalizing up wants many dB) carrying one
+        // short hot segment whose inter-sample peak sits above its
+        // sample peak: capping by sample peak would publish true
+        // peak over the ceiling, capping by true peak must not. The
+        // segment is short enough (5 ms) that the gated integrated
+        // stays dominated by the body, so the requested delta is
+        // large and only the ceiling can stop it.
+        let mut source = sine_programme(0.1);
+        for frame in 48_000..48_240 {
+            let sample = 0.8
+                * (std::f32::consts::FRAC_PI_8 + std::f32::consts::FRAC_PI_4 * frame as f32)
+                    .cos();
+            source[frame * 2] = sample;
+            source[frame * 2 + 1] = sample;
+        }
+        let source_true_peak_db = true_peak_for_export(&source, 2, 48_000).unwrap();
+        let source_sample_peak_db = 20.0
+            * source
+                .iter()
+                .fold(0.0_f32, |peak, s| peak.max(s.abs()))
+                .log10();
+        assert!(
+            source_true_peak_db > source_sample_peak_db + 0.3,
+            "precondition: segment true peak {source_true_peak_db} over sample peak \
+             {source_sample_peak_db}"
+        );
+        let normalized = prepare_loudness_normalized_export_buffer_with_ceiling(
+            &source, 24, 48_000, 2, -14.0, -1.0, false,
+        )
+        .unwrap();
+        let true_peak_db = true_peak_for_export(&normalized, 2, 48_000).unwrap();
+        assert!(
+            true_peak_db <= -1.0 + 0.01,
+            "true peak after gain {true_peak_db} over the −1 dBTP ceiling"
+        );
+        // The cap genuinely engaged: the quiet body does not reach
+        // the −14 LUFS target through the hot segment's ceiling.
+        let after = integrated_lufs_for_export(&normalized, 2, 48_000).unwrap();
+        assert!(after < -14.5, "ceiling-bound result reached target: {after}");
+    }

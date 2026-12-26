@@ -1,0 +1,255 @@
+
+
+    #[test]
+    fn processing_chain_pitch_shift_moves_a_sine_by_octaves() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let directory = fixture_directory("dop-pitch");
+        let frames: u32 = 24_000;
+        let (track, region) = seed_region(&core, &directory, frames, |frame| {
+            let sine = (frame as f32 / 48_000.0 * 440.0 * std::f32::consts::TAU).sin();
+            (sine * 0.5 * 32_767.0) as i16
+        });
+        let before = read_region_samples(&core, track, region, frames);
+        assert!(peak(&before) > 0.4, "seed sine must carry signal");
+        let frequency_of = |samples: &[f32]| -> f32 {
+            let mut previous = 0.0f32;
+            let mut crossings = 0u32;
+            for sample in samples {
+                if previous <= 0.0 && *sample > 0.0 {
+                    crossings += 1;
+                }
+                previous = *sample;
+            }
+            crossings as f32 * 48_000.0 / samples.len() as f32
+        };
+        let seed_hz = frequency_of(&before);
+        assert!((seed_hz - 440.0).abs() < 10.0, "seed {seed_hz} Hz");
+
+        // +12 semitones moves 440 Hz to ~880 Hz in place.
+        assert!(core.append_region_processing(track, region, 1, "pitch_shift", 12.0, true));
+        assert!(core.apply_region_processing_chain(track, region));
+        let octave_up = read_region_samples(&core, track, region, frames);
+        assert_eq!(octave_up.len(), frames as usize);
+        assert!(octave_up.iter().all(|sample| sample.is_finite()));
+        assert!(peak(&octave_up) > 0.2, "shifted sine must carry signal");
+        let up_hz = frequency_of(&octave_up);
+        assert!((up_hz - 880.0).abs() < 15.0, "octave up {up_hz} Hz");
+
+        // Undo restores the source and the applied step; clearing the
+        // restored history lets -12 semitones move it to ~220 Hz alone.
+        core.undo();
+        let restored = read_region_samples(&core, track, region, frames);
+        assert_eq!(restored, before);
+        let history: serde_json::Value =
+            serde_json::from_str(&core.region_processing_history_json(track, region))
+                .expect("history JSON after undo");
+        assert_eq!(history["steps"].as_array().expect("steps").len(), 1);
+        assert_eq!(history["steps"][0]["operation"], "pitch_shift");
+        assert!(core.clear_region_processing(track, region));
+        assert!(core.append_region_processing(track, region, 2, "pitch_shift", -12.0, true));
+        assert!(core.apply_region_processing_chain(track, region));
+        let octave_down = read_region_samples(&core, track, region, frames);
+        let down_hz = frequency_of(&octave_down);
+        assert!((down_hz - 220.0).abs() < 12.0, "octave down {down_hz} Hz");
+
+        // Out-of-range pitch is refused before the audio is touched.
+        let kept = read_region_samples(&core, track, region, frames);
+        assert!(core.append_region_processing(track, region, 3, "pitch_shift", 30.0, true));
+        assert!(!core.apply_region_processing_chain(track, region));
+        let diagnostic: serde_json::Value = serde_json::from_str(
+            &core.apply_region_processing_chain_diagnostic_json(track, region),
+        )
+        .expect("diagnostic JSON");
+        assert_eq!(diagnostic["code"], "invalid_pitch_semitones");
+        let after_refusal = read_region_samples(&core, track, region, frames);
+        assert_eq!(after_refusal, kept);
+
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn processing_chain_formant_preserving_pitch_shift_keeps_octaves() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let directory = fixture_directory("dop-pitch-formant");
+        let frames: u32 = 24_000;
+        let (track, region) = seed_region(&core, &directory, frames, |frame| {
+            let sine = (frame as f32 / 48_000.0 * 440.0 * std::f32::consts::TAU).sin();
+            (sine * 0.5 * 32_767.0) as i16
+        });
+        let before = read_region_samples(&core, track, region, frames);
+        let frequency_of = |samples: &[f32]| -> f32 {
+            let mut previous = 0.0f32;
+            let mut crossings = 0u32;
+            for sample in samples {
+                if previous <= 0.0 && *sample > 0.0 {
+                    crossings += 1;
+                }
+                previous = *sample;
+            }
+            crossings as f32 * 48_000.0 / samples.len() as f32
+        };
+
+        assert!(core.append_region_processing(track, region, 1, "pitch_shift_formant", 12.0, true));
+        let diagnostic: serde_json::Value = serde_json::from_str(
+            &core.apply_region_processing_chain_diagnostic_json(track, region),
+        )
+        .expect("diagnostic JSON");
+        assert_eq!(diagnostic["ok"], true);
+        assert_eq!(diagnostic["applied"], 1);
+        let octave_up = read_region_samples(&core, track, region, frames);
+        assert!(octave_up.iter().all(|sample| sample.is_finite()));
+        assert!(peak(&octave_up) > 0.2, "formant shift must carry signal");
+        let up_hz = frequency_of(&octave_up);
+        assert!((up_hz - 880.0).abs() < 15.0, "formant octave up {up_hz} Hz");
+
+        // Undo brings back the source and the formant step; clear then
+        // shift an octave down with formants preserved.
+        core.undo();
+        assert_eq!(read_region_samples(&core, track, region, frames), before);
+        assert!(core.clear_region_processing(track, region));
+        assert!(core.append_region_processing(
+            track,
+            region,
+            2,
+            "pitch_shift_formant",
+            -12.0,
+            true
+        ));
+        assert!(core.apply_region_processing_chain(track, region));
+        let octave_down = read_region_samples(&core, track, region, frames);
+        assert!(octave_down.iter().all(|sample| sample.is_finite()));
+        assert!(peak(&octave_down) > 0.2, "formant shift must carry signal");
+        let down_hz = frequency_of(&octave_down);
+        assert!(
+            (down_hz - 220.0).abs() < 12.0,
+            "formant octave down {down_hz} Hz"
+        );
+
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn processing_chain_formant_shift_changes_the_harmonic_balance() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let directory = fixture_directory("dop-formant");
+        let frames: u32 = 24_000;
+        let (track, region) = seed_region(&core, &directory, frames, |frame| {
+            let seconds = frame as f32 / 48_000.0;
+            let mut sample = 0.0f32;
+            for harmonic in 1..=8 {
+                let phase = std::f32::consts::TAU * 220.0 * harmonic as f32 * seconds;
+                sample += phase.sin() / harmonic as f32;
+            }
+            (sample * 0.08 * 32_767.0) as i16
+        });
+        let before = read_region_samples(&core, track, region, frames);
+        let frequency_of = |samples: &[f32]| -> f32 {
+            let mut previous = 0.0f32;
+            let mut crossings = 0u32;
+            for sample in samples {
+                if previous <= 0.0 && *sample > 0.0 {
+                    crossings += 1;
+                }
+                previous = *sample;
+            }
+            crossings as f32 * 48_000.0 / samples.len() as f32
+        };
+        assert!((frequency_of(&before) - 220.0).abs() < 10.0);
+
+        assert!(core.append_region_processing(track, region, 1, "formant_shift", 12.0, true));
+        assert!(core.apply_region_processing_chain(track, region));
+        let after = read_region_samples(&core, track, region, frames);
+        assert_eq!(after.len(), frames as usize);
+        assert!(after.iter().all(|sample| sample.is_finite()));
+        assert!(peak(&after) > 0.05, "formant shift must carry signal");
+        // Shifting the formant up brightens the harmonic stack: the
+        // zero-crossing rate rises from the 220 Hz fundamental rate even
+        // though no transposition was requested.
+        let brightened = frequency_of(&after);
+        assert!(
+            brightened > 300.0,
+            "formant shift up must brighten the stack, got {brightened} Hz"
+        );
+        // ...while the spectral envelope move changes the waveform.
+        let changed = before
+            .iter()
+            .zip(&after)
+            .filter(|(left, right)| (*left - *right).abs() > 0.005)
+            .count();
+        assert!(
+            changed > frames as usize / 4,
+            "formant shift must reshape the waveform ({changed} samples changed)"
+        );
+
+        // Out-of-range formant is refused before the audio is touched.
+        let kept = after.clone();
+        assert!(core.append_region_processing(track, region, 2, "formant_shift", 30.0, true));
+        assert!(!core.apply_region_processing_chain(track, region));
+        let diagnostic: serde_json::Value = serde_json::from_str(
+            &core.apply_region_processing_chain_diagnostic_json(track, region),
+        )
+        .expect("diagnostic JSON");
+        assert_eq!(diagnostic["code"], "invalid_formant_semitones");
+        assert_eq!(read_region_samples(&core, track, region, frames), kept);
+
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn processing_chain_fades_shape_the_edges_without_touching_the_body() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let directory = fixture_directory("dop-fades");
+        let frames = 24_000u32;
+        let (track, region) = seed_region(&core, &directory, frames, |_| 16_384);
+        let before = read_region_samples(&core, track, region, frames);
+
+        assert!(core.append_region_processing(track, region, 1, "fade_in", 0.01, true));
+        assert!(core.apply_region_processing_chain(track, region));
+        let faded_in = read_region_samples(&core, track, region, frames);
+        assert_eq!(faded_in.len(), frames as usize);
+        assert!(faded_in.iter().all(|sample| sample.is_finite()));
+        assert!(faded_in[0].abs() < 0.01, "first {}", faded_in[0]);
+        assert!((faded_in[240] - 0.25).abs() < 0.02, "mid {}", faded_in[240]);
+        assert!((faded_in[480] - 0.5).abs() < 0.01, "end {}", faded_in[480]);
+        assert!(
+            (faded_in[12_000] - 0.5).abs() < 0.01,
+            "body {}",
+            faded_in[12_000]
+        );
+        assert_eq!(
+            &faded_in[481..],
+            &before[481..],
+            "fade-in must keep the body"
+        );
+
+        // Undo restores the source; then fade-out mirrors over the tail.
+        core.undo();
+        assert_eq!(read_region_samples(&core, track, region, frames), before);
+        assert!(core.clear_region_processing(track, region));
+        assert!(core.append_region_processing(track, region, 2, "fade_out", 0.01, true));
+        assert!(core.apply_region_processing_chain(track, region));
+        let faded_out = read_region_samples(&core, track, region, frames);
+        assert!(faded_out[frames as usize - 1].abs() < 0.01);
+        assert!((faded_out[frames as usize - 241] - 0.25).abs() < 0.02);
+        assert!((faded_out[0] - 0.5).abs() < 0.01);
+        assert_eq!(
+            &faded_out[..frames as usize - 481],
+            &before[..frames as usize - 481]
+        );
+
+        // A fade longer than ten seconds is refused before the audio is touched.
+        assert!(core.append_region_processing(track, region, 3, "fade_in", 11.0, true));
+        assert!(!core.apply_region_processing_chain(track, region));
+        let diagnostic: serde_json::Value = serde_json::from_str(
+            &core.apply_region_processing_chain_diagnostic_json(track, region),
+        )
+        .expect("diagnostic JSON");
+        assert_eq!(diagnostic["code"], "invalid_fade_seconds");
+        assert_eq!(read_region_samples(&core, track, region, frames), faded_out);
+
+        let _ = std::fs::remove_dir_all(&directory);
+    }
