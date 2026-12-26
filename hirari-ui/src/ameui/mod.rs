@@ -1770,6 +1770,10 @@ pub struct HirariAmeApp {
     pending_preset: PendingPreset,
     /// Chosen library folder; the poll queues a worker-thread scan.
     pending_library: DialogSlot,
+    /// Ranged-marker export folder; a pick-folder dialog drops its path
+    /// here and the poll renders one WAV per ranged marker.
+    pending_marker_export: DialogSlot,
+    marker_export_dialog_open: State<bool>,
     /// Template snapshot destination; the Save-as-Template save dialog
     /// drops its path here and the poll writes an independent snapshot
     /// of the live project without changing the current project path.
@@ -2465,6 +2469,8 @@ pub fn create_app(
         recovery_caption: context.state("Looking for recordings to recover…".to_owned()),
         pending_preset: Rc::new(RefCell::new(VecDeque::new())),
         pending_library: new_dialog_slot(),
+        pending_marker_export: new_dialog_slot(),
+        marker_export_dialog_open: context.state(false),
         pending_template: new_dialog_slot(),
         pending_midi: new_dialog_slot(),
         pending_midi_import: new_dialog_slot(),

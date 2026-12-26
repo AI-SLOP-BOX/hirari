@@ -591,6 +591,34 @@ impl HirariAmeApp {
                 _ => self.status.set("IMPORT FAILED".to_owned()),
             }
         }
+        // Ranged-marker export folder pick: render one WAV per ranged
+        // cycle marker into the chosen directory (collision-safe names).
+        for outcome in drain_dialog_outcomes(&self.pending_marker_export) {
+            self.marker_export_dialog_open.set(false);
+            match dialog_picked_path(outcome) {
+                Ok(Some(directory)) => {
+                    match crate::ameui::cards::export_ranged_markers_to_directory(&core, &directory)
+                    {
+                        Ok(count) => {
+                            self.status.set(format!("EXPORTED {count} MARKER RANGE(S)"));
+                            self.set_transport_feedback(format!(
+                                "Exported {count} ranged marker(s) to {}",
+                                directory.display()
+                            ));
+                        }
+                        Err(message) => {
+                            self.status.set("MARKER EXPORT FAILED".to_owned());
+                            self.set_transport_feedback(message);
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.status.set(format!("MARKER EXPORT FAILED: {error}"));
+                    self.set_transport_feedback(format!("Marker export failed: {error}"));
+                }
+            }
+        }
         // Library folder scans run on a worker thread: indexing reads and
         // hashes every audio file, which would freeze the UI for a large
         // library. The poll only queues the request and applies the newest
@@ -2991,5 +3019,60 @@ mod comping_poll_cadence_tests {
             "crossfade must seed from the first segment: {}",
             app.comp_crossfade.get()
         );
+    }
+
+    #[cfg(test)]
+    mod marker_export_poll_tests {
+        #[test]
+        fn marker_export_folder_pick_renders_ranges_and_reports_failure() {
+            let context = ame_ui::app::StateContext::default();
+            let mut app = crate::ameui::create_app(&context, None, None);
+            let core = app.core.clone().expect("headless core must exist");
+            assert!(core.apply_audio_config(48_000, 512));
+            let track = core.add_audio_track();
+            let media = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("resources/demo_audio/drums_short.wav");
+            assert!(core.add_region_at_beat(track, media.to_str().unwrap(), 0.0));
+            assert!(core.upsert_marker_with_end_beat(1, "Chorus", 0.5, "#646496", Some(1.5)));
+            let dir = std::env::temp_dir().join(format!(
+                "hirari-marker-poll-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            app.marker_export_dialog_open.set(true);
+            crate::ameui::push_dialog_outcome(
+                &app.pending_marker_export,
+                ame_ui::platform::DialogOutcome::Picked(dir.clone()),
+            );
+            app.poll_engine();
+            assert!(!app.marker_export_dialog_open.get());
+            assert_eq!(app.status.get(), "EXPORTED 1 MARKER RANGE(S)");
+            assert!(app
+                .transport_feedback
+                .get()
+                .unwrap_or_default()
+                .starts_with("Exported 1 ranged marker(s)"));
+            assert!(dir.join("Chorus.wav").is_file());
+            // Empty ranged set reports failure and clears the dialog flag.
+            core.clear_markers();
+            assert!(core.cycle_marker_export_ranges().is_empty());
+            app.marker_export_dialog_open.set(true);
+            crate::ameui::push_dialog_outcome(
+                &app.pending_marker_export,
+                ame_ui::platform::DialogOutcome::Picked(dir.clone()),
+            );
+            app.poll_engine();
+            assert!(!app.marker_export_dialog_open.get());
+            assert_eq!(app.status.get(), "MARKER EXPORT FAILED");
+            assert_eq!(
+                app.transport_feedback.get().as_deref(),
+                Some("No ranged markers to export")
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

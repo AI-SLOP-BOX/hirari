@@ -61,6 +61,30 @@ impl HirariAmeApp {
             .action_id("export.stems")
             .secondary()
             .disabled(busy);
+        let markers_pending = self.pending_marker_export.clone();
+        let markers_busy = dialog_slot_pending(&markers_pending);
+        let markers_open = self.marker_export_dialog_open.clone();
+        let markers_save_open = self.save_dialog_open.clone();
+        let markers_status = self.status.clone();
+        let markers_button = ButtonView::new("Export markers…")
+            .content(export_action("Markers…", "loop"))
+            .action_id("export.markers")
+            .secondary()
+            .disabled(busy || markers_busy)
+            .tooltip("Export each ranged marker as its own WAV file")
+            .on_press(move |_| {
+                if markers_open.get()
+                    || markers_save_open.get()
+                    || dialog_slot_pending(&markers_pending)
+                {
+                    markers_status.set("MARKERS EXPORT: ANOTHER FILE DIALOG IS OPEN".to_owned());
+                    return;
+                }
+                markers_open.set(true);
+                let dialog = ame_ui::platform::NativeFileDialog::new();
+                store_dialog_handle(&markers_pending, dialog.pick_folder_handle());
+                markers_status.set("CHOOSE FOLDER FOR MARKER EXPORT".to_owned());
+            });
         // Batch 556: classical center-stem separation of a
         // picked mix WAV (core writes the four plane files
         // beside the input; see poll_project_dialogs drain).
@@ -409,6 +433,7 @@ impl HirariAmeApp {
                 render_button.into(),
                 cycle_button.into(),
                 stems_button.into(),
+                markers_button.into(),
                 separate_button.into(),
                 auto_button.into(),
             ],
@@ -444,6 +469,67 @@ impl HirariAmeApp {
             rows.push(View::Caption(destination));
         }
         View::Card(vec![View::VStack(rows)])
+    }
+}
+
+/// Renders every ranged cycle marker from cycle_marker_export_ranges
+/// as its own PCM WAV inside the directory, using collision-suffixed
+/// sanitized filenames and leaving existing files untouched. Returns
+/// the number written or a user-facing error; a failed render removes
+/// its partial file and reports how many earlier markers were written.
+pub(in crate::ameui) fn export_ranged_markers_to_directory(
+    core: &HirariCore,
+    directory: &std::path::Path,
+) -> Result<usize, String> {
+    if !directory.is_dir() {
+        return Err("Marker export folder does not exist".to_owned());
+    }
+    let ranges = core.cycle_marker_export_ranges();
+    if ranges.is_empty() {
+        return Err("No ranged markers to export".to_owned());
+    }
+    let mut used = std::collections::HashSet::new();
+    let mut written = 0usize;
+    for range in ranges {
+        let stem = marker_export_stem(&range.name);
+        let mut path = directory.join(format!("{stem}.wav"));
+        let mut suffix = 2usize;
+        while path.exists() || !used.insert(path.clone()) {
+            path = directory.join(format!("{stem}_{suffix}.wav"));
+            suffix += 1;
+        }
+        let Some(path_str) = path.to_str() else {
+            return Err("Marker export path is not valid UTF-8".to_owned());
+        };
+        if !core.bounce_project_range(path_str, 0, range.start_sample, range.end_sample) {
+            let _ = std::fs::remove_file(&path);
+            return Err(format!(
+                "Could not render marker {} ({written} marker(s) already written)",
+                range.name
+            ));
+        }
+        written += 1;
+    }
+    Ok(written)
+}
+
+fn marker_export_stem(label: &str) -> String {
+    let mapped: String = label
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = mapped.trim_matches(|c| c == '.' || c == '_' || c == ' ');
+    let stem: String = trimmed.chars().take(96).collect();
+    if stem.is_empty() {
+        "marker".to_owned()
+    } else {
+        stem
     }
 }
 
@@ -788,6 +874,10 @@ mod tests {
             ),
             ("export.midi", "MIDI EXPORT: ANOTHER FILE DIALOG IS OPEN"),
             (
+                "export.markers",
+                "MARKERS EXPORT: ANOTHER FILE DIALOG IS OPEN",
+            ),
+            (
                 "export.queue_run",
                 "RUN EXPORT QUEUE: ANOTHER FILE DIALOG IS OPEN",
             ),
@@ -821,6 +911,7 @@ mod tests {
             let slot_empty = match action_id {
                 "export.musicxml" => harness.app().pending_musicxml.borrow().is_empty(),
                 "export.midi" => harness.app().pending_midi.borrow().is_empty(),
+                "export.markers" => harness.app().pending_marker_export.borrow().is_empty(),
                 _ => harness.app().pending_export_queue.borrow().is_empty(),
             };
             assert!(
@@ -828,5 +919,60 @@ mod tests {
                 "{action_id} must not launch a dialog behind the open one"
             );
         }
+    }
+
+    #[test]
+    fn export_ranged_markers_writes_one_wav_per_range_and_skips_others() {
+        let context = ame_ui::app::StateContext::default();
+        let app = crate::ameui::create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must initialize");
+        assert!(core.apply_audio_config(48_000, 512));
+        let track = core.add_audio_track();
+        let media = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("resources/demo_audio/drums_short.wav");
+        assert!(core.add_region_at_beat(track, media.to_str().unwrap(), 0.0));
+        assert!(core.upsert_marker_with_end_beat(1, "Chorus", 0.5, "#646496", Some(1.5)));
+        assert!(core.upsert_marker_with_end_beat(2, "サビ B", 2.0, "#646496", Some(3.0)));
+        assert!(core.upsert_marker(3, "Point", 4.0, "#646496"));
+        let dir = std::env::temp_dir().join(format!(
+            "hirari-marker-export-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let written =
+            export_ranged_markers_to_directory(&core, &dir).expect("ranged markers must export");
+        assert_eq!(written, 2);
+        let mut wavs: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("wav"))
+            .collect();
+        wavs.sort();
+        assert_eq!(wavs.len(), 2, "one WAV per ranged marker: {wavs:?}");
+        assert!(wavs.iter().all(|path| {
+            std::fs::metadata(path).is_ok_and(|meta| meta.len() > 44)
+                && core.validate_render_output(path.to_str().unwrap(), false)
+        }));
+        // A second batch must not overwrite the first: names gain _2.
+        let written_again = export_ranged_markers_to_directory(&core, &dir)
+            .expect("second export must suffix collisions");
+        assert_eq!(written_again, 2);
+        let count = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("wav"))
+            .count();
+        assert_eq!(count, 4, "collision suffix must keep both batches");
+        // Only point markers left => explicit refusal.
+        assert_eq!(core.clear_markers(), 3);
+        assert_eq!(
+            export_ranged_markers_to_directory(&core, &dir),
+            Err("No ranged markers to export".to_owned())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
