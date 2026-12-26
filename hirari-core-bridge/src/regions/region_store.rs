@@ -38,8 +38,9 @@ use crate::region_edit_host::{
     hirari_region_note_store_restore, HirariRegionEditPayload, HirariRegionGroupMember,
     HirariRegionNoteEditFn, HirariRegionState, HIRARI_REGION_EDIT_COMP_RANGES,
     HIRARI_REGION_EDIT_GEOMETRY, HIRARI_REGION_EDIT_MARKERS, HIRARI_REGION_EDIT_NOTE_STORE,
-    HIRARI_REGION_EDIT_PITCH_COMMIT, HIRARI_REGION_EDIT_RANGE_EDITS, HIRARI_REGION_EDIT_REMOVE,
-    HIRARI_REGION_EDIT_REPLACE_AUDIO, HIRARI_REGION_EDIT_RESTORE, HIRARI_REGION_EDIT_STATE,
+    HIRARI_REGION_EDIT_NAME, HIRARI_REGION_EDIT_PITCH_COMMIT, HIRARI_REGION_EDIT_RANGE_EDITS,
+    HIRARI_REGION_EDIT_REMOVE, HIRARI_REGION_EDIT_REPLACE_AUDIO, HIRARI_REGION_EDIT_RESTORE,
+    HIRARI_REGION_EDIT_STATE,
 };
 use crate::region_processing::{hirari_region_normalize_add_metadata, NativeRangeEdit};
 use crate::region_processing_history::{
@@ -89,6 +90,25 @@ fn apply_one(track: &mut TrackRegions, payload: &HirariRegionEditPayload) -> boo
     invalidate_frozen(track.host);
 
     match payload.op {
+        HIRARI_REGION_EDIT_NAME => {
+            if payload.blob_len == 0 || payload.blob_len > 128 || payload.blob.is_null() {
+                return false;
+            }
+            let name = unsafe { slice::from_raw_parts(payload.blob, payload.blob_len) };
+            if name.contains(&0) || std::str::from_utf8(name).is_err() {
+                return false;
+            }
+            let Some(index) = entry_index(track, payload.region_id) else {
+                return false;
+            };
+            if track.entries[index].state.locked {
+                return false;
+            }
+            track.entries[index].name = name.to_vec();
+            publish(track);
+            true
+        }
+
         HIRARI_REGION_EDIT_STATE => {
             let Some(index) = entry_index(track, payload.region_id) else {
                 return false;

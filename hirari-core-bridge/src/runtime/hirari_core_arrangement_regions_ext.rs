@@ -3,6 +3,17 @@
 use super::*;
 
 impl HirariCore {
+    /// Renames an audio region as one undoable region-history entry;
+    /// empty/overlong (>128 bytes)/NUL names and locked regions refuse.
+    pub fn set_region_name(&self, tid: u32, rid: u32, name: &str) -> bool {
+        let name = name.trim();
+        if tid == 0 || rid == 0 || name.is_empty() || name.len() > 128 || name.contains('\0') {
+            return false;
+        }
+        self.engine_opt()
+            .is_some_and(|engine| engine.set_region_name(tid, rid, name))
+    }
+
     pub fn set_region_trim(&self, tid: u32, rid: u32, start_norm: f32, end_norm: f32) -> bool {
         if !start_norm.is_finite()
             || !end_norm.is_finite()

@@ -77,6 +77,7 @@ pub(crate) fn can_record(ops: &HirariRegionHostOps) -> bool {
 enum OwnedBlob {
     Markers(Vec<HirariWarpMarker>),
     RangeEdits(Vec<NativeRangeEdit>),
+    Name(Vec<u8>),
 }
 
 struct OwnedEdit {
@@ -120,6 +121,11 @@ impl OwnedEdit {
                 edit.blob = Some(OwnedBlob::RangeEdits(edits.to_vec()));
                 edit.payload.blob_len = std::mem::size_of_val(edits);
             }
+            HIRARI_REGION_EDIT_NAME => {
+                let bytes = unsafe { slice::from_raw_parts(source.blob, source.blob_len) };
+                edit.blob = Some(OwnedBlob::Name(bytes.to_vec()));
+                edit.payload.blob_len = bytes.len();
+            }
             _ => {}
         }
         edit
@@ -146,6 +152,10 @@ impl OwnedEdit {
             Some(OwnedBlob::RangeEdits(edits)) => {
                 payload.blob = edits.as_ptr().cast();
                 payload.blob_len = std::mem::size_of_val(edits.as_slice());
+            }
+            Some(OwnedBlob::Name(bytes)) => {
+                payload.blob = bytes.as_ptr();
+                payload.blob_len = bytes.len();
             }
             None => {}
         }

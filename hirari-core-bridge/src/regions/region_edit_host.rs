@@ -776,6 +776,77 @@ pub use geometry_edits::*;
 mod comp_edits;
 pub use comp_edits::*;
 
+/// Renames a region, preserving its geometry, audio and edits as one
+/// region-history entry. Refuses locked regions and invalid names.
+pub(crate) fn edit_name_with(
+    ops: &HirariRegionHostOps,
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    name: &[u8],
+) -> bool {
+    if track_id == 0
+        || region_id == 0
+        || name.is_empty()
+        || name.len() > 128
+        || name.contains(&0)
+        || std::str::from_utf8(name).is_err()
+    {
+        return false;
+    }
+    let (Some(find), Some(apply)) = (ops.find_region, ops.apply_edit) else {
+        return false;
+    };
+    let mut state = HirariRegionState::default();
+    if !unsafe { find(host, track_id, region_id, &mut state) } || state.locked {
+        return false;
+    }
+    let Some(old_name) =
+        with_track_store(host, track_id, |key| crate::region_store::region_name(key, region_id))
+    else {
+        return false;
+    };
+    if old_name == name {
+        return true;
+    }
+    let redo = HirariRegionEditPayload {
+        blob: name.as_ptr(),
+        blob_len: name.len(),
+        ..state_payload(track_id, region_id, HIRARI_REGION_EDIT_NAME, state)
+    };
+    let undo = HirariRegionEditPayload {
+        blob: old_name.as_ptr(),
+        blob_len: old_name.len(),
+        ..state_payload(track_id, region_id, HIRARI_REGION_EDIT_NAME, state)
+    };
+    if !unsafe { apply(host, &redo) } {
+        return false;
+    }
+    if !record(ops, host, b"Rename Region\0", &[undo], &[redo], false) {
+        let _ = unsafe { apply(host, &undo) };
+        return false;
+    }
+    true
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hirari_region_edit_name(
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    name: *const u8,
+    name_len: usize,
+) -> bool {
+    if name_len == 0 || name.is_null() {
+        return false;
+    }
+    let Some(ops) = host_ops() else {
+        return false;
+    };
+    let bytes = unsafe { slice::from_raw_parts(name, name_len) };
+    edit_name_with(&ops, host, track_id, region_id, bytes)
+}
+
 fn edit_remove_with(
     ops: &HirariRegionHostOps,
     host: *mut c_void,
@@ -927,6 +998,8 @@ pub unsafe extern "C" fn hirari_region_edit_move_sync_group(
 
 /// Payload op: restore the note table from an owned Rust snapshot handle.
 pub const HIRARI_REGION_EDIT_NOTE_STORE: i32 = 11;
+/// Payload op: replace the region display name from `blob` bytes.
+pub const HIRARI_REGION_EDIT_NAME: i32 = 21;
 
 /// One note-table mutation plus the snapshots the trampoline collects while
 /// the host holds the region lock.

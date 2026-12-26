@@ -62,6 +62,56 @@ fn suggested_template_file_name(project_path: Option<&str>, untitled_name: &str)
     format!("{stem} Template.hirari")
 }
 
+/// Parses a Cubase-style bar.beat.tick position into absolute quarter-note
+/// beats using the project's time signature map. One or two segments are
+/// accepted (bar / bar.beat) with missing parts defaulting to beat 1 tick 0.
+fn parse_goto_position(input: &str, meter_events: &[f64]) -> Result<(f64, String), &'static str> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Err("Enter a bar.beat.tick position");
+    }
+    let parts: Vec<&str> = input.split('.').collect();
+    if parts.len() > 3 {
+        return Err("Use bar.beat.tick");
+    }
+    let bar: i64 = parts[0].trim().parse().map_err(|_| "Invalid bar number")?;
+    if !(1..=2000).contains(&bar) {
+        return Err("Bar must be between 1 and 2000");
+    }
+    let beat_in_bar: u32 = if parts.len() >= 2 {
+        parts[1].trim().parse().map_err(|_| "Invalid beat number")?
+    } else {
+        1
+    };
+    let tick: u32 = if parts.len() == 3 {
+        let value: u32 = parts[2].trim().parse().map_err(|_| "Invalid tick")?;
+        if value >= 960 {
+            return Err("Tick must be 0–959");
+        }
+        value
+    } else {
+        0
+    };
+    let end_beat = ((bar as f64) * 16.0).max(64.0) as f32;
+    let starts = arrangement_measure_starts(meter_events, end_beat);
+    let Some(measure) = starts
+        .iter()
+        .find(|measure| i64::from(measure.number) == bar)
+    else {
+        return Err("Bar is outside the arrangement range");
+    };
+    let meters = valid_time_signatures(meter_events);
+    let (numerator, denominator) = time_signature_at(&meters, measure.beat);
+    if beat_in_bar == 0 || beat_in_bar > u32::from(numerator.max(1)) {
+        return Err("Beat is outside this bar");
+    }
+    let beat_unit = 4.0 / f64::from(denominator.max(1));
+    let beat = f64::from(measure.beat)
+        + f64::from(beat_in_bar - 1) * beat_unit
+        + (f64::from(tick) / 960.0) * beat_unit;
+    Ok((beat, format!("{bar}.{beat_in_bar}.{tick:03}")))
+}
+
 fn stereo_output_meter(width: u32, left: f32, right: f32) -> View {
     ame_kit::segmented_stereo_meter(
         [width, 25],
@@ -317,6 +367,10 @@ enum CtxMenuAction {
         track_id: u32,
         clip_id: i32,
     },
+    ClipRename {
+        track_id: u32,
+        clip_id: i32,
+    },
     ClipRippleDelete {
         track_id: u32,
         clip_id: i32,
@@ -429,6 +483,10 @@ fn parse_ctx_menu_action(action_id: &str) -> Option<CtxMenuAction> {
             Some(CtxMenuAction::TrackMoveDown(track.parse().ok()?))
         }
         ["ctx", "clip", "fill_cycle", track, clip] => Some(CtxMenuAction::ClipFillCycle {
+            track_id: track.parse().ok()?,
+            clip_id: clip.parse().ok()?,
+        }),
+        ["ctx", "clip", "rename", track, clip] => Some(CtxMenuAction::ClipRename {
             track_id: track.parse().ok()?,
             clip_id: clip.parse().ok()?,
         }),
@@ -1154,6 +1212,11 @@ impl HirariAmeApp {
                     || !snapshot.selected_clip_audio
                     || snapshot.arrange_locked,
             ),
+            item("arrange.rename_clip", "Rename Selected Clip…  Alt+Shift+N").disabled(
+                !snapshot.has_selected_clip
+                    || !snapshot.selected_clip_audio
+                    || snapshot.arrange_locked,
+            ),
             item(
                 "arrange.trim_clip_start_at_playhead",
                 "Trim Clip Start to Playhead  Alt+Shift+[",
@@ -1433,6 +1496,7 @@ impl HirariAmeApp {
             item("view.vertical_rail", "Vertical Workspaces  Ctrl+Alt+B")
                 .checked(snapshot.vertical_rail),
             item("view.toggle_grid", "Toggle Arrangement Grid  G"),
+            item("view.goto_position", "Go to Position…  Ctrl+G"),
             Item::separator(),
             workspace_item("workspace.arrange", "Arrange  Ctrl+Alt+1", "ARRANGE"),
             workspace_item("workspace.mixer", "Mix  Ctrl+Alt+2", "MIXER"),
@@ -2009,7 +2073,7 @@ impl HirariAmeApp {
                     View::Spacer,
                     View::Caption(format!("TRACK {target}")),
                 ]),
-                View::Caption(format!("Current name: {current_name}")),
+                readable_caption(format!("Current name: {current_name}")),
                 field,
                 View::HStack(vec![
                     View::Spacer,
@@ -2174,6 +2238,217 @@ impl HirariAmeApp {
         }
     }
 
+    /// Clip rename modal, mirroring the track rename overlay: a focused
+    /// name field prefilled with the region name, Enter or Rename commits
+    /// through Core set_region_name, Cancel/Esc/backdrop dismisses.
+    pub(in crate::ameui) fn with_clip_rename_overlay(&self, base: View) -> View {
+        let track_id = self.clip_rename_track.get();
+        let clip_id = self.clip_rename_clip.get();
+        if track_id == 0 || clip_id <= 0 {
+            return base;
+        }
+        let current_name = self.tracks.with(|tracks| {
+            tracks
+                .iter()
+                .find(|track| track.id == track_id)
+                .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
+                .map(|clip| clip.name.clone())
+                .unwrap_or_default()
+        });
+        let text_initial = self.clip_rename_text.get();
+        let text_state = self.clip_rename_text.clone();
+        let submit_core = self.core.clone();
+        let submit_track = self.clip_rename_track.clone();
+        let submit_clip = self.clip_rename_clip.clone();
+        let submit_text = self.clip_rename_text.clone();
+        let submit_tracks = self.tracks.clone();
+        let submit_status = self.status.clone();
+        let submit_feedback = self.transport_feedback.clone();
+        let field: View = TextFieldView::new(text_initial.clone(), "Clip name")
+            .change_action_id("clip.rename.text")
+            .submit_action_id("clip.rename.submit")
+            .on_change(move |value| text_state.set(value))
+            .on_submit(move || {
+                let track_id = submit_track.get();
+                let clip_id = submit_clip.get();
+                if track_id == 0 || clip_id <= 0 {
+                    return;
+                }
+                let name = submit_text.get().trim().to_owned();
+                if name.is_empty() {
+                    submit_feedback.set(Some("Clip name cannot be empty".to_owned()));
+                    return;
+                }
+                if name.len() > 128 {
+                    submit_feedback.set(Some("Clip name exceeds 128 bytes".to_owned()));
+                    return;
+                }
+                if name.contains(' ') {
+                    submit_feedback.set(Some("Clip name contains invalid characters".to_owned()));
+                    return;
+                }
+                let Some(core) = &submit_core else {
+                    submit_feedback.set(Some("Rename clip FAILED".to_owned()));
+                    return;
+                };
+                if core.set_region_name(track_id, clip_id as u32, &name) {
+                    submit_tracks.set(HirariAmeApp::read_arrange_tracks(core));
+                    submit_clip.set(0);
+                    submit_track.set(0);
+                    submit_status.set(format!("CLIP RENAMED · {name}"));
+                } else {
+                    submit_feedback.set(Some("Could not rename clip".to_owned()));
+                }
+            })
+            .into();
+        let can_apply = !text_initial.trim().is_empty() && !self.arrange_locked.get();
+        let dialog = frosted_frame(
+            vec![
+                View::HStack(vec![
+                    icons::sized_icon("arrangement", 18),
+                    View::Text("Rename Clip".to_owned())
+                        .font_size(16)
+                        .weight(ame_ui::view::TextWeight::Bold),
+                    View::Spacer,
+                    View::Caption(format!("TRACK {track_id} · CLIP {clip_id}")),
+                ]),
+                readable_caption(format!("Current name: {current_name}")),
+                field,
+                View::HStack(vec![
+                    View::Spacer,
+                    ButtonView::new("Cancel")
+                        .content(
+                            View::Center(vec![View::Text("Cancel".to_owned())])
+                                .frame(Some(62), Some(22)),
+                        )
+                        .action_id("clip.rename.cancel")
+                        .secondary()
+                        .into(),
+                    ButtonView::new("Rename")
+                        .content(
+                            View::Center(vec![View::Text("Rename".to_owned())])
+                                .frame(Some(62), Some(22)),
+                        )
+                        .action_id("clip.rename.apply")
+                        .primary()
+                        .disabled(!can_apply)
+                        .into(),
+                ]),
+            ],
+            "#1B1728F5",
+            "#5C517A",
+            16.0,
+            16,
+            10,
+            12,
+        )
+        .frame(Some(460), None);
+        let dialog = View::Opacity {
+            opacity: self.modal_fade.get(),
+            animation: Some(ame_ui::view::AnimationSpec::new(
+                140,
+                ame_ui::view::Easing::EaseOutCubic,
+            )),
+            child: Box::new(dialog),
+        };
+        View::Overlay {
+            base: Box::new(base),
+            foreground: Box::new(View::Center(vec![dialog])),
+            dismiss_action_id: Some("clip.rename.cancel".to_owned()),
+        }
+    }
+
+    /// Go to Position modal: a focused bar.beat.tick field that moves the
+    /// playhead through Core when submitted (Enter or Go). Esc/Cancel and
+    /// the backdrop dismiss.
+    pub(in crate::ameui) fn with_goto_position_overlay(&self, base: View) -> View {
+        if !self.goto_position_open.get() {
+            return base;
+        }
+        let text_initial = self.goto_position_text.get();
+        let text_state = self.goto_position_text.clone();
+        let submit_core = self.core.clone();
+        let submit_text = self.goto_position_text.clone();
+        let submit_open = self.goto_position_open.clone();
+        let submit_playhead = self.playhead_beats.clone();
+        let submit_status = self.status.clone();
+        let submit_feedback = self.transport_feedback.clone();
+        let field: View = TextFieldView::new(text_initial.clone(), "bar.beat.tick")
+            .change_action_id("goto.text")
+            .submit_action_id("goto.submit")
+            .on_change(move |value| text_state.set(value))
+            .on_submit(move || {
+                let Some(core) = &submit_core else {
+                    submit_feedback.set(Some("Go to position FAILED".to_owned()));
+                    return;
+                };
+                let events = core.get_time_signature_events();
+                match parse_goto_position(&submit_text.get(), &events) {
+                    Ok((beat, label)) => {
+                        core.set_playhead(core.beats_to_samples(beat));
+                        submit_playhead.set(beat);
+                        submit_open.set(false);
+                        submit_status.set(format!("GO TO {label}"));
+                    }
+                    Err(message) => submit_feedback.set(Some(message.to_owned())),
+                }
+            })
+            .into();
+        let dialog = frosted_frame(
+            vec![
+                View::HStack(vec![
+                    icons::sized_icon("arrangement", 18),
+                    View::Text("Go to Position".to_owned())
+                        .font_size(16)
+                        .weight(ame_ui::view::TextWeight::Bold),
+                    View::Spacer,
+                    View::Caption("BAR.BEAT.TICK".to_owned()),
+                ]),
+                readable_caption("Enter bar.beat.tick (for example 5.2.000 or 5.2)"),
+                field,
+                View::HStack(vec![
+                    View::Spacer,
+                    ButtonView::new("Cancel")
+                        .content(
+                            View::Center(vec![View::Text("Cancel".to_owned())])
+                                .frame(Some(62), Some(22)),
+                        )
+                        .action_id("goto.cancel")
+                        .secondary()
+                        .into(),
+                    ButtonView::new("Go")
+                        .content(
+                            View::Center(vec![View::Text("Go".to_owned())])
+                                .frame(Some(62), Some(22)),
+                        )
+                        .action_id("goto.apply")
+                        .primary()
+                        .into(),
+                ]),
+            ],
+            "#1B1728F5",
+            "#5C517A",
+            16.0,
+            16,
+            10,
+            12,
+        )
+        .frame(Some(460), None);
+        let dialog = View::Opacity {
+            opacity: self.modal_fade.get(),
+            animation: Some(ame_ui::view::AnimationSpec::new(
+                140,
+                ame_ui::view::Easing::EaseOutCubic,
+            )),
+            child: Box::new(dialog),
+        };
+        View::Overlay {
+            base: Box::new(base),
+            foreground: Box::new(View::Center(vec![dialog])),
+            dismiss_action_id: Some("goto.cancel".to_owned()),
+        }
+    }
+
     pub(in crate::ameui) fn with_shortcut_help_overlay(&self, base: View) -> View {
         if !self.show_shortcut_help.get() {
             return base;
@@ -2233,8 +2508,8 @@ impl HirariAmeApp {
             section(
                 "NAVIGATION",
                 vec![
-                    row("Ctrl+K", "Command palette"),
-                    row("Ctrl+/", "Keyboard shortcuts"),
+                    row("Ctrl+K / Ctrl+/", "Command palette / shortcuts"),
+                    row("Ctrl+G", "Go to position (bar.beat.tick)"),
                     row("1…9", "Arrange tools"),
                     row("+ / -", "Zoom timeline / piano window"),
                     row("Z / Shift+Z / Ctrl+Alt+Z", "Zoom clip / fit / cycle"),
@@ -2242,7 +2517,7 @@ impl HirariAmeApp {
                     row("← / → · [ / ]", "Nudge playhead / scroll piano"),
                     row("Ctrl+← / →", "Previous / next marker"),
                     row("Shift+M / C+A+S+M/Del", "Marker add / cycle / delete"),
-                    row("Ctrl+Alt+M", "Rename marker at playhead"),
+                    row("Ctrl+Alt+M / A+S+N", "Rename marker / clip"),
                     row("Shift+L", "Set cycle from selection"),
                     row("F / G", "Auto-scroll / toggle grid"),
                     row("Ctrl+E", "Split clip / MIDI note at playhead"),
@@ -2492,7 +2767,9 @@ impl HirariAmeApp {
             || self.show_shortcut_help.get()
             || self.show_undo_history_overlay.get()
             || self.track_rename_target.get() != 0
-            || self.marker_rename_target.get() != 0;
+            || self.marker_rename_target.get() != 0
+            || self.clip_rename_clip.get() > 0
+            || self.goto_position_open.get();
         if modal_open && !self.modal_open_prev.get() {
             self.modal_fade.set(0.2);
         } else if modal_open && self.modal_fade.get() < 1.0 {
@@ -5716,7 +5993,9 @@ impl HirariAmeApp {
         let shell = self.with_shortcut_help_overlay(shell);
         let shell = self.with_undo_history_overlay(shell);
         let shell = self.with_track_rename_overlay(shell);
-        self.with_marker_rename_overlay(shell)
+        let shell = self.with_marker_rename_overlay(shell);
+        let shell = self.with_clip_rename_overlay(shell);
+        self.with_goto_position_overlay(shell)
     }
 }
 
@@ -14432,6 +14711,113 @@ impl HirariAmeApp {
         }
     }
 
+    /// Opens the Go to Position modal with an empty draft.
+    pub(in crate::ameui) fn open_goto_position_dialog(&self) {
+        self.goto_position_text.set(String::new());
+        self.goto_position_open.set(true);
+        self.status.set("GO TO POSITION".to_owned());
+    }
+
+    /// Applies the Go to Position draft and moves the playhead through
+    /// Core; reports parse errors on the feedback line.
+    fn apply_goto_position(&self) -> bool {
+        let Some(core) = &self.core else {
+            self.set_transport_feedback("Go to position FAILED".to_owned());
+            return false;
+        };
+        let events = core.get_time_signature_events();
+        match parse_goto_position(&self.goto_position_text.get(), &events) {
+            Ok((beat, label)) => {
+                core.set_playhead(core.beats_to_samples(beat));
+                self.playhead_beats.set(beat);
+                self.goto_position_open.set(false);
+                self.status.set(format!("GO TO {label}"));
+                self.auto_scroll_playhead(beat);
+                true
+            }
+            Err(message) => {
+                self.set_transport_feedback(message.to_owned());
+                false
+            }
+        }
+    }
+
+    /// Opens the clip rename overlay for the selected audio clip, with
+    /// feedback when nothing / a MIDI range is selected.
+    pub(in crate::ameui) fn open_selected_clip_rename_dialog(&self) {
+        let Some((track_id, clip_id)) = self.selected_clip.get() else {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return;
+        };
+        self.open_clip_rename_dialog(track_id, clip_id);
+    }
+
+    /// Opens the clip rename overlay for one audio clip, selecting it
+    /// first and seeding the draft with the current region name.
+    pub(in crate::ameui) fn open_clip_rename_dialog(&self, track_id: u32, clip_id: i32) {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return;
+        }
+        let name = self.tracks.with(|tracks| {
+            tracks
+                .iter()
+                .find(|track| track.id == track_id)
+                .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
+                .and_then(|clip| (!clip.midi && clip.id > 0).then(|| clip.name.clone()))
+        });
+        let Some(name) = name else {
+            self.set_transport_feedback("Clip rename supports audio clips".to_owned());
+            return;
+        };
+        self.selected_clips.set(Vec::new());
+        self.selected_clip.set(Some((track_id, clip_id)));
+        self.piano_track.set(track_id);
+        self.clip_rename_track.set(track_id);
+        self.clip_rename_clip.set(clip_id);
+        self.clip_rename_text.set(name);
+        self.status.set("RENAME CLIP".to_owned());
+    }
+
+    /// Applies the clip rename draft as one Core region rename, refreshes
+    /// the clip mirror and closes the overlay.
+    fn apply_clip_rename(&self) {
+        let track_id = self.clip_rename_track.get();
+        let clip_id = self.clip_rename_clip.get();
+        if track_id == 0 || clip_id <= 0 {
+            return;
+        }
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return;
+        }
+        let name = self.clip_rename_text.get().trim().to_owned();
+        if name.is_empty() {
+            self.set_transport_feedback("Clip name cannot be empty".to_owned());
+            return;
+        }
+        if name.len() > 128 {
+            self.set_transport_feedback("Clip name exceeds 128 bytes".to_owned());
+            return;
+        }
+        if name.contains(' ') {
+            self.set_transport_feedback("Clip name contains invalid characters".to_owned());
+            return;
+        }
+        let Some(core) = &self.core else {
+            self.set_transport_feedback("Rename clip FAILED".to_owned());
+            return;
+        };
+        if !core.set_region_name(track_id, clip_id as u32, &name) {
+            self.set_transport_feedback("Could not rename clip".to_owned());
+            return;
+        }
+        self.refresh_arrange_state(core);
+        self.clip_rename_clip.set(0);
+        self.clip_rename_track.set(0);
+        self.status.set(format!("CLIP RENAMED · {name}"));
+    }
+
     /// Opens the marker rename overlay for the marker sitting at the
     /// playhead (within 0.05 beat), seeding the draft with its current
     /// label. Refuses while the arrangement is locked.
@@ -15839,6 +16225,13 @@ impl App for HirariAmeApp {
                         .to_owned(),
                     );
                 }
+                "view.goto_position" => {
+                    self.open_goto_position_dialog();
+                }
+                "goto.apply" | "goto.submit" => {
+                    let _ = self.apply_goto_position();
+                }
+                "goto.cancel" => self.goto_position_open.set(false),
                 "view.toggle_grid" => {
                     let _ = self.toggle_arrange_grid_action();
                 }
@@ -15977,6 +16370,11 @@ impl App for HirariAmeApp {
                 "track.rename.cancel" => self.track_rename_target.set(0),
                 "marker.rename.apply" | "marker.rename.submit" => self.apply_marker_rename(),
                 "marker.rename.cancel" => self.marker_rename_target.set(0),
+                "clip.rename.apply" | "clip.rename.submit" => self.apply_clip_rename(),
+                "clip.rename.cancel" => {
+                    self.clip_rename_clip.set(0);
+                    self.clip_rename_track.set(0);
+                }
                 "track.strip_copy_selected" => {
                     let selected = self.piano_track.get();
                     if selected != 0 {
@@ -16142,6 +16540,9 @@ impl App for HirariAmeApp {
                 }
                 "arrange.reset_clip_trim" => {
                     let _ = self.reset_selected_clip_trim_action();
+                }
+                "arrange.rename_clip" => {
+                    self.open_selected_clip_rename_dialog();
                 }
                 "arrange.trim_clip_start_at_playhead" => {
                     let _ = self.trim_selected_clips_at_playhead_keyboard(true);
@@ -16453,6 +16854,9 @@ impl App for HirariAmeApp {
                                 self.selected_clip.set(Some((track_id, clip_id)));
                                 let _ = self.reset_selected_clip_trim_action();
                             }
+                            CtxMenuAction::ClipRename { track_id, clip_id } => {
+                                self.open_clip_rename_dialog(track_id, clip_id);
+                            }
                             CtxMenuAction::ClipFillCycle { track_id, clip_id } => {
                                 self.selected_clips.set(Vec::new());
                                 self.selected_clip.set(Some((track_id, clip_id)));
@@ -16620,6 +17024,19 @@ impl App for HirariAmeApp {
         if self.marker_rename_target.get() != 0 {
             if key == "Named(Escape)" {
                 self.marker_rename_target.set(0);
+            }
+            return true;
+        }
+        if self.clip_rename_clip.get() > 0 {
+            if key == "Named(Escape)" {
+                self.clip_rename_clip.set(0);
+                self.clip_rename_track.set(0);
+            }
+            return true;
+        }
+        if self.goto_position_open.get() {
+            if key == "Named(Escape)" {
+                self.goto_position_open.set(false);
             }
             return true;
         }
@@ -17708,6 +18125,17 @@ impl App for HirariAmeApp {
             return true;
         }
 
+        // Ctrl/Cmd+G opens the Go to Position modal (bar.beat.tick).
+        if (modifiers.control || modifiers.super_key)
+            && !modifiers.alt
+            && !modifiers.shift
+            && matches!(key, "g" | "G")
+            && !self.show_spotlight.get()
+            && !self.close_confirm.get()
+        {
+            self.open_goto_position_dialog();
+            return true;
+        }
         if (modifiers.control || modifiers.super_key) && matches!(key, "k" | "K") {
             let next = !self.show_spotlight.get();
             self.show_spotlight.set(next);
@@ -18134,6 +18562,21 @@ impl App for HirariAmeApp {
             && !self.close_confirm.get()
         {
             let _ = self.clear_chord_track_keyboard();
+            return true;
+        }
+        // Alt+Shift+N in ARRANGE (outside AUTO): opens the rename
+        // overlay for the selected audio clip.
+        if modifiers.alt
+            && modifiers.shift
+            && !modifiers.control
+            && !modifiers.super_key
+            && matches!(key, "n" | "N")
+            && self.workspace_screen.get() == "ARRANGE"
+            && !self.auto_mode.get()
+            && !self.show_spotlight.get()
+            && !self.close_confirm.get()
+        {
+            self.open_selected_clip_rename_dialog();
             return true;
         }
         // Alt+Shift+K in ARRANGE/MIDI: cycles the color of the marker
@@ -19656,6 +20099,11 @@ impl App for HirariAmeApp {
             Item::new(
                 format!("ctx.clip.trim_reset.{track_id}.{clip_id}"),
                 "Reset clip trim",
+            )
+            .disabled(locked || clip.locked || clip.midi || clip_id <= 0),
+            Item::new(
+                format!("ctx.clip.rename.{track_id}.{clip_id}"),
+                "Rename clip…",
             )
             .disabled(locked || clip.locked || clip.midi || clip_id <= 0),
             Item::new(
@@ -26295,7 +26743,7 @@ mod shell_ux_tests {
             "Toggle edit lock",
             "Toggle workspace panels",
             "Toggle vertical workspaces",
-            "Command palette",
+            "Command palette / shortcuts",
             "Duplicate selection",
             "Select previous / next track",
             "Track volume / pan ±0.05",
@@ -26310,7 +26758,8 @@ mod shell_ux_tests {
             "Nudge clip / gain ±0.05",
             "Trim clip edges to playhead",
             "Fade to / from playhead",
-            "Rename marker at playhead",
+            "Rename marker / clip",
+            "Go to position (bar.beat.tick)",
             "Note velocity ±1 / Shift ±10",
             "Nudge selected notes",
             "Follow / legato selected notes",
@@ -28221,6 +28670,287 @@ mod shell_ux_tests {
             app.transport_feedback.get().as_deref(),
             Some("Arrange is locked")
         );
+    }
+
+    #[test]
+    fn ctrl_g_goto_position_modal_parses_bars_and_moves_playhead() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.apply_audio_config(48_000, 512));
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        let table = HirariAmeApp::build_menu_table(&app.menu_snapshot());
+        assert!(
+            menu_has(&table, "View", "view.goto_position"),
+            "View menu must carry view.goto_position"
+        );
+        let ctrl = KeyModifiers {
+            control: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "g", ctrl));
+        assert!(app.goto_position_open.get());
+        assert_eq!(app.status.get(), "GO TO POSITION");
+        app.modal_fade.set(1.0);
+        app.screen_fade_from.set("ARRANGE".to_owned());
+        app.screen_fade.set(1.0);
+        let viewport = ame_ui::app::Viewport {
+            width: 1440,
+            height: 900,
+        };
+        let mut harness = ame_ui::testing::UiTestHarness::new(app, viewport).unwrap();
+        harness.set_full_bleed(true).unwrap();
+        harness.resize(viewport).unwrap();
+        harness.app_mut().modal_fade.set(1.0);
+        let _ = harness.advance_time_by(std::time::Duration::from_millis(220));
+        let _ = harness.refresh();
+        assert!(
+            harness.find_button_by_action("goto.apply").is_some(),
+            "Go to Position overlay must paint its Go button"
+        );
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text == "Go to Position"),
+            "Go to Position overlay must paint its title: {texts:?}"
+        );
+        assert!(
+            harness.layout_overflows().is_empty(),
+            "Go to Position overlay must fit: {:?}",
+            harness.layout_overflows()
+        );
+        if let Ok(path) = std::env::var("HIRARI_GOTO_SHOT") {
+            let _ = harness.render_frame_png(std::path::Path::new(&path));
+        }
+        harness.app_mut().goto_position_text.set("5.2.0".to_owned());
+        invoke(harness.app_mut(), "goto.apply");
+        assert!(!harness.app().goto_position_open.get());
+        assert!((harness.app().playhead_beats.get() - 17.0).abs() < 0.001);
+        assert_eq!(
+            core.get_playhead(),
+            core.beats_to_samples(17.0),
+            "Go to Position must move the engine playhead"
+        );
+        assert_eq!(harness.app().status.get(), "GO TO 5.2.000");
+
+        assert!(press(harness.app_mut(), "g", ctrl));
+        harness.app_mut().goto_position_text.set("   ".to_owned());
+        invoke(harness.app_mut(), "goto.apply");
+        assert_eq!(
+            harness.app().transport_feedback.get().as_deref(),
+            Some("Enter a bar.beat.tick position")
+        );
+        assert!(harness.app().goto_position_open.get());
+        harness.app_mut().goto_position_text.set("1.5.0".to_owned());
+        invoke(harness.app_mut(), "goto.apply");
+        assert_eq!(
+            harness.app().transport_feedback.get().as_deref(),
+            Some("Beat is outside this bar")
+        );
+        harness
+            .app_mut()
+            .goto_position_text
+            .set("1.1.960".to_owned());
+        invoke(harness.app_mut(), "goto.apply");
+        assert_eq!(
+            harness.app().transport_feedback.get().as_deref(),
+            Some("Tick must be 0–959")
+        );
+        harness.app_mut().goto_position_text.set("abc".to_owned());
+        invoke(harness.app_mut(), "goto.apply");
+        assert_eq!(
+            harness.app().transport_feedback.get().as_deref(),
+            Some("Invalid bar number")
+        );
+        harness.app_mut().goto_position_text.set("9999".to_owned());
+        invoke(harness.app_mut(), "goto.apply");
+        assert_eq!(
+            harness.app().transport_feedback.get().as_deref(),
+            Some("Bar must be between 1 and 2000")
+        );
+        harness
+            .app_mut()
+            .goto_position_text
+            .set("3.4.480".to_owned());
+        invoke(harness.app_mut(), "goto.apply");
+        assert!((harness.app().playhead_beats.get() - 11.5).abs() < 0.001);
+        assert_eq!(harness.app().status.get(), "GO TO 3.4.480");
+        assert!(press(harness.app_mut(), "g", ctrl));
+        assert!(press(
+            harness.app_mut(),
+            "Named(Escape)",
+            KeyModifiers::default()
+        ));
+        assert!(!harness.app().goto_position_open.get());
+        invoke(harness.app_mut(), "view.goto_position");
+        assert!(harness.app().goto_position_open.get());
+        invoke(harness.app_mut(), "goto.cancel");
+        assert!(!harness.app().goto_position_open.get());
+
+        assert!(core.set_time_signature_event(0.0, 6, 8));
+        assert!(press(harness.app_mut(), "g", ctrl));
+        harness.app_mut().goto_position_text.set("2.3.0".to_owned());
+        invoke(harness.app_mut(), "goto.apply");
+        assert!(
+            (harness.app().playhead_beats.get() - 4.0).abs() < 0.001,
+            "bar 2 beat 3 in 6/8 is quarter-note beat 4.0: {}",
+            harness.app().playhead_beats.get()
+        );
+        assert_eq!(harness.app().status.get(), "GO TO 2.3.000");
+    }
+
+    #[test]
+    fn clip_rename_shortcut_context_and_overlay_commit_validate_and_undo() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.apply_audio_config(48_000, 512));
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        let path = std::env::temp_dir().join(format!(
+            "hirari-clip-rename-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        write_sine_wav(&path, 220.0, 48_000);
+        assert!(core.add_region_at_beat(track, path.to_str().expect("path"), 0.0));
+        app.refresh_arrange_state(&core);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        let (clip_id, original) = app
+            .tracks
+            .with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|candidate| candidate.id == track)
+                    .and_then(|candidate| candidate.clips.first())
+                    .map(|clip| (clip.id, clip.name.clone()))
+            })
+            .expect("seeded audio clip must exist");
+        app.selected_clip.set(Some((track, clip_id)));
+        app.refresh_arrange_state(&core);
+        let table = HirariAmeApp::build_menu_table(&app.menu_snapshot());
+        assert!(
+            menu_has(&table, "Arrange", "arrange.rename_clip"),
+            "Arrange menu must carry arrange.rename_clip"
+        );
+        let alt_shift = KeyModifiers {
+            alt: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "n", alt_shift));
+        assert_eq!(app.clip_rename_track.get(), track);
+        assert_eq!(app.clip_rename_clip.get(), clip_id);
+        assert_eq!(app.clip_rename_text.get(), original);
+        assert_eq!(app.status.get(), "RENAME CLIP");
+        app.modal_fade.set(1.0);
+        app.screen_fade_from.set("ARRANGE".to_owned());
+        app.screen_fade.set(1.0);
+        let viewport = ame_ui::app::Viewport {
+            width: 1440,
+            height: 900,
+        };
+        let mut harness = ame_ui::testing::UiTestHarness::new(app, viewport).unwrap();
+        harness.set_full_bleed(true).unwrap();
+        harness.resize(viewport).unwrap();
+        harness.app_mut().modal_fade.set(1.0);
+        let _ = harness.advance_time_by(std::time::Duration::from_millis(220));
+        let _ = harness.refresh();
+        assert!(
+            harness.find_button_by_action("clip.rename.apply").is_some(),
+            "clip rename overlay must paint its Apply button"
+        );
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text == "Rename Clip"),
+            "clip rename overlay must paint its title: {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == &format!("Current name: {original}")),
+            "clip rename overlay must show the current name: {texts:?}"
+        );
+        assert!(
+            harness.layout_overflows().is_empty(),
+            "clip rename overlay must fit: {:?}",
+            harness.layout_overflows()
+        );
+        if let Ok(path) = std::env::var("HIRARI_CLIP_RENAME_SHOT") {
+            let _ = harness.render_frame_png(std::path::Path::new(&path));
+        }
+        harness.app_mut().clip_rename_text.set("  ".to_owned());
+        invoke(harness.app_mut(), "clip.rename.apply");
+        assert_eq!(
+            harness.app().transport_feedback.get().as_deref(),
+            Some("Clip name cannot be empty")
+        );
+        assert_eq!(harness.app().clip_rename_clip.get(), clip_id);
+        harness
+            .app_mut()
+            .clip_rename_text
+            .set("  Lead Vox  ".to_owned());
+        invoke(harness.app_mut(), "clip.rename.apply");
+        assert_eq!(harness.app().clip_rename_clip.get(), 0);
+        let renamed = harness.app().tracks.with(|tracks| {
+            tracks
+                .iter()
+                .find(|candidate| candidate.id == track)
+                .and_then(|candidate| candidate.clips.first())
+                .map(|clip| clip.name.clone())
+        });
+        assert_eq!(renamed.as_deref(), Some("Lead Vox"));
+        assert_eq!(harness.app().status.get(), "CLIP RENAMED · Lead Vox");
+        assert!(
+            core.get_project_layout_json().contains("Lead Vox"),
+            "renamed region name must reach the project layout JSON"
+        );
+        core.undo();
+        harness.app_mut().refresh_arrange_state(&core);
+        let restored = harness.app().tracks.with(|tracks| {
+            tracks
+                .iter()
+                .find(|candidate| candidate.id == track)
+                .and_then(|candidate| candidate.clips.first())
+                .map(|clip| clip.name.clone())
+        });
+        assert_eq!(restored.as_deref(), Some(original.as_str()));
+        harness.app_mut().selected_clip.set(Some((track, clip_id)));
+        invoke(harness.app_mut(), "arrange.rename_clip");
+        assert_eq!(harness.app().clip_rename_clip.get(), clip_id);
+        assert!(press(
+            harness.app_mut(),
+            "Named(Escape)",
+            KeyModifiers::default()
+        ));
+        assert_eq!(harness.app().clip_rename_clip.get(), 0);
+        invoke(
+            harness.app_mut(),
+            &format!("ctx.clip.rename.{track}.{clip_id}"),
+        );
+        assert_eq!(harness.app().clip_rename_clip.get(), clip_id);
+        invoke(harness.app_mut(), "clip.rename.cancel");
+        assert_eq!(harness.app().clip_rename_clip.get(), 0);
+        harness.app_mut().arrange_locked.set(true);
+        harness.app_mut().selected_clip.set(Some((track, clip_id)));
+        assert!(press(harness.app_mut(), "n", alt_shift));
+        assert_eq!(
+            harness.app().transport_feedback.get().as_deref(),
+            Some("Arrange is locked")
+        );
+        assert_eq!(harness.app().clip_rename_clip.get(), 0);
+        harness.app_mut().arrange_locked.set(false);
+        harness.app_mut().selected_clip.set(None);
+        assert!(press(harness.app_mut(), "n", alt_shift));
+        assert_eq!(
+            harness.app().transport_feedback.get().as_deref(),
+            Some("No clip selected")
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

@@ -302,6 +302,18 @@ impl crate::AudioEngine {
         }
     }
 
+    pub fn set_region_name(&self, tid: u32, rid: u32, name: &str) -> bool {
+        unsafe {
+            region_edit_host::hirari_region_edit_name(
+                host(self),
+                tid,
+                rid,
+                name.as_ptr(),
+                name.len(),
+            )
+        }
+    }
+
     pub fn set_region_warp_ratio(&self, tid: u32, rid: u32, ratio: f64) -> bool {
         unsafe { region_edit_host::hirari_region_edit_warp_ratio(host(self), tid, rid, ratio) }
     }

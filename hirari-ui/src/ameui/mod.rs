@@ -1955,6 +1955,13 @@ pub struct HirariAmeApp {
     /// Marker rename overlay: target marker id (0 = closed) and draft label.
     marker_rename_target: State<u32>,
     marker_rename_text: State<String>,
+    /// Clip rename overlay: target (track id, clip id; clip id 0 = closed) and draft name.
+    clip_rename_track: State<u32>,
+    clip_rename_clip: State<i32>,
+    clip_rename_text: State<String>,
+    /// Go to Position modal: bar.beat.tick text field visibility and draft.
+    goto_position_open: State<bool>,
+    goto_position_text: State<String>,
     /// About modal visibility (`help.about`). Separate from
     /// `close_confirm`: that cell's overlay is the close-specific
     /// save/discard prompt, so it cannot generalize to About.
@@ -2555,6 +2562,11 @@ pub fn create_app(
         track_rename_text: context.state(String::new()),
         marker_rename_target: context.state(0u32),
         marker_rename_text: context.state(String::new()),
+        clip_rename_track: context.state(0u32),
+        clip_rename_clip: context.state(0i32),
+        clip_rename_text: context.state(String::new()),
+        goto_position_open: context.state(false),
+        goto_position_text: context.state(String::new()),
         about_open: context.state(false),
     };
     // The initial project state is clean by definition; every later durable

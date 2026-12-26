@@ -2,6 +2,14 @@
 //! note edits, split out of region_store.rs.
 use super::*;
 
+/// Returns a region's stored display name, or None when the region is gone.
+pub(crate) fn region_name(key: *mut c_void, region_id: u32) -> Option<Vec<u8>> {
+    let tracks = store().lock().ok()?;
+    let track = tracks.iter().find(|stored| stored.host == key)?;
+    let entry = track.entries.iter().find(|entry| entry.id == region_id)?;
+    Some(entry.name.clone())
+}
+
 pub(crate) fn region_audio_revisions(key: *mut c_void) -> Vec<(u32, u64)> {
     let Ok(tracks) = store().lock() else {
         return Vec::new();
