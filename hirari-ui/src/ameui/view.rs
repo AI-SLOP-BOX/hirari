@@ -1218,6 +1218,11 @@ impl HirariAmeApp {
                     || !snapshot.selected_clip_audio
                     || snapshot.arrange_locked,
             ),
+            item("arrange.trim_to_cycle", "Trim Selected Clips to Cycle").disabled(
+                !snapshot.has_selected_clip
+                    || !snapshot.selected_clip_audio
+                    || snapshot.arrange_locked,
+            ),
             item(
                 "arrange.trim_clip_start_at_playhead",
                 "Trim Clip Start to Playhead  Alt+Shift+[",
@@ -12299,6 +12304,114 @@ impl HirariAmeApp {
         true
     }
 
+    /// Arrange menu: trims every selected unlocked audio clip that extends
+    /// outside the cycle range to the cycle boundaries (clips fully inside
+    /// stay untouched, clips outside are skipped) in one undo step.
+    fn trim_selected_clips_to_cycle_action(&self) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let cycle_start = f64::from(self.cycle_start_beats.get());
+        let cycle_end = f64::from(self.cycle_end_beats.get());
+        if !cycle_start.is_finite() || !cycle_end.is_finite() || cycle_end <= cycle_start + 1.0e-4 {
+            self.set_transport_feedback("No cycle range".to_owned());
+            return false;
+        }
+        let effective = self.effective_selected_clips();
+        if effective.is_empty() {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return false;
+        }
+        let tracks = self.tracks.get();
+        let mut plans: Vec<(u32, u32, f32, f32)> = Vec::new();
+        let mut skipped = 0usize;
+        let mut inside = 0usize;
+        let mut outside = 0usize;
+        for (track_id, clip_id) in &effective {
+            let Some(clip) = tracks
+                .iter()
+                .find(|track| track.id == *track_id)
+                .and_then(|track| track.clips.iter().find(|clip| clip.id == *clip_id))
+            else {
+                continue;
+            };
+            if clip.midi || clip.id <= 0 || clip.locked {
+                skipped += 1;
+                continue;
+            }
+            let start = f64::from(clip.start_beat);
+            let length = f64::from(clip.length_beats.max(0.0));
+            if length <= 1.0e-4 {
+                outside += 1;
+                continue;
+            }
+            let end = start + length;
+            let overlap_start = start.max(cycle_start);
+            let overlap_end = end.min(cycle_end);
+            if overlap_end <= overlap_start + 1.0e-4 {
+                outside += 1;
+                continue;
+            }
+            if overlap_start <= start + 1.0e-4 && overlap_end >= end - 1.0e-4 {
+                inside += 1;
+                continue;
+            }
+            let span = clip.trim_end - clip.trim_start;
+            let fraction_start = ((overlap_start - start) / length).clamp(0.0, 1.0) as f32;
+            let fraction_end = ((overlap_end - start) / length).clamp(0.0, 1.0) as f32;
+            let new_start = clip.trim_start + span * fraction_start;
+            let new_end = clip.trim_start + span * fraction_end;
+            if new_end - new_start < 1.0e-4 {
+                outside += 1;
+                continue;
+            }
+            plans.push((*track_id, clip.id as u32, new_start, new_end));
+        }
+        if plans.is_empty() {
+            if inside > 0 {
+                self.status.set("CLIPS ALREADY WITHIN CYCLE".to_owned());
+            } else if outside > 0 {
+                self.set_transport_feedback("Selected clips do not overlap the cycle".to_owned());
+            } else if skipped > 0 {
+                self.set_transport_feedback("Clip trim supports audio clips".to_owned());
+            } else {
+                self.set_transport_feedback("No clip selected".to_owned());
+            }
+            return true;
+        }
+        let Some(core) = &self.core else { return false };
+        core.begin_undo_transaction("Trim Clips to Cycle");
+        for (track_id, clip_id, new_start, new_end) in &plans {
+            if !core.set_region_trim(*track_id, *clip_id, *new_start, *new_end) {
+                abort_undo_checked(core, "Trim clips to cycle", |msg| {
+                    self.set_transport_feedback(msg)
+                });
+                self.refresh_arrange_state(core);
+                self.set_transport_feedback("CLIP TRIM REJECTED".to_owned());
+                return false;
+            }
+        }
+        let ended = end_undo_checked(core, "Trim clips to cycle", |msg| {
+            self.set_transport_feedback(msg)
+        });
+        self.refresh_arrange_state(core);
+        if ended {
+            let mut message = if plans.len() == 1 && effective.len() == 1 {
+                "CLIP TRIMMED TO CYCLE".to_owned()
+            } else {
+                format!("{} CLIPS TRIMMED TO CYCLE", plans.len())
+            };
+            if skipped > 0 {
+                message.push_str(&format!(" · {skipped} SKIPPED"));
+            }
+            self.status.set(message);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Alt+Shift+[ / ] in ARRANGE and Arrange menu: trims the start or
     /// end edge of every selected unlocked audio clip to the playhead
     /// position inside its current source window, in one undo step.
@@ -16555,6 +16668,9 @@ impl App for HirariAmeApp {
                 }
                 "arrange.rename_clip" => {
                     self.open_selected_clip_rename_dialog();
+                }
+                "arrange.trim_to_cycle" => {
+                    let _ = self.trim_selected_clips_to_cycle_action();
                 }
                 "arrange.trim_clip_start_at_playhead" => {
                     let _ = self.trim_selected_clips_at_playhead_keyboard(true);
@@ -28814,6 +28930,85 @@ mod shell_ux_tests {
             harness.app().playhead_beats.get()
         );
         assert_eq!(harness.app().status.get(), "GO TO 2.3.000");
+    }
+
+    #[test]
+    fn arrange_trim_selected_clips_to_cycle_and_undo() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.apply_audio_config(48_000, 512));
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        let path = std::env::temp_dir().join(format!(
+            "hirari-trim-cycle-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        write_sine_wav(&path, 220.0, 48_000);
+        assert!(core.add_region_at_beat(track, path.to_str().expect("path"), 0.0));
+        app.refresh_arrange_state(&core);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        let clip_state = |app: &HirariAmeApp| {
+            app.tracks.with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|candidate| candidate.id == track)
+                    .and_then(|candidate| candidate.clips.first())
+                    .map(|clip| {
+                        (
+                            clip.id,
+                            clip.start_beat,
+                            clip.length_beats,
+                            clip.trim_start,
+                            clip.trim_end,
+                        )
+                    })
+            })
+        };
+        let (clip_id, start, len, trim_start, trim_end) =
+            clip_state(&app).expect("seeded clip must exist");
+        app.selected_clip.set(Some((track, clip_id)));
+        app.refresh_arrange_state(&core);
+        let table = HirariAmeApp::build_menu_table(&app.menu_snapshot());
+        assert!(
+            menu_has(&table, "Arrange", "arrange.trim_to_cycle"),
+            "Arrange menu must carry arrange.trim_to_cycle"
+        );
+        app.cycle_start_beats.set(start + len * 0.25);
+        app.cycle_end_beats.set(start + len * 0.75);
+        invoke(&mut app, "arrange.trim_to_cycle");
+        assert_eq!(app.status.get(), "CLIP TRIMMED TO CYCLE");
+        let (_, trimmed_start, trimmed_len, new_trim_start, new_trim_end) =
+            clip_state(&app).expect("clip must still exist");
+        assert!((trimmed_start - (start + len * 0.25)).abs() < 0.05);
+        assert!((trimmed_len - len * 0.5).abs() < 0.05);
+        assert!((new_trim_start - 0.25).abs() < 0.03);
+        assert!((new_trim_end - 0.75).abs() < 0.03);
+        core.undo();
+        app.refresh_arrange_state(&core);
+        let (_, restored_start, restored_len, restored_trim_start, restored_trim_end) =
+            clip_state(&app).expect("clip must exist after undo");
+        assert!((restored_start - start).abs() < 0.002);
+        assert!((restored_len - len).abs() < 0.002);
+        assert!((restored_trim_start - trim_start).abs() < 0.002);
+        assert!((restored_trim_end - trim_end).abs() < 0.002);
+        app.cycle_start_beats.set(start);
+        app.cycle_end_beats.set(start + len);
+        invoke(&mut app, "arrange.trim_to_cycle");
+        assert_eq!(app.status.get(), "CLIPS ALREADY WITHIN CYCLE");
+        app.cycle_start_beats.set(0.0);
+        app.cycle_end_beats.set(0.0);
+        invoke(&mut app, "arrange.trim_to_cycle");
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("No cycle range")
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
