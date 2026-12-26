@@ -1406,6 +1406,7 @@ pub struct HirariAmeApp {
     ticker_started: std::sync::atomic::AtomicBool,
     /// Moufu card toggle.
     show_moufu: State<bool>,
+    show_insights: State<bool>,
     /// Selected tempo-event index in the engine's tempo map.
     tempo_event_selected: State<u32>,
     /// Ramp mode for the next ADD EVT: true = linear ramp, false = step.
@@ -2282,6 +2283,7 @@ pub fn create_app(
         moufu_has_outbound: std::sync::atomic::AtomicBool::new(false),
         ticker_started: std::sync::atomic::AtomicBool::new(false),
         show_moufu: context.state(false),
+        show_insights: context.state(false),
         tempo_event_selected: context.state(0u32),
         tempo_event_ramp: context.state(true),
         quantize_strength: context.state(0u32),

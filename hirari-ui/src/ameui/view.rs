@@ -131,6 +131,7 @@ fn stereo_output_meter(width: u32, left: f32, right: f32) -> View {
 fn panel_shortcut_hint(action: &str) -> Option<&str> {
     match action {
         "sends.toggle" | "chords.toggle" | "spectrum.toggle" | "diagnostics.toggle" => Some("1"),
+        "insights.toggle" => Some("3"),
         "control_room.toggle" | "step_seq.toggle" | "moufu.toggle" => Some("2"),
         "vca.toggle" | "midi.toggle" => Some("3"),
         "mixer_snapshots.toggle" | "notation.toggle" => Some("4"),
@@ -5067,6 +5068,13 @@ impl HirariAmeApp {
                         self.show_moufu.get(),
                         self.show_moufu.clone(),
                     ),
+                    panel_toggle(
+                        "INSIGHTS",
+                        "spectrum",
+                        "insights.toggle",
+                        self.show_insights.get(),
+                        self.show_insights.clone(),
+                    ),
                 ]));
                 page_views.extend([
                     export_card,
@@ -5081,6 +5089,9 @@ impl HirariAmeApp {
                 }
                 if self.show_moufu.get() {
                     page_views.push(moufu_card);
+                }
+                if self.show_insights.get() {
+                    page_views.push(self.insights_card_view());
                 }
                 if self.show_video.get() {
                     page_views.push(View::canvas("video").frame(None, Some(220)));
@@ -8083,6 +8094,7 @@ impl HirariAmeApp {
             "PROJECT" => match digit {
                 1 => ("SYSTEMS", self.show_diagnostics.clone()),
                 2 => ("MOUFU HUB", self.show_moufu.clone()),
+                3 => ("INSIGHTS", self.show_insights.clone()),
                 _ => return false,
             },
             _ => return false,
@@ -22308,12 +22320,16 @@ mod keyboard_shortcut_tests {
         app.workspace_screen.set("PROJECT".to_owned());
         app.show_diagnostics.set(false);
         app.show_moufu.set(false);
+        app.show_insights.set(false);
         assert!(press(&mut app, "1", combo));
         assert!(app.show_diagnostics.get());
         assert_eq!(app.status.get(), "SYSTEMS PANEL ON");
         assert!(press(&mut app, "2", combo));
         assert!(app.show_moufu.get());
         assert_eq!(app.status.get(), "MOUFU HUB PANEL ON");
+        assert!(press(&mut app, "3", combo));
+        assert!(app.show_insights.get());
+        assert_eq!(app.status.get(), "INSIGHTS PANEL ON");
         app.workspace_screen.set("ARRANGE".to_owned());
         assert!(!press(&mut app, "1", combo));
     }
@@ -22516,6 +22532,7 @@ mod keyboard_shortcut_tests {
         assert_eq!(panel_shortcut_hint("spectrum.toggle"), Some("1"));
         assert_eq!(panel_shortcut_hint("diagnostics.toggle"), Some("1"));
         assert_eq!(panel_shortcut_hint("moufu.toggle"), Some("2"));
+        assert_eq!(panel_shortcut_hint("insights.toggle"), Some("3"));
         assert_eq!(panel_shortcut_hint("unknown.action"), None);
     }
 
