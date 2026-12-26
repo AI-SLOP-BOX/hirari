@@ -1,6 +1,25 @@
 //! View cards for the AmeUI shell.
 use crate::ameui::*;
 
+/// Formats wall-clock seconds as SMPTE-style `HH:MM:SS:FF` at `fps`
+/// (non-finite seconds clamp to zero, invalid fps falls back to 30).
+pub(in crate::ameui) fn format_smpte_position(seconds: f64, fps: u32) -> String {
+    let seconds = if seconds.is_finite() && seconds > 0.0 {
+        seconds
+    } else {
+        0.0
+    };
+    let fps = if fps == 0 { 30 } else { fps.min(240) };
+    let total_seconds = seconds.floor() as u64;
+    let frames = ((seconds - total_seconds as f64) * f64::from(fps))
+        .floor()
+        .clamp(0.0, f64::from(fps - 1)) as u64;
+    let hours = total_seconds / 3600;
+    let minutes = (total_seconds / 60) % 60;
+    let secs = total_seconds % 60;
+    format!("{hours:02}:{minutes:02}:{secs:02}:{frames:02}")
+}
+
 /// One punch locator point for status text, or an em dash when unset.
 pub(in crate::ameui) fn punch_point_label(point: Option<u64>) -> String {
     point.map_or_else(|| "—".to_owned(), |sample| sample.to_string())
@@ -58,6 +77,9 @@ impl HirariAmeApp {
             .map(|core| core.beats_to_samples(beats.max(0.0)))
             .unwrap_or(0);
         let time_mode = self.transport_time_mode.get();
+        let (sync_fps, _) = super::audio_settings::sync_fps_value();
+        let smpte_fps = u32::from(if sync_fps == 0 { 30 } else { sync_fps });
+        let smpte_position = format_smpte_position(seconds, smpte_fps);
         let (numerator, denominator) = time_signature_at(&time_signatures, beats.max(0.0) as f32);
         let time_signature = format!("{numerator}/{denominator}");
         let recording = self.recording_active.get();
@@ -392,6 +414,10 @@ impl HirariAmeApp {
                     }),
                     View::Caption("SAMPLES".to_owned()).font_size(9),
                 ],
+                3 => vec![
+                    View::Text(smpte_position).font_size(if compact { 13 } else { 16 }),
+                    View::Caption(format!("SMPTE {smpte_fps} FPS")).font_size(9),
+                ],
                 _ => vec![
                     View::Text(musical_position).font_size(23),
                     View::Caption("BAR · BEAT · TICK".to_owned()).font_size(9),
@@ -405,9 +431,9 @@ impl HirariAmeApp {
         let position = ButtonView::new("TIME DISPLAY")
             .content(position_stack)
             .ghost()
-            .tooltip("Cycle time display: bars / time / samples")
+            .tooltip("Cycle time display: bars / time / samples / SMPTE")
             .action_id("transport.time_mode")
-            .on_press(move |_| time_mode_state.set((time_mode_state.get() + 1) % 3))
+            .on_press(move |_| time_mode_state.set((time_mode_state.get() + 1) % 4))
             .into();
         let tempo_value = View::Stack {
             axis: ame_ui::view::StackAxis::Vertical,
@@ -690,6 +716,7 @@ mod tests {
         let core = app.core.clone().expect("headless core must exist");
         assert!(core.apply_audio_config(48_000, 512));
         app.show_genesis.set(false);
+        app.sample_rate.set(48_000.0);
         app.playhead_beats.set(4.0);
         app.transport_time_mode.set(0);
         let mut harness = ame_ui::testing::UiTestHarness::new(
@@ -719,6 +746,35 @@ mod tests {
             .find_button_by_action("transport.time_mode")
             .expect("time display button must paint");
         let _ = harness.click_button(time_display);
+        assert_eq!(harness.app().transport_time_mode.get(), 3);
+        harness.refresh().unwrap();
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text.starts_with("SMPTE ")),
+            "SMPTE mode must paint its frame-rate caption: {texts:?}"
+        );
+        let smpte_expected = format_smpte_position(
+            core.beats_to_samples(4.0) as f64 / 48_000.0,
+            u32::from(super::super::audio_settings::sync_fps_value().0.max(1)),
+        );
+        assert!(
+            texts.iter().any(|text| text == &smpte_expected),
+            "SMPTE mode must paint the timecode {smpte_expected} at the playhead"
+        );
+        let time_display = harness
+            .find_button_by_action("transport.time_mode")
+            .expect("time display button must still paint");
+        let _ = harness.click_button(time_display);
         assert_eq!(harness.app().transport_time_mode.get(), 0);
+    }
+
+    #[test]
+    fn smpte_position_formats_frames_and_clamps_invalid_input() {
+        assert_eq!(format_smpte_position(0.0, 30), "00:00:00:00");
+        assert_eq!(format_smpte_position(2.0, 30), "00:00:02:00");
+        assert_eq!(format_smpte_position(1.5, 30), "00:00:01:15");
+        assert_eq!(format_smpte_position(3661.96, 25), "01:01:01:24");
+        assert_eq!(format_smpte_position(f64::NAN, 30), "00:00:00:00");
+        assert_eq!(format_smpte_position(-4.0, 0), "00:00:00:00");
     }
 }

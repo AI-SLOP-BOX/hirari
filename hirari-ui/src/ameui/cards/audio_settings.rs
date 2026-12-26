@@ -371,7 +371,7 @@ fn file_sync_fps_value() -> (u8, bool) {
 /// after an external edit. The signature is captured before the
 /// read, so an edit landing mid-read invalidates the hint and the
 /// next paint re-reads again rather than pinning a stale pairing.
-fn sync_fps_value() -> (u8, bool) {
+pub(super) fn sync_fps_value() -> (u8, bool) {
     let signature = crate::settings::external_sync_file_signature();
     SYNC_FPS_SESSION.with(|cell| {
         let mut slot = cell.borrow_mut();
