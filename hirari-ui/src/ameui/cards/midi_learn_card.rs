@@ -10,6 +10,43 @@ fn midi_learn_bindings(json: &str) -> Vec<MidiLearnMappingContract> {
     serde_json::from_str(json).unwrap_or_default()
 }
 
+const MIDI_MONITOR_VISIBLE_ROWS: usize = 8;
+
+fn midi_monitor_rows(json: &str) -> Vec<(u64, u8, u8, u8)> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
+        return Vec::new();
+    };
+    let Some(rows) = value.get("events").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter_map(|row| {
+            Some((
+                row.get("timestamp")?.as_u64()?,
+                row.get("status")?.as_u64()? as u8,
+                row.get("data1")?.as_u64()? as u8,
+                row.get("data2")?.as_u64()? as u8,
+            ))
+        })
+        .collect()
+}
+
+fn midi_monitor_event_label(timestamp: u64, status: u8, data1: u8, data2: u8) -> String {
+    let channel = (status & 0x0f) + 1;
+    let message = match status & 0xf0 {
+        0x80 => format!("CH{channel} NOTE OFF {data1} VEL {data2}"),
+        0x90 if data2 == 0 => format!("CH{channel} NOTE OFF {data1}"),
+        0x90 => format!("CH{channel} NOTE ON {data1} VEL {data2}"),
+        0xa0 => format!("CH{channel} POLY PRESSURE {data1} {data2}"),
+        0xb0 => format!("CH{channel} CC {data1} {data2}"),
+        0xc0 => format!("CH{channel} PROGRAM {data1}"),
+        0xd0 => format!("CH{channel} PRESSURE {data1}"),
+        0xe0 => format!("CH{channel} PITCH BEND {data1} {data2}"),
+        _ => format!("0x{status:02X} {data1} {data2}"),
+    };
+    format!("{timestamp} · {message}")
+}
+
 fn midi_learn_binding_label(mapping: &MidiLearnMappingContract) -> String {
     format!(
         "CH {} · CC {} → {} · {}",
@@ -145,6 +182,44 @@ impl HirariAmeApp {
             "Arm a macro then move any CC control. INSERT RECENT MIDI drops the last 30 s of held Note On/Off onto the selected track (also inside LOOP ranges)."
                 .to_owned(),
         ));
+        // MIDI MONITOR (Cubase-style input monitor): reads the core's
+        // bounded event log live at paint time, so polled host input
+        // recorded by `poll_midi_input_json` shows up without card
+        // state of its own. CLEAR empties the core log.
+        let monitor_rows = self
+            .core
+            .as_ref()
+            .map(|core| midi_monitor_rows(&core.midi_monitor_json(MIDI_MONITOR_VISIBLE_ROWS)))
+            .unwrap_or_default();
+        let monitor_core = self.core.clone();
+        let monitor_status = self.midi_status.clone();
+        let monitor_clear = ButtonView::new("CLEAR MONITOR")
+            .action_id("midi.monitor_clear")
+            .secondary()
+            .tooltip("Clear the captured MIDI monitor events")
+            .on_press(move |_| {
+                let Some(core) = &monitor_core else {
+                    monitor_status.set("MIDI MONITOR CLEAR FAILED".to_owned());
+                    return;
+                };
+                core.clear_midi_monitor();
+                monitor_status.set("MIDI MONITOR CLEARED".to_owned());
+            });
+        let mut monitor_views: Vec<View> = vec![View::HStack(vec![
+            View::Text("MIDI MONITOR".to_owned()),
+            View::Spacer,
+            monitor_clear.into(),
+        ])];
+        if monitor_rows.is_empty() {
+            monitor_views.push(View::Caption("No MIDI events captured yet.".to_owned()));
+        } else {
+            for (timestamp, status, data1, data2) in monitor_rows {
+                monitor_views.push(View::Caption(midi_monitor_event_label(
+                    timestamp, status, data1, data2,
+                )));
+            }
+        }
+        midi_learn_views.extend(monitor_views);
         let midi_learn_card = View::Card(midi_learn_views);
 
         midi_learn_card
@@ -331,6 +406,80 @@ mod tests {
                     harness.app().midi_insert_pending.borrow().is_none(),
                     "inserting without a core must not queue a request"
                 );
+
+                let clear = harness
+                    .find_button_by_action("midi.monitor_clear")
+                    .expect("CLEAR MONITOR button must paint without a core");
+                let _ = harness.click_button(clear);
+                assert_eq!(
+                    harness.app().midi_status.get(),
+                    "MIDI MONITOR CLEAR FAILED",
+                    "clearing the monitor without a core must report on the card status"
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn midi_monitor_rows_label_channel_messages_and_ignore_malformed_json() {
+        let json = r#"{"ok":true,"events":[{"timestamp":10,"status":144,"data1":60,"data2":100},{"timestamp":11,"status":128,"data1":60,"data2":64},{"timestamp":12,"status":176,"data1":1,"data2":127},{"timestamp":13,"status":144,"data1":62,"data2":0},{"timestamp":14,"status":192,"data1":5,"data2":0}]}"#;
+        let rows = midi_monitor_rows(json);
+        assert_eq!(rows.len(), 5);
+        assert_eq!(
+            midi_monitor_event_label(rows[0].0, rows[0].1, rows[0].2, rows[0].3),
+            "10 · CH1 NOTE ON 60 VEL 100"
+        );
+        assert_eq!(
+            midi_monitor_event_label(rows[1].0, rows[1].1, rows[1].2, rows[1].3),
+            "11 · CH1 NOTE OFF 60 VEL 64"
+        );
+        assert_eq!(
+            midi_monitor_event_label(rows[2].0, rows[2].1, rows[2].2, rows[2].3),
+            "12 · CH1 CC 1 127"
+        );
+        assert_eq!(
+            midi_monitor_event_label(rows[3].0, rows[3].1, rows[3].2, rows[3].3),
+            "13 · CH1 NOTE OFF 62"
+        );
+        assert_eq!(
+            midi_monitor_event_label(rows[4].0, rows[4].1, rows[4].2, rows[4].3),
+            "14 · CH1 PROGRAM 5"
+        );
+        assert!(midi_monitor_rows("not json").is_empty());
+        assert!(midi_monitor_rows("{}").is_empty());
+    }
+
+    #[test]
+    fn midi_monitor_clear_button_empties_core_monitor() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                assert!(core.push_midi_monitor_event(1_000, 0x90, 60, 100));
+                assert!(core.push_midi_monitor_event(1_250, 0x80, 60, 0));
+                assert_eq!(midi_monitor_rows(&core.midi_monitor_json(8)).len(), 2);
+                app.workspace_screen.set("MIDI".to_owned());
+                app.show_genesis.set(false);
+                app.show_midi.set(true);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1800,
+                    },
+                )
+                .unwrap();
+                let clear = harness
+                    .find_button_by_action("midi.monitor_clear")
+                    .expect("CLEAR MONITOR button must paint");
+                assert!(harness.click_button(clear).unwrap());
+                harness.refresh().unwrap();
+                assert_eq!(harness.app().midi_status.get(), "MIDI MONITOR CLEARED");
+                assert!(midi_monitor_rows(&core.midi_monitor_json(8)).is_empty());
             })
             .unwrap()
             .join()

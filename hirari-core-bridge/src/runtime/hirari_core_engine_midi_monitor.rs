@@ -511,7 +511,9 @@ impl HirariCore {
         if self.engine_none() {
             return "[]".to_owned();
         }
-        midi_host_poll_input_json()
+        let packets = midi_host_poll_input_json();
+        self.record_midi_monitor_packets_json(&packets);
+        packets
     }
 
     pub fn midi_host_time_now(&self) -> u64 {

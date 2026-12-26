@@ -11,6 +11,7 @@ use crate::virtuoso_space::VirtuosoSpaceEngine;
 include!("lib_tests_sandbox.rs");
 include!("lib_tests_midi_history.rs");
 include!("lib_tests_midi_transforms.rs");
+include!("lib_tests_midi_monitor.rs");
 include!("lib_tests_midi_expression.rs");
 include!("lib_tests_composition.rs");
 include!("lib_tests_rendering.rs");
