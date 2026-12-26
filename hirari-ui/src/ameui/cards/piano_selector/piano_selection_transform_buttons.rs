@@ -173,3 +173,90 @@ fn invert_button_mirrors_selected_pitch_contour_and_undoes() {
         .join()
         .unwrap();
 }
+
+#[test]
+fn length_transform_buttons_double_halve_and_fix_selected_notes_with_undo() {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let (app, core, track) = seeded_transform_app();
+            let mut harness = ame_ui::testing::UiTestHarness::new(
+                app,
+                ame_ui::app::Viewport {
+                    width: 1600,
+                    height: 1200,
+                },
+            )
+            .unwrap();
+            harness.app().arrange_snap_division.set(4.0);
+            let grid_samples = core.beats_to_samples(4.0 / 4.0);
+
+            let button = harness
+                .find_button_by_action("piano.double_selection_length")
+                .expect("double length button must paint");
+            assert!(harness.click_button(button).unwrap());
+            harness.refresh().unwrap();
+            assert_eq!(harness.app().status.get(), "LENGTH DOUBLED");
+            let rows = note_rows(harness.app(), track);
+            assert!((rows[0].2 - 0.5).abs() < 0.01, "{rows:?}");
+            assert!((rows[1].2 - 1.0).abs() < 0.01, "{rows:?}");
+            assert!((rows[2].2 - 0.5).abs() < 0.01, "{rows:?}");
+            core.undo();
+            harness.app().refresh_arrange_state(&core);
+            harness.refresh().unwrap();
+
+            let button = harness
+                .find_button_by_action("piano.halve_selection_length")
+                .expect("halve length button must paint");
+            assert!(harness.click_button(button).unwrap());
+            harness.refresh().unwrap();
+            assert_eq!(harness.app().status.get(), "LENGTH HALVED");
+            let rows = note_rows(harness.app(), track);
+            assert!((rows[0].2 - 0.125).abs() < 0.01, "{rows:?}");
+            assert!((rows[1].2 - 0.25).abs() < 0.01, "{rows:?}");
+            assert!((rows[2].2 - 0.125).abs() < 0.01, "{rows:?}");
+            core.undo();
+            harness.app().refresh_arrange_state(&core);
+            harness.refresh().unwrap();
+
+            let button = harness
+                .find_button_by_action("piano.fixed_selection_length")
+                .expect("fixed length button must paint");
+            assert!(harness.click_button(button).unwrap());
+            harness.refresh().unwrap();
+            assert_eq!(harness.app().status.get(), "FIXED LENGTH APPLIED");
+            let fixed_beats = core.samples_to_beats(grid_samples) as f32;
+            let rows = note_rows(harness.app(), track);
+            for row in &rows {
+                assert!((row.2 - fixed_beats).abs() < 0.01, "row {row:?}");
+            }
+            core.undo();
+            harness.app().refresh_arrange_state(&core);
+            harness.refresh().unwrap();
+            let restored = note_rows(harness.app(), track);
+            assert_eq!(restored.len(), 3);
+            for (row, (pitch, start, length)) in restored.iter().zip([
+                (60u8, 0.0f32, 0.25f32),
+                (62, 1.0, 0.5),
+                (64, 2.0, 0.25),
+            ]) {
+                assert_eq!(row.0, pitch);
+                assert!((row.1 - start).abs() < 0.01, "row {row:?}");
+                assert!((row.2 - length).abs() < 0.01, "row {row:?}");
+            }
+
+            harness.app().selected_note.set(None);
+            harness.app().selected_notes.set(Vec::new());
+            let button = harness
+                .find_button_by_action("piano.fixed_selection_length")
+                .expect("fixed length button must still paint");
+            assert!(harness.click_button(button).unwrap());
+            assert_eq!(
+                harness.app().transport_feedback.get().as_deref(),
+                Some("No note selected")
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

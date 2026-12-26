@@ -118,4 +118,84 @@ impl HirariCore {
         });
         applied && matched > 0
     }
+
+    /// Set every selected note of `track_id` to the same sample length
+    /// (Cubase-style fixed length), in one undo step. A zero-length target,
+    /// an empty/resolved-empty selection, or a selection already at that
+    /// length is refused without recording undo. Other notes and tracks are
+    /// untouched.
+    pub fn set_selected_notes_length(
+        &self,
+        track_id: u32,
+        note_indexes: &[usize],
+        length_samples: u64,
+    ) -> bool {
+        if note_indexes.is_empty() || length_samples == 0 {
+            return false;
+        }
+        let mut matched = 0usize;
+        let applied = self.mutate_midi_note_contracts(true, |notes| {
+            let selected = Self::canonical_selected_track_notes(notes, track_id, note_indexes);
+            matched = selected.len();
+            if selected.is_empty() {
+                return false;
+            }
+            let mut changed = 0usize;
+            for &storage in &selected {
+                if notes[storage].length_samples != length_samples {
+                    notes[storage].length_samples = length_samples;
+                    changed += 1;
+                }
+            }
+            changed > 0
+        });
+        applied && matched > 0
+    }
+
+    /// Scale the sample length of every selected note of `track_id` by
+    /// `numerator / denominator` (2/1 doubles, 1/2 halves), clamped to at
+    /// least one sample, in one undo step. Unselected notes and other tracks
+    /// are untouched. Zero ratios, empty/resolved-empty selections, lengths
+    /// that would overflow, or a selection whose lengths would not change
+    /// are refused without recording undo.
+    pub fn scale_selected_notes_length(
+        &self,
+        track_id: u32,
+        note_indexes: &[usize],
+        numerator: u64,
+        denominator: u64,
+    ) -> bool {
+        if note_indexes.is_empty() || numerator == 0 || denominator == 0 {
+            return false;
+        }
+        let mut matched = 0usize;
+        let applied = self.mutate_midi_note_contracts(true, |notes| {
+            let selected = Self::canonical_selected_track_notes(notes, track_id, note_indexes);
+            matched = selected.len();
+            if selected.is_empty() {
+                return false;
+            }
+            let mut new_lengths = Vec::with_capacity(selected.len());
+            for &storage in &selected {
+                let scaled = (u128::from(notes[storage].length_samples)
+                    * u128::from(numerator)
+                    / u128::from(denominator))
+                .max(1);
+                let Ok(scaled) = u64::try_from(scaled) else {
+                    return false;
+                };
+                new_lengths.push((storage, scaled));
+            }
+            let mut changed = 0usize;
+            for (storage, scaled) in new_lengths {
+                if notes[storage].length_samples != scaled {
+                    notes[storage].length_samples = scaled;
+                    changed += 1;
+                }
+            }
+            changed > 0
+        });
+        applied && matched > 0
+    }
+
 }

@@ -440,18 +440,44 @@
         // Selection-scoped MIDI transforms (retrograde time mirror and
         // pitch-contour inversion) run in Core on canonical selection
         // indexes through the same one-undo authoring path as LEGATO.
-        for (label, action_id, tooltip, invert) in [
+        #[derive(Clone, Copy)]
+        enum SelectionTransform {
+            Retrograde,
+            InvertPitch,
+            DoubleLength,
+            HalveLength,
+            FixedLength,
+        }
+        for (label, action_id, tooltip, kind) in [
             (
                 "RETRO",
                 "piano.retrograde_selection",
                 "Reverse the selected notes in time within their combined span (one undo entry)",
-                false,
+                SelectionTransform::Retrograde,
             ),
             (
                 "INVERT",
                 "piano.invert_selection_pitch",
                 "Invert the selected notes' pitch contour around their center (one undo entry)",
-                true,
+                SelectionTransform::InvertPitch,
+            ),
+            (
+                "LEN x2",
+                "piano.double_selection_length",
+                "Double the length of every selected note (one undo entry)",
+                SelectionTransform::DoubleLength,
+            ),
+            (
+                "LEN /2",
+                "piano.halve_selection_length",
+                "Halve the length of every selected note, never below one sample (one undo entry)",
+                SelectionTransform::HalveLength,
+            ),
+            (
+                "FIXED",
+                "piano.fixed_selection_length",
+                "Set every selected note to one step at the current snap division (one undo entry)",
+                SelectionTransform::FixedLength,
             ),
         ] {
             let transform_core = self.core.clone();
@@ -460,6 +486,7 @@
             let transform_multi = self.selected_notes.clone();
             let transform_track = self.piano_track.clone();
             let transform_locked = self.arrange_locked.clone();
+            let transform_snap = self.arrange_snap_division.clone();
             let transform_status = self.status.clone();
             let transform_feedback = self.transport_feedback.clone();
             let transform_button = ButtonView::new(label)
@@ -489,27 +516,51 @@
                         transform_feedback.set(Some("No note selected".to_owned()));
                         return;
                     }
-                    let applied = if invert {
-                        core.invert_selected_notes_pitch(track_id, &indexes)
-                    } else {
-                        core.retrograde_selected_notes(track_id, &indexes)
+                    let applied = match kind {
+                        SelectionTransform::Retrograde => {
+                            core.retrograde_selected_notes(track_id, &indexes)
+                        }
+                        SelectionTransform::InvertPitch => {
+                            core.invert_selected_notes_pitch(track_id, &indexes)
+                        }
+                        SelectionTransform::DoubleLength => {
+                            core.scale_selected_notes_length(track_id, &indexes, 2, 1)
+                        }
+                        SelectionTransform::HalveLength => {
+                            core.scale_selected_notes_length(track_id, &indexes, 1, 2)
+                        }
+                        SelectionTransform::FixedLength => {
+                            let step_beats = 4.0 / f64::from(transform_snap.get().max(1.0));
+                            let length_samples = core.beats_to_samples(step_beats).max(1);
+                            core.set_selected_notes_length(track_id, &indexes, length_samples)
+                        }
                     };
                     if applied {
                         republish_notes_from_engine(core, &transform_notes);
                         transform_status.set(
-                            if invert {
-                                "PITCH INVERTED"
-                            } else {
-                                "RETROGRADE APPLIED"
+                            match kind {
+                                SelectionTransform::Retrograde => "RETROGRADE APPLIED",
+                                SelectionTransform::InvertPitch => "PITCH INVERTED",
+                                SelectionTransform::DoubleLength => "LENGTH DOUBLED",
+                                SelectionTransform::HalveLength => "LENGTH HALVED",
+                                SelectionTransform::FixedLength => "FIXED LENGTH APPLIED",
                             }
                             .to_owned(),
                         );
                     } else {
                         transform_feedback.set(Some(
-                            if invert {
-                                "Invert needs 2+ selected notes with different pitches on this track"
-                            } else {
-                                "Retrograde needs 2+ selected notes on this track with a non-symmetric span"
+                            match kind {
+                                SelectionTransform::Retrograde => {
+                                    "Retrograde needs 2+ selected notes on this track with a non-symmetric span"
+                                }
+                                SelectionTransform::InvertPitch => {
+                                    "Invert needs 2+ selected notes with different pitches on this track"
+                                }
+                                SelectionTransform::DoubleLength
+                                | SelectionTransform::HalveLength
+                                | SelectionTransform::FixedLength => {
+                                    "No selected note on this track would change length"
+                                }
                             }
                             .to_owned(),
                         ));

@@ -423,3 +423,79 @@ fn invert_selected_notes_pitch_mirrors_contour_in_one_undo() {
     assert_eq!(core.undo_depth(), depth_after);
 }
 
+
+#[test]
+fn set_selected_notes_length_sets_fixed_length_in_one_undo() {
+    let _guard = native_engine_test_guard();
+    let (core, track_a, track_b) = transform_seed_core();
+    let before = core.scheduled_midi_notes.lock().unwrap().clone();
+    let depth = core.undo_depth();
+
+    assert!(!core.set_selected_notes_length(track_a, &[], 500));
+    assert!(!core.set_selected_notes_length(track_a, &[0], 0));
+    assert_eq!(core.undo_depth(), depth);
+
+    assert!(core.set_selected_notes_length(track_a, &[0, 2], 500));
+    assert_eq!(core.undo_depth(), depth + 1);
+    assert_eq!(
+        transform_snapshot(&core),
+        vec![
+            (track_a, 60, 0, 500),
+            (track_a, 62, 4_000, 2_000),
+            (track_a, 64, 10_000, 500),
+            (track_b, 72, 5_000, 1_000),
+            (track_b, 72, 9_000, 1_000),
+        ]
+    );
+    core.undo();
+    assert_eq!(*core.scheduled_midi_notes.lock().unwrap(), before);
+    // Already at that length: no change, no new undo entry.
+    let depth_after = core.undo_depth();
+    assert!(!core.set_selected_notes_length(track_a, &[0], 1_000));
+    assert_eq!(core.undo_depth(), depth_after);
+}
+
+#[test]
+fn scale_selected_notes_length_doubles_halves_and_respects_one_sample_floor() {
+    let _guard = native_engine_test_guard();
+    let (core, track_a, track_b) = transform_seed_core();
+    let before = core.scheduled_midi_notes.lock().unwrap().clone();
+    let depth = core.undo_depth();
+
+    assert!(!core.scale_selected_notes_length(track_a, &[0], 0, 1));
+    assert!(!core.scale_selected_notes_length(track_a, &[0], 1, 0));
+    assert!(!core.scale_selected_notes_length(track_a, &[0], 1, 1));
+    assert_eq!(core.undo_depth(), depth);
+
+    assert!(core.scale_selected_notes_length(track_a, &[0, 1], 2, 1));
+    assert_eq!(core.undo_depth(), depth + 1);
+    assert_eq!(
+        transform_snapshot(&core),
+        vec![
+            (track_a, 60, 0, 2_000),
+            (track_a, 62, 4_000, 4_000),
+            (track_a, 64, 10_000, 1_000),
+            (track_b, 72, 5_000, 1_000),
+            (track_b, 72, 9_000, 1_000),
+        ]
+    );
+    core.undo();
+    assert_eq!(*core.scheduled_midi_notes.lock().unwrap(), before);
+    assert!(core.scale_selected_notes_length(track_a, &[0, 1, 2], 1, 2));
+    assert_eq!(
+        transform_snapshot(&core),
+        vec![
+            (track_a, 60, 0, 500),
+            (track_a, 62, 4_000, 1_000),
+            (track_a, 64, 10_000, 500),
+            (track_b, 72, 5_000, 1_000),
+            (track_b, 72, 9_000, 1_000),
+        ]
+    );
+    core.undo();
+    // A one-sample note cannot shrink further: halving refuses without undo.
+    assert!(core.set_selected_notes_length(track_b, &[3], 1));
+    let depth_after = core.undo_depth();
+    assert!(!core.scale_selected_notes_length(track_b, &[3], 1, 2));
+    assert_eq!(core.undo_depth(), depth_after);
+}
