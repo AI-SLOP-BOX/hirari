@@ -1371,22 +1371,36 @@ impl HirariAmeApp {
                     || !snapshot.has_selected_clip
                     || !snapshot.selected_clip_audio,
             ),
-            item("arrange.section_move", "Move Cycle Range Right")
-                .disabled(snapshot.arrange_locked),
-            item("arrange.section_repeat", "Repeat Cycle Range ×2")
-                .disabled(snapshot.arrange_locked),
-            item(
-                "arrange.section_copy",
-                "Duplicate Cycle Range Forward  Ctrl+Alt+Shift+D",
-            )
-            .disabled(snapshot.arrange_locked),
-            item("arrange.section_delete", "Delete Cycle Range").disabled(snapshot.arrange_locked),
-            item("arrange.section_bake", "Bake Named Sections").disabled(snapshot.arrange_locked),
-            item(
-                "arrange.section_replace",
-                "Bake Named Sections and Remove Sources",
-            )
-            .disabled(snapshot.arrange_locked),
+            Item::submenu(
+                "Section",
+                vec![
+                    item("arrange.section_move", "Move Cycle Range Right")
+                        .disabled(snapshot.arrange_locked),
+                    item("arrange.section_move_left", "Move Cycle Range Left")
+                        .disabled(snapshot.arrange_locked),
+                    item(
+                        "arrange.section_copy",
+                        "Duplicate Cycle Range Forward  Ctrl+Alt+Shift+D",
+                    )
+                    .disabled(snapshot.arrange_locked),
+                    item(
+                        "arrange.section_copy_to_playhead",
+                        "Copy Cycle Range to Playhead",
+                    )
+                    .disabled(snapshot.arrange_locked),
+                    item("arrange.section_repeat", "Repeat Cycle Range ×2")
+                        .disabled(snapshot.arrange_locked),
+                    item("arrange.section_delete", "Delete Cycle Range")
+                        .disabled(snapshot.arrange_locked),
+                    item("arrange.section_bake", "Bake Named Sections")
+                        .disabled(snapshot.arrange_locked),
+                    item(
+                        "arrange.section_replace",
+                        "Bake Named Sections and Remove Sources",
+                    )
+                    .disabled(snapshot.arrange_locked),
+                ],
+            ),
             item("arrange.auto_scroll_toggle", "Auto-Scroll Playhead")
                 .checked(snapshot.arrange_auto_scroll),
             item(
@@ -13829,6 +13843,25 @@ impl HirariAmeApp {
                     }
                     "SECTION REPEATED".to_owned()
                 }
+                "move_left" => {
+                    if !core.arranger_section_move(start, end, -(end - start)) {
+                        self.set_transport_feedback(
+                            "Could not edit this section; check crossing or locked regions"
+                                .to_owned(),
+                        );
+                        return false;
+                    }
+                    let new_start = start - (end - start);
+                    if core.set_cycle_range(
+                        core.beats_to_samples(new_start),
+                        core.beats_to_samples(start),
+                        self.loop_enabled.get(),
+                    ) {
+                        self.cycle_start_beats.set(new_start as f32);
+                        self.cycle_end_beats.set(start as f32);
+                    }
+                    "SECTION MOVED LEFT".to_owned()
+                }
                 "copy" => {
                     if core.arranger_section_copy(start, end, end) == 0 {
                         self.set_transport_feedback(
@@ -13838,6 +13871,26 @@ impl HirariAmeApp {
                         return false;
                     }
                     "SECTION DUPLICATED".to_owned()
+                }
+                "copy_to_playhead" => {
+                    let target = f64::from(self.playhead_beats.get());
+                    if !target.is_finite()
+                        || target < 0.0
+                        || (target >= start - 1.0e-4 && target < end - 1.0e-4)
+                    {
+                        self.set_transport_feedback(
+                            "Move the playhead outside the cycle range".to_owned(),
+                        );
+                        return false;
+                    }
+                    if core.arranger_section_copy(start, end, target) == 0 {
+                        self.set_transport_feedback(
+                            "Could not edit this section; check crossing or locked regions"
+                                .to_owned(),
+                        );
+                        return false;
+                    }
+                    "SECTION COPIED TO PLAYHEAD".to_owned()
                 }
                 "delete" => {
                     if !core.arranger_section_delete(start, end) {
@@ -17049,6 +17102,12 @@ impl App for HirariAmeApp {
                 }
                 "arrange.section_copy" => {
                     let _ = self.arranger_section_action("copy");
+                }
+                "arrange.section_move_left" => {
+                    let _ = self.arranger_section_action("move_left");
+                }
+                "arrange.section_copy_to_playhead" => {
+                    let _ = self.arranger_section_action("copy_to_playhead");
                 }
                 "arrange.section_delete" => {
                     let _ = self.arranger_section_action("delete");
@@ -28013,15 +28072,16 @@ mod shell_ux_tests {
         let table = HirariAmeApp::build_menu_table(&app.menu_snapshot());
         for id in [
             "arrange.section_move",
+            "arrange.section_move_left",
             "arrange.section_repeat",
             "arrange.section_copy",
+            "arrange.section_copy_to_playhead",
             "arrange.section_delete",
             "arrange.section_bake",
             "arrange.section_replace",
         ] {
             assert!(
-                table.iter().any(|(name, items)| name == "Arrange"
-                    && items.iter().any(|item| item.action_id == id)),
+                menu_has(&table, "Arrange", id),
                 "Arrange menu must carry {id}"
             );
         }
@@ -29519,6 +29579,111 @@ mod shell_ux_tests {
         assert_eq!(
             app.transport_feedback.get().as_deref(),
             Some("No clip selected")
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn section_move_left_and_copy_to_playhead_menu_actions_undo() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.apply_audio_config(48_000, 512));
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        let path = std::env::temp_dir().join(format!(
+            "hirari-section-edit-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        write_sine_wav(&path, 220.0, 48_000);
+        assert!(core.add_region_at_beat(track, path.to_str().expect("path"), 4.0));
+        app.refresh_arrange_state(&core);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        let clip_span = |app: &HirariAmeApp| {
+            app.tracks.with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|candidate| candidate.id == track)
+                    .and_then(|candidate| candidate.clips.first())
+                    .map(|clip| (clip.start_beat, clip.length_beats))
+            })
+        };
+        let (start, len) = clip_span(&app).expect("seeded clip must exist");
+        let table = HirariAmeApp::build_menu_table(&app.menu_snapshot());
+        for id in [
+            "arrange.section_move_left",
+            "arrange.section_copy_to_playhead",
+        ] {
+            assert!(
+                menu_has(&table, "Arrange", id),
+                "Arrange menu must carry {id}"
+            );
+        }
+        let streams = |app: &HirariAmeApp| {
+            app.tracks.with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|candidate| candidate.id == track)
+                    .map(|candidate| candidate.clips.len())
+                    .unwrap_or(0)
+            })
+        };
+        // Cycle over the clip only; copying onto the playhead inside the
+        // cycle range is refused while leaving the project untouched.
+        app.cycle_start_beats.set(start);
+        app.cycle_end_beats.set(start + len);
+        app.playhead_beats.set(f64::from(start + 1.0));
+        invoke(&mut app, "arrange.section_copy_to_playhead");
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Move the playhead outside the cycle range")
+        );
+        assert_eq!(streams(&app), 1);
+        // Copy to a playhead after the cycle range duplicates the region.
+        let target = f64::from(start + len) + 4.0;
+        app.playhead_beats.set(target);
+        invoke(&mut app, "arrange.section_copy_to_playhead");
+        assert_eq!(app.status.get(), "SECTION COPIED TO PLAYHEAD");
+        assert_eq!(streams(&app), 2);
+        let copied_start = app.tracks.with(|tracks| {
+            tracks
+                .iter()
+                .find(|candidate| candidate.id == track)
+                .and_then(|candidate| candidate.clips.last())
+                .map(|clip| clip.start_beat)
+        });
+        assert!(
+            copied_start.is_some_and(|copied| (copied - target as f32).abs() < 0.05),
+            "copy must land on the playhead: {copied_start:?}"
+        );
+        core.undo();
+        app.refresh_arrange_state(&core);
+        assert_eq!(streams(&app), 1);
+        // Move the cycle section one length left; the brace follows.
+        app.cycle_start_beats.set(start);
+        app.cycle_end_beats.set(start + len);
+        invoke(&mut app, "arrange.section_move_left");
+        assert_eq!(app.status.get(), "SECTION MOVED LEFT");
+        assert!(
+            clip_span(&app).is_some_and(|(moved, moved_len)| (moved - (start - len)).abs() < 0.05
+                && (moved_len - len).abs() < 0.05),
+            "clip must move left by one cycle length: {:?}",
+            clip_span(&app)
+        );
+        assert!((app.cycle_start_beats.get() - (start - len)).abs() < 0.05);
+        assert!((app.cycle_end_beats.get() - start).abs() < 0.05);
+        core.undo();
+        app.refresh_arrange_state(&core);
+        assert!(
+            clip_span(&app).is_some_and(|(restored, restored_len)| {
+                (restored - start).abs() < 0.05 && (restored_len - len).abs() < 0.05
+            }),
+            "undo must restore the original section position"
         );
         let _ = std::fs::remove_file(&path);
     }
