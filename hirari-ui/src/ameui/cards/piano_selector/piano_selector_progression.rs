@@ -449,6 +449,8 @@
             FixedLength,
             VelocityUp,
             VelocityDown,
+            Crescendo,
+            Diminuendo,
         }
         for (label, action_id, tooltip, kind) in [
             (
@@ -492,6 +494,18 @@
                 "piano.lower_selection_velocity",
                 "Lower the velocity of every selected note by 10 (clamped to 1, one undo entry)",
                 SelectionTransform::VelocityDown,
+            ),
+            (
+                "CRESC",
+                "piano.crescendo_selection",
+                "Ramp the selected notes' velocities from 40 to 120 in time order (one undo entry)",
+                SelectionTransform::Crescendo,
+            ),
+            (
+                "DIMIN",
+                "piano.diminuendo_selection",
+                "Ramp the selected notes' velocities from 120 down to 40 in time order (one undo entry)",
+                SelectionTransform::Diminuendo,
             ),
         ] {
             let transform_core = self.core.clone();
@@ -554,6 +568,12 @@
                         SelectionTransform::VelocityDown => {
                             core.nudge_selected_notes_velocity(track_id, &indexes, -10)
                         }
+                        SelectionTransform::Crescendo => {
+                            core.ramp_selected_notes_velocity(track_id, &indexes, 40, 120)
+                        }
+                        SelectionTransform::Diminuendo => {
+                            core.ramp_selected_notes_velocity(track_id, &indexes, 120, 40)
+                        }
                     };
                     if applied {
                         republish_notes_from_engine(core, &transform_notes);
@@ -566,6 +586,8 @@
                                 SelectionTransform::FixedLength => "FIXED LENGTH APPLIED",
                                 SelectionTransform::VelocityUp => "VELOCITY +10",
                                 SelectionTransform::VelocityDown => "VELOCITY -10",
+                                SelectionTransform::Crescendo => "CRESCENDO APPLIED",
+                                SelectionTransform::Diminuendo => "DIMINUENDO APPLIED",
                             }
                             .to_owned(),
                         );
@@ -586,6 +608,10 @@
                                 SelectionTransform::VelocityUp
                                 | SelectionTransform::VelocityDown => {
                                     "No selected note on this track would change velocity"
+                                }
+                                SelectionTransform::Crescendo
+                                | SelectionTransform::Diminuendo => {
+                                    "Crescendo/Diminuendo needs 2+ selected notes on this track whose velocities would change"
                                 }
                             }
                             .to_owned(),

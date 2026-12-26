@@ -234,4 +234,56 @@ impl HirariCore {
         applied && matched > 0
     }
 
+
+    /// Write a deterministic linear velocity ramp over the selected notes
+    /// of `track_id` in chronological order (equal starts by pitch):
+    /// the first selected note receives `start_velocity`, the last receives
+    /// `end_velocity`, and notes between interpolate linearly, rounded and
+    /// clamped to 1..=127. Runs in one undo step and leaves unselected notes
+    /// and other tracks untouched. Returns false — recording no undo — for
+    /// out-of-range endpoints, fewer than two resolved selected notes, or
+    /// when every selected velocity already matches the ramp.
+    pub fn ramp_selected_notes_velocity(
+        &self,
+        track_id: u32,
+        note_indexes: &[usize],
+        start_velocity: u8,
+        end_velocity: u8,
+    ) -> bool {
+        if note_indexes.is_empty()
+            || !(1..=127).contains(&start_velocity)
+            || !(1..=127).contains(&end_velocity)
+        {
+            return false;
+        }
+        let mut matched = 0usize;
+        let applied = self.mutate_midi_note_contracts(true, |notes| {
+            let mut selected = Self::canonical_selected_track_notes(notes, track_id, note_indexes);
+            matched = selected.len();
+            if selected.len() < 2 {
+                return false;
+            }
+            selected.sort_by_key(|&storage| (notes[storage].start_sample, notes[storage].pitch));
+            let denominator = (selected.len() - 1) as f64;
+            let mut velocities = Vec::with_capacity(selected.len());
+            for (position, &storage) in selected.iter().enumerate() {
+                let t = position as f64 / denominator;
+                let velocity = (f64::from(start_velocity)
+                    + (f64::from(end_velocity) - f64::from(start_velocity)) * t)
+                    .round()
+                    .clamp(1.0, 127.0) as u8;
+                velocities.push((storage, velocity));
+            }
+            let mut changed = 0usize;
+            for (storage, velocity) in velocities {
+                if notes[storage].velocity != velocity {
+                    notes[storage].velocity = velocity;
+                    changed += 1;
+                }
+            }
+            changed > 0
+        });
+        applied && matched > 0
+    }
+
 }

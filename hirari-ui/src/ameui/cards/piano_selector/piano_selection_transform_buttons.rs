@@ -327,3 +327,87 @@ fn velocity_transform_buttons_nudge_and_undo_selected_notes() {
         .join()
         .unwrap();
 }
+
+#[test]
+fn ramp_transform_buttons_write_crescendo_and_diminuendo_with_undo() {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let (app, core, track) = seeded_transform_app();
+            let mut harness = ame_ui::testing::UiTestHarness::new(
+                app,
+                ame_ui::app::Viewport {
+                    width: 1600,
+                    height: 1200,
+                },
+            )
+            .unwrap();
+            let velocities_by_pitch = |app: &HirariAmeApp| -> Vec<(u8, u8)> {
+                let mut rows: Vec<(f32, u8, u8)> = app
+                    .piano_notes
+                    .get()
+                    .iter()
+                    .filter(|note| note.track_id == track)
+                    .map(|note| (note.start_beat, note.pitch, note.velocity))
+                    .collect();
+                rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+                rows.into_iter().map(|row| (row.1, row.2)).collect()
+            };
+            assert_eq!(
+                velocities_by_pitch(harness.app()),
+                vec![(60, 100), (62, 100), (64, 100)]
+            );
+
+            let button = harness
+                .find_button_by_action("piano.crescendo_selection")
+                .expect("crescendo button must paint");
+            assert!(harness.click_button(button).unwrap());
+            harness.refresh().unwrap();
+            assert_eq!(harness.app().status.get(), "CRESCENDO APPLIED");
+            assert_eq!(
+                velocities_by_pitch(harness.app()),
+                vec![(60, 40), (62, 80), (64, 120)]
+            );
+            core.undo();
+            harness.app().refresh_arrange_state(&core);
+            harness.refresh().unwrap();
+            assert_eq!(
+                velocities_by_pitch(harness.app()),
+                vec![(60, 100), (62, 100), (64, 100)]
+            );
+
+            let button = harness
+                .find_button_by_action("piano.diminuendo_selection")
+                .expect("diminuendo button must paint");
+            assert!(harness.click_button(button).unwrap());
+            harness.refresh().unwrap();
+            assert_eq!(harness.app().status.get(), "DIMINUENDO APPLIED");
+            assert_eq!(
+                velocities_by_pitch(harness.app()),
+                vec![(60, 120), (62, 80), (64, 40)]
+            );
+            core.undo();
+            harness.app().refresh_arrange_state(&core);
+            harness.refresh().unwrap();
+            assert_eq!(
+                velocities_by_pitch(harness.app()),
+                vec![(60, 100), (62, 100), (64, 100)]
+            );
+
+            harness.app().selected_note.set(Some(0));
+            harness.app().selected_notes.set(Vec::new());
+            let button = harness
+                .find_button_by_action("piano.crescendo_selection")
+                .expect("crescendo button must still paint");
+            assert!(harness.click_button(button).unwrap());
+            assert_eq!(
+                harness.app().transport_feedback.get().as_deref(),
+                Some(
+                    "Crescendo/Diminuendo needs 2+ selected notes on this track whose velocities would change"
+                )
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

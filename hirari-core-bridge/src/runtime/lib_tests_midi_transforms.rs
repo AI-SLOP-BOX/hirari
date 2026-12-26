@@ -561,3 +561,59 @@ fn nudge_selected_notes_velocity_clamps_and_records_one_undo() {
     assert!(!core.nudge_selected_notes_velocity(track_a, &[0], 10));
     assert_eq!(core.undo_depth(), depth_after);
 }
+
+#[test]
+fn ramp_selected_notes_velocity_interpolates_across_selection_in_one_undo() {
+    let _guard = native_engine_test_guard();
+    let (core, track_a, track_b) = transform_seed_core();
+    let velocity_snapshot = |core: &crate::HirariCore| -> Vec<(u32, u8, u8)> {
+        let mut rows: Vec<(u32, u8, u8)> = core
+            .scheduled_midi_notes
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|note| (note.track_id, note.pitch, note.velocity))
+            .collect();
+        rows.sort();
+        rows
+    };
+    let before = velocity_snapshot(&core);
+    let depth = core.undo_depth();
+
+    assert!(!core.ramp_selected_notes_velocity(track_a, &[], 40, 120));
+    assert!(!core.ramp_selected_notes_velocity(track_a, &[0], 40, 120));
+    assert!(!core.ramp_selected_notes_velocity(track_a, &[0, 1], 0, 120));
+    assert_eq!(core.undo_depth(), depth);
+
+    assert!(core.ramp_selected_notes_velocity(track_a, &[0, 1, 2], 40, 120));
+    assert_eq!(core.undo_depth(), depth + 1);
+    assert_eq!(
+        velocity_snapshot(&core),
+        vec![
+            (track_a, 60, 40),
+            (track_a, 62, 80),
+            (track_a, 64, 120),
+            (track_b, 72, 100),
+            (track_b, 72, 100),
+        ]
+    );
+    core.undo();
+    assert_eq!(velocity_snapshot(&core), before);
+
+    assert!(core.ramp_selected_notes_velocity(track_a, &[0, 1, 2], 120, 40));
+    assert_eq!(
+        velocity_snapshot(&core),
+        vec![
+            (track_a, 60, 120),
+            (track_a, 62, 80),
+            (track_a, 64, 40),
+            (track_b, 72, 100),
+            (track_b, 72, 100),
+        ]
+    );
+    core.undo();
+    // A flat ramp already matched by the selection records no undo.
+    let depth_after = core.undo_depth();
+    assert!(!core.ramp_selected_notes_velocity(track_a, &[0, 1], 100, 100));
+    assert_eq!(core.undo_depth(), depth_after);
+}
