@@ -262,6 +262,33 @@ impl HirariAmeApp {
                     add_range_refresh.set(parse_markers(&core.markers_json()));
                 }
             });
+        let clear_all_core = self.core.clone();
+        let clear_all_markers = self.markers.clone();
+        let clear_all_feedback = self.transport_feedback.clone();
+        let clear_all_status = self.status.clone();
+        let clear_all_locked = self.arrange_locked.clone();
+        let clear_all_button = ButtonView::new("CLEAR ALL")
+            .content(ame_kit::button_glyph(View::Text("CLEAR ALL".to_owned())))
+            .action_id("markers.clear_all")
+            .secondary()
+            .on_press(move |_| {
+                if clear_all_locked.get() {
+                    clear_all_feedback.set(Some("Arrange is locked".to_owned()));
+                    return;
+                }
+                let Some(core) = &clear_all_core else { return };
+                if clear_all_markers.get().is_empty() {
+                    clear_all_status.set("NO MARKERS TO CLEAR".to_owned());
+                    return;
+                }
+                let removed = core.clear_markers();
+                clear_all_markers.set(parse_markers(&core.markers_json()));
+                clear_all_status.set(if removed > 0 {
+                    format!("MARKERS CLEARED · {removed}")
+                } else {
+                    "NO MARKERS TO CLEAR".to_owned()
+                });
+            });
         let mut marker_rows: Vec<View> = Vec::new();
         marker_rows.push(View::HStack(vec![
             icon("marker"),
@@ -274,6 +301,7 @@ impl HirariAmeApp {
         marker_rows.push(View::HStack(vec![
             View::from(add_marker_button).frame(Some(120), None),
             View::from(add_range_button).frame(Some(120), None),
+            View::from(clear_all_button).frame(Some(120), None),
         ]));
         for marker in sorted_for_card {
             let id = marker.id;
@@ -473,6 +501,50 @@ mod tests {
                     .expect("core marker must remain");
                 assert_eq!(stored.color, "#e05a6d");
                 assert_eq!(stored.end_beat, Some(12.0));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn clear_all_button_removes_every_marker_and_undo_restores_them() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                assert!(core.apply_audio_config(48_000, 512));
+                assert!(core.upsert_marker(1, "Verse", 4.0, "#646496"));
+                assert!(core.upsert_marker(2, "Chorus", 8.0, "#646496"));
+                app.markers.set(parse_markers(&core.markers_json()));
+                app.workspace_screen.set("PROJECT".to_owned());
+                app.show_genesis.set(false);
+                for _ in 0..12 {
+                    app.poll_engine();
+                }
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1240,
+                        height: 1400,
+                    },
+                )
+                .unwrap();
+                let clear = harness
+                    .find_button("CLEAR ALL")
+                    .expect("marker card must paint its CLEAR ALL button");
+                let _ = harness.click_button(clear);
+                assert!(harness.app().markers.get().is_empty());
+                assert!(parse_markers(&core.markers_json()).is_empty());
+                assert_eq!(harness.app().status.get(), "MARKERS CLEARED · 2");
+                core.undo();
+                harness
+                    .app_mut()
+                    .markers
+                    .set(parse_markers(&core.markers_json()));
+                assert_eq!(harness.app().markers.get().len(), 2);
             })
             .unwrap()
             .join()

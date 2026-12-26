@@ -52,7 +52,12 @@ impl HirariAmeApp {
             0.0
         };
         let seconds_position = format!("{}:{:04.1}", (seconds / 60.0).floor(), seconds % 60.0);
-        let show_seconds = self.transport_time_seconds.get();
+        let sample_position = self
+            .core
+            .as_ref()
+            .map(|core| core.beats_to_samples(beats.max(0.0)))
+            .unwrap_or(0);
+        let time_mode = self.transport_time_mode.get();
         let (numerator, denominator) = time_signature_at(&time_signatures, beats.max(0.0) as f32);
         let time_signature = format!("{numerator}/{denominator}");
         let recording = self.recording_active.get();
@@ -374,28 +379,35 @@ impl HirariAmeApp {
         let position_stack = View::Stack {
             axis: ame_ui::view::StackAxis::Vertical,
             spacing: 0,
-            children: if show_seconds {
-                vec![
+            children: match time_mode {
+                1 => vec![
                     View::Text(seconds_position).font_size(23),
                     View::Caption("MIN · SEC".to_owned()).font_size(9),
-                ]
-            } else {
-                vec![
+                ],
+                2 => vec![
+                    View::Text(format!("{sample_position}")).font_size(if compact {
+                        15
+                    } else {
+                        18
+                    }),
+                    View::Caption("SAMPLES".to_owned()).font_size(9),
+                ],
+                _ => vec![
                     View::Text(musical_position).font_size(23),
                     View::Caption("BAR · BEAT · TICK".to_owned()).font_size(9),
-                ]
+                ],
             },
         }
         .frame(Some(if compact { 84 } else { 114 }), Some(48));
-        // Clicking the readout flips the display between bars and seconds,
-        // the way every console DAW swaps its primary time readout.
-        let time_mode_state = self.transport_time_seconds.clone();
+        // Clicking the readout cycles bars/seconds/samples like a console
+        // DAW's primary time display.
+        let time_mode_state = self.transport_time_mode.clone();
         let position = ButtonView::new("TIME DISPLAY")
             .content(position_stack)
             .ghost()
-            .tooltip("Toggle bars/seconds time display")
+            .tooltip("Cycle time display: bars / time / samples")
             .action_id("transport.time_mode")
-            .on_press(move |_| time_mode_state.set(!time_mode_state.get()))
+            .on_press(move |_| time_mode_state.set((time_mode_state.get() + 1) % 3))
             .into();
         let tempo_value = View::Stack {
             axis: ame_ui::view::StackAxis::Vertical,
@@ -669,5 +681,44 @@ mod tests {
         assert!(!core.is_punch_enabled());
         assert_eq!(core.punch_start_sample(), Some(in_sample));
         assert_eq!(core.punch_end_sample(), Some(out_sample));
+    }
+
+    #[test]
+    fn time_display_cycles_bars_time_and_samples() {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.apply_audio_config(48_000, 512));
+        app.show_genesis.set(false);
+        app.playhead_beats.set(4.0);
+        app.transport_time_mode.set(0);
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1240,
+                height: 900,
+            },
+        )
+        .unwrap();
+        let texts = harness.texts();
+        assert!(texts.iter().any(|text| text == "BAR · BEAT · TICK"));
+        harness.app_mut().transport_time_mode.set(1);
+        harness.refresh().unwrap();
+        let texts = harness.texts();
+        assert!(texts.iter().any(|text| text == "MIN · SEC"));
+        harness.app_mut().transport_time_mode.set(2);
+        harness.refresh().unwrap();
+        let texts = harness.texts();
+        assert!(texts.iter().any(|text| text == "SAMPLES"));
+        let samples = core.beats_to_samples(4.0).to_string();
+        assert!(
+            texts.iter().any(|text| text == &samples),
+            "samples display must show the playhead sample count {samples}: {texts:?}"
+        );
+        let time_display = harness
+            .find_button_by_action("transport.time_mode")
+            .expect("time display button must paint");
+        let _ = harness.click_button(time_display);
+        assert_eq!(harness.app().transport_time_mode.get(), 0);
     }
 }

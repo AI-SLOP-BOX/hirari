@@ -1053,9 +1053,9 @@ pub struct HirariAmeApp {
     /// Last poll-mirror parse error per source, so a repeated failure is
     /// surfaced only once (see `note_poll_mirror_error`).
     poll_mirror_errors: RefCell<HashMap<&'static str, String>>,
-    /// Transport readout mode: bars/beat/tick (false) or minutes:seconds
-    /// (true, tempo-map accurate). Clicking the readout toggles it.
-    transport_time_seconds: State<bool>,
+    /// Transport readout mode: 0 bars/beat/tick, 1 minutes:seconds
+    /// (tempo-map accurate), 2 samples. Clicking the readout cycles it.
+    transport_time_mode: State<u32>,
     loop_enabled: State<bool>,
     /// Cycle range in beats, mirrored from the engine so the arrange
     /// ruler paints the loop brace from real transport state.
@@ -2097,7 +2097,7 @@ pub fn create_app(
         pending_recording: None,
         transport_feedback: context.state(None),
         poll_mirror_errors: RefCell::new(HashMap::new()),
-        transport_time_seconds: context.state(false),
+        transport_time_mode: context.state(0u32),
         loop_enabled: context.state(false),
         arranger_sections: context.state(Vec::<ArrangeSection>::new()),
         cycle_start_beats: context.state(0.0f32),

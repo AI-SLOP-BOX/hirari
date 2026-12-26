@@ -556,6 +556,61 @@ impl HirariCore {
         changed
     }
 
+    /// Splits the ranged marker `id` at `beat` into two adjacent ranged
+    /// markers (the original keeps the start and ends at `beat`; a new
+    /// marker with the same label/color starts at `beat` and keeps the
+    /// old end) as one marker-history entry (one undo).
+    pub fn split_marker_range(&self, id: u32, beat: f64) -> Option<u32> {
+        if !beat.is_finite() {
+            return None;
+        }
+        let Ok(mut markers) = self.markers.lock() else {
+            return None;
+        };
+        let before = markers.clone();
+        let index = markers.iter().position(|marker| marker.id == id)?;
+        let mut first = markers[index].clone();
+        let end = first.end_beat?;
+        if beat <= first.beat || beat >= end {
+            return None;
+        }
+        let new_id = markers
+            .iter()
+            .map(|marker| marker.id)
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)?;
+        let mut second = first.clone();
+        second.id = new_id;
+        second.beat = beat;
+        first.end_beat = Some(beat);
+        markers[index] = first;
+        markers.push(second);
+        markers.sort_by(|a, b| a.beat.total_cmp(&b.beat).then_with(|| a.id.cmp(&b.id)));
+        let after = markers.clone();
+        drop(markers);
+        self.record_marker_snapshot(before, after);
+        Some(new_id)
+    }
+
+    /// Removes every marker as one marker-history entry (one undo).
+    /// Returns the number removed; an empty table records nothing.
+    pub fn clear_markers(&self) -> usize {
+        let Ok(mut markers) = self.markers.lock() else {
+            return 0;
+        };
+        let before = markers.clone();
+        let removed = before.len();
+        if removed == 0 {
+            return 0;
+        }
+        markers.clear();
+        let after = markers.clone();
+        drop(markers);
+        self.record_marker_snapshot(before, after);
+        removed
+    }
+
     /// Seeds the fresh-project table only. `new_project` clears the
     /// marker histories around this call, and like
     /// `restore_markers_json` it records no history of its own.

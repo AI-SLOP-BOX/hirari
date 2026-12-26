@@ -1459,6 +1459,11 @@ impl HirariAmeApp {
                         "arrange.delete_marker",
                         "Delete Marker at Playhead  Ctrl+Alt+Shift+Del",
                     ),
+                    item(
+                        "arrange.split_marker_range",
+                        "Split Ranged Marker at Playhead",
+                    ),
+                    item("arrange.clear_markers", "Clear All Markers"),
                     Item::separator(),
                     item(
                         "arrange.cycle_from_marker",
@@ -7913,6 +7918,70 @@ impl HirariAmeApp {
             false,
             marker.id,
         )
+    }
+
+    /// Arrange > Markers: splits the ranged marker spanning the playhead
+    /// into two adjacent ranges at the playhead as one undo step.
+    fn split_marker_range_at_playhead_action(&self) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let playhead = f64::from(self.playhead_beats.get());
+        let target = self
+            .markers
+            .get()
+            .into_iter()
+            .filter(|marker| {
+                marker
+                    .end_beat
+                    .is_some_and(|end| marker.beat < playhead - 1.0e-3 && playhead < end - 1.0e-3)
+            })
+            .min_by(|a, b| a.beat.total_cmp(&b.beat));
+        let Some(marker) = target else {
+            self.set_transport_feedback("No ranged marker spans the playhead".to_owned());
+            return false;
+        };
+        let Some(core) = &self.core else {
+            self.set_transport_feedback("Split marker range FAILED".to_owned());
+            return false;
+        };
+        let Some(new_id) = core.split_marker_range(marker.id, playhead) else {
+            self.set_transport_feedback("SPLIT MARKER RANGE REJECTED".to_owned());
+            return false;
+        };
+        self.markers.set(parse_markers(&core.markers_json()));
+        self.status.set(format!(
+            "MARKER RANGE SPLIT · {} @ {:.2} · NEW MARKER {}",
+            marker.label, playhead, new_id
+        ));
+        true
+    }
+
+    /// Arrange > Markers: removes every marker as one marker-history
+    /// entry (one undo restores the whole table).
+    fn clear_all_markers_keyboard(&self) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let Some(core) = &self.core else {
+            self.set_transport_feedback("Clear markers FAILED".to_owned());
+            return false;
+        };
+        if self.markers.get().is_empty() {
+            self.status.set("NO MARKERS TO CLEAR".to_owned());
+            return true;
+        }
+        let removed = core.clear_markers();
+        self.markers.set(parse_markers(&core.markers_json()));
+        if removed > 0 {
+            self.status.set(format!("MARKERS CLEARED · {removed}"));
+            true
+        } else {
+            self.status.set("NO MARKERS TO CLEAR".to_owned());
+            true
+        }
     }
 
     /// Adds a marker at the current playhead with the next free id and
@@ -16922,6 +16991,12 @@ impl App for HirariAmeApp {
                 }
                 "arrange.delete_marker" => {
                     let _ = self.delete_marker_at_playhead_action();
+                }
+                "arrange.split_marker_range" => {
+                    let _ = self.split_marker_range_at_playhead_action();
+                }
+                "arrange.clear_markers" => {
+                    let _ = self.clear_all_markers_keyboard();
                 }
                 "arrange.prev_marker" => {
                     let _ = self.jump_to_adjacent_marker_action(-1);
@@ -28904,6 +28979,7 @@ mod shell_ux_tests {
             "arrange.marker_nudge_right",
             "arrange.set_marker_range_start",
             "arrange.set_marker_range_end",
+            "arrange.split_marker_range",
             "arrange.clear_marker_range",
         ] {
             assert!(
@@ -29366,6 +29442,95 @@ mod shell_ux_tests {
             Some("No clip selected")
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn split_ranged_marker_at_playhead_is_one_undo() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.apply_audio_config(48_000, 512));
+        assert!(core.upsert_marker_with_end_beat(1, "Chorus", 8.0, "#e05a6d", Some(16.0)));
+        app.markers.set(parse_markers(&core.markers_json()));
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        let table = HirariAmeApp::build_menu_table(&app.menu_snapshot());
+        assert!(
+            menu_has(&table, "Arrange", "arrange.split_marker_range"),
+            "Arrange Markers submenu must carry arrange.split_marker_range"
+        );
+        let before_count = app.markers.get().len();
+        let expected_new_id = app
+            .markers
+            .get()
+            .iter()
+            .map(|marker| marker.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        app.playhead_beats.set(12.0);
+        invoke(&mut app, "arrange.split_marker_range");
+        assert_eq!(
+            app.status.get(),
+            format!("MARKER RANGE SPLIT · Chorus @ 12.00 · NEW MARKER {expected_new_id}")
+        );
+        let markers = app.markers.get();
+        assert_eq!(markers.len(), before_count + 1);
+        let first = markers.iter().find(|m| m.id == 1).expect("first half");
+        let second = markers
+            .iter()
+            .find(|m| m.id == expected_new_id)
+            .expect("second half");
+        assert!((first.beat - 8.0).abs() < 0.01);
+        assert_eq!(first.end_beat, Some(12.0));
+        assert!((second.beat - 12.0).abs() < 0.01);
+        assert_eq!(second.end_beat, Some(16.0));
+        assert_eq!(second.label, "Chorus");
+        assert_eq!(second.color, [0xe0, 0x5a, 0x6d]);
+        core.undo();
+        app.markers.set(parse_markers(&core.markers_json()));
+        let restored = app.markers.get();
+        assert_eq!(restored.len(), before_count);
+        let original = restored
+            .iter()
+            .find(|m| m.id == 1)
+            .expect("original marker");
+        assert_eq!(original.end_beat, Some(16.0));
+    }
+
+    #[test]
+    fn clear_all_markers_menu_removes_all_and_undo_restores() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.apply_audio_config(48_000, 512));
+        assert!(core.upsert_marker(1, "Verse", 4.0, "#646496"));
+        assert!(core.upsert_marker_with_end_beat(2, "Chorus", 8.0, "#e05a6d", Some(12.0)));
+        app.markers.set(parse_markers(&core.markers_json()));
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        let table = HirariAmeApp::build_menu_table(&app.menu_snapshot());
+        assert!(
+            menu_has(&table, "Arrange", "arrange.clear_markers"),
+            "Arrange Markers submenu must carry arrange.clear_markers"
+        );
+        invoke(&mut app, "arrange.clear_markers");
+        assert_eq!(app.status.get(), "MARKERS CLEARED · 2");
+        assert!(app.markers.get().is_empty());
+        assert!(parse_markers(&core.markers_json()).is_empty());
+        core.undo();
+        app.markers.set(parse_markers(&core.markers_json()));
+        assert_eq!(app.markers.get().len(), 2);
+        invoke(&mut app, "arrange.clear_markers");
+        assert_eq!(app.status.get(), "MARKERS CLEARED · 2");
+        invoke(&mut app, "arrange.clear_markers");
+        assert_eq!(app.status.get(), "NO MARKERS TO CLEAR");
+        app.arrange_locked.set(true);
+        invoke(&mut app, "arrange.clear_markers");
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Arrange is locked")
+        );
     }
 
     #[test]
