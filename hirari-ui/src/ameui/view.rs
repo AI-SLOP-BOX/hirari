@@ -792,6 +792,11 @@ impl HirariAmeApp {
             )
             .disabled(snapshot.arrange_locked || !snapshot.has_midi_selection),
             item(
+                "edit.velocity_reset",
+                "Reset Note Velocities to 100  Ctrl+Alt+Shift+Z",
+            )
+            .disabled(snapshot.arrange_locked || !snapshot.has_midi_selection),
+            item(
                 "edit.quantize_selected_notes",
                 "Quantize Selected Note Starts  Shift+Q",
             )
@@ -827,6 +832,11 @@ impl HirariAmeApp {
             item(
                 "edit.chord_add_at_playhead",
                 "Add Chord at Playhead  Alt+Shift+C",
+            )
+            .disabled(snapshot.arrange_locked),
+            item(
+                "edit.chord_delete_at_playhead",
+                "Delete Chord at Playhead  Alt+Shift+Delete",
             )
             .disabled(snapshot.arrange_locked),
             item(
@@ -4708,8 +4718,20 @@ impl HirariAmeApp {
                         left: Some(0),
                         child: Box::new(View::canvas("spectrum")),
                     };
-                    let chart = View::ZStack(vec![grid, spectrum])
-                        .frame(Some(chart_width), Some(chart_height));
+                    let spectrum_live = {
+                        let frame = self.plots.snapshot().spectrum;
+                        frame.len() >= 2
+                            && frame.iter().any(|value| value.is_finite() && *value > 0.02)
+                    };
+                    let mut chart_children = vec![grid, spectrum];
+                    if !spectrum_live {
+                        chart_children.push(View::Center(vec![View::Caption(
+                            "No spectrum data — start playback to measure".to_owned(),
+                        )
+                        .font_size(12)]));
+                    }
+                    let chart =
+                        View::ZStack(chart_children).frame(Some(chart_width), Some(chart_height));
                     let frequency_labels = [
                         "20 Hz", "50", "100", "200", "500", "1k", "2k", "5k", "10k", "20k Hz",
                     ]
@@ -6860,6 +6882,35 @@ impl HirariAmeApp {
             self.status.set("CHORD TRACK ALREADY EMPTY".to_owned());
             true
         }
+    }
+
+    /// Alt+Shift+Delete in ARRANGE/MIDI and Edit menu: removes the chord
+    /// event at the playhead (raw tick first, then snapped tick) as one
+    /// chord-history entry.
+    fn delete_chord_at_playhead_keyboard(&self) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let Some(core) = &self.core else {
+            self.set_transport_feedback("Delete chord FAILED".to_owned());
+            return false;
+        };
+        let raw_beat = self.playhead_beats.get().max(0.0);
+        let snapped_beat = self.clipboard_snapped_playhead();
+        for beat in [raw_beat, snapped_beat] {
+            let tick = (beat * 960.0).round() as u64;
+            if core.remove_chord_events_range(tick, tick) > 0 {
+                let message = format!("CHORD REMOVED @ {beat:.1}");
+                self.status.set(message.clone());
+                self.transport_feedback.set(Some(message));
+                self.dirty_layout
+                    .set(self.dirty_layout.get().wrapping_add(1));
+                return true;
+            }
+        }
+        self.status.set("NO CHORD AT PLAYHEAD".to_owned());
+        true
     }
 
     /// Alt+Shift+X in ARRANGE and Edit menu: sets matching crossfade fades
@@ -10289,6 +10340,57 @@ impl HirariAmeApp {
                 format!("{changed} NOTES VELOCITY EXPANDED")
             } else {
                 format!("{changed} NOTES VELOCITY COMPRESSED")
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Ctrl/Cmd+Alt+Shift+0 in the MIDI editor and Edit menu: sets every
+    /// selected on-track note's velocity to the default 100 in one
+    /// keyboard_replace_notes undo step.
+    fn reset_selected_note_velocities_keyboard(&self) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        if self.core.is_none() {
+            self.set_transport_feedback("MIDI edit FAILED".to_owned());
+            return false;
+        }
+        let track_id = self.piano_track.get();
+        if track_id == 0 {
+            self.set_transport_feedback("No note selected".to_owned());
+            return false;
+        }
+        let existing = self.piano_notes.get();
+        let valid: Vec<usize> = self
+            .keyboard_effective_selected_notes()
+            .into_iter()
+            .filter(|index| *index < existing.len() && existing[*index].track_id == track_id)
+            .collect();
+        if valid.is_empty() {
+            self.set_transport_feedback("No note selected".to_owned());
+            return false;
+        }
+        let mut notes = existing.clone();
+        let mut changed = 0usize;
+        for index in valid {
+            if notes[index].velocity != 100 {
+                notes[index].velocity = 100;
+                changed += 1;
+            }
+        }
+        if changed == 0 {
+            self.status.set("VELOCITIES ALREADY 100".to_owned());
+            return true;
+        }
+        if self.keyboard_replace_notes(notes) {
+            self.status.set(if changed == 1 {
+                "NOTE VELOCITY 100".to_owned()
+            } else {
+                format!("{changed} NOTES VELOCITIES SET TO 100")
             });
             true
         } else {
@@ -15798,6 +15900,9 @@ impl App for HirariAmeApp {
                 "edit.velocity_compress" => {
                     let _ = self.compress_expand_selected_note_velocities_keyboard(false);
                 }
+                "edit.velocity_reset" => {
+                    let _ = self.reset_selected_note_velocities_keyboard();
+                }
                 "edit.quantize_selected_notes" => {
                     self.quantize_selected_note_keyboard();
                 }
@@ -15824,6 +15929,9 @@ impl App for HirariAmeApp {
                 }
                 "edit.chord_add_at_playhead" => {
                     let _ = self.add_chord_at_playhead_keyboard();
+                }
+                "edit.chord_delete_at_playhead" => {
+                    let _ = self.delete_chord_at_playhead_keyboard();
                 }
                 "edit.chord_clear_track" => {
                     let _ = self.clear_chord_track_keyboard();
@@ -17064,6 +17172,15 @@ impl App for HirariAmeApp {
                 return true;
             }
             if modifiers.shift
+                && matches!(key, "z" | "Z")
+                && self.workspace_screen.get() == "MIDI"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let _ = self.reset_selected_note_velocities_keyboard();
+                return true;
+            }
+            if modifiers.shift
                 && matches!(key, "0")
                 && self.workspace_screen.get() == "ARRANGE"
                 && self.auto_mode.get()
@@ -17991,13 +18108,27 @@ impl App for HirariAmeApp {
             }
             return true;
         }
-        // Alt+Shift+Backspace/Delete in ARRANGE/MIDI: clears the chord
-        // track (one undoable history entry).
+        // Alt+Shift+Delete in ARRANGE/MIDI: removes the chord event at
+        // the playhead (one chord-history entry).
         if modifiers.alt
             && modifiers.shift
             && !modifiers.control
             && !modifiers.super_key
-            && matches!(key, "Named(Backspace)" | "Named(Delete)")
+            && matches!(key, "Named(Delete)")
+            && matches!(self.workspace_screen.get().as_str(), "ARRANGE" | "MIDI")
+            && !self.show_spotlight.get()
+            && !self.close_confirm.get()
+        {
+            let _ = self.delete_chord_at_playhead_keyboard();
+            return true;
+        }
+        // Alt+Shift+Backspace in ARRANGE/MIDI: clears the chord track
+        // (one undoable history entry).
+        if modifiers.alt
+            && modifiers.shift
+            && !modifiers.control
+            && !modifiers.super_key
+            && matches!(key, "Named(Backspace)")
             && matches!(self.workspace_screen.get().as_str(), "ARRANGE" | "MIDI")
             && !self.show_spotlight.get()
             && !self.close_confirm.get()
@@ -22559,6 +22690,27 @@ mod keyboard_shortcut_tests {
         app.selected_notes.set(Vec::new());
         assert!(press(&mut app, "Named(PageUp)", combo));
         assert_eq!(app.status.get(), "VELOCITIES UNCHANGED");
+        let table = HirariAmeApp::build_menu_table(&app.menu_snapshot());
+        assert!(
+            menu_has(&table, "Edit", "edit.velocity_reset"),
+            "Edit menu must carry edit.velocity_reset"
+        );
+        app.selected_note.set(Some(note_index(&app, 60)));
+        app.selected_notes
+            .set(vec![note_index(&app, 64), note_index(&app, 67)]);
+        assert!(press(&mut app, "Z", combo));
+        assert_eq!(app.status.get(), "2 NOTES VELOCITIES SET TO 100");
+        assert_eq!(velocities(&app), vec![(60, 100), (64, 100), (67, 100)]);
+        core.undo();
+        app.refresh_arrange_state(&core);
+        assert_eq!(velocities(&app), vec![(60, 125), (64, 50), (67, 100)]);
+        app.selected_note.set(Some(note_index(&app, 64)));
+        app.selected_notes.set(Vec::new());
+        assert!(press(&mut app, "Z", combo));
+        assert_eq!(app.status.get(), "NOTE VELOCITY 100");
+        app.selected_note.set(Some(note_index(&app, 67)));
+        assert!(press(&mut app, "Z", combo));
+        assert_eq!(app.status.get(), "VELOCITIES ALREADY 100");
     }
 
     #[test]
@@ -22932,6 +23084,7 @@ mod keyboard_shortcut_tests {
             "edit.chord_root_up",
             "edit.chord_quality_cycle",
             "edit.chord_add_at_playhead",
+            "edit.chord_delete_at_playhead",
             "edit.chord_clear_track",
             "edit.auto_crossfade_clips",
             "edit.clip_warp_up",
@@ -22962,6 +23115,20 @@ mod keyboard_shortcut_tests {
         assert_eq!(chords.len(), 1);
         assert_eq!(chords[0]["name"], "Cm");
         assert_eq!(chords[0]["tick"], 0);
+        app.playhead_beats.set(4.0);
+        assert!(press(&mut app, "c", alt_shift));
+        assert_eq!(app.status.get(), "CHORD Cm @ 4.0");
+        let chords: Vec<serde_json::Value> =
+            serde_json::from_str(&core.chord_track_json()).unwrap_or_default();
+        assert_eq!(chords.len(), 2);
+        assert!(press(&mut app, "Named(Delete)", alt_shift));
+        assert_eq!(app.status.get(), "CHORD REMOVED @ 4.0");
+        let chords: Vec<serde_json::Value> =
+            serde_json::from_str(&core.chord_track_json()).unwrap_or_default();
+        assert_eq!(chords.len(), 1);
+        assert_eq!(chords[0]["tick"], 0);
+        assert!(press(&mut app, "Named(Delete)", alt_shift));
+        assert_eq!(app.status.get(), "NO CHORD AT PLAYHEAD");
         assert!(press(&mut app, "Named(Backspace)", alt_shift));
         assert_eq!(app.status.get(), "CHORD TRACK CLEARED · 1 EVENT(S)");
         let chords: Vec<serde_json::Value> =
@@ -25638,6 +25805,7 @@ mod screen_preview_tests {
             ("MIDI", "midi"),
             ("MIXER", "mixer"),
             ("AUDIO", "audio"),
+            ("MASTER", "master"),
             ("PROJECT", "project"),
             ("PLUGINS", "plugins"),
         ] {
@@ -25681,7 +25849,9 @@ mod screen_preview_tests {
             return;
         }
         let context = ame_ui::app::StateContext::default();
-        for screen in ["ARRANGE", "MIDI", "MIXER", "AUDIO", "PROJECT", "PLUGINS"] {
+        for screen in [
+            "ARRANGE", "MIDI", "MIXER", "AUDIO", "MASTER", "PROJECT", "PLUGINS",
+        ] {
             let app = create_app(&context, None, None);
             let core = app.core.clone().expect("headless core must exist");
             let _ = core.apply_audio_config(48_000, 512);
@@ -25780,7 +25950,9 @@ mod overflow_regression_tests {
     #[test]
     fn all_workspace_screens_fit_with_no_overflows_or_unlabeled_controls() {
         let context = ame_ui::app::StateContext::default();
-        for screen in ["ARRANGE", "MIDI", "MIXER", "AUDIO", "PROJECT", "PLUGINS"] {
+        for screen in [
+            "ARRANGE", "MIDI", "MIXER", "AUDIO", "MASTER", "PROJECT", "PLUGINS",
+        ] {
             let app = create_app(&context, None, None);
             let core = app.core.clone().expect("headless core must exist");
             let _ = core.apply_audio_config(48_000, 512);
