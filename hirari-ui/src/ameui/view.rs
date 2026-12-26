@@ -1323,7 +1323,7 @@ impl HirariAmeApp {
                     ),
                     item(
                         "arrange.add_marker_range_selection",
-                        "Add Marker Range from Selection",
+                        "Add Marker Range from Selection  Alt+Shift+R",
                     )
                     .disabled(
                         locked
@@ -1334,6 +1334,31 @@ impl HirariAmeApp {
                     item(
                         "arrange.rename_marker",
                         "Rename Marker at Playhead  Ctrl+Alt+M",
+                    )
+                    .disabled(locked),
+                    item(
+                        "arrange.marker_nudge_left",
+                        "Nudge Marker Left  Ctrl+Alt+Shift+[",
+                    )
+                    .disabled(locked),
+                    item(
+                        "arrange.marker_nudge_right",
+                        "Nudge Marker Right  Ctrl+Alt+Shift+]",
+                    )
+                    .disabled(locked),
+                    item(
+                        "arrange.set_marker_range_end",
+                        "Set Ranged Marker End to Playhead",
+                    )
+                    .disabled(locked),
+                    item(
+                        "arrange.clear_marker_range",
+                        "Clear Marker Range at Playhead",
+                    )
+                    .disabled(locked),
+                    item(
+                        "arrange.cycle_marker_color",
+                        "Cycle Marker Color  Alt+Shift+K",
                     )
                     .disabled(locked),
                     item(
@@ -2207,12 +2232,12 @@ impl HirariAmeApp {
                     row("← / → · [ / ]", "Nudge playhead / scroll piano"),
                     row("Ctrl+← / →", "Previous / next marker"),
                     row("Shift+M / C+A+S+M/Del", "Marker add / cycle / delete"),
+                    row("Ctrl+Alt+M", "Rename marker at playhead"),
                     row("Shift+L", "Set cycle from selection"),
                     row("F / G", "Auto-scroll / toggle grid"),
                     row("Ctrl+E", "Split clip / MIDI note at playhead"),
                     row("Ctrl+Shift+M", "Mute / unmute selected clip"),
                     row("H / Shift+H", "Hide track / show all hidden"),
-                    row("Shift+C", "Cycle track color"),
                     row("Esc", "Close / cancel / clear selection"),
                 ],
             ),
@@ -2248,10 +2273,11 @@ impl HirariAmeApp {
                 vec![
                     row("↑ / ↓", "Select previous / next track"),
                     row("Ctrl+Alt+←/→/P", "Prev/next clip / at playhead"),
-                    row("Alt+← / →", "Nudge selected clip by snap step"),
-                    row("Alt+↑ / ↓", "Adjust clip gain ±0.05"),
+                    row("Alt+←→ / ↑↓", "Nudge clip / gain ±0.05"),
                     row("Alt+Shift+↑ / ↓", "Scale automation ×1.10/×0.90"),
                     row("C+A+S+PgUp / PgDn", "Clip warp ±0.05"),
+                    row("Alt+Shift+[ / ]", "Trim clip edges to playhead"),
+                    row("A+S+PgUp / PgDn", "Fade to / from playhead"),
                     row("Ctrl+Alt+Shift+L", "Clear automation lane"),
                 ],
             ),
@@ -2259,8 +2285,7 @@ impl HirariAmeApp {
                 "MIXER",
                 vec![
                     row("↑ / ↓", "Select previous / next channel"),
-                    row("Alt+↑ / ↓", "Track volume ±0.05"),
-                    row("Alt+← / →", "Track pan ±0.05"),
+                    row("Alt+↑↓ / ←→", "Track volume / pan ±0.05"),
                     row("Alt+Shift+↑↓/←→", "Reset track volume / pan"),
                     row("[ / ] / C+A+S+H", "Strip width / hidden tracks"),
                 ],
@@ -7251,13 +7276,35 @@ impl HirariAmeApp {
             self.set_transport_feedback("No marker at playhead".to_owned());
             return false;
         }
-        let Some(end_beat) = marker.end_beat else {
-            self.set_transport_feedback("Marker has no range".to_owned());
-            return false;
-        };
         let Some(core) = &self.core else {
             self.set_transport_feedback("Set cycle FAILED".to_owned());
             return false;
+        };
+        let Some(end_beat) = marker.end_beat else {
+            // A point marker arms the section up to the next marker,
+            // matching a click on the marker chip in the ruler.
+            let next = self
+                .markers
+                .get()
+                .into_iter()
+                .filter(|other| other.beat > marker.beat + 1.0e-3)
+                .min_by(|a, b| a.beat.total_cmp(&b.beat));
+            let Some(next) = next else {
+                self.set_transport_feedback("Marker has no range".to_owned());
+                return false;
+            };
+            let start_sample = core.beats_to_samples(marker.beat);
+            let end_sample = core.beats_to_samples(next.beat);
+            if end_sample <= start_sample || !core.set_cycle_range(start_sample, end_sample, true) {
+                self.set_transport_feedback("Set cycle FAILED".to_owned());
+                return false;
+            }
+            self.cycle_start_beats.set(marker.beat as f32);
+            self.cycle_end_beats.set(next.beat as f32);
+            self.loop_enabled.set(true);
+            self.status
+                .set(format!("CYCLE FROM MARKER · {}", marker.label.trim()));
+            return true;
         };
         if !core.set_cycle_from_marker(marker.id) {
             self.set_transport_feedback("Set cycle FAILED".to_owned());
@@ -7301,6 +7348,168 @@ impl HirariAmeApp {
         self.status
             .set(format!("MARKER DELETED · {}", marker.label.trim()));
         true
+    }
+
+    /// Ctrl/Cmd+Alt+Shift+, / . in ARRANGE and Arrange > Markers: nudges
+    /// the marker sitting at the playhead by one snap step (preserving a
+    /// ranged marker's span) and moves the playhead with it as one
+    /// marker-history entry.
+    fn nudge_marker_at_playhead_keyboard(&self, direction: f32) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let playhead = f64::from(self.playhead_beats.get());
+        let target = self.markers.get().into_iter().min_by(|a, b| {
+            (a.beat - playhead)
+                .abs()
+                .partial_cmp(&(b.beat - playhead).abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let Some(marker) = target else {
+            self.set_transport_feedback("No marker at playhead".to_owned());
+            return false;
+        };
+        if (marker.beat - playhead).abs() > 0.05 {
+            self.set_transport_feedback("No marker at playhead".to_owned());
+            return false;
+        }
+        let step = f64::from(self.clipboard_snap_step()) * f64::from(direction);
+        let new_beat = marker.beat + step;
+        if new_beat < -1.0e-4 {
+            self.status.set("MARKER AT START".to_owned());
+            return true;
+        }
+        let new_beat = new_beat.max(0.0);
+        let new_end = marker.end_beat.map(|end| end + (new_beat - marker.beat));
+        let Some(core) = &self.core else {
+            self.set_transport_feedback("Move marker FAILED".to_owned());
+            return false;
+        };
+        if !core.move_marker(marker.id, new_beat, new_end) {
+            self.set_transport_feedback("MOVE MARKER REJECTED".to_owned());
+            return false;
+        }
+        core.set_playhead(core.beats_to_samples(new_beat));
+        self.playhead_beats.set(new_beat);
+        self.markers.set(parse_markers(&core.markers_json()));
+        self.status.set(match new_end {
+            Some(end) => format!("MARKER {} {:.2}..{:.2}", marker.label, new_beat, end),
+            None => format!("MARKER {} @ {:.2}", marker.label, new_beat),
+        });
+        true
+    }
+
+    /// Arrange > Markers: trims the ranged marker spanning the playhead
+    /// so its range end lands on the playhead beat (one undo step).
+    fn set_marker_range_end_at_playhead_action(&self) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let playhead = f64::from(self.playhead_beats.get());
+        let target = self
+            .markers
+            .get()
+            .into_iter()
+            .filter(|marker| {
+                marker
+                    .end_beat
+                    .is_some_and(|end| marker.beat < playhead - 1.0e-3 && playhead < end - 1.0e-3)
+            })
+            .min_by(|a, b| a.beat.total_cmp(&b.beat));
+        let Some(marker) = target else {
+            self.set_transport_feedback("No ranged marker spans the playhead".to_owned());
+            return false;
+        };
+        let Some(core) = &self.core else {
+            self.set_transport_feedback("Set marker range FAILED".to_owned());
+            return false;
+        };
+        if !core.set_marker_range(marker.id, Some(playhead)) {
+            self.set_transport_feedback("SET MARKER RANGE REJECTED".to_owned());
+            return false;
+        }
+        self.markers.set(parse_markers(&core.markers_json()));
+        self.status.set(format!(
+            "MARKER {} {:.2}..{:.2}",
+            marker.label, marker.beat, playhead
+        ));
+        true
+    }
+
+    /// Arrange > Markers: turns the ranged marker sitting at the
+    /// playhead into a point marker (one undo step).
+    fn clear_marker_range_at_playhead_action(&self) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let playhead = f64::from(self.playhead_beats.get());
+        let target = self
+            .markers
+            .get()
+            .into_iter()
+            .filter(|marker| marker.end_beat.is_some())
+            .min_by(|a, b| {
+                (a.beat - playhead)
+                    .abs()
+                    .partial_cmp(&(b.beat - playhead).abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        let Some(marker) = target else {
+            self.set_transport_feedback("No ranged marker at playhead".to_owned());
+            return false;
+        };
+        if (marker.beat - playhead).abs() > 0.05 {
+            self.set_transport_feedback("No ranged marker at playhead".to_owned());
+            return false;
+        }
+        let Some(core) = &self.core else {
+            self.set_transport_feedback("Clear marker range FAILED".to_owned());
+            return false;
+        };
+        if !core.set_marker_range(marker.id, None) {
+            self.set_transport_feedback("CLEAR MARKER RANGE REJECTED".to_owned());
+            return false;
+        }
+        self.markers.set(parse_markers(&core.markers_json()));
+        self.status
+            .set(format!("MARKER RANGE CLEARED · {}", marker.label));
+        true
+    }
+
+    /// Alt+Shift+K in ARRANGE/MIDI and Arrange > Markers: cycles the
+    /// color of the marker sitting at the playhead through the marker
+    /// palette, preserving its label, beat and range (one undo step).
+    fn cycle_marker_color_at_playhead_keyboard(&self) -> bool {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return false;
+        }
+        let playhead = f64::from(self.playhead_beats.get());
+        let target = self.markers.get().into_iter().min_by(|a, b| {
+            (a.beat - playhead)
+                .abs()
+                .partial_cmp(&(b.beat - playhead).abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let Some(marker) = target else {
+            self.set_transport_feedback("No marker at playhead".to_owned());
+            return false;
+        };
+        if (marker.beat - playhead).abs() > 0.05 {
+            self.set_transport_feedback("No marker at playhead".to_owned());
+            return false;
+        }
+        crate::ameui::cards::markers_card::cycle_marker_color_for_id(
+            &self.core,
+            &self.markers,
+            &self.status,
+            &self.transport_feedback,
+            false,
+            marker.id,
+        )
     }
 
     /// Adds a marker at the current playhead with the next free id and
@@ -15911,6 +16120,21 @@ impl App for HirariAmeApp {
                 "arrange.rename_marker" => {
                     self.open_marker_rename_dialog();
                 }
+                "arrange.marker_nudge_left" => {
+                    let _ = self.nudge_marker_at_playhead_keyboard(-1.0);
+                }
+                "arrange.marker_nudge_right" => {
+                    let _ = self.nudge_marker_at_playhead_keyboard(1.0);
+                }
+                "arrange.set_marker_range_end" => {
+                    let _ = self.set_marker_range_end_at_playhead_action();
+                }
+                "arrange.clear_marker_range" => {
+                    let _ = self.clear_marker_range_at_playhead_action();
+                }
+                "arrange.cycle_marker_color" => {
+                    let _ = self.cycle_marker_color_at_playhead_keyboard();
+                }
                 "arrange.delete_marker" => {
                     let _ = self.delete_marker_at_playhead_action();
                 }
@@ -16405,6 +16629,25 @@ impl App for HirariAmeApp {
                     -1
                 };
                 let _ = self.transpose_selected_notes_in_scale_keyboard(direction);
+                return true;
+            }
+            // ARRANGE: Ctrl+Alt+Shift+[ / ] nudges the marker at the
+            // playhead by one snap step, moving the playhead with it.
+            if modifiers.shift
+                && matches!(
+                    key,
+                    "[" | "]" | "{" | "}" | "Named(BracketLeft)" | "Named(BracketRight)"
+                )
+                && self.workspace_screen.get() == "ARRANGE"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let direction = if matches!(key, "]" | "}" | "Named(BracketRight)") {
+                    1.0
+                } else {
+                    -1.0
+                };
+                let _ = self.nudge_marker_at_playhead_keyboard(direction);
                 return true;
             }
             if modifiers.shift
@@ -17760,6 +18003,34 @@ impl App for HirariAmeApp {
             && !self.close_confirm.get()
         {
             let _ = self.clear_chord_track_keyboard();
+            return true;
+        }
+        // Alt+Shift+K in ARRANGE/MIDI: cycles the color of the marker
+        // sitting at the playhead through the marker palette.
+        if modifiers.alt
+            && modifiers.shift
+            && !modifiers.control
+            && !modifiers.super_key
+            && matches!(key, "k" | "K")
+            && matches!(self.workspace_screen.get().as_str(), "ARRANGE" | "MIDI")
+            && !self.show_spotlight.get()
+            && !self.close_confirm.get()
+        {
+            let _ = self.cycle_marker_color_at_playhead_keyboard();
+            return true;
+        }
+        // Alt+Shift+R in ARRANGE/MIDI: creates a ranged marker over the
+        // current selection (clips, MIDI notes or automation points).
+        if modifiers.alt
+            && modifiers.shift
+            && !modifiers.control
+            && !modifiers.super_key
+            && matches!(key, "r" | "R")
+            && matches!(self.workspace_screen.get().as_str(), "ARRANGE" | "MIDI")
+            && !self.show_spotlight.get()
+            && !self.close_confirm.get()
+        {
+            let _ = self.add_marker_range_from_selection_action();
             return true;
         }
         // Alt+Shift+X in ARRANGE (outside automation): auto-crossfade the
@@ -20492,6 +20763,7 @@ mod keyboard_shortcut_tests {
         assert!(core.apply_audio_config(48_000, 512));
         assert!(core.upsert_marker_with_end_beat(1, "Verse", 2.0, "#646496", Some(6.0)));
         assert!(core.upsert_marker(2, "Solo", 10.0, "#646496"));
+        assert!(core.upsert_marker(3, "Bridge", 14.0, "#646496"));
         app.markers.set(parse_markers(&core.markers_json()));
         app.show_genesis.set(false);
         app.workspace_screen.set("ARRANGE".to_owned());
@@ -20502,6 +20774,11 @@ mod keyboard_shortcut_tests {
         assert!((app.cycle_start_beats.get() - 2.0).abs() < 0.01);
         assert!((app.cycle_end_beats.get() - 6.0).abs() < 0.01);
         app.playhead_beats.set(10.0);
+        assert!(press(&mut app, "m", ctrl_alt_shift_combo()));
+        assert_eq!(app.status.get(), "CYCLE FROM MARKER · Solo");
+        assert!((app.cycle_start_beats.get() - 10.0).abs() < 0.01);
+        assert!((app.cycle_end_beats.get() - 14.0).abs() < 0.01);
+        app.playhead_beats.set(14.0);
         assert!(press(&mut app, "m", ctrl_alt_shift_combo()));
         assert_eq!(
             app.transport_feedback.get().as_deref(),
@@ -22317,6 +22594,15 @@ mod keyboard_shortcut_tests {
             .expect("ranged marker must be added");
         assert!((added.beat - 0.0).abs() < 0.01);
         assert!((added.end_beat.unwrap_or(0.0) - 1.5).abs() < 0.01);
+        assert!(app.status.get().starts_with("MARKER RANGE ADDED"));
+        let count_after_menu = app.markers.get().len();
+        let alt_shift = KeyModifiers {
+            alt: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "r", alt_shift));
+        assert_eq!(app.markers.get().len(), count_after_menu + 1);
         assert!(app.status.get().starts_with("MARKER RANGE ADDED"));
 
         let context = StateContext::default();
@@ -25840,8 +26126,7 @@ mod shell_ux_tests {
             "Command palette",
             "Duplicate selection",
             "Select previous / next track",
-            "Track volume ±0.05",
-            "Track pan ±0.05",
+            "Track volume / pan ±0.05",
             "Arm / disarm selected track",
             "Duplicate selected track",
             "Undo history",
@@ -25850,12 +26135,14 @@ mod shell_ux_tests {
             "Split clip / MIDI note at playhead",
             "Mute / unmute selected clip",
             "Hide track / show all hidden",
-            "Adjust clip gain ±0.05",
+            "Nudge clip / gain ±0.05",
+            "Trim clip edges to playhead",
+            "Fade to / from playhead",
+            "Rename marker at playhead",
             "Note velocity ±1 / Shift ±10",
             "Nudge selected notes",
             "Follow / legato selected notes",
             "Cycle snap division",
-            "Cycle track color",
             "Zoom clip / fit / cycle",
             "Marker add / cycle / delete",
             "Scale automation ×1.10/×0.90",
@@ -27652,6 +27939,179 @@ mod shell_ux_tests {
             Some("Playhead is outside selected clips")
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn marker_nudge_range_end_and_clear_shortcuts_undo() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.apply_audio_config(48_000, 512));
+        assert!(core.upsert_marker(1, "Verse", 4.0, "#646496"));
+        assert!(core.upsert_marker_with_end_beat(2, "Chorus", 8.0, "#646496", Some(12.0)));
+        app.markers.set(parse_markers(&core.markers_json()));
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        app.arrange_snap_division.set(4.0);
+        let table = HirariAmeApp::build_menu_table(&app.menu_snapshot());
+        for id in [
+            "arrange.marker_nudge_left",
+            "arrange.marker_nudge_right",
+            "arrange.set_marker_range_end",
+            "arrange.clear_marker_range",
+        ] {
+            assert!(
+                menu_has(&table, "Arrange", id),
+                "Arrange Markers submenu must carry {id}"
+            );
+        }
+        let combo = KeyModifiers {
+            control: true,
+            alt: true,
+            shift: true,
+            ..Default::default()
+        };
+        app.playhead_beats.set(4.0);
+        assert!(press(&mut app, "]", combo));
+        assert_eq!(app.status.get(), "MARKER Verse @ 5.00");
+        assert!((app.playhead_beats.get() - 5.0).abs() < 0.02);
+        let marker = |app: &HirariAmeApp, id: u32| {
+            app.markers
+                .get()
+                .into_iter()
+                .find(|marker| marker.id == id)
+                .expect("marker must exist")
+        };
+        assert!((marker(&app, 1).beat - 5.0).abs() < 0.02);
+        core.undo();
+        app.markers.set(parse_markers(&core.markers_json()));
+        assert!((marker(&app, 1).beat - 4.0).abs() < 0.02);
+        app.playhead_beats.set(4.0);
+        assert!(press(&mut app, "[", combo));
+        assert_eq!(app.status.get(), "MARKER Verse @ 3.00");
+        assert!((marker(&app, 1).beat - 3.0).abs() < 0.02);
+        core.undo();
+        app.markers.set(parse_markers(&core.markers_json()));
+
+        app.playhead_beats.set(8.0);
+        assert!(press(&mut app, "]", combo));
+        assert_eq!(app.status.get(), "MARKER Chorus 9.00..13.00");
+        let moved = marker(&app, 2);
+        assert!((moved.beat - 9.0).abs() < 0.02);
+        assert!((moved.end_beat.unwrap_or(0.0) - 13.0).abs() < 0.02);
+        core.undo();
+        app.markers.set(parse_markers(&core.markers_json()));
+        let restored = marker(&app, 2);
+        assert!((restored.beat - 8.0).abs() < 0.02);
+        assert!((restored.end_beat.unwrap_or(0.0) - 12.0).abs() < 0.02);
+
+        app.playhead_beats.set(10.0);
+        invoke(&mut app, "arrange.set_marker_range_end");
+        assert_eq!(app.status.get(), "MARKER Chorus 8.00..10.00");
+        assert!((marker(&app, 2).end_beat.unwrap_or(0.0) - 10.0).abs() < 0.02);
+        core.undo();
+        app.markers.set(parse_markers(&core.markers_json()));
+        assert!((marker(&app, 2).end_beat.unwrap_or(0.0) - 12.0).abs() < 0.02);
+        app.playhead_beats.set(12.5);
+        invoke(&mut app, "arrange.set_marker_range_end");
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("No ranged marker spans the playhead")
+        );
+        app.playhead_beats.set(8.0);
+        invoke(&mut app, "arrange.clear_marker_range");
+        assert_eq!(app.status.get(), "MARKER RANGE CLEARED · Chorus");
+        assert_eq!(marker(&app, 2).end_beat, None);
+        core.undo();
+        app.markers.set(parse_markers(&core.markers_json()));
+        assert!((marker(&app, 2).end_beat.unwrap_or(0.0) - 12.0).abs() < 0.02);
+        invoke(&mut app, "arrange.clear_marker_range");
+        assert_eq!(app.status.get(), "MARKER RANGE CLEARED · Chorus");
+        core.undo();
+        app.markers.set(parse_markers(&core.markers_json()));
+
+        assert!(core.move_marker(1, 0.0, None));
+        app.markers.set(parse_markers(&core.markers_json()));
+        app.playhead_beats.set(0.0);
+        assert!(press(&mut app, "[", combo));
+        assert_eq!(app.status.get(), "MARKER AT START");
+        assert!(marker(&app, 1).beat.abs() < 1.0e-4);
+        app.playhead_beats.set(20.0);
+        assert!(press(&mut app, "]", combo));
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("No marker at playhead")
+        );
+        app.arrange_locked.set(true);
+        app.playhead_beats.set(8.0);
+        assert!(press(&mut app, "]", combo));
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Arrange is locked")
+        );
+    }
+
+    #[test]
+    fn marker_color_cycle_shortcut_preserves_range_and_undo() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.apply_audio_config(48_000, 512));
+        assert!(core.upsert_marker_with_end_beat(1, "Chorus", 8.0, "#646496", Some(12.0)));
+        app.markers.set(parse_markers(&core.markers_json()));
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        app.playhead_beats.set(8.0);
+        let table = HirariAmeApp::build_menu_table(&app.menu_snapshot());
+        assert!(
+            menu_has(&table, "Arrange", "arrange.cycle_marker_color"),
+            "Arrange Markers submenu must carry arrange.cycle_marker_color"
+        );
+        let alt_shift = KeyModifiers {
+            alt: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "k", alt_shift));
+        assert_eq!(app.status.get(), "MARKER COLOR #e05a6d · Chorus");
+        let marker = |app: &HirariAmeApp| {
+            app.markers
+                .get()
+                .into_iter()
+                .find(|marker| marker.id == 1)
+                .expect("marker must exist")
+        };
+        assert_eq!(marker(&app).color, [0xe0, 0x5a, 0x6d]);
+        assert_eq!(marker(&app).end_beat, Some(12.0));
+        assert!(press(&mut app, "k", alt_shift));
+        assert_eq!(app.status.get(), "MARKER COLOR #e8a23a · Chorus");
+        assert_eq!(marker(&app).color, [0xe8, 0xa2, 0x3a]);
+        core.undo();
+        app.markers.set(parse_markers(&core.markers_json()));
+        assert_eq!(marker(&app).color, [0xe0, 0x5a, 0x6d]);
+        assert_eq!(marker(&app).end_beat, Some(12.0));
+        core.undo();
+        app.markers.set(parse_markers(&core.markers_json()));
+        assert_eq!(marker(&app).color, [0x64, 0x64, 0x96]);
+        app.playhead_beats.set(20.0);
+        assert!(press(&mut app, "k", alt_shift));
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("No marker at playhead")
+        );
+        app.playhead_beats.set(5.0);
+        assert!(press(&mut app, "k", alt_shift));
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("No marker at playhead")
+        );
+        app.playhead_beats.set(8.0);
+        app.arrange_locked.set(true);
+        assert!(press(&mut app, "k", alt_shift));
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Arrange is locked")
+        );
     }
 
     #[test]

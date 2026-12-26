@@ -13,7 +13,7 @@ pub(crate) use export_card::queue_lossy_bitrate;
 pub(crate) use export_card::{queue_loudness_preset, set_queue_loudness_preset};
 mod flex_card;
 mod history_card;
-mod markers_card;
+pub(in crate::ameui) mod markers_card;
 mod master_card;
 mod midi_learn_card;
 mod midi_modifiers_card;

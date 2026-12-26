@@ -39,6 +39,78 @@ fn clear_marker_label_field_text(marker_id: u32, committed_label: &str) {
     });
 }
 
+/// Palette used by the marker color cycler, starting at the default
+/// indigo. Custom off-palette colors restart at the first entry.
+pub(in crate::ameui) const MARKER_COLOR_PALETTE: [&str; 6] = [
+    "#646496", "#e05a6d", "#e8a23a", "#4cc38a", "#4a9eff", "#b06cf0",
+];
+
+/// Formats a marker's RGB mirror as the `#rrggbb` string Core stores.
+pub(in crate::ameui) fn marker_color_hex(color: [u8; 3]) -> String {
+    format!("#{:02x}{:02x}{:02x}", color[0], color[1], color[2])
+}
+
+/// Next palette color after `current`, wrapping around the palette and
+/// starting from the default for off-palette colors.
+pub(in crate::ameui) fn next_marker_color(current: &str) -> &'static str {
+    let current = current.trim();
+    match MARKER_COLOR_PALETTE
+        .iter()
+        .position(|candidate| candidate.eq_ignore_ascii_case(current))
+    {
+        Some(index) => MARKER_COLOR_PALETTE[(index + 1) % MARKER_COLOR_PALETTE.len()],
+        None => MARKER_COLOR_PALETTE[0],
+    }
+}
+
+/// Cycles one marker's color through the palette via a whole-struct
+/// upsert (preserving label, beat and range) as one marker-history
+/// entry. Refuses while the arrange is locked.
+pub(in crate::ameui) fn cycle_marker_color_for_id(
+    core: &Option<std::rc::Rc<HirariCore>>,
+    markers: &State<Vec<ArrangeMarker>>,
+    status: &State<String>,
+    feedback: &State<Option<String>>,
+    arrange_locked: bool,
+    marker_id: u32,
+) -> bool {
+    if arrange_locked {
+        feedback.set(Some("Arrange is locked".to_owned()));
+        return false;
+    }
+    let Some(core) = core.as_ref() else {
+        feedback.set(Some("Marker color FAILED".to_owned()));
+        return false;
+    };
+    let Some(marker) = markers
+        .get()
+        .into_iter()
+        .find(|marker| marker.id == marker_id)
+    else {
+        feedback.set(Some("Marker not found".to_owned()));
+        return false;
+    };
+    let current = marker_color_hex(marker.color);
+    let next = next_marker_color(&current);
+    let report = feedback.clone();
+    if !engine_checked(
+        core.upsert_marker_with_end_beat(
+            marker.id,
+            &marker.label,
+            marker.beat,
+            next,
+            marker.end_beat,
+        ),
+        "Marker color",
+        move |msg| report.set(Some(msg)),
+    ) {
+        return false;
+    }
+    markers.set(parse_markers(&core.markers_json()));
+    status.set(format!("MARKER COLOR {next} · {}", marker.label));
+    true
+}
+
 /// Commits a marker rename from the row label field (the inspector
 /// track-name pattern: Enter submits, the SET button applies the same
 /// buffer). A locked arrange refuses first, like the canvas marker
@@ -295,10 +367,31 @@ impl HirariAmeApp {
                         clear_marker_label_field_text(apply_id, &apply_committed);
                     }
                 });
+            let color_core = self.core.clone();
+            let color_markers = self.markers.clone();
+            let color_status = self.status.clone();
+            let color_feedback = self.transport_feedback.clone();
+            let color_locked = self.arrange_locked.clone();
+            let color_id = id;
+            let color_button = ButtonView::new("COL")
+                .action_id(format!("markers.color.{id}"))
+                .tooltip("Cycle this marker's color")
+                .secondary()
+                .on_press(move |_| {
+                    let _ = cycle_marker_color_for_id(
+                        &color_core,
+                        &color_markers,
+                        &color_status,
+                        &color_feedback,
+                        color_locked.get(),
+                        color_id,
+                    );
+                });
             let mut row_views: Vec<View> = vec![
                 View::Caption(beat_caption),
                 View::from(label_field).frame(Some(150), Some(36)),
                 rename_button.into(),
+                color_button.into(),
                 View::Spacer,
             ];
             if end_beat.is_some() {
@@ -333,6 +426,58 @@ impl HirariAmeApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn color_button_cycles_marker_color_and_keeps_range() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                assert!(core.apply_audio_config(48_000, 512));
+                assert!(core.upsert_marker_with_end_beat(1, "Chorus", 8.0, "#646496", Some(12.0)));
+                app.markers.set(parse_markers(&core.markers_json()));
+                app.workspace_screen.set("PROJECT".to_owned());
+                app.show_genesis.set(false);
+                for _ in 0..12 {
+                    app.poll_engine();
+                }
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1240,
+                        height: 1400,
+                    },
+                )
+                .unwrap();
+                let color = harness
+                    .find_button("COL")
+                    .expect("marker row must paint its COL button");
+                let _ = harness.click_button(color);
+                let marker = harness
+                    .app()
+                    .markers
+                    .get()
+                    .into_iter()
+                    .find(|marker| marker.id == 1)
+                    .expect("marker must remain");
+                assert_eq!(marker.color, [0xe0, 0x5a, 0x6d]);
+                assert_eq!(marker.end_beat, Some(12.0));
+                assert_eq!(harness.app().status.get(), "MARKER COLOR #e05a6d · Chorus");
+                let stored: Vec<hirari_core_bridge::project_contracts::MarkerContract> =
+                    serde_json::from_str(&core.markers_json()).unwrap_or_default();
+                let stored = stored
+                    .iter()
+                    .find(|marker| marker.id == 1)
+                    .expect("core marker must remain");
+                assert_eq!(stored.color, "#e05a6d");
+                assert_eq!(stored.end_beat, Some(12.0));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 
     #[test]
     fn add_marker_refusals_leave_mirror_unchanged() {
