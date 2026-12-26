@@ -198,4 +198,40 @@ impl HirariCore {
         applied && matched > 0
     }
 
+
+    /// Add `delta` to the velocity of every selected note of `track_id`,
+    /// clamping each result to 1..=127, in one undo step. Unselected notes
+    /// and other tracks are untouched. A zero delta, an empty or
+    /// resolved-empty selection, or a selection where no velocity would
+    /// change is refused without recording undo.
+    pub fn nudge_selected_notes_velocity(
+        &self,
+        track_id: u32,
+        note_indexes: &[usize],
+        delta: i16,
+    ) -> bool {
+        if note_indexes.is_empty() || delta == 0 {
+            return false;
+        }
+        let mut matched = 0usize;
+        let applied = self.mutate_midi_note_contracts(true, |notes| {
+            let selected = Self::canonical_selected_track_notes(notes, track_id, note_indexes);
+            matched = selected.len();
+            if selected.is_empty() {
+                return false;
+            }
+            let mut changed = 0usize;
+            for &storage in &selected {
+                let old = notes[storage].velocity;
+                let next = (i32::from(old) + i32::from(delta)).clamp(1, 127) as u8;
+                if next != old {
+                    notes[storage].velocity = next;
+                    changed += 1;
+                }
+            }
+            changed > 0
+        });
+        applied && matched > 0
+    }
+
 }

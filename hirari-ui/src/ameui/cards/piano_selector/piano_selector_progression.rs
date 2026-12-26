@@ -447,6 +447,8 @@
             DoubleLength,
             HalveLength,
             FixedLength,
+            VelocityUp,
+            VelocityDown,
         }
         for (label, action_id, tooltip, kind) in [
             (
@@ -478,6 +480,18 @@
                 "piano.fixed_selection_length",
                 "Set every selected note to one step at the current snap division (one undo entry)",
                 SelectionTransform::FixedLength,
+            ),
+            (
+                "VEL +10",
+                "piano.raise_selection_velocity",
+                "Raise the velocity of every selected note by 10 (clamped to 127, one undo entry)",
+                SelectionTransform::VelocityUp,
+            ),
+            (
+                "VEL -10",
+                "piano.lower_selection_velocity",
+                "Lower the velocity of every selected note by 10 (clamped to 1, one undo entry)",
+                SelectionTransform::VelocityDown,
             ),
         ] {
             let transform_core = self.core.clone();
@@ -534,6 +548,12 @@
                             let length_samples = core.beats_to_samples(step_beats).max(1);
                             core.set_selected_notes_length(track_id, &indexes, length_samples)
                         }
+                        SelectionTransform::VelocityUp => {
+                            core.nudge_selected_notes_velocity(track_id, &indexes, 10)
+                        }
+                        SelectionTransform::VelocityDown => {
+                            core.nudge_selected_notes_velocity(track_id, &indexes, -10)
+                        }
                     };
                     if applied {
                         republish_notes_from_engine(core, &transform_notes);
@@ -544,6 +564,8 @@
                                 SelectionTransform::DoubleLength => "LENGTH DOUBLED",
                                 SelectionTransform::HalveLength => "LENGTH HALVED",
                                 SelectionTransform::FixedLength => "FIXED LENGTH APPLIED",
+                                SelectionTransform::VelocityUp => "VELOCITY +10",
+                                SelectionTransform::VelocityDown => "VELOCITY -10",
                             }
                             .to_owned(),
                         );
@@ -560,6 +582,10 @@
                                 | SelectionTransform::HalveLength
                                 | SelectionTransform::FixedLength => {
                                     "No selected note on this track would change length"
+                                }
+                                SelectionTransform::VelocityUp
+                                | SelectionTransform::VelocityDown => {
+                                    "No selected note on this track would change velocity"
                                 }
                             }
                             .to_owned(),

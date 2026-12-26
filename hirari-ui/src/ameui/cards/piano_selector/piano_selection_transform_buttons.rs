@@ -260,3 +260,70 @@ fn length_transform_buttons_double_halve_and_fix_selected_notes_with_undo() {
         .join()
         .unwrap();
 }
+
+#[test]
+fn velocity_transform_buttons_nudge_and_undo_selected_notes() {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let (app, core, track) = seeded_transform_app();
+            let mut harness = ame_ui::testing::UiTestHarness::new(
+                app,
+                ame_ui::app::Viewport {
+                    width: 1600,
+                    height: 1200,
+                },
+            )
+            .unwrap();
+            let velocities = |app: &HirariAmeApp| -> Vec<u8> {
+                let mut values: Vec<u8> = app
+                    .piano_notes
+                    .get()
+                    .iter()
+                    .filter(|note| note.track_id == track)
+                    .map(|note| note.velocity)
+                    .collect();
+                values.sort_unstable();
+                values
+            };
+            assert_eq!(velocities(harness.app()), vec![100, 100, 100]);
+
+            let button = harness
+                .find_button_by_action("piano.raise_selection_velocity")
+                .expect("raise velocity button must paint");
+            assert!(harness.click_button(button).unwrap());
+            harness.refresh().unwrap();
+            assert_eq!(harness.app().status.get(), "VELOCITY +10");
+            assert_eq!(velocities(harness.app()), vec![110, 110, 110]);
+            core.undo();
+            harness.app().refresh_arrange_state(&core);
+            harness.refresh().unwrap();
+            assert_eq!(velocities(harness.app()), vec![100, 100, 100]);
+
+            let button = harness
+                .find_button_by_action("piano.lower_selection_velocity")
+                .expect("lower velocity button must paint");
+            assert!(harness.click_button(button).unwrap());
+            harness.refresh().unwrap();
+            assert_eq!(harness.app().status.get(), "VELOCITY -10");
+            assert_eq!(velocities(harness.app()), vec![90, 90, 90]);
+            core.undo();
+            harness.app().refresh_arrange_state(&core);
+            harness.refresh().unwrap();
+            assert_eq!(velocities(harness.app()), vec![100, 100, 100]);
+
+            harness.app().selected_note.set(None);
+            harness.app().selected_notes.set(Vec::new());
+            let button = harness
+                .find_button_by_action("piano.raise_selection_velocity")
+                .expect("raise velocity button must still paint");
+            assert!(harness.click_button(button).unwrap());
+            assert_eq!(
+                harness.app().transport_feedback.get().as_deref(),
+                Some("No note selected")
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
