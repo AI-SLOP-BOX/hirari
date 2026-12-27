@@ -189,11 +189,29 @@ impl HirariAmeApp {
                 ]));
             }
         }
+        let unbind_all_core = self.core.clone();
+        let unbind_all_status = self.midi_status.clone();
+        let unbind_all_button = ButtonView::new("UNBIND ALL")
+            .action_id("midi.unbind_all")
+            .secondary()
+            .tooltip("Remove every MIDI learn binding")
+            .on_press(move |_| {
+                let Some(core) = &unbind_all_core else {
+                    unbind_all_status.set("UNBIND ALL FAILED".to_owned());
+                    return;
+                };
+                let removed = core.clear_midi_learn_mappings();
+                if removed == 0 {
+                    unbind_all_status.set("NO MIDI BINDINGS TO UNBIND".to_owned());
+                } else {
+                    unbind_all_status.set(format!("UNBOUND {removed} MAPPINGS"));
+                }
+            });
         let mut midi_learn_views: Vec<View> = vec![
             icon("midi"),
             View::Text("MIDI LEARN".to_owned()),
             View::HStack(midi_arm_buttons),
-            View::HStack(vec![insert_button.into()]),
+            View::HStack(vec![insert_button.into(), unbind_all_button.into()]),
         ];
         midi_learn_views.extend(binding_rows);
         midi_learn_views.push(View::Caption(self.midi_status.get()));

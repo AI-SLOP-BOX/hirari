@@ -100,6 +100,18 @@ impl HirariCore {
         mappings.len() != before
     }
 
+    pub fn clear_midi_learn_mappings(&self) -> usize {
+        let Ok(mut mappings) = self.midi_learn_mappings.lock() else {
+            return 0;
+        };
+        let removed = mappings.len();
+        mappings.clear();
+        if let Ok(mut acquired) = self.midi_pickup_acquired.lock() {
+            acquired.clear();
+        }
+        removed
+    }
+
     pub fn midi_learn_mappings_json(&self) -> String {
         serde_json::to_string(
             &*self

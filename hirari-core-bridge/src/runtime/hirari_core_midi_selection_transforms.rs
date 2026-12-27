@@ -598,4 +598,52 @@ impl HirariCore {
         }
     }
 
+
+    /// Duplicate every selected note of `track_id` at a later time by
+    /// `offset_samples`, keeping each copy's pitch, velocity, length and
+    /// authoring metadata, in one undo step. Unselected notes and other
+    /// tracks are untouched. Returns the number of copies added: zero (and
+    /// no undo) for a zero offset, an empty/resolved-empty selection, a
+    /// start overflow, or when the copy would exceed the note limit.
+    pub fn duplicate_selected_notes(
+        &self,
+        track_id: u32,
+        note_indexes: &[usize],
+        offset_samples: u64,
+    ) -> usize {
+        if note_indexes.is_empty() || offset_samples == 0 {
+            return 0;
+        }
+        let added = std::cell::Cell::new(0usize);
+        let applied = self.mutate_midi_note_contracts(true, |notes| {
+            let selected = Self::canonical_selected_track_notes(notes, track_id, note_indexes);
+            if selected.is_empty() {
+                return false;
+            }
+            let mut copies = Vec::with_capacity(selected.len());
+            for storage in selected {
+                let Some(start) = notes[storage].start_sample.checked_add(offset_samples) else {
+                    return false;
+                };
+                let mut copy = notes[storage].clone();
+                copy.start_sample = start;
+                if copy.validate().is_err() {
+                    return false;
+                }
+                copies.push(copy);
+            }
+            if notes.len() + copies.len() > 100_000 {
+                return false;
+            }
+            added.set(copies.len());
+            notes.extend(copies);
+            true
+        });
+        if applied {
+            added.get()
+        } else {
+            0
+        }
+    }
+
 }

@@ -37,4 +37,5 @@ mod tests {
     include!("split_button_skips_other_track_selection_and_retains_it_on_refusal.rs");
     include!("piano_selection_transform_buttons.rs");
     include!("piano_quantize_selection_buttons.rs");
+    include!("piano_duplicate_selection_button.rs");
 }

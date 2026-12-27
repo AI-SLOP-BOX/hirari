@@ -123,6 +123,51 @@
     }
 
     #[test]
+    fn unbind_all_clears_every_mapping_and_reports_count() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                core.add_midi_learn_mapping(seed_mapping("midi:a"))
+                    .expect("first mapping");
+                core.add_midi_learn_mapping(seed_mapping("midi:b"))
+                    .expect("second mapping");
+                app.workspace_screen.set("MIDI".to_owned());
+                app.show_genesis.set(false);
+                app.show_midi.set(true);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1600,
+                    },
+                )
+                .unwrap();
+                let unbind = harness
+                    .find_button_by_action("midi.unbind_all")
+                    .expect("UNBIND ALL button must paint");
+                assert!(harness.click_button(unbind).unwrap());
+                harness.refresh().unwrap();
+                assert_eq!(harness.app().midi_status.get(), "UNBOUND 2 MAPPINGS");
+                assert!(midi_learn_bindings(&core.midi_learn_mappings_json()).is_empty());
+                let unbind = harness
+                    .find_button_by_action("midi.unbind_all")
+                    .expect("UNBIND ALL button must repaint");
+                assert!(harness.click_button(unbind).unwrap());
+                harness.refresh().unwrap();
+                assert_eq!(
+                    harness.app().midi_status.get(),
+                    "NO MIDI BINDINGS TO UNBIND"
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
     fn midi_learn_controls_report_missing_engine_and_hold_local_state() {
         std::thread::Builder::new()
             .stack_size(8 * 1024 * 1024)
@@ -205,6 +250,16 @@
                     harness.app().midi_status.get(),
                     "MIDI MONITOR CAPTURE FAILED",
                     "toggling capture without a core must report on the card status"
+                );
+
+                let unbind_all = harness
+                    .find_button_by_action("midi.unbind_all")
+                    .expect("UNBIND ALL button must paint without a core");
+                let _ = harness.click_button(unbind_all);
+                assert_eq!(
+                    harness.app().midi_status.get(),
+                    "UNBIND ALL FAILED",
+                    "unbinding all without a core must report on the card status"
                 );
 
                 let clear = harness
