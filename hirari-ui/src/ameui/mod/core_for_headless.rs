@@ -229,6 +229,7 @@ pub fn create_app(
         comping_takes: context.state(Vec::new()),
         comp_crossfade: context.state(0.01f32),
         show_midi: context.state(false),
+        midi_monitor_filter: context.state(0),
         midi_armed_macro: context.state(0u32),
         midi_status: context.state("MIDI INPUT OFF".to_owned()),
         show_mpe: context.state(false),

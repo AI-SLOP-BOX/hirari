@@ -145,6 +145,8 @@ pub struct HirariAmeApp {
     comp_crossfade: State<f32>,
     ///MIDI LEARN panel toggle (CoreMIDI poll + CC-to-macro bindings).
     show_midi: State<bool>,
+    ///MIDI MONITOR status filter: 0=ALL, 1=NOTES, 2=CC, 3=OTHER.
+    midi_monitor_filter: State<u32>,
     ///1..=8 = the matching engine macro is armed to learn the next CC; 0 = not armed.
     midi_armed_macro: State<u32>,
     ///Status line for the MIDI LEARN card.

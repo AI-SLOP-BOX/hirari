@@ -11,6 +11,25 @@ fn midi_learn_bindings(json: &str) -> Vec<MidiLearnMappingContract> {
 }
 
 const MIDI_MONITOR_VISIBLE_ROWS: usize = 8;
+const MIDI_MONITOR_SCAN_ROWS: usize = 64;
+
+fn midi_monitor_filter_label(filter: u32) -> &'static str {
+    match filter {
+        1 => "NOTES",
+        2 => "CC",
+        3 => "OTHER",
+        _ => "ALL",
+    }
+}
+
+fn midi_monitor_row_matches_filter(status: u8, filter: u32) -> bool {
+    match filter {
+        1 => matches!(status & 0xf0, 0x80 | 0x90 | 0xa0),
+        2 => status & 0xf0 == 0xb0,
+        3 => matches!(status & 0xf0, 0xc0 | 0xd0 | 0xe0),
+        _ => true,
+    }
+}
 
 fn midi_monitor_rows(json: &str) -> Vec<(u64, u8, u8, u8)> {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
@@ -185,12 +204,37 @@ impl HirariAmeApp {
         // MIDI MONITOR (Cubase-style input monitor): reads the core's
         // bounded event log live at paint time, so polled host input
         // recorded by `poll_midi_input_json` shows up without card
-        // state of its own. CLEAR empties the core log.
-        let monitor_rows = self
+        // state of its own. FILTER cycles ALL/NOTES/CC/OTHER over the
+        // recent scan window; CLEAR empties the core log.
+        let filter = self.midi_monitor_filter.get();
+        let captured = self
             .core
             .as_ref()
-            .map(|core| midi_monitor_rows(&core.midi_monitor_json(MIDI_MONITOR_VISIBLE_ROWS)))
+            .map(|core| midi_monitor_rows(&core.midi_monitor_json(MIDI_MONITOR_SCAN_ROWS)))
             .unwrap_or_default();
+        let captured_total = captured.len();
+        let mut filtered: Vec<(u64, u8, u8, u8)> = captured
+            .into_iter()
+            .filter(|row| midi_monitor_row_matches_filter(row.1, filter))
+            .collect();
+        if filtered.len() > MIDI_MONITOR_VISIBLE_ROWS {
+            filtered.drain(..filtered.len() - MIDI_MONITOR_VISIBLE_ROWS);
+        }
+        let monitor_filter_state = self.midi_monitor_filter.clone();
+        let monitor_filter_status = self.midi_status.clone();
+        let monitor_filter_button = ButtonView::new(format!(
+            "FILTER: {}",
+            midi_monitor_filter_label(filter)
+        ))
+            .action_id("midi.monitor_filter")
+            .secondary()
+            .tooltip("Cycle MIDI monitor filter: all, notes, CC, other")
+            .on_press(move |_| {
+                let next = (monitor_filter_state.get() + 1) % 4;
+                monitor_filter_state.set(next);
+                monitor_filter_status
+                    .set(format!("MIDI MONITOR FILTER: {}", midi_monitor_filter_label(next)));
+            });
         let monitor_core = self.core.clone();
         let monitor_status = self.midi_status.clone();
         let monitor_clear = ButtonView::new("CLEAR MONITOR")
@@ -208,12 +252,21 @@ impl HirariAmeApp {
         let mut monitor_views: Vec<View> = vec![View::HStack(vec![
             View::Text("MIDI MONITOR".to_owned()),
             View::Spacer,
+            monitor_filter_button.into(),
             monitor_clear.into(),
         ])];
-        if monitor_rows.is_empty() {
-            monitor_views.push(View::Caption("No MIDI events captured yet.".to_owned()));
+        if filtered.is_empty() {
+            if captured_total == 0 {
+                monitor_views.push(View::Caption("No MIDI events captured yet.".to_owned()));
+            } else {
+                monitor_views.push(View::Caption(format!(
+                    "No {} events in the last {} captured.",
+                    midi_monitor_filter_label(filter),
+                    captured_total
+                )));
+            }
         } else {
-            for (timestamp, status, data1, data2) in monitor_rows {
+            for (timestamp, status, data1, data2) in filtered {
                 monitor_views.push(View::Caption(midi_monitor_event_label(
                     timestamp, status, data1, data2,
                 )));
@@ -480,6 +533,72 @@ mod tests {
                 harness.refresh().unwrap();
                 assert_eq!(harness.app().midi_status.get(), "MIDI MONITOR CLEARED");
                 assert!(midi_monitor_rows(&core.midi_monitor_json(8)).is_empty());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn midi_monitor_filter_partitions_notes_cc_and_other() {
+        assert_eq!(midi_monitor_filter_label(0), "ALL");
+        assert_eq!(midi_monitor_filter_label(1), "NOTES");
+        assert_eq!(midi_monitor_filter_label(2), "CC");
+        assert_eq!(midi_monitor_filter_label(3), "OTHER");
+        for (status, expected) in [
+            (0x90u8, [true, true, false, false]),
+            (0x80, [true, true, false, false]),
+            (0xa0, [true, true, false, false]),
+            (0xb0, [true, false, true, false]),
+            (0xc0, [true, false, false, true]),
+            (0xd0, [true, false, false, true]),
+            (0xe0, [true, false, false, true]),
+        ] {
+            for (filter, want) in expected.into_iter().enumerate() {
+                assert_eq!(
+                    midi_monitor_row_matches_filter(status, filter as u32),
+                    want,
+                    "status {status:#x} filter {filter}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn midi_monitor_filter_button_cycles_and_reports() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                assert!(core.push_midi_monitor_event(100, 0x90, 60, 100));
+                assert!(core.push_midi_monitor_event(200, 0xb0, 1, 127));
+                assert!(core.push_midi_monitor_event(300, 0xc0, 5, 0));
+                app.workspace_screen.set("MIDI".to_owned());
+                app.show_genesis.set(false);
+                app.show_midi.set(true);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1800,
+                    },
+                )
+                .unwrap();
+                assert_eq!(harness.app().midi_monitor_filter.get(), 0);
+                for (expected, label) in [(1u32, "NOTES"), (2, "CC"), (3, "OTHER"), (0, "ALL")] {
+                    let button = harness
+                        .find_button_by_action("midi.monitor_filter")
+                        .expect("filter button must paint");
+                    assert!(harness.click_button(button).unwrap());
+                    harness.refresh().unwrap();
+                    assert_eq!(harness.app().midi_monitor_filter.get(), expected);
+                    assert_eq!(
+                        harness.app().midi_status.get(),
+                        format!("MIDI MONITOR FILTER: {label}")
+                    );
+                }
             })
             .unwrap()
             .join()
