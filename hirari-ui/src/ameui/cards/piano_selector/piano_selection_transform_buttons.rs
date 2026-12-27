@@ -411,3 +411,70 @@ fn ramp_transform_buttons_write_crescendo_and_diminuendo_with_undo() {
         .join()
         .unwrap();
 }
+
+#[test]
+fn octave_transpose_buttons_move_selected_notes_and_undo() {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let (app, core, track) = seeded_transform_app();
+            let mut harness = ame_ui::testing::UiTestHarness::new(
+                app,
+                ame_ui::app::Viewport {
+                    width: 1600,
+                    height: 1200,
+                },
+            )
+            .unwrap();
+            let pitches = |app: &HirariAmeApp| -> Vec<u8> {
+                let mut values: Vec<u8> = app
+                    .piano_notes
+                    .get()
+                    .iter()
+                    .filter(|note| note.track_id == track)
+                    .map(|note| note.pitch)
+                    .collect();
+                values.sort_unstable();
+                values
+            };
+            assert_eq!(pitches(harness.app()), vec![60, 62, 64]);
+
+            let button = harness
+                .find_button_by_action("piano.transpose_octave_up")
+                .expect("octave up button must paint");
+            assert!(harness.click_button(button).unwrap());
+            harness.refresh().unwrap();
+            assert_eq!(harness.app().status.get(), "TRANSPOSED +12");
+            assert_eq!(pitches(harness.app()), vec![72, 74, 76]);
+            core.undo();
+            harness.app().refresh_arrange_state(&core);
+            harness.refresh().unwrap();
+            assert_eq!(pitches(harness.app()), vec![60, 62, 64]);
+
+            let button = harness
+                .find_button_by_action("piano.transpose_octave_down")
+                .expect("octave down button must paint");
+            assert!(harness.click_button(button).unwrap());
+            harness.refresh().unwrap();
+            assert_eq!(harness.app().status.get(), "TRANSPOSED -12");
+            assert_eq!(pitches(harness.app()), vec![48, 50, 52]);
+            core.undo();
+            harness.app().refresh_arrange_state(&core);
+            harness.refresh().unwrap();
+            assert_eq!(pitches(harness.app()), vec![60, 62, 64]);
+
+            harness.app().selected_note.set(None);
+            harness.app().selected_notes.set(Vec::new());
+            let button = harness
+                .find_button_by_action("piano.transpose_octave_up")
+                .expect("octave up button must still paint");
+            assert!(harness.click_button(button).unwrap());
+            assert_eq!(
+                harness.app().transport_feedback.get().as_deref(),
+                Some("No note selected")
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

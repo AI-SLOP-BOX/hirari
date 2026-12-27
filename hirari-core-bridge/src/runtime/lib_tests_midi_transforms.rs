@@ -617,3 +617,52 @@ fn ramp_selected_notes_velocity_interpolates_across_selection_in_one_undo() {
     assert!(!core.ramp_selected_notes_velocity(track_a, &[0, 1], 100, 100));
     assert_eq!(core.undo_depth(), depth_after);
 }
+
+#[test]
+fn transpose_selected_notes_clamps_and_records_one_undo() {
+    let _guard = native_engine_test_guard();
+    let (core, track_a, track_b) = transform_seed_core();
+    let before = core.scheduled_midi_notes.lock().unwrap().clone();
+    let depth = core.undo_depth();
+
+    assert!(!core.transpose_selected_notes(track_a, &[], 12));
+    assert!(!core.transpose_selected_notes(track_a, &[0], 0));
+    assert!(!core.transpose_selected_notes(track_a, &[0], 128));
+    assert_eq!(core.undo_depth(), depth);
+
+    assert!(core.transpose_selected_notes(track_a, &[0, 1, 2], 12));
+    assert_eq!(core.undo_depth(), depth + 1);
+    assert_eq!(
+        transform_snapshot(&core),
+        vec![
+            (track_a, 72, 0, 1_000),
+            (track_a, 74, 4_000, 2_000),
+            (track_a, 76, 10_000, 1_000),
+            (track_b, 72, 5_000, 1_000),
+            (track_b, 72, 9_000, 1_000),
+        ]
+    );
+    core.undo();
+    assert_eq!(*core.scheduled_midi_notes.lock().unwrap(), before);
+
+    assert!(core.transpose_selected_notes(track_a, &[0, 1, 2], -12));
+    assert_eq!(
+        transform_snapshot(&core),
+        vec![
+            (track_a, 48, 0, 1_000),
+            (track_a, 50, 4_000, 2_000),
+            (track_a, 52, 10_000, 1_000),
+            (track_b, 72, 5_000, 1_000),
+            (track_b, 72, 9_000, 1_000),
+        ]
+    );
+    core.undo();
+    assert_eq!(*core.scheduled_midi_notes.lock().unwrap(), before);
+
+    // Clamping at 0: the shifted note changes once, then refuses.
+    assert!(core.transpose_selected_notes(track_a, &[0], -100));
+    assert_eq!(transform_snapshot(&core)[0], (track_a, 0, 0, 1_000));
+    let depth_after = core.undo_depth();
+    assert!(!core.transpose_selected_notes(track_a, &[0], -12));
+    assert_eq!(core.undo_depth(), depth_after);
+}

@@ -286,4 +286,40 @@ impl HirariCore {
         applied && matched > 0
     }
 
+
+    /// Transpose the selected notes of `track_id` by `semitones`, clamping
+    /// every resulting pitch to 0..=127, in one undo step. Unselected notes
+    /// and other tracks are untouched. A zero or out-of-range shift, an
+    /// empty/resolved-empty selection, or a selection where no pitch would
+    /// change is refused without recording undo.
+    pub fn transpose_selected_notes(
+        &self,
+        track_id: u32,
+        note_indexes: &[usize],
+        semitones: i16,
+    ) -> bool {
+        if note_indexes.is_empty() || semitones == 0 || !(-127..=127).contains(&semitones) {
+            return false;
+        }
+        let mut matched = 0usize;
+        let applied = self.mutate_midi_note_contracts(true, |notes| {
+            let selected = Self::canonical_selected_track_notes(notes, track_id, note_indexes);
+            matched = selected.len();
+            if selected.is_empty() {
+                return false;
+            }
+            let mut changed = 0usize;
+            for &storage in &selected {
+                let old = notes[storage].pitch;
+                let next = (i32::from(old) + i32::from(semitones)).clamp(0, 127) as u8;
+                if next != old {
+                    notes[storage].pitch = next;
+                    changed += 1;
+                }
+            }
+            changed > 0
+        });
+        applied && matched > 0
+    }
+
 }

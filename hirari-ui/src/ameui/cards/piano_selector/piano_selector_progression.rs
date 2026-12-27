@@ -451,6 +451,8 @@
             VelocityDown,
             Crescendo,
             Diminuendo,
+            TransposeDown,
+            TransposeUp,
         }
         for (label, action_id, tooltip, kind) in [
             (
@@ -506,6 +508,18 @@
                 "piano.diminuendo_selection",
                 "Ramp the selected notes' velocities from 120 down to 40 in time order (one undo entry)",
                 SelectionTransform::Diminuendo,
+            ),
+            (
+                "OCT-",
+                "piano.transpose_octave_down",
+                "Transpose every selected note down an octave (clamped to 0, one undo entry)",
+                SelectionTransform::TransposeDown,
+            ),
+            (
+                "OCT+",
+                "piano.transpose_octave_up",
+                "Transpose every selected note up an octave (clamped to 127, one undo entry)",
+                SelectionTransform::TransposeUp,
             ),
         ] {
             let transform_core = self.core.clone();
@@ -574,6 +588,12 @@
                         SelectionTransform::Diminuendo => {
                             core.ramp_selected_notes_velocity(track_id, &indexes, 120, 40)
                         }
+                        SelectionTransform::TransposeDown => {
+                            core.transpose_selected_notes(track_id, &indexes, -12)
+                        }
+                        SelectionTransform::TransposeUp => {
+                            core.transpose_selected_notes(track_id, &indexes, 12)
+                        }
                     };
                     if applied {
                         republish_notes_from_engine(core, &transform_notes);
@@ -588,6 +608,8 @@
                                 SelectionTransform::VelocityDown => "VELOCITY -10",
                                 SelectionTransform::Crescendo => "CRESCENDO APPLIED",
                                 SelectionTransform::Diminuendo => "DIMINUENDO APPLIED",
+                                SelectionTransform::TransposeDown => "TRANSPOSED -12",
+                                SelectionTransform::TransposeUp => "TRANSPOSED +12",
                             }
                             .to_owned(),
                         );
@@ -612,6 +634,10 @@
                                 SelectionTransform::Crescendo
                                 | SelectionTransform::Diminuendo => {
                                     "Crescendo/Diminuendo needs 2+ selected notes on this track whose velocities would change"
+                                }
+                                SelectionTransform::TransposeDown
+                                | SelectionTransform::TransposeUp => {
+                                    "No selected note on this track would change pitch"
                                 }
                             }
                             .to_owned(),
