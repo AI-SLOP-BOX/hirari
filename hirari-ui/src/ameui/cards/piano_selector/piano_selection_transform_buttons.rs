@@ -623,3 +623,69 @@ fn reset_velocity_button_returns_selected_notes_to_100_and_undoes() {
         .join()
         .unwrap();
 }
+
+#[test]
+fn humanize_selection_button_changes_selected_notes_and_undoes() {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let (app, core, track) = seeded_transform_app();
+            let mut harness = ame_ui::testing::UiTestHarness::new(
+                app,
+                ame_ui::app::Viewport {
+                    width: 1600,
+                    height: 1200,
+                },
+            )
+            .unwrap();
+            let snapshot = |app: &HirariAmeApp| -> Vec<(u8, f32, f32, u8)> {
+                let mut rows: Vec<(u8, f32, f32, u8)> = app
+                    .piano_notes
+                    .get()
+                    .iter()
+                    .filter(|note| note.track_id == track)
+                    .map(|note| (note.pitch, note.start_beat, note.length_beats, note.velocity))
+                    .collect();
+                rows.sort_by(|a, b| a.0.cmp(&b.0));
+                rows
+            };
+            let before = snapshot(harness.app());
+            let humanize = harness
+                .find_button_by_action("piano.humanize_selection")
+                .expect("humanize selection button must paint");
+            assert!(harness.click_button(humanize).unwrap());
+            harness.refresh().unwrap();
+            let status = harness.app().status.get();
+            assert!(
+                status.ends_with("NOTES HUMANIZED"),
+                "unexpected status: {status}"
+            );
+            let after = snapshot(harness.app());
+            assert_ne!(after, before, "humanize must change selected notes");
+            core.undo();
+            harness.app().refresh_arrange_state(&core);
+            harness.refresh().unwrap();
+            let restored = snapshot(harness.app());
+            assert_eq!(restored.len(), before.len());
+            for (row, original) in restored.iter().zip(before.iter()) {
+                assert_eq!(row.0, original.0);
+                assert!((row.1 - original.1).abs() < 0.01);
+                assert!((row.2 - original.2).abs() < 0.01);
+                assert_eq!(row.3, original.3);
+            }
+
+            harness.app().selected_note.set(None);
+            harness.app().selected_notes.set(Vec::new());
+            let humanize = harness
+                .find_button_by_action("piano.humanize_selection")
+                .expect("humanize selection button must still paint");
+            assert!(harness.click_button(humanize).unwrap());
+            assert_eq!(
+                harness.app().transport_feedback.get().as_deref(),
+                Some("No note selected")
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

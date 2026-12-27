@@ -455,6 +455,7 @@
             TransposeUp,
             DeleteDoubles,
             ResetVelocity,
+            HumanizeSelection,
         }
         for (label, action_id, tooltip, kind) in [
             (
@@ -535,6 +536,12 @@
                 "Set every selected note's velocity to the default 100 (one undo entry)",
                 SelectionTransform::ResetVelocity,
             ),
+            (
+                "H-SEL",
+                "piano.humanize_selection",
+                "Apply deterministic timing and velocity humanization to selected notes (one undo entry)",
+                SelectionTransform::HumanizeSelection,
+            ),
         ] {
             let transform_core = self.core.clone();
             let transform_notes = self.piano_notes.clone();
@@ -573,6 +580,7 @@
                         return;
                     }
                     let mut dedupe_removed = 0usize;
+                    let mut humanized_notes = 0usize;
                     let applied = match kind {
                         SelectionTransform::Retrograde => {
                             core.retrograde_selected_notes(track_id, &indexes)
@@ -616,6 +624,18 @@
                         SelectionTransform::ResetVelocity => {
                             core.set_selected_notes_velocity(track_id, &indexes, 100)
                         }
+                        SelectionTransform::HumanizeSelection => {
+                            let timing = core.beats_to_samples(0.01).max(1);
+                            let seed = u64::from(track_id) * 131 + indexes.len() as u64;
+                            humanized_notes = core.humanize_selected_notes(
+                                track_id,
+                                &indexes,
+                                timing,
+                                3,
+                                seed,
+                            );
+                            humanized_notes > 0
+                        }
                     };
                     if applied {
                         republish_notes_from_engine(core, &transform_notes);
@@ -640,6 +660,9 @@
                             }
                             SelectionTransform::ResetVelocity => {
                                 "VELOCITY RESET TO 100".to_owned()
+                            }
+                            SelectionTransform::HumanizeSelection => {
+                                format!("{humanized_notes} NOTES HUMANIZED")
                             }
                         });
                     } else {
@@ -671,6 +694,9 @@
                                 }
                                 SelectionTransform::DeleteDoubles => {
                                     "No duplicate selected notes on this track"
+                                }
+                                SelectionTransform::HumanizeSelection => {
+                                    "No selected note on this track would change timing or velocity"
                                 }
                             }
                             .to_owned(),

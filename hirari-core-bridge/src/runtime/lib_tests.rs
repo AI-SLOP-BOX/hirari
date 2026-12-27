@@ -12,6 +12,7 @@ include!("lib_tests_sandbox.rs");
 include!("lib_tests_midi_history.rs");
 include!("lib_tests_midi_transforms.rs");
 include!("lib_tests_midi_monitor.rs");
+include!("lib_tests_midi_humanize_selection.rs");
 include!("lib_tests_midi_key_detection.rs");
 include!("lib_tests_midi_expression.rs");
 include!("lib_tests_composition.rs");

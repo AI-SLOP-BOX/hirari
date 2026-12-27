@@ -420,4 +420,80 @@ impl HirariCore {
         applied && matched > 0
     }
 
+
+    /// Apply deterministic seeded timing and velocity humanization to the
+    /// selected notes of `track_id` only, in one undo step. Each selected
+    /// note receives a timing offset in `[-max_timing_samples, +max_timing_samples]`
+    /// (start clamped to zero) and a velocity delta in
+    /// `[-velocity_range, +velocity_range]` (velocity clamped to 1..=127),
+    /// drawn from an LCG seeded with `seed.max(1)`. Unselected notes and
+    /// other tracks are untouched. Returns the number of notes that actually
+    /// changed: zero records no undo (including a zero/zero request).
+    pub fn humanize_selected_notes(
+        &self,
+        track_id: u32,
+        note_indexes: &[usize],
+        max_timing_samples: u64,
+        velocity_range: u8,
+        seed: u64,
+    ) -> usize {
+        if note_indexes.is_empty()
+            || max_timing_samples > 4_000_000
+            || velocity_range > 127
+            || (max_timing_samples == 0 && velocity_range == 0)
+        {
+            return 0;
+        }
+        let changed = std::cell::Cell::new(0usize);
+        let applied = self.mutate_midi_note_contracts(true, |notes| {
+            let selected = Self::canonical_selected_track_notes(notes, track_id, note_indexes);
+            if selected.is_empty() {
+                return false;
+            }
+            let mut state = seed.max(1);
+            let mut edits = Vec::with_capacity(selected.len());
+            for &storage in &selected {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let unit = ((state >> 33) as f64 / (u32::MAX as f64)) * 2.0 - 1.0;
+                let timing_delta = (unit * max_timing_samples as f64).round() as i128;
+                let raw_start = notes[storage].start_sample as i128 + timing_delta;
+                let new_start = raw_start.clamp(0, u64::MAX as i128) as u64;
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let velocity_magnitude =
+                    ((state >> 33) % (u64::from(velocity_range) + 1)) as i16;
+                let velocity_delta = if state & 1 == 0 {
+                    velocity_magnitude
+                } else {
+                    -velocity_magnitude
+                };
+                let new_velocity =
+                    (i16::from(notes[storage].velocity) + velocity_delta).clamp(1, 127) as u8;
+                edits.push((storage, new_start, new_velocity));
+            }
+            let mut local_changed = 0usize;
+            for (storage, new_start, new_velocity) in edits {
+                let note = &mut notes[storage];
+                let mut note_changed = false;
+                if note.start_sample != new_start {
+                    note.start_sample = new_start;
+                    note_changed = true;
+                }
+                if note.velocity != new_velocity {
+                    note.velocity = new_velocity;
+                    note_changed = true;
+                }
+                if note_changed {
+                    local_changed += 1;
+                }
+            }
+            changed.set(local_changed);
+            local_changed > 0
+        });
+        if applied {
+            changed.get()
+        } else {
+            0
+        }
+    }
+
 }

@@ -777,3 +777,4 @@ fn set_selected_notes_velocity_sets_selected_notes_in_one_undo() {
     assert!(!core.set_selected_notes_velocity(track_a, &[1], 100));
     assert_eq!(core.undo_depth(), depth_after);
 }
+
