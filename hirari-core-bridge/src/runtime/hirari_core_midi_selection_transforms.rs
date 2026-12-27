@@ -387,4 +387,37 @@ impl HirariCore {
         }
     }
 
+
+    /// Set the velocity of every selected note of `track_id` to the same
+    /// value (1..=127), in one undo step. Unselected notes and other tracks
+    /// are untouched. A zero target, an empty/resolved-empty selection, or a
+    /// selection already at that velocity is refused without recording undo.
+    pub fn set_selected_notes_velocity(
+        &self,
+        track_id: u32,
+        note_indexes: &[usize],
+        velocity: u8,
+    ) -> bool {
+        if note_indexes.is_empty() || !(1..=127).contains(&velocity) {
+            return false;
+        }
+        let mut matched = 0usize;
+        let applied = self.mutate_midi_note_contracts(true, |notes| {
+            let selected = Self::canonical_selected_track_notes(notes, track_id, note_indexes);
+            matched = selected.len();
+            if selected.is_empty() {
+                return false;
+            }
+            let mut changed = 0usize;
+            for &storage in &selected {
+                if notes[storage].velocity != velocity {
+                    notes[storage].velocity = velocity;
+                    changed += 1;
+                }
+            }
+            changed > 0
+        });
+        applied && matched > 0
+    }
+
 }

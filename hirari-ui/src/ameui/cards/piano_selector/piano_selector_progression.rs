@@ -454,6 +454,7 @@
             TransposeDown,
             TransposeUp,
             DeleteDoubles,
+            ResetVelocity,
         }
         for (label, action_id, tooltip, kind) in [
             (
@@ -527,6 +528,12 @@
                 "piano.delete_selection_doubles",
                 "Delete selected duplicate notes sharing pitch and start, keeping the longest then loudest (one undo entry)",
                 SelectionTransform::DeleteDoubles,
+            ),
+            (
+                "VEL=100",
+                "piano.reset_selection_velocity",
+                "Set every selected note's velocity to the default 100 (one undo entry)",
+                SelectionTransform::ResetVelocity,
             ),
         ] {
             let transform_core = self.core.clone();
@@ -606,6 +613,9 @@
                             dedupe_removed = core.delete_selected_double_notes(track_id, &indexes);
                             dedupe_removed > 0
                         }
+                        SelectionTransform::ResetVelocity => {
+                            core.set_selected_notes_velocity(track_id, &indexes, 100)
+                        }
                     };
                     if applied {
                         republish_notes_from_engine(core, &transform_notes);
@@ -628,6 +638,9 @@
                             SelectionTransform::DeleteDoubles => {
                                 format!("DUPLICATE NOTES DELETED: {dedupe_removed}")
                             }
+                            SelectionTransform::ResetVelocity => {
+                                "VELOCITY RESET TO 100".to_owned()
+                            }
                         });
                     } else {
                         transform_feedback.set(Some(
@@ -644,7 +657,8 @@
                                     "No selected note on this track would change length"
                                 }
                                 SelectionTransform::VelocityUp
-                                | SelectionTransform::VelocityDown => {
+                                | SelectionTransform::VelocityDown
+                                | SelectionTransform::ResetVelocity => {
                                     "No selected note on this track would change velocity"
                                 }
                                 SelectionTransform::Crescendo

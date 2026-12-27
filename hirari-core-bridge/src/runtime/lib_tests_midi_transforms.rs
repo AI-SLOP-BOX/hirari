@@ -717,3 +717,63 @@ fn delete_selected_double_notes_keeps_longest_then_loudest_in_one_undo() {
     core.undo();
     assert_eq!(*core.scheduled_midi_notes.lock().unwrap(), before);
 }
+
+#[test]
+fn set_selected_notes_velocity_sets_selected_notes_in_one_undo() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core");
+    assert!(core.apply_audio_config(48_000, 1_024));
+    let track_a = core.add_midi_track();
+    let track_b = core.add_midi_track();
+    let notes = vec![
+        crate::project_contracts::MidiNoteContract {
+            velocity: 80,
+            ..midi_contract(track_a, 60, 0, "")
+        },
+        crate::project_contracts::MidiNoteContract {
+            velocity: 100,
+            ..midi_contract(track_a, 62, 1_000, "")
+        },
+        crate::project_contracts::MidiNoteContract {
+            velocity: 60,
+            ..midi_contract(track_a, 64, 2_000, "")
+        },
+        midi_contract(track_b, 72, 0, ""),
+    ];
+    assert!(core.replace_midi_note_contracts(notes, true));
+    let snapshot = |core: &crate::HirariCore| -> Vec<(u32, u8, u8)> {
+        let mut rows: Vec<(u32, u8, u8)> = core
+            .scheduled_midi_notes
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|note| (note.track_id, note.pitch, note.velocity))
+            .collect();
+        rows.sort();
+        rows
+    };
+    let before = snapshot(&core);
+    let depth = core.undo_depth();
+
+    assert!(!core.set_selected_notes_velocity(track_a, &[], 100));
+    assert!(!core.set_selected_notes_velocity(track_a, &[0], 0));
+    assert_eq!(core.undo_depth(), depth);
+
+    assert!(core.set_selected_notes_velocity(track_a, &[0, 2], 100));
+    assert_eq!(core.undo_depth(), depth + 1);
+    assert_eq!(
+        snapshot(&core),
+        vec![
+            (track_a, 60, 100),
+            (track_a, 62, 100),
+            (track_a, 64, 100),
+            (track_b, 72, 100),
+        ]
+    );
+    core.undo();
+    assert_eq!(snapshot(&core), before);
+    // Already at 100: no change, no new undo entry.
+    let depth_after = core.undo_depth();
+    assert!(!core.set_selected_notes_velocity(track_a, &[1], 100));
+    assert_eq!(core.undo_depth(), depth_after);
+}

@@ -287,6 +287,55 @@ impl HirariAmeApp {
                 }
             });
 
+        let key_core = self.core.clone();
+        let key_track = self.piano_track.clone();
+        let key_clip = self.selected_clip.clone();
+        let key_locked = self.arrange_locked.clone();
+        let key_status = self.chord_pad_status.clone();
+        let detect_key_button = ButtonView::new("DETECT KEY")
+            .action_id("chord_pads.detect_key")
+            .secondary()
+            .tooltip("Detect and apply the project key from the selected MIDI track's notes")
+            .on_press(move |_| {
+                if key_locked.get() {
+                    key_status.set("KEY DETECT: ARRANGE LOCKED".to_owned());
+                    return;
+                }
+                let Some(core) = &key_core else {
+                    key_status.set("CHORD PADS UNAVAILABLE".to_owned());
+                    return;
+                };
+                let track_id = key_clip
+                    .get()
+                    .map(|(track, _)| track)
+                    .unwrap_or_else(|| key_track.get());
+                if track_id == 0 {
+                    key_status.set("KEY DETECT: NO TRACK".to_owned());
+                    return;
+                }
+                let response = core.detect_key_from_midi_track_json(track_id);
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&response).unwrap_or(serde_json::Value::Null);
+                if parsed["ok"].as_bool().unwrap_or(false) {
+                    let root = parsed["root"].as_i64().unwrap_or(0) as i32;
+                    let scale_type = parsed["scale_type"].as_u64().unwrap_or(0) as u32;
+                    if !crate::ameui::cards::tempo_card::apply_tonal_scale(
+                        core,
+                        root,
+                        scale_type,
+                        &key_status,
+                    ) {
+                        key_status.set("KEY DETECT: APPLY FAILED".to_owned());
+                    }
+                } else {
+                    let code = parsed["code"]
+                        .as_str()
+                        .unwrap_or("failed")
+                        .to_ascii_uppercase();
+                    key_status.set(format!("KEY DETECT: {code}"));
+                }
+            });
+
         let voicing_state = self.chord_pad_voicing.clone();
         let voicing_status = self.chord_pad_status.clone();
         let voicing_label = ["ROOT", "1ST", "2ND", "OPEN"][voicing as usize];
@@ -497,7 +546,10 @@ impl HirariAmeApp {
                 "CHORD PADS NEED A PROJECT SCALE WITH AT LEAST THREE DEGREES".to_owned(),
             ));
         }
-        rows.push(View::HStack(vec![detect_button.into()]));
+        rows.push(View::HStack(vec![
+            detect_button.into(),
+            detect_key_button.into(),
+        ]));
         rows.push(View::Caption(self.chord_pad_status.get()));
         View::Card(vec![View::VStack(rows)])
     }

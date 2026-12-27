@@ -368,6 +368,81 @@ mod tests {
             .unwrap();
     }
 
+    #[test]
+    fn detect_key_button_applies_major_minor_and_reports_missing_notes() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let track = core.add_midi_track();
+                assert_ne!(track, 0);
+                app.show_genesis.set(false);
+                app.workspace_screen.set("MIDI".to_owned());
+                app.show_chord_pads.set(true);
+                app.piano_track.set(track);
+                app.viewport_height.set(16000);
+                let major_notes: Vec<PianoNote> = (0..4)
+                    .flat_map(|beat| {
+                        [60u8, 64, 67]
+                            .into_iter()
+                            .map(move |pitch| make_chord_note(track, pitch, beat as f32, 1.0))
+                    })
+                    .collect();
+                let notes_state = app.piano_notes.clone();
+                assert!(replace_notes(&core, &notes_state, major_notes, None));
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 16000,
+                    },
+                )
+                .unwrap();
+                let detect = harness
+                    .find_button_by_action("chord_pads.detect_key")
+                    .expect("DETECT KEY button must paint");
+                assert!(harness.click_button(detect).unwrap());
+                assert_eq!(harness.app().chord_pad_status.get(), "KEY C Major SIG none");
+                assert_eq!(core.tonal_root(), 0);
+                assert_eq!(core.tonal_scale_type(), 0);
+
+                harness.refresh().unwrap();
+                let minor_notes: Vec<PianoNote> = (0..4)
+                    .flat_map(|beat| {
+                        [57u8, 60, 64]
+                            .into_iter()
+                            .map(move |pitch| make_chord_note(track, pitch, beat as f32, 1.0))
+                    })
+                    .collect();
+                assert!(replace_notes(&core, &notes_state, minor_notes, None));
+                harness.refresh().unwrap();
+                let detect = harness
+                    .find_button_by_action("chord_pads.detect_key")
+                    .expect("DETECT KEY button must repaint");
+                assert!(harness.click_button(detect).unwrap());
+                assert_eq!(harness.app().chord_pad_status.get(), "KEY A Minor SIG none");
+                assert_eq!(core.tonal_root(), 9);
+                assert_eq!(core.tonal_scale_type(), 1);
+
+                harness.refresh().unwrap();
+                assert!(replace_notes(&core, &notes_state, Vec::new(), None));
+                harness.refresh().unwrap();
+                let detect = harness
+                    .find_button_by_action("chord_pads.detect_key")
+                    .expect("DETECT KEY button must still paint");
+                assert!(harness.click_button(detect).unwrap());
+                assert_eq!(
+                    harness.app().chord_pad_status.get(),
+                    "KEY DETECT: MIDI_NOTES_NOT_FOUND"
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
     fn make_chord_note(track_id: u32, pitch: u8, start_beat: f32, length_beats: f32) -> PianoNote {
         PianoNote {
             track_id,

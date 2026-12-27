@@ -559,3 +559,67 @@ fn dedupe_button_deletes_duplicate_notes_clears_selection_and_undoes() {
         .join()
         .unwrap();
 }
+
+#[test]
+fn reset_velocity_button_returns_selected_notes_to_100_and_undoes() {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let (app, core, track) = seeded_transform_app();
+            let mut harness = ame_ui::testing::UiTestHarness::new(
+                app,
+                ame_ui::app::Viewport {
+                    width: 1600,
+                    height: 1200,
+                },
+            )
+            .unwrap();
+            let velocities = |app: &HirariAmeApp| -> Vec<u8> {
+                let mut values: Vec<u8> = app
+                    .piano_notes
+                    .get()
+                    .iter()
+                    .filter(|note| note.track_id == track)
+                    .map(|note| note.velocity)
+                    .collect();
+                values.sort_unstable();
+                values
+            };
+            let raise = harness
+                .find_button_by_action("piano.raise_selection_velocity")
+                .expect("raise button must paint");
+            assert!(harness.click_button(raise).unwrap());
+            harness.refresh().unwrap();
+            assert_eq!(velocities(harness.app()), vec![110, 110, 110]);
+
+            let reset = harness
+                .find_button_by_action("piano.reset_selection_velocity")
+                .expect("reset velocity button must paint");
+            assert!(harness.click_button(reset).unwrap());
+            harness.refresh().unwrap();
+            assert_eq!(harness.app().status.get(), "VELOCITY RESET TO 100");
+            assert_eq!(velocities(harness.app()), vec![100, 100, 100]);
+            core.undo();
+            harness.app().refresh_arrange_state(&core);
+            harness.refresh().unwrap();
+            assert_eq!(velocities(harness.app()), vec![110, 110, 110]);
+
+            let reset = harness
+                .find_button_by_action("piano.reset_selection_velocity")
+                .expect("reset velocity button must still paint");
+            assert!(harness.click_button(reset).unwrap());
+            harness.refresh().unwrap();
+            assert_eq!(velocities(harness.app()), vec![100, 100, 100]);
+            let reset = harness
+                .find_button_by_action("piano.reset_selection_velocity")
+                .expect("reset velocity button must still paint");
+            assert!(harness.click_button(reset).unwrap());
+            assert_eq!(
+                harness.app().transport_feedback.get().as_deref(),
+                Some("No selected note on this track would change velocity")
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

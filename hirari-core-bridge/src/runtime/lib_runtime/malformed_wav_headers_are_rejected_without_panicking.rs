@@ -216,6 +216,7 @@ include!("../hirari_core_ara2_methods.rs");
 include!("../hirari_core_import.rs");
 include!("../hirari_core_legato.rs");
 include!("../hirari_core_midi_selection_transforms.rs");
+include!("../hirari_core_midi_track_key_detection.rs");
 include!("../hirari_core_arrangement_arpeggiator.rs");
 include!("../hirari_core_arrangement_chord_detect.rs");
 include!("../hirari_core_sampler.rs");
