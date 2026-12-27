@@ -49,3 +49,17 @@ fn monitor_capture_toggle_pauses_and_resumes_recording_while_keeping_events() {
         serde_json::from_str(&core.midi_monitor_json(16)).expect("resumed json");
     assert_eq!(resumed["events"].as_array().expect("events").len(), 3);
 }
+
+#[test]
+fn monitor_export_csv_contains_header_and_captured_events() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core");
+    assert!(core.push_midi_monitor_event(100, 0x90, 60, 100));
+    assert!(core.push_midi_monitor_event(200, 0xb0, 1, 127));
+    let csv = core.midi_monitor_export_csv();
+    assert!(csv.starts_with("timestamp,status,data1,data2\n"));
+    assert!(csv.contains("100,144,60,100"));
+    assert!(csv.contains("200,176,1,127"));
+    core.clear_midi_monitor();
+    assert_eq!(core.midi_monitor_export_csv(), "timestamp,status,data1,data2\n");
+}

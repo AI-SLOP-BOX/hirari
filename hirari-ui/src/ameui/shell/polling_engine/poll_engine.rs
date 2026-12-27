@@ -720,6 +720,34 @@ impl HirariAmeApp {
                 Err(error) => self.set_transport_feedback(format!("MIDI export failed: {error}")),
             }
         }
+        // MIDI monitor CSV export dialog result: write the captured log.
+        for outcome in drain_dialog_outcomes(&self.pending_midi_monitor_export) {
+            match dialog_picked_path(outcome) {
+                Ok(Some(path)) => {
+                    let csv = core.midi_monitor_export_csv();
+                    match std::fs::write(&path, csv.as_bytes()) {
+                        Ok(()) => {
+                            self.midi_status.set("MIDI MONITOR CSV SAVED".to_owned());
+                            self.set_transport_feedback(format!(
+                                "MIDI MONITOR CSV SAVED: {}",
+                                path.display()
+                            ));
+                        }
+                        Err(error) => {
+                            self.midi_status.set("MIDI MONITOR CSV FAILED".to_owned());
+                            self.set_transport_feedback(format!(
+                                "MIDI MONITOR CSV FAILED: {error}"
+                            ));
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.midi_status.set("MIDI MONITOR CSV FAILED".to_owned());
+                    self.set_transport_feedback(format!("MIDI MONITOR CSV FAILED: {error}"));
+                }
+            }
+        }
     include!("polling_engine_midi_import_drain.rs")
     }
 }

@@ -1,5 +1,3 @@
-
-
 pub struct HirariAmeApp {
     core: Option<Rc<HirariCore>>,
     show_genesis: State<bool>,
@@ -633,6 +631,8 @@ pub struct HirariAmeApp {
     pending_midi: DialogSlot,
     ///MIDI import path; a .mid/.midi pick-file dialog drops its path here and the poll runs the engine import.
     pending_midi_import: DialogSlot,
+    ///MIDI monitor CSV destination; the save dialog drops its path here and the poll writes the captured monitor log.
+    pending_midi_monitor_export: DialogSlot,
     ///MusicXML import path; a .musicxml/.xml/.mxl pick-file dialog drops its path here and the poll runs the engine import.
     pending_musicxml_import: DialogSlot,
     ///REAPER migration import path; a .rpp pick-file dialog drops its path here and the poll runs the core import + report overlay.

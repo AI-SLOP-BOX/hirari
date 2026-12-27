@@ -261,6 +261,29 @@ impl HirariAmeApp {
                 if next { "ON" } else { "OFF" }
             ));
         });
+        let monitor_export_core = self.core.clone();
+        let monitor_export_pending = self.pending_midi_monitor_export.clone();
+        let monitor_export_dialog_open = self.save_dialog_open.clone();
+        let monitor_export_status = self.midi_status.clone();
+        let monitor_export_button = ButtonView::new("EXPORT CSV")
+            .action_id("midi.monitor_export_csv")
+            .secondary()
+            .tooltip("Export the captured MIDI monitor events to a CSV file")
+            .on_press(move |_| {
+                if monitor_export_core.is_none() {
+                    monitor_export_status.set("MIDI MONITOR EXPORT FAILED".to_owned());
+                    return;
+                }
+                if monitor_export_dialog_open.get() || dialog_slot_pending(&monitor_export_pending) {
+                    monitor_export_status
+                        .set("MIDI MONITOR EXPORT: ANOTHER FILE DIALOG IS OPEN".to_owned());
+                    return;
+                }
+                let dialog = ame_ui::platform::NativeFileDialog::new()
+                    .set_file_name("midi-monitor.csv")
+                    .add_filter("CSV", &["csv"]);
+                store_dialog_handle(&monitor_export_pending, dialog.save_file_handle());
+            });
         let monitor_core = self.core.clone();
         let monitor_status = self.midi_status.clone();
         let monitor_clear = ButtonView::new("CLEAR MONITOR")
@@ -280,6 +303,7 @@ impl HirariAmeApp {
             View::Spacer,
             monitor_filter_button.into(),
             monitor_capture_button.into(),
+            monitor_export_button.into(),
             monitor_clear.into(),
         ])];
         if filtered.is_empty() {
@@ -487,6 +511,16 @@ mod tests {
                     "inserting without a core must not queue a request"
                 );
 
+                let export_csv = harness
+                    .find_button_by_action("midi.monitor_export_csv")
+                    .expect("EXPORT CSV button must paint without a core");
+                let _ = harness.click_button(export_csv);
+                assert_eq!(
+                    harness.app().midi_status.get(),
+                    "MIDI MONITOR EXPORT FAILED",
+                    "exporting the monitor without a core must report on the card status"
+                );
+
                 let capture = harness
                     .find_button_by_action("midi.monitor_capture")
                     .expect("CAPTURE button must paint without a core");
@@ -570,6 +604,67 @@ mod tests {
                 harness.refresh().unwrap();
                 assert_eq!(harness.app().midi_status.get(), "MIDI MONITOR CLEARED");
                 assert!(midi_monitor_rows(&core.midi_monitor_json(8)).is_empty());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn midi_monitor_export_csv_writes_the_captured_log() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                assert!(core.push_midi_monitor_event(100, 0x90, 60, 100));
+                assert!(core.push_midi_monitor_event(200, 0xb0, 1, 127));
+                app.workspace_screen.set("MIDI".to_owned());
+                app.show_genesis.set(false);
+                app.show_midi.set(true);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1800,
+                    },
+                )
+                .unwrap();
+                let export = harness
+                    .find_button_by_action("midi.monitor_export_csv")
+                    .expect("EXPORT CSV button must paint");
+                assert!(harness.click_button(export).unwrap());
+                assert_eq!(harness.app().pending_midi_monitor_export.borrow().len(), 1);
+                let export = harness
+                    .find_button_by_action("midi.monitor_export_csv")
+                    .expect("EXPORT CSV button must repaint");
+                assert!(harness.click_button(export).unwrap());
+                assert_eq!(
+                    harness.app().midi_status.get(),
+                    "MIDI MONITOR EXPORT: ANOTHER FILE DIALOG IS OPEN"
+                );
+                let dir = std::env::temp_dir().join(format!(
+                    "hirari-monitor-csv-{}-{}",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_nanos()
+                ));
+                std::fs::create_dir_all(&dir).unwrap();
+                let path = dir.join("monitor.csv");
+                crate::ameui::push_dialog_outcome(
+                    &harness.app().pending_midi_monitor_export,
+                    ame_ui::platform::DialogOutcome::Picked(path.clone()),
+                );
+                harness.app_mut().poll_engine();
+                assert_eq!(harness.app().midi_status.get(), "MIDI MONITOR CSV SAVED");
+                let csv = std::fs::read_to_string(&path).expect("CSV must be written");
+                assert!(csv.contains("timestamp,status,data1,data2"));
+                assert!(csv.contains("100,144,60,100"));
+                assert!(csv.contains("200,176,1,127"));
+                let _ = std::fs::remove_dir_all(&dir);
             })
             .unwrap()
             .join()

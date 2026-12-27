@@ -502,6 +502,7 @@ pub fn create_app(
         pending_template: new_dialog_slot(),
         pending_midi: new_dialog_slot(),
         pending_midi_import: new_dialog_slot(),
+        pending_midi_monitor_export: new_dialog_slot(),
         pending_musicxml_import: new_dialog_slot(),
         pending_daw_import: new_dialog_slot(),
         migration_report: context.state(String::new()),
