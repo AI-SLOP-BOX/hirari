@@ -111,6 +111,7 @@ impl HirariAmeApp {
                     ("edit.midi_transform.quantize_starts", "Quantize Note Starts to Grid"),
                     ("edit.midi_transform.quantize_ends", "Quantize Note Ends to Grid"),
                     ("edit.midi_transform.duplicate", "Duplicate Notes One Grid Step"),
+                    ("edit.midi_transform.delete_overlaps", "Delete Note Overlaps"),
                 ]
                 .into_iter()
                 .map(|(id, label)| {

@@ -105,6 +105,12 @@
                 "Duplicate selected notes one grid step later (one undo entry)",
                 MidiSelectionTransform::DuplicateSelection,
             ),
+            (
+                "OVLAP",
+                "piano.trim_selection_overlaps",
+                "Trim overlapping same-pitch selected notes to the next start (one undo entry)",
+                MidiSelectionTransform::OverlapTrim,
+            ),
         ] {
             let transform_core = self.core.clone();
             let transform_notes = self.piano_notes.clone();

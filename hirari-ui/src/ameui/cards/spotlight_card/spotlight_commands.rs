@@ -584,6 +584,7 @@ fn spotlight_menu_keywords(action_id: &str) -> Option<&'static str> {
         "edit.midi_transform.quantize_starts" => Some("snap grid start notes midi"),
         "edit.midi_transform.quantize_ends" => Some("snap grid end notes midi"),
         "edit.midi_transform.duplicate" => Some("copy clone notes grid midi"),
+        "edit.midi_transform.delete_overlaps" => Some("trim overlap same pitch notes midi"),
         "edit.delete" => Some("remove"),
         "edit.cut" => Some("clipboard"),
         "edit.copy" => Some("clipboard"),

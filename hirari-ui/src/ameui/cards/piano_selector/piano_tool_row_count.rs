@@ -39,4 +39,5 @@ mod tests {
     include!("piano_quantize_selection_buttons.rs");
     include!("piano_duplicate_selection_button.rs");
     include!("piano_selection_transform_menu_actions.rs");
+    include!("piano_overlap_selection_button.rs");
 }

@@ -22,6 +22,7 @@ pub(in crate::ameui) enum MidiSelectionTransform {
     QuantizeStarts,
     QuantizeEnds,
     DuplicateSelection,
+    OverlapTrim,
 }
 
 impl MidiSelectionTransform {
@@ -44,6 +45,7 @@ impl MidiSelectionTransform {
             Self::QuantizeStarts => "edit.midi_transform.quantize_starts",
             Self::QuantizeEnds => "edit.midi_transform.quantize_ends",
             Self::DuplicateSelection => "edit.midi_transform.duplicate",
+            Self::OverlapTrim => "edit.midi_transform.delete_overlaps",
         }
     }
 
@@ -66,6 +68,7 @@ impl MidiSelectionTransform {
             "edit.midi_transform.quantize_starts" => Self::QuantizeStarts,
             "edit.midi_transform.quantize_ends" => Self::QuantizeEnds,
             "edit.midi_transform.duplicate" => Self::DuplicateSelection,
+            "edit.midi_transform.delete_overlaps" => Self::OverlapTrim,
             _ => return None,
         })
     }
@@ -226,6 +229,22 @@ pub(in crate::ameui) fn run_midi_selection_transform(
                 })
             } else {
                 Err("No selected note on this track would change")
+            }
+        }
+        MidiSelectionTransform::OverlapTrim => {
+            let min_length = core
+                .beats_to_samples(f64::from(
+                    crate::ameui::shell::draw_piano::PIANO_SPLIT_MIN_BEATS,
+                ))
+                .max(1);
+            let trimmed = core.trim_selected_note_overlaps(track_id, indexes, min_length);
+            if trimmed > 0 {
+                Ok(MidiSelectionTransformOutcome {
+                    status: format!("{trimmed} NOTE OVERLAPS REMOVED"),
+                    clear_selection: false,
+                })
+            } else {
+                Err("No note overlaps on this track")
             }
         }
     }

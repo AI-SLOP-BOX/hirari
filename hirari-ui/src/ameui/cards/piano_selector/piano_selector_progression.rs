@@ -476,6 +476,26 @@
         }
         .scrollbar(ame_ui::view::ScrollbarVisibility::Always)];
         piano_rows.extend(tool_rows);
+        let inspector_notes: Vec<(u32, u8, u8, f32, f32)> = self
+            .piano_notes
+            .get()
+            .iter()
+            .map(|note| {
+                (
+                    note.track_id,
+                    note.pitch,
+                    note.velocity,
+                    note.start_beat,
+                    note.length_beats,
+                )
+            })
+            .collect();
+        piano_rows.push(View::Caption(piano_selection_summary(
+            &inspector_notes,
+            self.piano_track.get(),
+            self.selected_note.get(),
+            &self.selected_notes.get(),
+        )));
         let piano_selector = View::Card(vec![View::VStack(piano_rows)]);
 
         piano_selector

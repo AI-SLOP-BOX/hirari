@@ -646,4 +646,69 @@ impl HirariCore {
         }
     }
 
+
+    /// Trim same-pitch overlapping notes among the selected notes of
+    /// `track_id`: within each pitch group sorted by start, an earlier note
+    /// that extends past the next note's start is shortened to that gap
+    /// (never below `min_length_samples`). Unselected notes and other tracks
+    /// are untouched. Returns the number of trimmed notes: zero (and no undo)
+    /// for a zero minimum, fewer than two resolved notes, or no overlaps.
+    pub fn trim_selected_note_overlaps(
+        &self,
+        track_id: u32,
+        note_indexes: &[usize],
+        min_length_samples: u64,
+    ) -> usize {
+        if note_indexes.is_empty() || min_length_samples == 0 {
+            return 0;
+        }
+        let trimmed = std::cell::Cell::new(0usize);
+        let applied = self.mutate_midi_note_contracts(true, |notes| {
+            let selected = Self::canonical_selected_track_notes(notes, track_id, note_indexes);
+            if selected.len() < 2 {
+                return false;
+            }
+            let mut groups: std::collections::HashMap<u8, Vec<usize>> =
+                std::collections::HashMap::new();
+            for storage in selected {
+                groups.entry(notes[storage].pitch).or_default().push(storage);
+            }
+            let mut changes: Vec<(usize, u64)> = Vec::new();
+            for group in groups.values_mut() {
+                group.sort_by_key(|&storage| (notes[storage].start_sample, storage));
+                for pair in group.windows(2) {
+                    let (earlier, later) = (pair[0], pair[1]);
+                    let earlier_start = notes[earlier].start_sample;
+                    let next_start = notes[later].start_sample;
+                    if earlier_start >= next_start {
+                        continue;
+                    }
+                    let max_length = (next_start - earlier_start).max(min_length_samples);
+                    if notes[earlier].length_samples > max_length {
+                        changes.push((earlier, max_length));
+                    }
+                }
+            }
+            if changes.is_empty() {
+                return false;
+            }
+            changes.sort_unstable_by_key(|&(storage, _)| storage);
+            changes.dedup_by_key(|entry| entry.0);
+            let mut local = 0usize;
+            for (storage, length) in changes {
+                if notes[storage].length_samples != length {
+                    notes[storage].length_samples = length;
+                    local += 1;
+                }
+            }
+            trimmed.set(local);
+            local > 0
+        });
+        if applied {
+            trimmed.get()
+        } else {
+            0
+        }
+    }
+
 }
