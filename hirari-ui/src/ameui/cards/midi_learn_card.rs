@@ -235,6 +235,32 @@ impl HirariAmeApp {
                 monitor_filter_status
                     .set(format!("MIDI MONITOR FILTER: {}", midi_monitor_filter_label(next)));
             });
+        let monitor_capturing = self
+            .core
+            .as_ref()
+            .map(|core| core.midi_monitor_capture_enabled())
+            .unwrap_or(false);
+        let monitor_capture_core = self.core.clone();
+        let monitor_capture_status = self.midi_status.clone();
+        let monitor_capture_button = ButtonView::new(format!(
+            "CAPTURE: {}",
+            if monitor_capturing { "ON" } else { "OFF" }
+        ))
+        .action_id("midi.monitor_capture")
+        .secondary()
+        .tooltip("Pause or resume recording new MIDI monitor events")
+        .on_press(move |_| {
+            let Some(core) = &monitor_capture_core else {
+                monitor_capture_status.set("MIDI MONITOR CAPTURE FAILED".to_owned());
+                return;
+            };
+            let next = !core.midi_monitor_capture_enabled();
+            core.set_midi_monitor_capture(next);
+            monitor_capture_status.set(format!(
+                "MIDI MONITOR CAPTURE {}",
+                if next { "ON" } else { "OFF" }
+            ));
+        });
         let monitor_core = self.core.clone();
         let monitor_status = self.midi_status.clone();
         let monitor_clear = ButtonView::new("CLEAR MONITOR")
@@ -253,6 +279,7 @@ impl HirariAmeApp {
             View::Text("MIDI MONITOR".to_owned()),
             View::Spacer,
             monitor_filter_button.into(),
+            monitor_capture_button.into(),
             monitor_clear.into(),
         ])];
         if filtered.is_empty() {
@@ -460,6 +487,16 @@ mod tests {
                     "inserting without a core must not queue a request"
                 );
 
+                let capture = harness
+                    .find_button_by_action("midi.monitor_capture")
+                    .expect("CAPTURE button must paint without a core");
+                let _ = harness.click_button(capture);
+                assert_eq!(
+                    harness.app().midi_status.get(),
+                    "MIDI MONITOR CAPTURE FAILED",
+                    "toggling capture without a core must report on the card status"
+                );
+
                 let clear = harness
                     .find_button_by_action("midi.monitor_clear")
                     .expect("CLEAR MONITOR button must paint without a core");
@@ -533,6 +570,48 @@ mod tests {
                 harness.refresh().unwrap();
                 assert_eq!(harness.app().midi_status.get(), "MIDI MONITOR CLEARED");
                 assert!(midi_monitor_rows(&core.midi_monitor_json(8)).is_empty());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn midi_monitor_capture_button_pauses_and_resumes_core_recording() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                assert!(core.midi_monitor_capture_enabled());
+                app.workspace_screen.set("MIDI".to_owned());
+                app.show_genesis.set(false);
+                app.show_midi.set(true);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1800,
+                    },
+                )
+                .unwrap();
+                let capture = harness
+                    .find_button_by_action("midi.monitor_capture")
+                    .expect("CAPTURE button must paint");
+                assert!(harness.click_button(capture).unwrap());
+                harness.refresh().unwrap();
+                assert!(!core.midi_monitor_capture_enabled());
+                assert_eq!(harness.app().midi_status.get(), "MIDI MONITOR CAPTURE OFF");
+                assert!(!core.push_midi_monitor_event(100, 0x90, 60, 100));
+                let capture = harness
+                    .find_button_by_action("midi.monitor_capture")
+                    .expect("CAPTURE button must repaint");
+                assert!(harness.click_button(capture).unwrap());
+                harness.refresh().unwrap();
+                assert!(core.midi_monitor_capture_enabled());
+                assert_eq!(harness.app().midi_status.get(), "MIDI MONITOR CAPTURE ON");
+                assert!(core.push_midi_monitor_event(200, 0x90, 60, 100));
             })
             .unwrap()
             .join()

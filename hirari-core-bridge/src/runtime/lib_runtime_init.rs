@@ -72,6 +72,7 @@ impl HirariCore {
             midi_vibrato_rates: std::sync::Mutex::new(HashMap::new()),
             midi_note_transaction_before: std::sync::Mutex::new(None),
             midi_monitor: std::sync::Mutex::new(crate::midi_monitor::MidiMonitor::new()),
+            midi_monitor_capture_enabled: std::sync::atomic::AtomicBool::new(true),
             review_notes: std::sync::Mutex::new(crate::review_notes::ReviewNoteStore::new()),
             control_room: RevisionedMutex::new(crate::control_room::ControlRoomState::default()),
             chord_track: RevisionedMutex::new(Vec::new()),

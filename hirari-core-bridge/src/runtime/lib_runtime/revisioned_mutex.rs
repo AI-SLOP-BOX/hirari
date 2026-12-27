@@ -218,6 +218,9 @@ pub struct HirariCore {
         )>,
     >,
     pub(crate) midi_monitor: std::sync::Mutex<crate::midi_monitor::MidiMonitor>,
+    /// When false the MIDI monitor retains existing events but records no
+    /// new outbound or polled-input events (monitor capture pause).
+    pub(crate) midi_monitor_capture_enabled: std::sync::atomic::AtomicBool,
     pub(crate) review_notes: std::sync::Mutex<crate::review_notes::ReviewNoteStore>,
     pub(crate) control_room: RevisionedMutex<crate::control_room::ControlRoomState>,
     /// Canonical chord-track events shared by composition UI, generators, and API clients.

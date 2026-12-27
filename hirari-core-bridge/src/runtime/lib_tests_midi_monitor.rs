@@ -27,3 +27,25 @@ fn monitor_capture_records_channel_packets_and_clear_empties_it() {
         serde_json::from_str(&core.midi_monitor_json(16)).expect("cleared json");
     assert_eq!(cleared["events"].as_array().expect("events").len(), 0);
 }
+
+#[test]
+fn monitor_capture_toggle_pauses_and_resumes_recording_while_keeping_events() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core");
+    assert!(core.midi_monitor_capture_enabled());
+    assert!(core.push_midi_monitor_event(100, 0x90, 60, 100));
+    let packet = r#"[{"source_unique_id":9,"host_time":200,"data_hex":"903c5a"}]"#;
+    assert_eq!(core.record_midi_monitor_packets_json(packet), 1);
+    core.set_midi_monitor_capture(false);
+    assert!(!core.midi_monitor_capture_enabled());
+    assert_eq!(core.record_midi_monitor_packets_json(packet), 0);
+    assert!(!core.push_midi_monitor_event(300, 0x90, 64, 100));
+    let paused: serde_json::Value =
+        serde_json::from_str(&core.midi_monitor_json(16)).expect("paused json");
+    assert_eq!(paused["events"].as_array().expect("events").len(), 2);
+    core.set_midi_monitor_capture(true);
+    assert_eq!(core.record_midi_monitor_packets_json(packet), 1);
+    let resumed: serde_json::Value =
+        serde_json::from_str(&core.midi_monitor_json(16)).expect("resumed json");
+    assert_eq!(resumed["events"].as_array().expect("events").len(), 3);
+}

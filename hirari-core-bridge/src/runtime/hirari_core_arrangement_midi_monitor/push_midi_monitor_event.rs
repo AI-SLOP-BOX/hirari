@@ -10,6 +10,9 @@ impl HirariCore {
         if status & 0x80 == 0 || data1 > 127 || data2 > 127 {
             return false;
         }
+        if !self.midi_monitor_capture_enabled() {
+            return false;
+        }
         self.midi_monitor
             .lock()
             .map(|mut m| {

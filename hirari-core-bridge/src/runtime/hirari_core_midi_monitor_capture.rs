@@ -5,7 +5,20 @@
 /// the engine actually received. System messages and malformed packets are
 /// skipped; the return value is the number of recorded events.
 impl HirariCore {
+    pub fn midi_monitor_capture_enabled(&self) -> bool {
+        self.midi_monitor_capture_enabled
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn set_midi_monitor_capture(&self, enabled: bool) {
+        self.midi_monitor_capture_enabled
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub fn record_midi_monitor_packets_json(&self, packets_json: &str) -> usize {
+        if !self.midi_monitor_capture_enabled() {
+            return 0;
+        }
         let trimmed = packets_json.trim();
         if trimmed.is_empty() || trimmed == "[]" {
             return 0;
