@@ -490,12 +490,17 @@
                 )
             })
             .collect();
-        piano_rows.push(View::Caption(piano_selection_summary(
+        let selection_summary = piano_selection_summary(
             &inspector_notes,
             self.piano_track.get(),
             self.selected_note.get(),
             &self.selected_notes.get(),
-        )));
+        );
+        let summary_views: Vec<View> = piano_selection_summary_chunks(&selection_summary)
+            .into_iter()
+            .map(|chunk| View::Text(chunk).font_size(11).into())
+            .collect();
+        piano_rows.push(View::HStack(summary_views));
         let piano_selector = View::Card(vec![View::VStack(piano_rows)]);
 
         piano_selector

@@ -10,8 +10,8 @@ fn midi_learn_bindings(json: &str) -> Vec<MidiLearnMappingContract> {
     serde_json::from_str(json).unwrap_or_default()
 }
 
-const MIDI_MONITOR_VISIBLE_ROWS: usize = 8;
-const MIDI_MONITOR_SCAN_ROWS: usize = 64;
+const MIDI_MONITOR_SCAN_ROWS_PER_VISIBLE: usize = 8;
+const MIDI_MONITOR_SCAN_ROWS_MAX: usize = 256;
 
 fn midi_monitor_filter_label(filter: u32) -> &'static str {
     match filter {
@@ -225,18 +225,25 @@ impl HirariAmeApp {
         // state of its own. FILTER cycles ALL/NOTES/CC/OTHER over the
         // recent scan window; CLEAR empties the core log.
         let filter = self.midi_monitor_filter.get();
+        let visible_rows = match self.midi_monitor_rows.get() {
+            16 => 16usize,
+            32 => 32usize,
+            _ => 8usize,
+        };
+        let scan_rows = (visible_rows * MIDI_MONITOR_SCAN_ROWS_PER_VISIBLE)
+            .min(MIDI_MONITOR_SCAN_ROWS_MAX);
         let captured = self
             .core
             .as_ref()
-            .map(|core| midi_monitor_rows(&core.midi_monitor_json(MIDI_MONITOR_SCAN_ROWS)))
+            .map(|core| midi_monitor_rows(&core.midi_monitor_json(scan_rows)))
             .unwrap_or_default();
         let captured_total = captured.len();
         let mut filtered: Vec<(u64, u8, u8, u8)> = captured
             .into_iter()
             .filter(|row| midi_monitor_row_matches_filter(row.1, filter))
             .collect();
-        if filtered.len() > MIDI_MONITOR_VISIBLE_ROWS {
-            filtered.drain(..filtered.len() - MIDI_MONITOR_VISIBLE_ROWS);
+        if filtered.len() > visible_rows {
+            filtered.drain(..filtered.len() - visible_rows);
         }
         let monitor_filter_state = self.midi_monitor_filter.clone();
         let monitor_filter_status = self.midi_status.clone();
@@ -286,6 +293,13 @@ impl HirariAmeApp {
         let monitor_export_button = ButtonView::new("EXPORT CSV")
             .action_id("midi.monitor_export_csv")
             .secondary()
+            .content(
+                View::HStack(vec![
+                    icons::sized_icon("export", 14),
+                    View::Text("CSV".to_owned()),
+                ])
+                .padding(7),
+            )
             .tooltip("Export the captured MIDI monitor events to a CSV file")
             .on_press(move |_| {
                 if monitor_export_core.is_none() {
@@ -309,6 +323,13 @@ impl HirariAmeApp {
         let monitor_export_json_button = ButtonView::new("EXPORT JSON")
             .action_id("midi.monitor_export_json")
             .secondary()
+            .content(
+                View::HStack(vec![
+                    icons::sized_icon("export", 14),
+                    View::Text("JSON".to_owned()),
+                ])
+                .padding(7),
+            )
             .tooltip("Export the captured MIDI monitor events to a JSON file")
             .on_press(move |_| {
                 if monitor_export_json_core.is_none() {
@@ -330,11 +351,33 @@ impl HirariAmeApp {
                     dialog.save_file_handle(),
                 );
             });
+        let monitor_rows_state = self.midi_monitor_rows.clone();
+        let monitor_rows_status = self.midi_status.clone();
+        let monitor_rows_button = ButtonView::new(format!("ROWS: {visible_rows}"))
+            .action_id("midi.monitor_rows")
+            .secondary()
+            .tooltip("Cycle how many MIDI monitor rows are shown: 8, 16 or 32")
+            .on_press(move |_| {
+                let next = match monitor_rows_state.get() {
+                    8 => 16u32,
+                    16 => 32u32,
+                    _ => 8u32,
+                };
+                monitor_rows_state.set(next);
+                monitor_rows_status.set(format!("MIDI MONITOR ROWS: {next}"));
+            });
         let monitor_core = self.core.clone();
         let monitor_status = self.midi_status.clone();
         let monitor_clear = ButtonView::new("CLEAR MONITOR")
             .action_id("midi.monitor_clear")
             .secondary()
+            .content(
+                View::HStack(vec![
+                    icons::sized_icon("delete", 14),
+                    View::Text("CLEAR".to_owned()),
+                ])
+                .padding(7),
+            )
             .tooltip("Clear the captured MIDI monitor events")
             .on_press(move |_| {
                 let Some(core) = &monitor_core else {
@@ -349,6 +392,7 @@ impl HirariAmeApp {
             View::Spacer,
             monitor_filter_button.into(),
             monitor_capture_button.into(),
+            monitor_rows_button.into(),
             monitor_export_button.into(),
             monitor_export_json_button.into(),
             monitor_clear.into(),

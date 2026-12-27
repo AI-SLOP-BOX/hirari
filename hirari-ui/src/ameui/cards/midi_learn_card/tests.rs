@@ -421,6 +421,43 @@
     }
 
     #[test]
+    fn midi_monitor_rows_button_cycles_visibility_and_reports() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                app.workspace_screen.set("MIDI".to_owned());
+                app.show_genesis.set(false);
+                app.show_midi.set(true);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1800,
+                    },
+                )
+                .unwrap();
+                assert_eq!(harness.app().midi_monitor_rows.get(), 8);
+                for (expected, label) in [(16u32, 16), (32, 32), (8, 8)] {
+                    let button = harness
+                        .find_button_by_action("midi.monitor_rows")
+                        .expect("ROWS button must paint");
+                    assert!(harness.click_button(button).unwrap());
+                    harness.refresh().unwrap();
+                    assert_eq!(harness.app().midi_monitor_rows.get(), expected);
+                    assert_eq!(
+                        harness.app().midi_status.get(),
+                        format!("MIDI MONITOR ROWS: {label}")
+                    );
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
     fn midi_monitor_capture_button_pauses_and_resumes_core_recording() {
         std::thread::Builder::new()
             .stack_size(8 * 1024 * 1024)

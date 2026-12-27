@@ -88,6 +88,64 @@ mod tests {
     }
 
     #[test]
+    fn render_midi_workspace_png_when_requested() {
+        let Ok(output) = std::env::var("HIRARI_MIDI_SHOT") else {
+            return;
+        };
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let _config_env = crate::ui_shared::preferences::IsolatedConfigEnv::enter("midi-shot");
+                let context = ame_ui::app::StateContext::default();
+                let mut app = crate::ameui::create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                assert!(core.apply_audio_config(48_000, 512));
+                let track = core.add_midi_track();
+                assert_ne!(track, 0);
+                for (pitch, velocity, beat, length) in [
+                    (60u8, 96u8, 0.0f64, 0.5f64),
+                    (64, 110, 0.5, 0.5),
+                    (67, 88, 1.0, 0.75),
+                    (72, 120, 1.5, 0.25),
+                    (60, 80, 2.0, 1.0),
+                ] {
+                    let start = core.beats_to_samples(beat);
+                    let end = core.beats_to_samples(beat + length);
+                    core.set_midi_note(track, pitch, velocity, start, end - start);
+                }
+                assert!(core.push_midi_monitor_event(1_000, 0x90, 60, 100));
+                assert!(core.push_midi_monitor_event(1_100, 0xb0, 1, 64));
+                assert!(core.push_midi_monitor_event(1_200, 0x80, 60, 0));
+                app.show_genesis.set(false);
+                app.workspace_screen.set("MIDI".to_owned());
+                app.screen_fade_from.set("MIDI".to_owned());
+                app.screen_fade.set(1.0);
+                app.show_midi.set(true);
+                app.show_midi_modifiers.set(true);
+                app.piano_track.set(track);
+                app.arrange_snap_division.set(4.0);
+                app.refresh_arrange_state(&core);
+                app.selected_note.set(Some(1));
+                app.selected_notes.set(vec![2, 3]);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1400,
+                    },
+                )
+                .expect("midi shot harness must build");
+                let _ = harness.advance_time_by(std::time::Duration::from_millis(120));
+                harness
+                    .render_frame_png(std::path::Path::new(&output))
+                    .expect("midi shot render must succeed");
+            })
+            .expect("spawn midi shot")
+            .join()
+            .expect("midi shot thread must not panic");
+    }
+
+    #[test]
     fn render_shell_png_when_requested() {
         if std::env::var("HIRARI_SHOT").is_err() {
             return;

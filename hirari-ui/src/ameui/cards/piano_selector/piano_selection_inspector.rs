@@ -6,12 +6,47 @@ const INSPECTOR_NOTE_NAMES: [&str; 12] = [
     "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
 ];
 
+fn compact_beats(value: f32) -> String {
+    let text = format!("{value:.2}");
+    match text.strip_prefix("0.") {
+        Some(rest) => format!(".{rest}"),
+        None => text,
+    }
+}
+
 fn inspector_note_name(pitch: u8) -> String {
     format!(
         "{}{}",
         INSPECTOR_NOTE_NAMES[(pitch % 12) as usize],
         i32::from(pitch) / 12 - 1
     )
+}
+
+/// Splits the inspector summary at ` · ` boundaries into short caption
+/// chunks so AmeUI's caption wrap width never ellipsizes the line.
+pub(in crate::ameui) fn piano_selection_summary_chunks(summary: &str) -> Vec<String> {
+    const MAX_CHUNK_CHARS: usize = 34;
+    if summary.chars().count() <= MAX_CHUNK_CHARS {
+        return vec![summary.to_owned()];
+    }
+    let mut chunks: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for (index, part) in summary.split(" · ").enumerate() {
+        let piece = if index == 0 {
+            part.to_owned()
+        } else {
+            format!(" · {part}")
+        };
+        if !current.is_empty() && current.chars().count() + piece.chars().count() > MAX_CHUNK_CHARS
+        {
+            chunks.push(std::mem::take(&mut current));
+        }
+        current.push_str(&piece);
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
 }
 
 pub(in crate::ameui) fn piano_selection_summary(
@@ -29,7 +64,7 @@ pub(in crate::ameui) fn piano_selection_summary(
     indexes.sort_unstable();
     indexes.dedup();
     if indexes.is_empty() {
-        return "SEL NONE · SELECT NOTES TO EDIT".to_owned();
+        return "SEL NONE".to_owned();
     }
     let mut on_track = 0usize;
     let mut skipped = 0usize;
@@ -60,7 +95,7 @@ pub(in crate::ameui) fn piano_selection_summary(
         max_end = max_end.max(start + length);
     }
     if on_track == 0 {
-        return format!("SEL {skipped} OFF-TRACK NOTE(S) SKIPPED");
+        return format!("SEL {skipped} OFF-TRACK");
     }
     let pitch_range = if min_pitch == max_pitch {
         inspector_note_name(min_pitch)
@@ -72,17 +107,14 @@ pub(in crate::ameui) fn piano_selection_summary(
         )
     };
     let mut parts = vec![
-        format!(
-            "SEL {on_track} NOTE{}",
-            if on_track == 1 { "" } else { "S" }
-        ),
-        format!("PITCH {pitch_range}"),
+        format!("SEL {on_track}"),
+        pitch_range,
         format!("VEL {min_velocity}–{max_velocity}"),
-        format!("LEN {min_length:.2}–{max_length:.2} BEAT"),
-        format!("TIME {min_start:.2}–{max_end:.2} BEAT"),
+        format!("LEN {}–{}b", compact_beats(min_length), compact_beats(max_length)),
+        format!("T {}–{}b", compact_beats(min_start), compact_beats(max_end)),
     ];
     if skipped > 0 {
-        parts.push(format!("{skipped} OFF-TRACK"));
+        parts.push(format!("{skipped} OFF"));
     }
     parts.join(" · ")
 }
@@ -99,22 +131,24 @@ mod selection_inspector_tests {
             (9, 72, 127, 2.0, 0.25),
         ];
         let summary = piano_selection_summary(&notes, 7, Some(0), &[1, 2]);
-        assert!(summary.contains("SEL 2 NOTES"), "{summary}");
-        assert!(summary.contains("PITCH C4–E4"), "{summary}");
+        assert!(summary.contains("SEL 2 ·"), "{summary}");
+        assert!(summary.contains("C4–E4"), "{summary}");
         assert!(summary.contains("VEL 80–100"), "{summary}");
-        assert!(summary.contains("LEN 0.25–0.50 BEAT"), "{summary}");
-        assert!(summary.contains("TIME 0.00–1.50 BEAT"), "{summary}");
-        assert!(summary.contains("1 OFF-TRACK"), "{summary}");
-        assert_eq!(
-            piano_selection_summary(&notes, 7, None, &[]),
-            "SEL NONE · SELECT NOTES TO EDIT"
-        );
+        assert!(summary.contains("LEN .25–.50b"), "{summary}");
+        assert!(summary.contains("T .00–1.50b"), "{summary}");
+        assert!(summary.contains("1 OFF"), "{summary}");
+        assert!(summary.chars().count() <= 64, "summary too long: {summary}");
+        assert_eq!(piano_selection_summary(&notes, 7, None, &[]), "SEL NONE");
         assert_eq!(
             piano_selection_summary(&notes, 7, Some(2), &[]),
-            "SEL 1 OFF-TRACK NOTE(S) SKIPPED"
+            "SEL 1 OFF-TRACK"
         );
         let single = piano_selection_summary(&notes, 7, Some(0), &[]);
-        assert!(single.contains("SEL 1 NOTE ·"), "{single}");
-        assert!(single.contains("PITCH C4"), "{single}");
+        assert!(single.starts_with("SEL 1 · C4"), "{single}");
+        let chunks = piano_selection_summary_chunks(&summary);
+        assert!(chunks.len() >= 2, "{chunks:?}");
+        assert_eq!(chunks.join(""), summary);
+        assert!(chunks.iter().all(|chunk| chunk.chars().count() <= 34), "{chunks:?}");
+        assert_eq!(piano_selection_summary_chunks("SEL NONE"), vec!["SEL NONE"]);
     }
 }
