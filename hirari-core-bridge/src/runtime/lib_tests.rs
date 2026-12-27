@@ -15,6 +15,7 @@ include!("lib_tests_midi_monitor.rs");
 include!("lib_tests_midi_humanize_selection.rs");
 include!("lib_tests_midi_edge_quantize.rs");
 include!("lib_tests_midi_key_detection.rs");
+include!("lib_tests_audio_key_detection.rs");
 include!("lib_tests_midi_expression.rs");
 include!("lib_tests_composition.rs");
 include!("lib_tests_rendering.rs");

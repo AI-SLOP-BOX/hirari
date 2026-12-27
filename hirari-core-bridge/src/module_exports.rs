@@ -497,6 +497,9 @@ pub mod signalsmith_fft;
 pub mod silence_detector;
 #[path = "analysis/tempo_detection.rs"]
 pub mod tempo_detection;
+
+#[path = "analysis/audio_key_detection.rs"]
+pub mod audio_key_detection;
 #[path = "regions/slicing.rs"]
 pub mod slicing;
 #[path = "support/smart.rs"]

@@ -366,6 +366,46 @@ impl HirariAmeApp {
                     let next_scale = (core.tonal_scale_type().min(10) + 1) % 11;
                     apply_tonal_scale(core, root, next_scale, &key_scale_status);
                 });
+        let key_detect_core = self.core.clone();
+        let key_detect_clip = self.selected_clip.clone();
+        let key_detect_status = self.status.clone();
+        let key_detect_button = ButtonView::new("DETECT KEY")
+            .action_id("tempo.key_detect")
+            .secondary()
+            .tooltip("Detect the key from the selected audio clip and apply it")
+            .on_press(move |_| {
+                let Some(core) = &key_detect_core else {
+                    key_detect_status.set("KEY DETECT FAILED: engine_unavailable".to_owned());
+                    return;
+                };
+                let Some((track_id, clip_id)) = key_detect_clip
+                    .get()
+                    .filter(|&(track_id, clip_id)| track_id > 0 && clip_id > 0)
+                else {
+                    key_detect_status.set("NO CLIP SELECTED FOR KEY DETECT".to_owned());
+                    return;
+                };
+                let response = core.detect_region_key_json(track_id, clip_id as u32, false);
+                let parsed: serde_json::Value = serde_json::from_str(&response).unwrap_or_default();
+                if parsed["ok"].as_bool() != Some(true) {
+                    let code = parsed["code"].as_str().unwrap_or("failed");
+                    key_detect_status.set(format!("KEY DETECT FAILED: {code}"));
+                    return;
+                }
+                let root = parsed["root"].as_i64().unwrap_or(0).clamp(0, 11) as i32;
+                let scale = parsed["scale_type"].as_u64().unwrap_or(0).min(10) as u32;
+                let confidence = parsed["confidence"].as_f64().unwrap_or(0.0);
+                if apply_tonal_scale(core, root, scale, &key_detect_status) {
+                    key_detect_status.set(format!(
+                        "KEY DETECTED {} {} ({:.0}%)",
+                        KEY_ROOT_NAMES[root as usize],
+                        KEY_SCALE_NAMES[scale as usize],
+                        confidence * 100.0
+                    ));
+                } else {
+                    key_detect_status.set("KEY DETECT FAILED: key_apply_failed".to_owned());
+                }
+            });
         let mut card_children: Vec<View> = vec![
             View::HStack(vec![
                 icon("meter"),
@@ -405,6 +445,7 @@ impl HirariAmeApp {
                 )),
                 key_root_button.into(),
                 key_scale_button.into(),
+                key_detect_button.into(),
             ]),
             View::grid(
                 3,

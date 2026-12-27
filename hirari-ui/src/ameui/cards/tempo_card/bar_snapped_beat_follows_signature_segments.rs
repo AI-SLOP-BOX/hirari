@@ -455,6 +455,101 @@ mod tests {
         assert_eq!(applied["ok"], true);
     }
 
+    fn write_key_test_wav(path: &std::path::Path, sample_rate: u32, frames: u32, midi_notes: &[u32]) {
+        let mut wav = Vec::with_capacity(44 + frames as usize * 4);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + frames * 4).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&(sample_rate * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(frames * 4).to_le_bytes());
+        for i in 0..frames {
+            let t = f64::from(i) / f64::from(sample_rate);
+            let mut value = 0.0f64;
+            for &midi in midi_notes {
+                let frequency = 440.0 * 2.0f64.powf((midi as f64 - 69.0) / 12.0);
+                value += (2.0 * std::f64::consts::PI * frequency * t).sin();
+            }
+            let sample = (value / midi_notes.len().max(1) as f64 * 0.4) as f32;
+            let pcm = (sample.clamp(-1.0, 1.0) * 32_767.0) as i16;
+            wav.extend_from_slice(&pcm.to_le_bytes());
+            wav.extend_from_slice(&pcm.to_le_bytes());
+        }
+        std::fs::write(path, &wav).expect("key fixture wav must be writable");
+    }
+
+    #[test]
+    fn tempo_key_detect_applies_audio_key_and_reports_missing_clip() {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        app.workspace_screen.set("PROJECT".to_owned());
+        app.show_genesis.set(false);
+        app.selected_clip.set(None);
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1240,
+                height: 1400,
+            },
+        )
+        .unwrap();
+        let button = harness
+            .find_button_by_action("tempo.key_detect")
+            .expect("key detect button must paint");
+        harness.app().selected_clip.set(None);
+        assert!(harness.click_button(button).unwrap());
+        assert_eq!(
+            harness.app().status.get(),
+            "NO CLIP SELECTED FOR KEY DETECT"
+        );
+
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        let path = std::env::temp_dir().join(format!(
+            "hirari-ui-region-key-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        write_key_test_wav(&path, 48_000, 72_000, &[60, 64, 67]);
+        assert!(core.add_region(track, path.to_str().unwrap(), 0.0));
+        let layout: serde_json::Value =
+            serde_json::from_str(&core.get_project_layout_json()).expect("layout json");
+        let region_id = layout
+            .as_array()
+            .and_then(|tracks| {
+                tracks
+                    .iter()
+                    .find(|candidate| candidate["id"].as_u64() == Some(u64::from(track)))
+            })
+            .and_then(|track| track["regions"].as_array())
+            .and_then(|regions| regions.first())
+            .and_then(|region| region["id"].as_u64())
+            .expect("region id") as i32;
+        harness
+            .app()
+            .selected_clip
+            .set(Some((track, region_id)));
+        let button = harness
+            .find_button_by_action("tempo.key_detect")
+            .expect("key detect button must repaint");
+        assert!(harness.click_button(button).unwrap());
+        let status = harness.app().status.get();
+        assert!(status.starts_with("KEY DETECTED C Major"), "{status}");
+        assert_eq!(core.tonal_root(), 0);
+        assert_eq!(core.tonal_scale_type(), 0);
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn key_signature_label_derives_from_the_cycler_state() {
         assert_eq!(key_signature_label(0, 0), "none");
