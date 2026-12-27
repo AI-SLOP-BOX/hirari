@@ -478,3 +478,84 @@ fn octave_transpose_buttons_move_selected_notes_and_undo() {
         .join()
         .unwrap();
 }
+
+#[test]
+fn dedupe_button_deletes_duplicate_notes_clears_selection_and_undoes() {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let (mut app, core, track) = seeded_transform_app();
+            let mut contracts: Vec<hirari_core_bridge::project_contracts::MidiNoteContract> =
+                serde_json::from_str(&core.midi_notes_json()).expect("seed notes json");
+            let mut duplicate = contracts
+                .iter()
+                .find(|note| note.track_id == track && note.pitch == 60)
+                .expect("seeded pitch 60 note")
+                .clone();
+            let original_length = duplicate.length_samples;
+            duplicate.length_samples = (original_length / 2).max(1);
+            duplicate.velocity = 90;
+            contracts.push(duplicate);
+            assert!(core.replace_midi_note_contracts(contracts, true));
+            app.refresh_arrange_state(&core);
+            app.selected_note.set(Some(0));
+            app.selected_notes
+                .set((1..app.piano_notes.get().len()).collect());
+            assert_eq!(app.piano_notes.get().len(), 4);
+            let mut harness = ame_ui::testing::UiTestHarness::new(
+                app,
+                ame_ui::app::Viewport {
+                    width: 1600,
+                    height: 1200,
+                },
+            )
+            .unwrap();
+            let button = harness
+                .find_button_by_action("piano.delete_selection_doubles")
+                .expect("dedupe button must paint");
+            assert!(harness.click_button(button).unwrap());
+            harness.refresh().unwrap();
+            assert_eq!(
+                harness.app().status.get(),
+                "DUPLICATE NOTES DELETED: 1"
+            );
+            assert_eq!(harness.app().selected_note.get(), None);
+            assert!(harness.app().selected_notes.get().is_empty());
+            let kept: Vec<(u8, u64, u64, u8)> = {
+                let notes = harness.app().piano_notes.get();
+                assert_eq!(notes.len(), 3);
+                let mut rows: Vec<(u8, u64, u64, u8)> = notes
+                    .iter()
+                    .map(|note| {
+                        (
+                            note.pitch,
+                            core.beats_to_samples(note.start_beat as f64),
+                            core.beats_to_samples((note.start_beat + note.length_beats) as f64),
+                            note.velocity,
+                        )
+                    })
+                    .collect();
+                rows.sort();
+                rows
+            };
+            assert!(kept.iter().any(|row| row.0 == 60 && row.3 == 100));
+            core.undo();
+            harness.app().refresh_arrange_state(&core);
+            harness.refresh().unwrap();
+            assert_eq!(harness.app().piano_notes.get().len(), 4);
+
+            harness.app().selected_note.set(None);
+            harness.app().selected_notes.set(Vec::new());
+            let button = harness
+                .find_button_by_action("piano.delete_selection_doubles")
+                .expect("dedupe button must still paint");
+            assert!(harness.click_button(button).unwrap());
+            assert_eq!(
+                harness.app().transport_feedback.get().as_deref(),
+                Some("No note selected")
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

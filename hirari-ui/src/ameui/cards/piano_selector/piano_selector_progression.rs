@@ -453,6 +453,7 @@
             Diminuendo,
             TransposeDown,
             TransposeUp,
+            DeleteDoubles,
         }
         for (label, action_id, tooltip, kind) in [
             (
@@ -521,6 +522,12 @@
                 "Transpose every selected note up an octave (clamped to 127, one undo entry)",
                 SelectionTransform::TransposeUp,
             ),
+            (
+                "DEDUPE",
+                "piano.delete_selection_doubles",
+                "Delete selected duplicate notes sharing pitch and start, keeping the longest then loudest (one undo entry)",
+                SelectionTransform::DeleteDoubles,
+            ),
         ] {
             let transform_core = self.core.clone();
             let transform_notes = self.piano_notes.clone();
@@ -558,6 +565,7 @@
                         transform_feedback.set(Some("No note selected".to_owned()));
                         return;
                     }
+                    let mut dedupe_removed = 0usize;
                     let applied = match kind {
                         SelectionTransform::Retrograde => {
                             core.retrograde_selected_notes(track_id, &indexes)
@@ -594,25 +602,33 @@
                         SelectionTransform::TransposeUp => {
                             core.transpose_selected_notes(track_id, &indexes, 12)
                         }
+                        SelectionTransform::DeleteDoubles => {
+                            dedupe_removed = core.delete_selected_double_notes(track_id, &indexes);
+                            dedupe_removed > 0
+                        }
                     };
                     if applied {
                         republish_notes_from_engine(core, &transform_notes);
-                        transform_status.set(
-                            match kind {
-                                SelectionTransform::Retrograde => "RETROGRADE APPLIED",
-                                SelectionTransform::InvertPitch => "PITCH INVERTED",
-                                SelectionTransform::DoubleLength => "LENGTH DOUBLED",
-                                SelectionTransform::HalveLength => "LENGTH HALVED",
-                                SelectionTransform::FixedLength => "FIXED LENGTH APPLIED",
-                                SelectionTransform::VelocityUp => "VELOCITY +10",
-                                SelectionTransform::VelocityDown => "VELOCITY -10",
-                                SelectionTransform::Crescendo => "CRESCENDO APPLIED",
-                                SelectionTransform::Diminuendo => "DIMINUENDO APPLIED",
-                                SelectionTransform::TransposeDown => "TRANSPOSED -12",
-                                SelectionTransform::TransposeUp => "TRANSPOSED +12",
+                        if matches!(kind, SelectionTransform::DeleteDoubles) {
+                            transform_selected.set(None);
+                            transform_multi.set(Vec::new());
+                        }
+                        transform_status.set(match kind {
+                            SelectionTransform::Retrograde => "RETROGRADE APPLIED".to_owned(),
+                            SelectionTransform::InvertPitch => "PITCH INVERTED".to_owned(),
+                            SelectionTransform::DoubleLength => "LENGTH DOUBLED".to_owned(),
+                            SelectionTransform::HalveLength => "LENGTH HALVED".to_owned(),
+                            SelectionTransform::FixedLength => "FIXED LENGTH APPLIED".to_owned(),
+                            SelectionTransform::VelocityUp => "VELOCITY +10".to_owned(),
+                            SelectionTransform::VelocityDown => "VELOCITY -10".to_owned(),
+                            SelectionTransform::Crescendo => "CRESCENDO APPLIED".to_owned(),
+                            SelectionTransform::Diminuendo => "DIMINUENDO APPLIED".to_owned(),
+                            SelectionTransform::TransposeDown => "TRANSPOSED -12".to_owned(),
+                            SelectionTransform::TransposeUp => "TRANSPOSED +12".to_owned(),
+                            SelectionTransform::DeleteDoubles => {
+                                format!("DUPLICATE NOTES DELETED: {dedupe_removed}")
                             }
-                            .to_owned(),
-                        );
+                        });
                     } else {
                         transform_feedback.set(Some(
                             match kind {
@@ -638,6 +654,9 @@
                                 SelectionTransform::TransposeDown
                                 | SelectionTransform::TransposeUp => {
                                     "No selected note on this track would change pitch"
+                                }
+                                SelectionTransform::DeleteDoubles => {
+                                    "No duplicate selected notes on this track"
                                 }
                             }
                             .to_owned(),

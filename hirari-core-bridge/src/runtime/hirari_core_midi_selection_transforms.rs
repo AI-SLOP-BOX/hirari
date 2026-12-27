@@ -322,4 +322,69 @@ impl HirariCore {
         applied && matched > 0
     }
 
+
+    /// Delete selected duplicate notes of `track_id` that share the same
+    /// pitch and start sample, in one undo step. Within each duplicate group
+    /// the longest note wins (ties broken by highest velocity, then earliest
+    /// canonical selection order); unselected notes and other tracks are
+    /// never evaluated or removed. Returns the number of notes removed: zero
+    /// (and no undo entry) when fewer than two resolved notes share a
+    /// pitch/start pair.
+    pub fn delete_selected_double_notes(&self, track_id: u32, note_indexes: &[usize]) -> usize {
+        if note_indexes.is_empty() {
+            return 0;
+        }
+        let removed = std::cell::Cell::new(0usize);
+        let applied = self.mutate_midi_note_contracts(true, |notes| {
+            let selected = Self::canonical_selected_track_notes(notes, track_id, note_indexes);
+            if selected.len() < 2 {
+                return false;
+            }
+            let mut groups: std::collections::HashMap<(u8, u64), Vec<usize>> =
+                std::collections::HashMap::new();
+            for storage in selected {
+                let key = (notes[storage].pitch, notes[storage].start_sample);
+                groups.entry(key).or_default().push(storage);
+            }
+            let mut remove: Vec<usize> = Vec::new();
+            for mut group in groups.into_values() {
+                if group.len() < 2 {
+                    continue;
+                }
+                let mut keep_position = 0usize;
+                for position in 1..group.len() {
+                    let candidate = &notes[group[position]];
+                    let kept = &notes[group[keep_position]];
+                    if candidate.length_samples > kept.length_samples
+                        || (candidate.length_samples == kept.length_samples
+                            && candidate.velocity > kept.velocity)
+                    {
+                        keep_position = position;
+                    }
+                }
+                let keep = group.swap_remove(keep_position);
+                for storage in group {
+                    if storage != keep {
+                        remove.push(storage);
+                    }
+                }
+            }
+            if remove.is_empty() {
+                return false;
+            }
+            remove.sort_unstable();
+            remove.dedup();
+            for &storage in remove.iter().rev() {
+                notes.remove(storage);
+            }
+            removed.set(remove.len());
+            true
+        });
+        if applied {
+            removed.get()
+        } else {
+            0
+        }
+    }
+
 }

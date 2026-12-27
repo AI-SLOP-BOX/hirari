@@ -666,3 +666,54 @@ fn transpose_selected_notes_clamps_and_records_one_undo() {
     assert!(!core.transpose_selected_notes(track_a, &[0], -12));
     assert_eq!(core.undo_depth(), depth_after);
 }
+
+#[test]
+fn delete_selected_double_notes_keeps_longest_then_loudest_in_one_undo() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core");
+    assert!(core.apply_audio_config(48_000, 1_024));
+    let track_a = core.add_midi_track();
+    let track_b = core.add_midi_track();
+    let contract = |track: u32, pitch: u8, start: u64, length: u64, velocity: u8| {
+        crate::project_contracts::MidiNoteContract {
+            velocity,
+            length_samples: length,
+            ..midi_contract(track, pitch, start, "")
+        }
+    };
+    let notes = vec![
+        contract(track_a, 60, 0, 1_000, 100),
+        contract(track_a, 60, 0, 2_000, 80),
+        contract(track_a, 60, 0, 2_000, 90),
+        contract(track_a, 62, 4_000, 500, 100),
+        contract(track_a, 62, 4_000, 500, 70),
+        contract(track_a, 64, 8_000, 1_000, 100),
+        contract(track_b, 60, 0, 1_000, 100),
+    ];
+    assert!(core.replace_midi_note_contracts(notes, true));
+    let before = core.scheduled_midi_notes.lock().unwrap().clone();
+    let depth = core.undo_depth();
+
+    assert_eq!(core.delete_selected_double_notes(track_a, &[]), 0);
+    assert_eq!(core.delete_selected_double_notes(track_a, &[0]), 0);
+    assert_eq!(core.undo_depth(), depth);
+
+    assert_eq!(core.delete_selected_double_notes(track_a, &[0, 1, 2, 3, 4]), 3);
+    assert_eq!(core.undo_depth(), depth + 1);
+    let after = core.scheduled_midi_notes.lock().unwrap().clone();
+    assert_eq!(after.len(), before.len() - 3);
+    assert!(after.iter().any(|note| note.track_id == track_a
+        && note.pitch == 60
+        && note.length_samples == 2_000
+        && note.velocity == 90));
+    assert!(!after.iter().any(|note| note.track_id == track_a
+        && note.pitch == 60
+        && note.length_samples == 1_000));
+    assert!(after
+        .iter()
+        .any(|note| note.track_id == track_a && note.pitch == 62 && note.velocity == 100));
+    assert!(after.iter().any(|note| note.track_id == track_a && note.pitch == 64));
+    assert!(after.iter().any(|note| note.track_id == track_b && note.pitch == 60));
+    core.undo();
+    assert_eq!(*core.scheduled_midi_notes.lock().unwrap(), before);
+}
