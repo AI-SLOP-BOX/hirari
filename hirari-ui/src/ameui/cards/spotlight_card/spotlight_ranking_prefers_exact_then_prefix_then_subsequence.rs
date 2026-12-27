@@ -474,6 +474,40 @@ mod tests {
     }
 
     #[test]
+    fn palette_reaches_midi_selection_transform_entries() {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        let track = core.add_midi_track();
+        assert_ne!(track, 0);
+        for (pitch, beat) in [(60u8, 0.0f64), (62, 1.0), (64, 2.0)] {
+            let start = core.beats_to_samples(beat);
+            let end = core.beats_to_samples(beat + 0.25);
+            core.set_midi_note(track, pitch, 100, start, end - start);
+        }
+        app.show_genesis.set(false);
+        app.workspace_screen.set("MIDI".to_owned());
+        app.piano_track.set(track);
+        app.refresh_arrange_state(&core);
+        app.selected_note.set(Some(0));
+        app.selected_notes.set(vec![1, 2]);
+        app.show_spectrum.set(false);
+        app.show_spotlight.set(true);
+        app.spotlight_query.set(String::new());
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1440,
+                height: 900,
+            },
+        )
+        .unwrap();
+        assert!(harness.type_text("retrograde").unwrap());
+        assert!(enter(&mut harness));
+        assert_eq!(harness.app().status.get(), "RETROGRADE APPLIED");
+    }
+
+    #[test]
     fn previews_spotlight_palette() {
         let Ok(output) = std::env::var("HIRARI_SPOTLIGHT_SHOT") else {
             return;

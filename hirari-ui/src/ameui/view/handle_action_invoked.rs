@@ -747,6 +747,10 @@ impl HirariAmeApp {
         return;
     }
     if matches!(action_id, "history.overlay.dismiss") { self.show_undo_history_overlay.set(false); return; }
+    if action_id.starts_with("edit.midi_transform.") {
+        self.midi_selection_transform_menu_action(action_id);
+        return;
+    }
     include!("handle_action_invoked_actions.rs")
     }
 

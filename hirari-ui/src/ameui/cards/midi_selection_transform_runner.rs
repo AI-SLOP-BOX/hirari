@@ -1,0 +1,232 @@
+//! Shared execution for the piano-roll selection transforms. Both the
+//! tool-row buttons and the Edit > MIDI Selection menu / command-palette
+//! entries call this single runner so the semantics, status text and
+//! refusal feedback never drift between GUI entry points.
+
+#[derive(Clone, Copy)]
+pub(in crate::ameui) enum MidiSelectionTransform {
+    Retrograde,
+    InvertPitch,
+    DoubleLength,
+    HalveLength,
+    FixedLength,
+    VelocityUp,
+    VelocityDown,
+    Crescendo,
+    Diminuendo,
+    TransposeDown,
+    TransposeUp,
+    DeleteDoubles,
+    ResetVelocity,
+    HumanizeSelection,
+    QuantizeStarts,
+    QuantizeEnds,
+    DuplicateSelection,
+}
+
+impl MidiSelectionTransform {
+    pub(in crate::ameui) fn menu_action_id(self) -> &'static str {
+        match self {
+            Self::Retrograde => "edit.midi_transform.retrograde",
+            Self::InvertPitch => "edit.midi_transform.invert_pitch",
+            Self::DoubleLength => "edit.midi_transform.length_double",
+            Self::HalveLength => "edit.midi_transform.length_halve",
+            Self::FixedLength => "edit.midi_transform.length_fixed",
+            Self::VelocityUp => "edit.midi_transform.velocity_up",
+            Self::VelocityDown => "edit.midi_transform.velocity_down",
+            Self::Crescendo => "edit.midi_transform.crescendo",
+            Self::Diminuendo => "edit.midi_transform.diminuendo",
+            Self::TransposeDown => "edit.midi_transform.octave_down",
+            Self::TransposeUp => "edit.midi_transform.octave_up",
+            Self::DeleteDoubles => "edit.midi_transform.delete_doubles",
+            Self::ResetVelocity => "edit.midi_transform.reset_velocity",
+            Self::HumanizeSelection => "edit.midi_transform.humanize",
+            Self::QuantizeStarts => "edit.midi_transform.quantize_starts",
+            Self::QuantizeEnds => "edit.midi_transform.quantize_ends",
+            Self::DuplicateSelection => "edit.midi_transform.duplicate",
+        }
+    }
+
+    pub(in crate::ameui) fn from_menu_action_id(action_id: &str) -> Option<Self> {
+        Some(match action_id {
+            "edit.midi_transform.retrograde" => Self::Retrograde,
+            "edit.midi_transform.invert_pitch" => Self::InvertPitch,
+            "edit.midi_transform.length_double" => Self::DoubleLength,
+            "edit.midi_transform.length_halve" => Self::HalveLength,
+            "edit.midi_transform.length_fixed" => Self::FixedLength,
+            "edit.midi_transform.velocity_up" => Self::VelocityUp,
+            "edit.midi_transform.velocity_down" => Self::VelocityDown,
+            "edit.midi_transform.crescendo" => Self::Crescendo,
+            "edit.midi_transform.diminuendo" => Self::Diminuendo,
+            "edit.midi_transform.octave_down" => Self::TransposeDown,
+            "edit.midi_transform.octave_up" => Self::TransposeUp,
+            "edit.midi_transform.delete_doubles" => Self::DeleteDoubles,
+            "edit.midi_transform.reset_velocity" => Self::ResetVelocity,
+            "edit.midi_transform.humanize" => Self::HumanizeSelection,
+            "edit.midi_transform.quantize_starts" => Self::QuantizeStarts,
+            "edit.midi_transform.quantize_ends" => Self::QuantizeEnds,
+            "edit.midi_transform.duplicate" => Self::DuplicateSelection,
+            _ => return None,
+        })
+    }
+}
+
+pub(in crate::ameui) struct MidiSelectionTransformOutcome {
+    pub status: String,
+    pub clear_selection: bool,
+}
+
+fn applied(
+    ok: bool,
+    status: &str,
+    feedback: &'static str,
+) -> Result<MidiSelectionTransformOutcome, &'static str> {
+    if ok {
+        Ok(MidiSelectionTransformOutcome {
+            status: status.to_owned(),
+            clear_selection: false,
+        })
+    } else {
+        Err(feedback)
+    }
+}
+
+pub(in crate::ameui) fn run_midi_selection_transform(
+    core: &hirari_core_bridge::HirariCore,
+    track_id: u32,
+    indexes: &[usize],
+    snap_division: f32,
+    kind: MidiSelectionTransform,
+) -> Result<MidiSelectionTransformOutcome, &'static str> {
+    let step_beats = 4.0 / f64::from(snap_division.max(1.0));
+    match kind {
+        MidiSelectionTransform::Retrograde => applied(
+            core.retrograde_selected_notes(track_id, indexes),
+            "RETROGRADE APPLIED",
+            "Retrograde needs 2+ selected notes on this track with a non-symmetric span",
+        ),
+        MidiSelectionTransform::InvertPitch => applied(
+            core.invert_selected_notes_pitch(track_id, indexes),
+            "PITCH INVERTED",
+            "Invert needs 2+ selected notes with different pitches on this track",
+        ),
+        MidiSelectionTransform::DoubleLength => applied(
+            core.scale_selected_notes_length(track_id, indexes, 2, 1),
+            "LENGTH DOUBLED",
+            "No selected note on this track would change length",
+        ),
+        MidiSelectionTransform::HalveLength => applied(
+            core.scale_selected_notes_length(track_id, indexes, 1, 2),
+            "LENGTH HALVED",
+            "No selected note on this track would change length",
+        ),
+        MidiSelectionTransform::FixedLength => {
+            let length_samples = core.beats_to_samples(step_beats).max(1);
+            applied(
+                core.set_selected_notes_length(track_id, indexes, length_samples),
+                "FIXED LENGTH APPLIED",
+                "No selected note on this track would change length",
+            )
+        }
+        MidiSelectionTransform::VelocityUp => applied(
+            core.nudge_selected_notes_velocity(track_id, indexes, 10),
+            "VELOCITY +10",
+            "No selected note on this track would change velocity",
+        ),
+        MidiSelectionTransform::VelocityDown => applied(
+            core.nudge_selected_notes_velocity(track_id, indexes, -10),
+            "VELOCITY -10",
+            "No selected note on this track would change velocity",
+        ),
+        MidiSelectionTransform::Crescendo => applied(
+            core.ramp_selected_notes_velocity(track_id, indexes, 40, 120),
+            "CRESCENDO APPLIED",
+            "Crescendo/Diminuendo needs 2+ selected notes on this track whose velocities would change",
+        ),
+        MidiSelectionTransform::Diminuendo => applied(
+            core.ramp_selected_notes_velocity(track_id, indexes, 120, 40),
+            "DIMINUENDO APPLIED",
+            "Crescendo/Diminuendo needs 2+ selected notes on this track whose velocities would change",
+        ),
+        MidiSelectionTransform::TransposeDown => applied(
+            core.transpose_selected_notes(track_id, indexes, -12),
+            "TRANSPOSED -12",
+            "No selected note on this track would change pitch",
+        ),
+        MidiSelectionTransform::TransposeUp => applied(
+            core.transpose_selected_notes(track_id, indexes, 12),
+            "TRANSPOSED +12",
+            "No selected note on this track would change pitch",
+        ),
+        MidiSelectionTransform::DeleteDoubles => {
+            let removed = core.delete_selected_double_notes(track_id, indexes);
+            if removed > 0 {
+                Ok(MidiSelectionTransformOutcome {
+                    status: format!("DUPLICATE NOTES DELETED: {removed}"),
+                    clear_selection: true,
+                })
+            } else {
+                Err("No duplicate selected notes on this track")
+            }
+        }
+        MidiSelectionTransform::ResetVelocity => applied(
+            core.set_selected_notes_velocity(track_id, indexes, 100),
+            "VELOCITY RESET TO 100",
+            "No selected note on this track would change velocity",
+        ),
+        MidiSelectionTransform::HumanizeSelection => {
+            let timing = core.beats_to_samples(0.01).max(1);
+            let seed = u64::from(track_id) * 131 + indexes.len() as u64;
+            let changed = core.humanize_selected_notes(track_id, indexes, timing, 3, seed);
+            if changed > 0 {
+                Ok(MidiSelectionTransformOutcome {
+                    status: format!("{changed} NOTES HUMANIZED"),
+                    clear_selection: false,
+                })
+            } else {
+                Err("No selected note on this track would change timing or velocity")
+            }
+        }
+        MidiSelectionTransform::QuantizeStarts => {
+            let grid = core.beats_to_samples(step_beats).max(1);
+            let changed = core.quantize_selected_notes_starts(track_id, indexes, grid);
+            if changed > 0 {
+                Ok(MidiSelectionTransformOutcome {
+                    status: format!("{changed} NOTE STARTS QUANTIZED"),
+                    clear_selection: false,
+                })
+            } else {
+                Err("No selected note on this track would change")
+            }
+        }
+        MidiSelectionTransform::QuantizeEnds => {
+            let grid = core.beats_to_samples(step_beats).max(1);
+            let min_length = core
+                .beats_to_samples(f64::from(
+                    crate::ameui::shell::draw_piano::PIANO_SPLIT_MIN_BEATS,
+                ))
+                .max(1);
+            let changed = core.quantize_selected_notes_ends(track_id, indexes, grid, min_length);
+            if changed > 0 {
+                Ok(MidiSelectionTransformOutcome {
+                    status: format!("{changed} NOTE ENDS QUANTIZED"),
+                    clear_selection: false,
+                })
+            } else {
+                Err("No selected note on this track would change")
+            }
+        }
+        MidiSelectionTransform::DuplicateSelection => {
+            let offset = core.beats_to_samples(step_beats).max(1);
+            let copied = core.duplicate_selected_notes(track_id, indexes, offset);
+            if copied > 0 {
+                Ok(MidiSelectionTransformOutcome {
+                    status: format!("{copied} NOTES DUPLICATED"),
+                    clear_selection: true,
+                })
+            } else {
+                Err("No selected note on this track would change")
+            }
+        }
+    }
+}

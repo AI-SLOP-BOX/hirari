@@ -624,6 +624,7 @@ include!("toggle_workspace_panel_keyboard.rs");
 include!("delete_automation_point_at_playhead_action.rs");
 include!("move_selected_auto_points_to_playhead_keyboard.rs");
 include!("humanize_selected_notes_keyboard.rs");
+include!("midi_selection_transform_menu_action.rs");
 include!("duplicate_selected_notes_to_playhead_keyboard.rs");
 include!("move_selected_clips_to_playhead_action.rs");
 include!("trim_selected_clips_to_cycle_action.rs");

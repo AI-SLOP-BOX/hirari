@@ -91,6 +91,34 @@ impl HirariAmeApp {
                 "Quantize Selected Note Ends  Ctrl+Shift+Q",
             )
             .disabled(snapshot.arrange_locked || !snapshot.has_midi_selection),
+            Item::submenu(
+                "MIDI Selection",
+                [
+                    ("edit.midi_transform.retrograde", "Retrograde Selection"),
+                    ("edit.midi_transform.invert_pitch", "Invert Pitch Contour"),
+                    ("edit.midi_transform.length_double", "Double Note Length"),
+                    ("edit.midi_transform.length_halve", "Halve Note Length"),
+                    ("edit.midi_transform.length_fixed", "Fixed Note Length"),
+                    ("edit.midi_transform.velocity_up", "Velocity +10"),
+                    ("edit.midi_transform.velocity_down", "Velocity -10"),
+                    ("edit.midi_transform.crescendo", "Velocity Crescendo 40 to 120"),
+                    ("edit.midi_transform.diminuendo", "Velocity Diminuendo 120 to 40"),
+                    ("edit.midi_transform.octave_down", "Transpose Octave Down"),
+                    ("edit.midi_transform.octave_up", "Transpose Octave Up"),
+                    ("edit.midi_transform.delete_doubles", "Delete Duplicate Notes"),
+                    ("edit.midi_transform.reset_velocity", "Reset Velocity to 100"),
+                    ("edit.midi_transform.humanize", "Humanize Selected Notes"),
+                    ("edit.midi_transform.quantize_starts", "Quantize Note Starts to Grid"),
+                    ("edit.midi_transform.quantize_ends", "Quantize Note Ends to Grid"),
+                    ("edit.midi_transform.duplicate", "Duplicate Notes One Grid Step"),
+                ]
+                .into_iter()
+                .map(|(id, label)| {
+                    item(id, label)
+                        .disabled(snapshot.arrange_locked || !snapshot.has_midi_selection)
+                })
+                .collect(),
+            ),
             item(
                 "edit.apply_chord_follow_selection",
                 "Apply Chord Follow to Selected Notes",

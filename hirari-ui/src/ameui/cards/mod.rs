@@ -18,6 +18,7 @@ mod insights_card;
 pub(in crate::ameui) mod markers_card;
 mod master_card;
 mod midi_learn_card;
+pub(in crate::ameui) mod midi_selection_transform_runner;
 mod midi_modifiers_card;
 mod mixer_snapshots;
 pub(crate) mod mixer_strips;
