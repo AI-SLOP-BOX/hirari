@@ -496,4 +496,106 @@ impl HirariCore {
         }
     }
 
+
+    /// Snap the start of every selected note of `track_id` to the nearest
+    /// multiple of `grid_samples` (round half up), in one undo step. Starts
+    /// never move below zero; unselected notes and other tracks are
+    /// untouched. Returns the number of changed notes: zero (and no undo)
+    /// for a zero grid, an empty/resolved-empty selection, or notes already
+    /// on the grid.
+    pub fn quantize_selected_notes_starts(
+        &self,
+        track_id: u32,
+        note_indexes: &[usize],
+        grid_samples: u64,
+    ) -> usize {
+        if note_indexes.is_empty() || grid_samples == 0 {
+            return 0;
+        }
+        let changed = std::cell::Cell::new(0usize);
+        let applied = self.mutate_midi_note_contracts(true, |notes| {
+            let selected = Self::canonical_selected_track_notes(notes, track_id, note_indexes);
+            if selected.is_empty() {
+                return false;
+            }
+            let grid = u128::from(grid_samples);
+            let mut edits = Vec::with_capacity(selected.len());
+            for &storage in &selected {
+                let start = u128::from(notes[storage].start_sample);
+                let snapped = ((start + grid / 2) / grid) * grid;
+                let snapped = u64::try_from(snapped.min(u128::from(u64::MAX))).unwrap_or(u64::MAX);
+                edits.push((storage, snapped));
+            }
+            let mut local_changed = 0usize;
+            for (storage, snapped) in edits {
+                if notes[storage].start_sample != snapped {
+                    notes[storage].start_sample = snapped;
+                    local_changed += 1;
+                }
+            }
+            changed.set(local_changed);
+            local_changed > 0
+        });
+        if applied {
+            changed.get()
+        } else {
+            0
+        }
+    }
+
+    /// Snap the end of every selected note of `track_id` to the nearest
+    /// multiple of `grid_samples` (round half up) while keeping at least
+    /// `min_length_samples` from the note's start, in one undo step. Ends
+    /// never move before the start; invalid inputs (zero grid or zero
+    /// minimum length), empty/resolved-empty selections, and already-on-grid
+    /// selections record no undo. Returns the number of changed notes.
+    pub fn quantize_selected_notes_ends(
+        &self,
+        track_id: u32,
+        note_indexes: &[usize],
+        grid_samples: u64,
+        min_length_samples: u64,
+    ) -> usize {
+        if note_indexes.is_empty() || grid_samples == 0 || min_length_samples == 0 {
+            return 0;
+        }
+        let changed = std::cell::Cell::new(0usize);
+        let applied = self.mutate_midi_note_contracts(true, |notes| {
+            let selected = Self::canonical_selected_track_notes(notes, track_id, note_indexes);
+            if selected.is_empty() {
+                return false;
+            }
+            let grid = u128::from(grid_samples);
+            let mut edits = Vec::with_capacity(selected.len());
+            for &storage in &selected {
+                let note = &notes[storage];
+                let Some(end) = note.start_sample.checked_add(note.length_samples) else {
+                    return false;
+                };
+                let Some(floor_end) = note.start_sample.checked_add(min_length_samples) else {
+                    return false;
+                };
+                let snapped = ((u128::from(end) + grid / 2) / grid) * grid;
+                let snapped = u128::from(floor_end).max(snapped);
+                let snapped = u64::try_from(snapped.min(u128::from(u64::MAX))).unwrap_or(u64::MAX);
+                let length = snapped.saturating_sub(note.start_sample);
+                edits.push((storage, length));
+            }
+            let mut local_changed = 0usize;
+            for (storage, length) in edits {
+                if notes[storage].length_samples != length {
+                    notes[storage].length_samples = length;
+                    local_changed += 1;
+                }
+            }
+            changed.set(local_changed);
+            local_changed > 0
+        });
+        if applied {
+            changed.get()
+        } else {
+            0
+        }
+    }
+
 }

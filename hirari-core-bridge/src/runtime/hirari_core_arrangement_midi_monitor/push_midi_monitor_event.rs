@@ -30,6 +30,13 @@ impl HirariCore {
             m.clear();
         }
     }
+    pub fn midi_monitor_export_json(&self) -> String {
+        self.midi_monitor
+            .lock()
+            .ok()
+            .and_then(|monitor| monitor.export_json().ok())
+            .unwrap_or_else(|| "[]".to_owned())
+    }
     pub fn midi_monitor_export_csv(&self) -> String {
         self.midi_monitor
             .lock()

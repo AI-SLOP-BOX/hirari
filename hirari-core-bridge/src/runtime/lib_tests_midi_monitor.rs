@@ -63,3 +63,21 @@ fn monitor_export_csv_contains_header_and_captured_events() {
     core.clear_midi_monitor();
     assert_eq!(core.midi_monitor_export_csv(), "timestamp,status,data1,data2\n");
 }
+
+#[test]
+fn monitor_export_json_lists_captured_events_and_empties_to_array() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core");
+    assert_eq!(core.midi_monitor_export_json(), "[]");
+    assert!(core.push_midi_monitor_event(100, 0x90, 60, 100));
+    assert!(core.push_midi_monitor_event(200, 0xb0, 1, 127));
+    let events: serde_json::Value =
+        serde_json::from_str(&core.midi_monitor_export_json()).expect("export json");
+    let events = events.as_array().expect("event array");
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["timestamp"], 100);
+    assert_eq!(events[0]["status"], 0x90);
+    assert_eq!(events[0]["data1"], 60);
+    assert_eq!(events[0]["data2"], 100);
+    assert_eq!(events[1]["status"], 0xb0);
+}

@@ -724,19 +724,30 @@ impl HirariAmeApp {
         for outcome in drain_dialog_outcomes(&self.pending_midi_monitor_export) {
             match dialog_picked_path(outcome) {
                 Ok(Some(path)) => {
-                    let csv = core.midi_monitor_export_csv();
-                    match std::fs::write(&path, csv.as_bytes()) {
+                    let is_json = path
+                        .extension()
+                        .and_then(|extension| extension.to_str())
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("json"));
+                    let label = if is_json { "JSON" } else { "CSV" };
+                    let body = if is_json {
+                        core.midi_monitor_export_json()
+                    } else {
+                        core.midi_monitor_export_csv()
+                    };
+                    match std::fs::write(&path, body.as_bytes()) {
                         Ok(()) => {
-                            self.midi_status.set("MIDI MONITOR CSV SAVED".to_owned());
+                            self.midi_status
+                                .set(format!("MIDI MONITOR {label} SAVED"));
                             self.set_transport_feedback(format!(
-                                "MIDI MONITOR CSV SAVED: {}",
+                                "MIDI MONITOR {label} SAVED: {}",
                                 path.display()
                             ));
                         }
                         Err(error) => {
-                            self.midi_status.set("MIDI MONITOR CSV FAILED".to_owned());
+                            self.midi_status
+                                .set(format!("MIDI MONITOR {label} FAILED"));
                             self.set_transport_feedback(format!(
-                                "MIDI MONITOR CSV FAILED: {error}"
+                                "MIDI MONITOR {label} FAILED: {error}"
                             ));
                         }
                     }

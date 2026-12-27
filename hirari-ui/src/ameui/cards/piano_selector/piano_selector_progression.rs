@@ -456,6 +456,8 @@
             DeleteDoubles,
             ResetVelocity,
             HumanizeSelection,
+            QuantizeStarts,
+            QuantizeEnds,
         }
         for (label, action_id, tooltip, kind) in [
             (
@@ -542,6 +544,18 @@
                 "Apply deterministic timing and velocity humanization to selected notes (one undo entry)",
                 SelectionTransform::HumanizeSelection,
             ),
+            (
+                "Q-ALL",
+                "piano.quantize_selection_starts",
+                "Snap every selected note's start to the current grid (one undo entry)",
+                SelectionTransform::QuantizeStarts,
+            ),
+            (
+                "Q-END",
+                "piano.quantize_selection_ends",
+                "Snap every selected note's end to the current grid (one undo entry)",
+                SelectionTransform::QuantizeEnds,
+            ),
         ] {
             let transform_core = self.core.clone();
             let transform_notes = self.piano_notes.clone();
@@ -581,6 +595,7 @@
                     }
                     let mut dedupe_removed = 0usize;
                     let mut humanized_notes = 0usize;
+                    let mut quantized_notes = 0usize;
                     let applied = match kind {
                         SelectionTransform::Retrograde => {
                             core.retrograde_selected_notes(track_id, &indexes)
@@ -636,6 +651,29 @@
                             );
                             humanized_notes > 0
                         }
+                        SelectionTransform::QuantizeStarts => {
+                            let step_beats = 4.0 / f64::from(transform_snap.get().max(1.0));
+                            let grid = core.beats_to_samples(step_beats).max(1);
+                            quantized_notes =
+                                core.quantize_selected_notes_starts(track_id, &indexes, grid);
+                            quantized_notes > 0
+                        }
+                        SelectionTransform::QuantizeEnds => {
+                            let step_beats = 4.0 / f64::from(transform_snap.get().max(1.0));
+                            let grid = core.beats_to_samples(step_beats).max(1);
+                            let min_length = core
+                                .beats_to_samples(f64::from(
+                                    crate::ameui::shell::draw_piano::PIANO_SPLIT_MIN_BEATS,
+                                ))
+                                .max(1);
+                            quantized_notes = core.quantize_selected_notes_ends(
+                                track_id,
+                                &indexes,
+                                grid,
+                                min_length,
+                            );
+                            quantized_notes > 0
+                        }
                     };
                     if applied {
                         republish_notes_from_engine(core, &transform_notes);
@@ -663,6 +701,12 @@
                             }
                             SelectionTransform::HumanizeSelection => {
                                 format!("{humanized_notes} NOTES HUMANIZED")
+                            }
+                            SelectionTransform::QuantizeStarts => {
+                                format!("{quantized_notes} NOTE STARTS QUANTIZED")
+                            }
+                            SelectionTransform::QuantizeEnds => {
+                                format!("{quantized_notes} NOTE ENDS QUANTIZED")
                             }
                         });
                     } else {
@@ -697,6 +741,10 @@
                                 }
                                 SelectionTransform::HumanizeSelection => {
                                     "No selected note on this track would change timing or velocity"
+                                }
+                                SelectionTransform::QuantizeStarts
+                                | SelectionTransform::QuantizeEnds => {
+                                    "No selected note on this track would change"
                                 }
                             }
                             .to_owned(),

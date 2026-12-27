@@ -36,4 +36,5 @@ mod tests {
     include!("arpeggio_button_marks_and_clears_selected_notes_with_undo.rs");
     include!("split_button_skips_other_track_selection_and_retains_it_on_refusal.rs");
     include!("piano_selection_transform_buttons.rs");
+    include!("piano_quantize_selection_buttons.rs");
 }
