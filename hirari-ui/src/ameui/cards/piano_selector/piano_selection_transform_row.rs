@@ -201,6 +201,18 @@
                 "Trim the selected notes at the next note start so the track stays monophonic (one undo entry)",
                 MidiSelectionTransform::MakeMonophonic,
             ),
+            (
+                "STRUM+",
+                "piano.strum_selection_up",
+                "Spread the selected notes into an ascending strum of 1/16-beat steps (one undo entry)",
+                MidiSelectionTransform::StrumUp,
+            ),
+            (
+                "STRUM-",
+                "piano.strum_selection_down",
+                "Spread the selected notes into a descending strum of 1/16-beat steps (one undo entry)",
+                MidiSelectionTransform::StrumDown,
+            ),
         ] {
             let transform_core = self.core.clone();
             let transform_notes = self.piano_notes.clone();

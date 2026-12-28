@@ -38,6 +38,8 @@ pub(in crate::ameui) enum MidiSelectionTransform {
     DeleteMutedNotes,
     RepeatToCycle,
     MakeMonophonic,
+    StrumUp,
+    StrumDown,
 }
 
 impl MidiSelectionTransform {
@@ -76,6 +78,8 @@ impl MidiSelectionTransform {
             Self::DeleteMutedNotes => "edit.midi_transform.delete_muted_notes",
             Self::RepeatToCycle => "edit.midi_transform.repeat_to_cycle",
             Self::MakeMonophonic => "edit.midi_transform.make_monophonic",
+            Self::StrumUp => "edit.midi_transform.strum_up",
+            Self::StrumDown => "edit.midi_transform.strum_down",
         }
     }
 
@@ -119,6 +123,8 @@ impl MidiSelectionTransform {
             "edit.midi_transform.delete_muted_notes" => Self::DeleteMutedNotes,
             "edit.midi_transform.repeat_to_cycle" => Self::RepeatToCycle,
             "edit.midi_transform.make_monophonic" => Self::MakeMonophonic,
+            "edit.midi_transform.strum_up" => Self::StrumUp,
+            "edit.midi_transform.strum_down" => Self::StrumDown,
             _ => return None,
         })
     }
@@ -411,6 +417,22 @@ pub(in crate::ameui) fn run_midi_selection_transform(
                 })
             } else {
                 Err("No muted notes on this track")
+            }
+        }
+        MidiSelectionTransform::StrumUp | MidiSelectionTransform::StrumDown => {
+            let descending = matches!(kind, MidiSelectionTransform::StrumDown);
+            let spread = core.beats_to_samples(0.0625).max(1);
+            let moved = core.strum_selected_notes(track_id, indexes, spread, descending);
+            if moved > 0 {
+                Ok(MidiSelectionTransformOutcome {
+                    status: format!(
+                        "{moved} NOTES STRUMMED {}",
+                        if descending { "DOWN" } else { "UP" }
+                    ),
+                    clear_selection: false,
+                })
+            } else {
+                Err("Strum needs 2+ selected notes on this track")
             }
         }
         MidiSelectionTransform::MakeMonophonic => {

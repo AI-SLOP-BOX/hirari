@@ -222,6 +222,10 @@ mod tests {
         harness
             .resize(viewport)
             .expect("harness must accept the audit viewport");
+        // Keep the app's own viewport-height state in step with the audit
+        // viewport so tall (e.g. 1600x1400) captures fill the frame.
+        harness.app_mut().viewport_height.set(viewport.height);
+        let _ = harness.refresh();
         let out = std::env::var("HIRARI_SHOT").unwrap_or_else(|_| "/tmp/hirari-shot.png".into());
         // Optional cycle-brace probe: paint a requested loop range without
         // inventing an engine, so the brace can be audited in isolation.
