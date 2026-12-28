@@ -219,6 +219,24 @@
                 "Fill or trim the selected notes to the next note start on this track, any pitch (one undo entry)",
                 MidiSelectionTransform::LegatoMono,
             ),
+            (
+                "SPLIT:G",
+                "piano.split_selection_at_grid",
+                "Split the selected notes at every interior grid line (one undo entry)",
+                MidiSelectionTransform::SplitAtGrid,
+            ),
+            (
+                "DIV2",
+                "piano.divide_selection_by_2",
+                "Divide the selected notes into two equal ratchet pieces (one undo entry)",
+                MidiSelectionTransform::DivideBy2,
+            ),
+            (
+                "DIV4",
+                "piano.divide_selection_by_4",
+                "Divide the selected notes into four equal ratchet pieces (one undo entry)",
+                MidiSelectionTransform::DivideBy4,
+            ),
         ] {
             let transform_core = self.core.clone();
             let transform_notes = self.piano_notes.clone();
@@ -282,6 +300,7 @@
             let transform_button = if matches!(
                 kind,
                 MidiSelectionTransform::SplitAtPlayhead
+                    | MidiSelectionTransform::SplitAtGrid
                     | MidiSelectionTransform::ToggleMute
                     | MidiSelectionTransform::UnmuteAllNotes
                     | MidiSelectionTransform::DeleteMutedNotes
@@ -318,6 +337,7 @@
                 | MidiSelectionTransform::OverlapTrim
                 | MidiSelectionTransform::DeleteDoubles
                 | MidiSelectionTransform::CropToCycle
+                | MidiSelectionTransform::SplitAtGrid
                 | MidiSelectionTransform::ToggleMute
                 | MidiSelectionTransform::UnmuteAllNotes
                 | MidiSelectionTransform::DeleteMutedNotes

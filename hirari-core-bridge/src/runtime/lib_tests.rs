@@ -28,6 +28,7 @@ include!("lib_tests_midi_selection_delete.rs");
 include!("lib_tests_midi_selection_strum.rs");
 include!("lib_tests_midi_scale_suggestions.rs");
 include!("lib_tests_midi_selection_legato_mono.rs");
+include!("lib_tests_midi_selection_grid_split.rs");
 include!("lib_tests_midi_key_detection.rs");
 include!("lib_tests_audio_key_detection.rs");
 include!("lib_tests_midi_expression.rs");

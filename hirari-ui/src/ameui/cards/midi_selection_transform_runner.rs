@@ -41,6 +41,9 @@ pub(in crate::ameui) enum MidiSelectionTransform {
     StrumUp,
     StrumDown,
     LegatoMono,
+    SplitAtGrid,
+    DivideBy2,
+    DivideBy4,
 }
 
 impl MidiSelectionTransform {
@@ -82,6 +85,9 @@ impl MidiSelectionTransform {
             Self::StrumUp => "edit.midi_transform.strum_up",
             Self::StrumDown => "edit.midi_transform.strum_down",
             Self::LegatoMono => "edit.midi_transform.legato_mono",
+            Self::SplitAtGrid => "edit.midi_transform.split_at_grid",
+            Self::DivideBy2 => "edit.midi_transform.divide_by_2",
+            Self::DivideBy4 => "edit.midi_transform.divide_by_4",
         }
     }
 
@@ -128,6 +134,9 @@ impl MidiSelectionTransform {
             "edit.midi_transform.strum_up" => Self::StrumUp,
             "edit.midi_transform.strum_down" => Self::StrumDown,
             "edit.midi_transform.legato_mono" => Self::LegatoMono,
+            "edit.midi_transform.split_at_grid" => Self::SplitAtGrid,
+            "edit.midi_transform.divide_by_2" => Self::DivideBy2,
+            "edit.midi_transform.divide_by_4" => Self::DivideBy4,
             _ => return None,
         })
     }
@@ -420,6 +429,34 @@ pub(in crate::ameui) fn run_midi_selection_transform(
                 })
             } else {
                 Err("No muted notes on this track")
+            }
+        }
+        MidiSelectionTransform::SplitAtGrid => {
+            let grid = core.beats_to_samples(step_beats).max(1);
+            let added = core.split_selected_notes_at_grid(track_id, indexes, grid);
+            if added > 0 {
+                Ok(MidiSelectionTransformOutcome {
+                    status: format!("{added} NOTES ADDED BY GRID SPLIT"),
+                    clear_selection: false,
+                })
+            } else {
+                Err("No selected note crosses a grid line")
+            }
+        }
+        MidiSelectionTransform::DivideBy2 | MidiSelectionTransform::DivideBy4 => {
+            let divisions = if matches!(kind, MidiSelectionTransform::DivideBy4) {
+                4
+            } else {
+                2
+            };
+            let added = core.divide_selected_notes(track_id, indexes, divisions);
+            if added > 0 {
+                Ok(MidiSelectionTransformOutcome {
+                    status: format!("{added} NOTES ADDED BY DIVIDE"),
+                    clear_selection: false,
+                })
+            } else {
+                Err("No selected note is long enough to divide")
             }
         }
         MidiSelectionTransform::LegatoMono => {

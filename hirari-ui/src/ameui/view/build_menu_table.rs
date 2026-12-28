@@ -130,6 +130,9 @@ impl HirariAmeApp {
                     ("edit.midi_transform.strum_up", "Strum Selected Notes Up"),
                     ("edit.midi_transform.strum_down", "Strum Selected Notes Down"),
                     ("edit.midi_transform.legato_mono", "Legato Selected Notes (Mono)"),
+                    ("edit.midi_transform.split_at_grid", "Split Notes at Grid Lines"),
+                    ("edit.midi_transform.divide_by_2", "Divide Selected Notes by 2"),
+                    ("edit.midi_transform.divide_by_4", "Divide Selected Notes by 4"),
                 ]
                 .into_iter()
                 .map(|(id, label)| {
