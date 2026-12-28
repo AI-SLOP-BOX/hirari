@@ -1,0 +1,75 @@
+use super::*;
+
+#[test]
+fn logical_presets_transform_the_track_notes_report_counts_and_undo() {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let (app, core, track) = seeded_transform_app();
+            let mut harness = ame_ui::testing::UiTestHarness::new(
+                app,
+                ame_ui::app::Viewport {
+                    width: 1600,
+                    height: 2600,
+                },
+            )
+            .unwrap();
+            let limit = harness
+                .find_button_by_action("piano.logical.vel_limit_80")
+                .expect("VEL LIMIT 80 preset must paint");
+            assert!(harness.click_button(limit).unwrap());
+            harness.refresh().unwrap();
+            assert_eq!(
+                harness.app().status.get(),
+                "LOGICAL VEL LIMIT 80: 3 MATCHED · 3 CHANGED"
+            );
+            let raised = harness.app().piano_notes.get();
+            let track_vels: Vec<u8> = raised
+                .iter()
+                .filter(|note| note.track_id == track)
+                .map(|note| note.velocity)
+                .collect();
+            assert_eq!(track_vels, vec![80, 80, 80]);
+            core.undo();
+            harness.app().refresh_arrange_state(&core);
+            harness.refresh().unwrap();
+            let restored = harness.app().piano_notes.get();
+            assert!(restored
+                .iter()
+                .filter(|note| note.track_id == track)
+                .all(|note| note.velocity == 100));
+
+            let half = harness
+                .find_button_by_action("piano.logical.half_length")
+                .expect("HALF LEN preset must paint");
+            assert!(harness.click_button(half).unwrap());
+            harness.refresh().unwrap();
+            assert_eq!(
+                harness.app().status.get(),
+                "LOGICAL HALF LEN: 3 MATCHED · 3 CHANGED"
+            );
+            let mut lengths: Vec<f32> = harness
+                .app()
+                .piano_notes
+                .get()
+                .iter()
+                .filter(|note| note.track_id == track)
+                .map(|note| note.length_beats)
+                .collect();
+            lengths.sort_by(|a, b| a.total_cmp(b));
+            assert!((lengths[0] - 0.125).abs() < 1.0e-3, "short notes halve: {lengths:?}");
+            assert!((lengths[1] - 0.125).abs() < 1.0e-3, "short notes halve: {lengths:?}");
+            assert!((lengths[2] - 0.25).abs() < 1.0e-3, "half-beat note halves: {lengths:?}");
+            core.undo();
+            harness.app().refresh_arrange_state(&core);
+            harness.refresh().unwrap();
+            let restored = harness.app().piano_notes.get();
+            assert!(restored
+                .iter()
+                .filter(|note| note.track_id == track)
+                .any(|note| (note.length_beats - 0.25).abs() < 1.0e-3));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
