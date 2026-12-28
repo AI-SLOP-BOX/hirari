@@ -502,6 +502,7 @@
                 ("GROOVE & QUANTIZE", groove_tool_buttons),
                 ("CHORD & ARPEGGIO", piano_chord_buttons),
                 ("LOGICAL PRESETS", self.piano_logical_preset_buttons()),
+                ("EVENT LIST", self.piano_event_list_section()),
             ];
             if crate::ameui::shell::draw_piano::piano_tools_show_all_sections() {
                 for (title, buttons) in sections {

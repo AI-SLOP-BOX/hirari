@@ -23,6 +23,7 @@ include!("lib_tests_midi_selection_range.rs");
 include!("lib_tests_midi_note_mute.rs");
 include!("lib_tests_midi_selection_repeat.rs");
 include!("lib_tests_midi_logical_editor.rs");
+include!("lib_tests_midi_selection_mono.rs");
 include!("lib_tests_midi_key_detection.rs");
 include!("lib_tests_audio_key_detection.rs");
 include!("lib_tests_midi_expression.rs");

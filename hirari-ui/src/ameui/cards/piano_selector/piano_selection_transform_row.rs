@@ -195,6 +195,12 @@
                 "Repeat the selected notes to fill the cycle range (one undo entry)",
                 MidiSelectionTransform::RepeatToCycle,
             ),
+            (
+                "MONO",
+                "piano.make_selection_monophonic",
+                "Trim the selected notes at the next note start so the track stays monophonic (one undo entry)",
+                MidiSelectionTransform::MakeMonophonic,
+            ),
         ] {
             let transform_core = self.core.clone();
             let transform_notes = self.piano_notes.clone();
@@ -296,7 +302,8 @@
                 | MidiSelectionTransform::CropToCycle
                 | MidiSelectionTransform::ToggleMute
                 | MidiSelectionTransform::UnmuteAllNotes
-                | MidiSelectionTransform::DeleteMutedNotes => {
+                | MidiSelectionTransform::DeleteMutedNotes
+                | MidiSelectionTransform::MakeMonophonic => {
                     piano_clean_buttons.push(transform_button.into());
                 }
                 _ => piano_transform_buttons.push(transform_button.into()),

@@ -73,3 +73,52 @@ fn logical_presets_transform_the_track_notes_report_counts_and_undo() {
         .join()
         .unwrap();
 }
+
+#[test]
+fn logical_velocity_compress_preset_scales_around_64_and_reports() {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let (app, core, track) = seeded_transform_app();
+            let mut harness = ame_ui::testing::UiTestHarness::new(
+                app,
+                ame_ui::app::Viewport {
+                    width: 1600,
+                    height: 2600,
+                },
+            )
+            .unwrap();
+            let compress = harness
+                .find_button_by_action("piano.logical.velocity_compress")
+                .expect("VEL COMPRESS preset must paint");
+            assert!(harness.click_button(compress).unwrap());
+            harness.refresh().unwrap();
+            assert_eq!(
+                harness.app().status.get(),
+                "LOGICAL VEL COMPRESS: 3 MATCHED · 3 CHANGED"
+            );
+            let vels: Vec<u8> = harness
+                .app()
+                .piano_notes
+                .get()
+                .iter()
+                .filter(|note| note.track_id == track)
+                .map(|note| note.velocity)
+                .collect();
+            assert_eq!(vels, vec![89, 89, 89]);
+            core.undo();
+            harness.app().refresh_arrange_state(&core);
+            harness.refresh().unwrap();
+            assert!(harness
+                .app()
+                .piano_notes
+                .get()
+                .iter()
+                .filter(|note| note.track_id == track)
+                .all(|note| note.velocity == 100));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+

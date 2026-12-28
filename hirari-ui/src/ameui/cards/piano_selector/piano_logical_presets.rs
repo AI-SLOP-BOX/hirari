@@ -126,6 +126,42 @@ impl HirariAmeApp {
                     action("Length", "Multiply", 0.5, 0.0),
                 ),
             ),
+            (
+                "VEL COMPRESS",
+                "piano.logical.velocity_compress",
+                "Logical Editor preset: compresses every velocity 30% toward the middle 64 (one undo entry)",
+                preset(
+                    "Compress Velocities",
+                    serde_json::json!({"Condition": {
+                        "target": "Kind",
+                        "operator": "Equal",
+                        "value1": 0,
+                        "value2": 0,
+                    }}),
+                    serde_json::json!([
+                        {"target": "SecondaryValue", "operation": "Subtract", "parameter1": 64.0, "parameter2": 0.0},
+                        {"target": "SecondaryValue", "operation": "Multiply", "parameter1": 0.7, "parameter2": 0.0},
+                        {"target": "SecondaryValue", "operation": "Add", "parameter1": 64.0, "parameter2": 0.0},
+                    ]),
+                ),
+            ),
+            (
+                "VEL EXPAND",
+                "piano.logical.velocity_expand",
+                "Logical Editor preset: expands velocities between 40 and 88 by 40% around 64 (one undo entry)",
+                preset(
+                    "Expand Velocities",
+                    serde_json::json!({"And": [
+                        {"Condition": {"target": "Kind", "operator": "Equal", "value1": 0, "value2": 0}},
+                        {"Condition": {"target": "SecondaryValue", "operator": "InsideRange", "value1": 40, "value2": 88}},
+                    ]}),
+                    serde_json::json!([
+                        {"target": "SecondaryValue", "operation": "Subtract", "parameter1": 64.0, "parameter2": 0.0},
+                        {"target": "SecondaryValue", "operation": "Multiply", "parameter1": 1.4, "parameter2": 0.0},
+                        {"target": "SecondaryValue", "operation": "Add", "parameter1": 64.0, "parameter2": 0.0},
+                    ]),
+                ),
+            ),
         ];
         presets
             .into_iter()

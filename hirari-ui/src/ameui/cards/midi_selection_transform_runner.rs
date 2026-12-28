@@ -37,6 +37,7 @@ pub(in crate::ameui) enum MidiSelectionTransform {
     UnmuteAllNotes,
     DeleteMutedNotes,
     RepeatToCycle,
+    MakeMonophonic,
 }
 
 impl MidiSelectionTransform {
@@ -74,6 +75,7 @@ impl MidiSelectionTransform {
             Self::UnmuteAllNotes => "edit.midi_transform.unmute_all_notes",
             Self::DeleteMutedNotes => "edit.midi_transform.delete_muted_notes",
             Self::RepeatToCycle => "edit.midi_transform.repeat_to_cycle",
+            Self::MakeMonophonic => "edit.midi_transform.make_monophonic",
         }
     }
 
@@ -116,6 +118,7 @@ impl MidiSelectionTransform {
             "edit.midi_transform.unmute_all_notes" => Self::UnmuteAllNotes,
             "edit.midi_transform.delete_muted_notes" => Self::DeleteMutedNotes,
             "edit.midi_transform.repeat_to_cycle" => Self::RepeatToCycle,
+            "edit.midi_transform.make_monophonic" => Self::MakeMonophonic,
             _ => return None,
         })
     }
@@ -408,6 +411,17 @@ pub(in crate::ameui) fn run_midi_selection_transform(
                 })
             } else {
                 Err("No muted notes on this track")
+            }
+        }
+        MidiSelectionTransform::MakeMonophonic => {
+            let trimmed = core.make_selected_notes_monophonic(track_id, indexes);
+            if trimmed > 0 {
+                Ok(MidiSelectionTransformOutcome {
+                    status: format!("{trimmed} NOTES MADE MONOPHONIC"),
+                    clear_selection: false,
+                })
+            } else {
+                Err("No selected note overlaps another note's start")
             }
         }
         MidiSelectionTransform::RepeatToCycle => {
