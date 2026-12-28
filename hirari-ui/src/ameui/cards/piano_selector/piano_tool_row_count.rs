@@ -43,4 +43,5 @@ mod tests {
     include!("piano_advanced_tools_toggle.rs");
     include!("piano_fit_button.rs");
     include!("piano_merge_thin_transform_buttons.rs");
+    include!("piano_select_tools_test.rs");
 }

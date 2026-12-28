@@ -47,7 +47,7 @@ fn advanced_tools_toggle_hides_and_shows_grouped_sections() {
 
             // Opening NOTATION folds SHAPE & TIME and reveals its controls.
             let notation = harness
-                .find_button_by_action("piano.tools.section.4")
+                .find_button_by_action("piano.tools.section.5")
                 .expect("NOTATION section header must paint");
             assert!(harness.click_button(notation).unwrap());
             harness.refresh().unwrap();

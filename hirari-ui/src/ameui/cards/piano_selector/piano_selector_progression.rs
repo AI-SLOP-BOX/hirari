@@ -492,6 +492,7 @@
                 ("LENGTH & GLUE", piano_transform_buttons),
                 ("VELOCITY", piano_velocity_buttons),
                 ("CLEAN & GRID", piano_clean_buttons),
+                ("SELECT NOTES", self.piano_select_tool_buttons()),
                 ("NOTATION", piano_notation_buttons),
                 ("ORNAMENTS", piano_ornament_buttons),
                 ("ARTICULATION", piano_articulation_buttons),
