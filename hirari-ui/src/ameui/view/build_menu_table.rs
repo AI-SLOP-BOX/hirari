@@ -118,6 +118,8 @@ impl HirariAmeApp {
                     ("edit.midi_transform.semitone_up", "Transpose Semitone Up"),
                     ("edit.midi_transform.velocity_scale_up", "Scale Velocity ×1.10"),
                     ("edit.midi_transform.velocity_scale_down", "Scale Velocity ×0.90"),
+                    ("edit.midi_transform.diatonic_down", "Transpose to Previous Scale Note"),
+                    ("edit.midi_transform.diatonic_up", "Transpose to Next Scale Note"),
                 ]
                 .into_iter()
                 .map(|(id, label)| {

@@ -166,3 +166,68 @@ fn scale_selected_notes_velocity_multiplies_clamps_and_undoes() {
         9
     );
 }
+
+#[test]
+fn transpose_selected_notes_diatonic_moves_to_scale_neighbours_and_undoes() {
+    let _guard = native_engine_test_guard();
+    let (core, track_a, track_b) = merge_test_core();
+    assert!(core.set_tonal_scale(0, 0), "C major");
+    let notes = vec![
+        merge_test_note(track_a, 60, 100, 0, 240),
+        merge_test_note(track_a, 61, 100, 480, 240),
+        merge_test_note(track_a, 64, 100, 960, 240),
+        merge_test_note(track_b, 62, 100, 0, 240),
+    ];
+    assert!(core.replace_midi_note_contracts(notes, true));
+    let before = core.scheduled_midi_notes.lock().unwrap().clone();
+    let depth = core.undo_depth();
+    // Up: C4->D4, C#4->D4, E4->F4; the other track stays.
+    assert!(core.transpose_selected_notes_diatonic(track_a, &[0, 1, 2], 1));
+    let after = core.scheduled_midi_notes.lock().unwrap().clone();
+    let pitches: Vec<u8> = after
+        .iter()
+        .filter(|note| note.track_id == track_a)
+        .map(|note| note.pitch)
+        .collect();
+    assert_eq!(pitches, vec![62, 62, 65]);
+    assert_eq!(
+        after
+            .iter()
+            .find(|note| note.track_id == track_b)
+            .unwrap()
+            .pitch,
+        62,
+        "other track untouched"
+    );
+    assert_eq!(core.undo_depth(), depth + 1);
+    core.undo();
+    assert_eq!(core.scheduled_midi_notes.lock().unwrap().clone(), before);
+    // Down: D4->C4 in C major; scale change to C minor: E4->Eb4.
+    assert!(core.transpose_selected_notes_diatonic(track_a, &[1], -1));
+    let down = core.scheduled_midi_notes.lock().unwrap().clone();
+    assert_eq!(
+        down.iter()
+            .find(|note| note.track_id == track_a && note.start_sample == 480)
+            .unwrap()
+            .pitch,
+        60
+    );
+    core.undo();
+    assert!(core.set_tonal_scale(0, 1), "C minor");
+    assert!(core.transpose_selected_notes_diatonic(track_a, &[2], -1));
+    let minor = core.scheduled_midi_notes.lock().unwrap().clone();
+    assert_eq!(
+        minor
+            .iter()
+            .find(|note| note.track_id == track_a && note.start_sample == 960)
+            .unwrap()
+            .pitch,
+        63
+    );
+    // Refusals record no undo.
+    let depth = core.undo_depth();
+    assert!(!core.transpose_selected_notes_diatonic(track_a, &[], 1));
+    assert!(!core.transpose_selected_notes_diatonic(track_a, &[0], 0));
+    assert!(!core.transpose_selected_notes_diatonic(track_a, &[3], 1));
+    assert_eq!(core.undo_depth(), depth);
+}

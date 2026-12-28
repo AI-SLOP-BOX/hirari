@@ -217,6 +217,7 @@ include!("../hirari_core_import.rs");
 include!("../hirari_core_legato.rs");
 include!("../hirari_core_midi_selection_transforms.rs");
 include!("../hirari_core_midi_selection_merge.rs");
+include!("../hirari_core_midi_selection_diatonic.rs");
 include!("../hirari_core_midi_track_key_detection.rs");
 include!("../hirari_core_region_key_detection.rs");
 include!("../hirari_core_arrangement_arpeggiator.rs");

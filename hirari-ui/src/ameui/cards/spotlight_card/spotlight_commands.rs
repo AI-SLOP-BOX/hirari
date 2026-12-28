@@ -591,6 +591,8 @@ fn spotlight_menu_keywords(action_id: &str) -> Option<&'static str> {
         "edit.midi_transform.semitone_up" => Some("transpose up half step semitone midi"),
         "edit.midi_transform.velocity_scale_up" => Some("louder scale velocity percent midi"),
         "edit.midi_transform.velocity_scale_down" => Some("softer scale velocity percent midi"),
+        "edit.midi_transform.diatonic_down" => Some("transpose down scale note diatonic midi"),
+        "edit.midi_transform.diatonic_up" => Some("transpose up scale note diatonic midi"),
         "edit.delete" => Some("remove"),
         "edit.cut" => Some("clipboard"),
         "edit.copy" => Some("clipboard"),

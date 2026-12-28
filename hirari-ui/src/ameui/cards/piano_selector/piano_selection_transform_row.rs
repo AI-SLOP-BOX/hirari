@@ -147,6 +147,18 @@
                 "Scale the selected notes' velocities down 10% (clamped to 1, one undo entry)",
                 MidiSelectionTransform::VelocityScaleDown,
             ),
+            (
+                "DIAT-",
+                "piano.transpose_diatonic_down",
+                "Move the selected notes to the previous note of the project scale (one undo entry)",
+                MidiSelectionTransform::DiatonicDown,
+            ),
+            (
+                "DIAT+",
+                "piano.transpose_diatonic_up",
+                "Move the selected notes to the next note of the project scale (one undo entry)",
+                MidiSelectionTransform::DiatonicUp,
+            ),
         ] {
             let transform_core = self.core.clone();
             let transform_notes = self.piano_notes.clone();
@@ -210,7 +222,9 @@
                 | MidiSelectionTransform::TransposeDown
                 | MidiSelectionTransform::TransposeUp
                 | MidiSelectionTransform::TransposeSemitoneDown
-                | MidiSelectionTransform::TransposeSemitoneUp => {
+                | MidiSelectionTransform::TransposeSemitoneUp
+                | MidiSelectionTransform::DiatonicDown
+                | MidiSelectionTransform::DiatonicUp => {
                     piano_pitch_buttons.push(transform_button.into());
                 }
                 MidiSelectionTransform::VelocityUp

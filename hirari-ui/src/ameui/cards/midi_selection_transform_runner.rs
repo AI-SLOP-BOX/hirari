@@ -29,6 +29,8 @@ pub(in crate::ameui) enum MidiSelectionTransform {
     TransposeSemitoneUp,
     VelocityScaleUp,
     VelocityScaleDown,
+    DiatonicDown,
+    DiatonicUp,
 }
 
 impl MidiSelectionTransform {
@@ -58,6 +60,8 @@ impl MidiSelectionTransform {
             Self::TransposeSemitoneUp => "edit.midi_transform.semitone_up",
             Self::VelocityScaleUp => "edit.midi_transform.velocity_scale_up",
             Self::VelocityScaleDown => "edit.midi_transform.velocity_scale_down",
+            Self::DiatonicDown => "edit.midi_transform.diatonic_down",
+            Self::DiatonicUp => "edit.midi_transform.diatonic_up",
         }
     }
 
@@ -87,6 +91,8 @@ impl MidiSelectionTransform {
             "edit.midi_transform.semitone_up" => Self::TransposeSemitoneUp,
             "edit.midi_transform.velocity_scale_up" => Self::VelocityScaleUp,
             "edit.midi_transform.velocity_scale_down" => Self::VelocityScaleDown,
+            "edit.midi_transform.diatonic_down" => Self::DiatonicDown,
+            "edit.midi_transform.diatonic_up" => Self::DiatonicUp,
             _ => return None,
         })
     }
@@ -303,6 +309,16 @@ pub(in crate::ameui) fn run_midi_selection_transform(
                 Err("No selected note on this track would change velocity")
             }
         }
+        MidiSelectionTransform::DiatonicDown => applied(
+            core.transpose_selected_notes_diatonic(track_id, indexes, -1),
+            "TRANSPOSED DIATONIC -1",
+            "No selected note on this track can move to the previous scale note",
+        ),
+        MidiSelectionTransform::DiatonicUp => applied(
+            core.transpose_selected_notes_diatonic(track_id, indexes, 1),
+            "TRANSPOSED DIATONIC +1",
+            "No selected note on this track can move to the next scale note",
+        ),
         MidiSelectionTransform::OverlapTrim => {
             let min_length = core
                 .beats_to_samples(f64::from(

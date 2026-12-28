@@ -2,7 +2,7 @@ impl HirariAmeApp {
     /// Logical-editor style selection presets for the MIDI page: pick
     /// notes on the edited track by rule without editing anything.
     pub(in crate::ameui) fn piano_select_tool_buttons(&self) -> Vec<View> {
-        const RULES: [(&str, &str, &str, &str); 6] = [
+        const RULES: [(&str, &str, &str, &str); 8] = [
             (
                 "ALL",
                 "piano.select_tool.all",
@@ -39,6 +39,18 @@ impl HirariAmeApp {
                 "Select notes overlapping the cycle range",
                 "cycle",
             ),
+            (
+                "IN SCALE",
+                "piano.select_tool.in_scale",
+                "Select notes on this track that belong to the project scale",
+                "in_scale",
+            ),
+            (
+                "OUT SCALE",
+                "piano.select_tool.out_scale",
+                "Select notes on this track outside the project scale",
+                "out_scale",
+            ),
         ];
         let notes_state = self.piano_notes.clone();
         let selected_state = self.selected_note.clone();
@@ -48,6 +60,7 @@ impl HirariAmeApp {
         let cycle_start = self.cycle_start_beats.clone();
         let cycle_end = self.cycle_end_beats.clone();
         let status = self.status.clone();
+        let core = self.core.clone();
         RULES
             .into_iter()
             .map(|(label, action, tooltip, rule)| {
@@ -59,6 +72,7 @@ impl HirariAmeApp {
                 let cycle_start = cycle_start.clone();
                 let cycle_end = cycle_end.clone();
                 let status = status.clone();
+                let core = core.clone();
                 ButtonView::new(label)
                     .content(View::Text(label.to_owned()).font_size(11))
                     .action_id(action)
@@ -120,6 +134,21 @@ impl HirariAmeApp {
                                 .copied()
                                 .filter(|i| f64::from(notes[*i].length_beats) < grid - 1.0e-4)
                                 .collect(),
+                            "in_scale" | "out_scale" => {
+                                let Some(core) = &core else {
+                                    status.set("NO SCALE".to_owned());
+                                    return;
+                                };
+                                let want_in = rule == "in_scale";
+                                on_track
+                                    .iter()
+                                    .copied()
+                                    .filter(|i| {
+                                        core.is_note_in_tonal_scale(i32::from(notes[*i].pitch))
+                                            == want_in
+                                    })
+                                    .collect()
+                            }
                             _ => {
                                 let start = f64::from(cycle_start.get());
                                 let end = f64::from(cycle_end.get());
@@ -140,7 +169,11 @@ impl HirariAmeApp {
                             }
                         };
                         if chosen.is_empty() {
-                            status.set(format!("NO NOTES MATCH {label}"));
+                            status.set(match rule {
+                                "in_scale" => "NO NOTES IN SCALE".to_owned(),
+                                "out_scale" => "ALL NOTES IN SCALE".to_owned(),
+                                _ => format!("NO NOTES MATCH {label}"),
+                            });
                             return;
                         }
                         let chosen_primary = primary

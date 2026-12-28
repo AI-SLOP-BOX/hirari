@@ -121,6 +121,40 @@ fn select_tool_presets_pick_notes_by_pitch_length_and_cycle() {
                 "SELECTED 1 NOTES · IN CYCLE"
             );
 
+            // IN / OUT SCALE follow the project scale (C minor here):
+            // 60(C), 62(D), 67(G) are in scale, 64(E) is out.
+            assert!(
+                harness
+                    .app()
+                    .core
+                    .as_ref()
+                    .expect("core")
+                    .set_tonal_scale(0, 1)
+            );
+            harness.refresh().unwrap();
+            let in_scale = harness
+                .find_button_by_action("piano.select_tool.in_scale")
+                .expect("IN SCALE selection button must paint");
+            assert!(harness.click_button(in_scale).unwrap());
+            harness.refresh().unwrap();
+            assert_eq!(harness.app().selected_note.get(), Some(0));
+            assert_eq!(harness.app().selected_notes.get(), vec![1, 2, 4]);
+            assert_eq!(
+                harness.app().status.get(),
+                "SELECTED 4 NOTES · IN SCALE"
+            );
+            let out_scale = harness
+                .find_button_by_action("piano.select_tool.out_scale")
+                .expect("OUT SCALE selection button must paint");
+            assert!(harness.click_button(out_scale).unwrap());
+            harness.refresh().unwrap();
+            assert_eq!(harness.app().selected_note.get(), Some(3));
+            assert!(harness.app().selected_notes.get().is_empty());
+            assert_eq!(
+                harness.app().status.get(),
+                "SELECTED 1 NOTES · OUT SCALE"
+            );
+
             // Refusals explain what is missing.
             harness.app().cycle_start_beats.set(0.0);
             harness.app().cycle_end_beats.set(0.0);
