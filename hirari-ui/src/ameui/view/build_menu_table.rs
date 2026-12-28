@@ -120,6 +120,8 @@ impl HirariAmeApp {
                     ("edit.midi_transform.velocity_scale_down", "Scale Velocity ×0.90"),
                     ("edit.midi_transform.diatonic_down", "Transpose to Previous Scale Note"),
                     ("edit.midi_transform.diatonic_up", "Transpose to Next Scale Note"),
+                    ("edit.midi_transform.split_at_playhead", "Split Notes at Playhead"),
+                    ("edit.midi_transform.crop_to_cycle", "Crop Notes to Cycle"),
                 ]
                 .into_iter()
                 .map(|(id, label)| {

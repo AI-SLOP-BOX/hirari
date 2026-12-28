@@ -31,6 +31,8 @@ pub(in crate::ameui) enum MidiSelectionTransform {
     VelocityScaleDown,
     DiatonicDown,
     DiatonicUp,
+    SplitAtPlayhead,
+    CropToCycle,
 }
 
 impl MidiSelectionTransform {
@@ -62,6 +64,8 @@ impl MidiSelectionTransform {
             Self::VelocityScaleDown => "edit.midi_transform.velocity_scale_down",
             Self::DiatonicDown => "edit.midi_transform.diatonic_down",
             Self::DiatonicUp => "edit.midi_transform.diatonic_up",
+            Self::SplitAtPlayhead => "edit.midi_transform.split_at_playhead",
+            Self::CropToCycle => "edit.midi_transform.crop_to_cycle",
         }
     }
 
@@ -93,6 +97,8 @@ impl MidiSelectionTransform {
             "edit.midi_transform.velocity_scale_down" => Self::VelocityScaleDown,
             "edit.midi_transform.diatonic_down" => Self::DiatonicDown,
             "edit.midi_transform.diatonic_up" => Self::DiatonicUp,
+            "edit.midi_transform.split_at_playhead" => Self::SplitAtPlayhead,
+            "edit.midi_transform.crop_to_cycle" => Self::CropToCycle,
             _ => return None,
         })
     }
@@ -123,6 +129,7 @@ pub(in crate::ameui) fn run_midi_selection_transform(
     track_id: u32,
     indexes: &[usize],
     snap_division: f32,
+    playhead_beats: f64,
     kind: MidiSelectionTransform,
 ) -> Result<MidiSelectionTransformOutcome, &'static str> {
     let step_beats = 4.0 / f64::from(snap_division.max(1.0));
@@ -319,6 +326,40 @@ pub(in crate::ameui) fn run_midi_selection_transform(
             "TRANSPOSED DIATONIC +1",
             "No selected note on this track can move to the next scale note",
         ),
+        MidiSelectionTransform::SplitAtPlayhead => {
+            let split_sample = core.beats_to_samples(playhead_beats.max(0.0));
+            let split = core.split_selected_notes_at_sample(track_id, indexes, split_sample);
+            if split > 0 {
+                Ok(MidiSelectionTransformOutcome {
+                    status: format!("SPLIT {split} NOTES AT PLAYHEAD"),
+                    clear_selection: false,
+                })
+            } else {
+                Err("No selected note crosses the playhead")
+            }
+        }
+        MidiSelectionTransform::CropToCycle => {
+            let range_start = core.cycle_start_sample();
+            let range_end = core.cycle_end_sample();
+            if range_end <= range_start {
+                Err("No cycle range")
+            } else {
+                let cropped = core.crop_selected_notes_to_range(
+                    track_id,
+                    indexes,
+                    range_start,
+                    range_end,
+                );
+                if cropped > 0 {
+                    Ok(MidiSelectionTransformOutcome {
+                        status: format!("{cropped} NOTES CROPPED TO CYCLE"),
+                        clear_selection: false,
+                    })
+                } else {
+                    Err("No selected note extends outside the cycle")
+                }
+            }
+        }
         MidiSelectionTransform::OverlapTrim => {
             let min_length = core
                 .beats_to_samples(f64::from(

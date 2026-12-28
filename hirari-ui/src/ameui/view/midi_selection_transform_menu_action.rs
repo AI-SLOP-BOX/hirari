@@ -38,6 +38,7 @@ impl HirariAmeApp {
             track_id,
             &indexes,
             self.arrange_snap_division.get(),
+            self.playhead_beats.get(),
             kind,
         ) {
             Ok(done) => {

@@ -159,6 +159,18 @@
                 "Move the selected notes to the next note of the project scale (one undo entry)",
                 MidiSelectionTransform::DiatonicUp,
             ),
+            (
+                "SPLIT@",
+                "piano.split_selection_at_playhead",
+                "Split the selected notes crossing the playhead into two notes (one undo entry)",
+                MidiSelectionTransform::SplitAtPlayhead,
+            ),
+            (
+                "CROP",
+                "piano.crop_selection_to_cycle",
+                "Trim or remove the selected notes outside the cycle range (one undo entry)",
+                MidiSelectionTransform::CropToCycle,
+            ),
         ] {
             let transform_core = self.core.clone();
             let transform_notes = self.piano_notes.clone();
@@ -167,6 +179,7 @@
             let transform_track = self.piano_track.clone();
             let transform_locked = self.arrange_locked.clone();
             let transform_snap = self.arrange_snap_division.clone();
+            let transform_playhead = self.playhead_beats.clone();
             let transform_status = self.status.clone();
             let transform_feedback = self.transport_feedback.clone();
             let transform_button = ButtonView::new(label)
@@ -201,6 +214,7 @@
                         track_id,
                         &indexes,
                         transform_snap.get(),
+                        transform_playhead.get(),
                         kind,
                     ) {
                         Ok(done) => {
@@ -216,6 +230,12 @@
                         }
                     }
                 });
+            // SPLIT@ contains the "split" icon keyword; keep its text.
+            let transform_button = if matches!(kind, MidiSelectionTransform::SplitAtPlayhead) {
+                transform_button.content(View::Text(label.to_owned()).font_size(10))
+            } else {
+                transform_button
+            };
             match kind {
                 MidiSelectionTransform::Retrograde
                 | MidiSelectionTransform::InvertPitch
@@ -224,7 +244,8 @@
                 | MidiSelectionTransform::TransposeSemitoneDown
                 | MidiSelectionTransform::TransposeSemitoneUp
                 | MidiSelectionTransform::DiatonicDown
-                | MidiSelectionTransform::DiatonicUp => {
+                | MidiSelectionTransform::DiatonicUp
+                | MidiSelectionTransform::SplitAtPlayhead => {
                     piano_pitch_buttons.push(transform_button.into());
                 }
                 MidiSelectionTransform::VelocityUp
@@ -241,7 +262,8 @@
                 | MidiSelectionTransform::QuantizeEnds
                 | MidiSelectionTransform::DuplicateSelection
                 | MidiSelectionTransform::OverlapTrim
-                | MidiSelectionTransform::DeleteDoubles => {
+                | MidiSelectionTransform::DeleteDoubles
+                | MidiSelectionTransform::CropToCycle => {
                     piano_clean_buttons.push(transform_button.into());
                 }
                 _ => piano_transform_buttons.push(transform_button.into()),

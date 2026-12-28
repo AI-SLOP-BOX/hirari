@@ -593,6 +593,8 @@ fn spotlight_menu_keywords(action_id: &str) -> Option<&'static str> {
         "edit.midi_transform.velocity_scale_down" => Some("softer scale velocity percent midi"),
         "edit.midi_transform.diatonic_down" => Some("transpose down scale note diatonic midi"),
         "edit.midi_transform.diatonic_up" => Some("transpose up scale note diatonic midi"),
+        "edit.midi_transform.split_at_playhead" => Some("split cut divide notes playhead midi"),
+        "edit.midi_transform.crop_to_cycle" => Some("crop trim cycle locators notes midi"),
         "edit.delete" => Some("remove"),
         "edit.cut" => Some("clipboard"),
         "edit.copy" => Some("clipboard"),
