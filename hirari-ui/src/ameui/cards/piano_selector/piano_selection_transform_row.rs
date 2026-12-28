@@ -111,6 +111,42 @@
                 "Trim overlapping same-pitch selected notes to the next start (one undo entry)",
                 MidiSelectionTransform::OverlapTrim,
             ),
+            (
+                "GLUE",
+                "piano.merge_selection",
+                "Merge the selected notes into one note spanning their combined range (one undo entry)",
+                MidiSelectionTransform::MergeNotes,
+            ),
+            (
+                "THIN",
+                "piano.thin_selection",
+                "Delete the selected notes shorter than one snap step (one undo entry)",
+                MidiSelectionTransform::ThinShortNotes,
+            ),
+            (
+                "SEMI-",
+                "piano.transpose_selection_down",
+                "Transpose the selected notes down one semitone (one undo entry)",
+                MidiSelectionTransform::TransposeSemitoneDown,
+            ),
+            (
+                "SEMI+",
+                "piano.transpose_selection_up",
+                "Transpose the selected notes up one semitone (one undo entry)",
+                MidiSelectionTransform::TransposeSemitoneUp,
+            ),
+            (
+                "VEL x1.1",
+                "piano.scale_selection_velocity_up",
+                "Scale the selected notes' velocities up 10% (clamped to 127, one undo entry)",
+                MidiSelectionTransform::VelocityScaleUp,
+            ),
+            (
+                "VEL x0.9",
+                "piano.scale_selection_velocity_down",
+                "Scale the selected notes' velocities down 10% (clamped to 1, one undo entry)",
+                MidiSelectionTransform::VelocityScaleDown,
+            ),
         ] {
             let transform_core = self.core.clone();
             let transform_notes = self.piano_notes.clone();

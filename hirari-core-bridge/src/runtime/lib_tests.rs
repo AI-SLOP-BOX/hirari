@@ -17,6 +17,7 @@ include!("lib_tests_midi_humanize_selection.rs");
 include!("lib_tests_midi_edge_quantize.rs");
 include!("lib_tests_midi_duplicate_selection.rs");
 include!("lib_tests_midi_overlap_trim.rs");
+include!("lib_tests_midi_selection_merge.rs");
 include!("lib_tests_midi_key_detection.rs");
 include!("lib_tests_audio_key_detection.rs");
 include!("lib_tests_midi_expression.rs");

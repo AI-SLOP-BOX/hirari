@@ -42,4 +42,5 @@ mod tests {
     include!("piano_overlap_selection_button.rs");
     include!("piano_advanced_tools_toggle.rs");
     include!("piano_fit_button.rs");
+    include!("piano_merge_thin_transform_buttons.rs");
 }

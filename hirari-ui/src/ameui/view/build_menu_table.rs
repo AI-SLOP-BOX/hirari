@@ -112,6 +112,12 @@ impl HirariAmeApp {
                     ("edit.midi_transform.quantize_ends", "Quantize Note Ends to Grid"),
                     ("edit.midi_transform.duplicate", "Duplicate Notes One Grid Step"),
                     ("edit.midi_transform.delete_overlaps", "Delete Note Overlaps"),
+                    ("edit.midi_transform.merge_notes", "Merge Selected Notes"),
+                    ("edit.midi_transform.thin_short_notes", "Delete Notes Shorter Than Grid"),
+                    ("edit.midi_transform.semitone_down", "Transpose Semitone Down"),
+                    ("edit.midi_transform.semitone_up", "Transpose Semitone Up"),
+                    ("edit.midi_transform.velocity_scale_up", "Scale Velocity ×1.10"),
+                    ("edit.midi_transform.velocity_scale_down", "Scale Velocity ×0.90"),
                 ]
                 .into_iter()
                 .map(|(id, label)| {

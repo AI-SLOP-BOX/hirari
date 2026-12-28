@@ -23,6 +23,12 @@ pub(in crate::ameui) enum MidiSelectionTransform {
     QuantizeEnds,
     DuplicateSelection,
     OverlapTrim,
+    MergeNotes,
+    ThinShortNotes,
+    TransposeSemitoneDown,
+    TransposeSemitoneUp,
+    VelocityScaleUp,
+    VelocityScaleDown,
 }
 
 impl MidiSelectionTransform {
@@ -46,6 +52,12 @@ impl MidiSelectionTransform {
             Self::QuantizeEnds => "edit.midi_transform.quantize_ends",
             Self::DuplicateSelection => "edit.midi_transform.duplicate",
             Self::OverlapTrim => "edit.midi_transform.delete_overlaps",
+            Self::MergeNotes => "edit.midi_transform.merge_notes",
+            Self::ThinShortNotes => "edit.midi_transform.thin_short_notes",
+            Self::TransposeSemitoneDown => "edit.midi_transform.semitone_down",
+            Self::TransposeSemitoneUp => "edit.midi_transform.semitone_up",
+            Self::VelocityScaleUp => "edit.midi_transform.velocity_scale_up",
+            Self::VelocityScaleDown => "edit.midi_transform.velocity_scale_down",
         }
     }
 
@@ -69,6 +81,12 @@ impl MidiSelectionTransform {
             "edit.midi_transform.quantize_ends" => Self::QuantizeEnds,
             "edit.midi_transform.duplicate" => Self::DuplicateSelection,
             "edit.midi_transform.delete_overlaps" => Self::OverlapTrim,
+            "edit.midi_transform.merge_notes" => Self::MergeNotes,
+            "edit.midi_transform.thin_short_notes" => Self::ThinShortNotes,
+            "edit.midi_transform.semitone_down" => Self::TransposeSemitoneDown,
+            "edit.midi_transform.semitone_up" => Self::TransposeSemitoneUp,
+            "edit.midi_transform.velocity_scale_up" => Self::VelocityScaleUp,
+            "edit.midi_transform.velocity_scale_down" => Self::VelocityScaleDown,
             _ => return None,
         })
     }
@@ -229,6 +247,60 @@ pub(in crate::ameui) fn run_midi_selection_transform(
                 })
             } else {
                 Err("No selected note on this track would change")
+            }
+        }
+        MidiSelectionTransform::MergeNotes => {
+            if core.merge_selected_notes(track_id, indexes) {
+                Ok(MidiSelectionTransformOutcome {
+                    status: "NOTES MERGED INTO ONE".to_owned(),
+                    clear_selection: true,
+                })
+            } else {
+                Err("Merge needs 2+ selected notes on this track")
+            }
+        }
+        MidiSelectionTransform::ThinShortNotes => {
+            let step = core.beats_to_samples(step_beats).max(1);
+            let removed = core.delete_selected_short_notes(track_id, indexes, step);
+            if removed > 0 {
+                Ok(MidiSelectionTransformOutcome {
+                    status: format!("SHORT NOTES DELETED: {removed}"),
+                    clear_selection: true,
+                })
+            } else {
+                Err("No selected notes shorter than the grid step on this track")
+            }
+        }
+        MidiSelectionTransform::TransposeSemitoneDown => applied(
+            core.transpose_selected_notes(track_id, indexes, -1),
+            "TRANSPOSED -1",
+            "No selected note on this track would change pitch",
+        ),
+        MidiSelectionTransform::TransposeSemitoneUp => applied(
+            core.transpose_selected_notes(track_id, indexes, 1),
+            "TRANSPOSED +1",
+            "No selected note on this track would change pitch",
+        ),
+        MidiSelectionTransform::VelocityScaleUp => {
+            let changed = core.scale_selected_notes_velocity(track_id, indexes, 110);
+            if changed > 0 {
+                Ok(MidiSelectionTransformOutcome {
+                    status: format!("{changed} NOTES VELOCITY SCALED ×1.10"),
+                    clear_selection: false,
+                })
+            } else {
+                Err("No selected note on this track would change velocity")
+            }
+        }
+        MidiSelectionTransform::VelocityScaleDown => {
+            let changed = core.scale_selected_notes_velocity(track_id, indexes, 90);
+            if changed > 0 {
+                Ok(MidiSelectionTransformOutcome {
+                    status: format!("{changed} NOTES VELOCITY SCALED ×0.90"),
+                    clear_selection: false,
+                })
+            } else {
+                Err("No selected note on this track would change velocity")
             }
         }
         MidiSelectionTransform::OverlapTrim => {
