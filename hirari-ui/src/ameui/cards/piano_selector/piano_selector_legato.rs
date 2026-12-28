@@ -699,7 +699,7 @@
                         &ornament_status,
                     );
                 });
-            piano_notation_buttons.push(ornament_button.into());
+            piano_ornament_buttons.push(ornament_button.into());
         }
         // Arpeggio toggle (batch 514): marks the effective
         // selection (press again to clear).
@@ -729,7 +729,7 @@
                         &arpeggio_status,
                     );
                 });
-            piano_notation_buttons.push(arpeggio_button.into());
+            piano_ornament_buttons.push(arpeggio_button.into());
         }
     include!("piano_selector_tremolo.rs")
 

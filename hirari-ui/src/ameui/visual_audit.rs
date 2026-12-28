@@ -120,9 +120,13 @@ mod tests {
                 app.workspace_screen.set("MIDI".to_owned());
                 app.screen_fade_from.set("MIDI".to_owned());
                 app.screen_fade.set(1.0);
-                crate::ameui::shell::draw_piano::set_piano_advanced_tools(
-                    std::env::var("HIRARI_MIDI_SHOT_ADVANCED").is_ok(),
-                );
+                let advanced = std::env::var("HIRARI_MIDI_SHOT_ADVANCED").is_ok();
+                crate::ameui::shell::draw_piano::set_piano_tools_panel_accordion(advanced);
+                if let Ok(section) = std::env::var("HIRARI_MIDI_SHOT_TOOLS_SECTION") {
+                    if let Ok(index) = section.trim().parse::<usize>() {
+                        crate::ameui::shell::draw_piano::set_piano_tools_section(index);
+                    }
+                }
                 app.show_midi.set(true);
                 app.show_midi_modifiers.set(true);
                 app.piano_track.set(track);

@@ -27,7 +27,7 @@
                         &tremolo_status,
                     );
                 });
-            piano_notation_buttons.push(tremolo_button.into());
+            piano_ornament_buttons.push(tremolo_button.into());
         }
         // Glissando toggle (batch 517): pairs the selection's
         // first and last notes (press again to clear both flags).
@@ -57,7 +57,7 @@
                         &gliss_status,
                     );
                 });
-            piano_notation_buttons.push(gliss_button.into());
+            piano_ornament_buttons.push(gliss_button.into());
         }
         // Cue toggle (batch 518): smaller heads on the
         // effective selection (press again to clear).
@@ -87,7 +87,7 @@
                         &cue_status,
                     );
                 });
-            piano_notation_buttons.push(cue_button.into());
+            piano_ornament_buttons.push(cue_button.into());
         }
         // Harmonic toggle (batch 519): diamond heads on the
         // effective selection (press again to clear).
@@ -117,7 +117,7 @@
                         &harmonic_status,
                     );
                 });
-            piano_notation_buttons.push(harmonic_button.into());
+            piano_ornament_buttons.push(harmonic_button.into());
         }
         // Fingering cycler (batch 522): none -> 1..=5 -> none.
         {
@@ -146,7 +146,7 @@
                         &fingering_status,
                     );
                 });
-            piano_notation_buttons.push(fingering_button.into());
+            piano_ornament_buttons.push(fingering_button.into());
         }
         // Let-ring toggle (batch 526): marks the effective
         // selection (press again to clear).
@@ -176,7 +176,7 @@
                         &let_ring_status,
                     );
                 });
-            piano_notation_buttons.push(let_ring_button.into());
+            piano_ornament_buttons.push(let_ring_button.into());
         }
         // Slash-head toggle (batch 531): diagonal heads on the
         // effective selection (press again to clear).
@@ -206,7 +206,7 @@
                         &slash_status,
                     );
                 });
-            piano_notation_buttons.push(slash_button.into());
+            piano_ornament_buttons.push(slash_button.into());
         }
         // String-number cycler (batch 532): none -> 1..=6.
         {
@@ -235,7 +235,7 @@
                         &string_status,
                     );
                 });
-            piano_notation_buttons.push(string_button.into());
+            piano_ornament_buttons.push(string_button.into());
         }
         // Parenthesized toggle (batch 533): parentheses around
         // the heads of the effective selection.
@@ -265,7 +265,7 @@
                         &paren_status,
                     );
                 });
-            piano_notation_buttons.push(paren_button.into());
+            piano_ornament_buttons.push(paren_button.into());
         }
         // Ottava toggles (batch 502): display spans from the
         // selection's first to its last note (press again to clear).
@@ -302,7 +302,7 @@
                         above,
                     );
                 });
-            piano_notation_buttons.push(ottava_button.into());
+            piano_ornament_buttons.push(ottava_button.into());
         }
         // Chord controls (piano roll): root/quality/length/inversion
         // steppers plus the insert action at the playhead.

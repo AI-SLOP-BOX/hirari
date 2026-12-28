@@ -46,6 +46,11 @@ impl HirariAmeApp {
         let mut piano_shape_buttons: Vec<View> = Vec::new();
         let mut piano_nudge_buttons: Vec<View> = Vec::new();
         let mut piano_transform_buttons: Vec<View> = Vec::new();
+        let mut piano_pitch_buttons: Vec<View> = Vec::new();
+        let mut piano_velocity_buttons: Vec<View> = Vec::new();
+        let mut piano_clean_buttons: Vec<View> = Vec::new();
+        let mut piano_ornament_buttons: Vec<View> = Vec::new();
+        let mut piano_articulation_buttons: Vec<View> = Vec::new();
         let mut piano_expression_buttons: Vec<View> = Vec::new();
         let mut piano_notation_buttons: Vec<View> = Vec::new();
         let mut piano_chord_buttons: Vec<View> = Vec::new();

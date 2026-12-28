@@ -116,22 +116,65 @@ pub(in crate::ameui) fn toggle_ghost_notes() -> bool {
 /// controls opt in explicitly.
 thread_local! {
     static PIANO_ADVANCED_TOOLS_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PIANO_ADVANCED_SHOW_ALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PIANO_TOOLS_SECTION: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
 }
 
 pub(in crate::ameui) fn piano_advanced_tools_visible() -> bool {
     PIANO_ADVANCED_TOOLS_OPEN.with(|cell| cell.get())
 }
 
+/// Interactive MORE TOOLS toggle: opens the tool panel in accordion
+/// mode (one section at a time), not the flat all-sections test mode.
 pub(in crate::ameui) fn toggle_piano_advanced_tools() -> bool {
     PIANO_ADVANCED_TOOLS_OPEN.with(|cell| {
         let next = !cell.get();
         cell.set(next);
+        if next {
+            PIANO_ADVANCED_SHOW_ALL.with(|all| all.set(false));
+        }
         next
     })
 }
 
+/// Test/screenshot helper: set visibility and show every section at
+/// once so tests that drive advanced controls directly find them.
 pub(in crate::ameui) fn set_piano_advanced_tools(visible: bool) {
     PIANO_ADVANCED_TOOLS_OPEN.with(|cell| cell.set(visible));
+    PIANO_ADVANCED_SHOW_ALL.with(|cell| cell.set(visible));
+}
+
+/// Open or close the docked tool panel in its accordion presentation
+/// (used by screenshot hooks and tests of the interactive layout).
+pub(in crate::ameui) fn set_piano_tools_panel_accordion(visible: bool) {
+    PIANO_ADVANCED_TOOLS_OPEN.with(|cell| cell.set(visible));
+    PIANO_ADVANCED_SHOW_ALL.with(|cell| cell.set(false));
+}
+
+pub(in crate::ameui) fn piano_tools_show_all_sections() -> bool {
+    PIANO_ADVANCED_SHOW_ALL.with(|cell| cell.get())
+}
+
+pub(in crate::ameui) fn piano_tools_open_section() -> Option<usize> {
+    let value = PIANO_TOOLS_SECTION.with(|cell| cell.get());
+    usize::try_from(value).ok()
+}
+
+pub(in crate::ameui) fn toggle_piano_tools_section(section: usize) -> Option<usize> {
+    PIANO_TOOLS_SECTION.with(|cell| {
+        let current = usize::try_from(cell.get()).ok();
+        let next = if current == Some(section) {
+            None
+        } else {
+            Some(section)
+        };
+        cell.set(next.map_or(-1, |value| value as i32));
+        next
+    })
+}
+
+pub(in crate::ameui) fn set_piano_tools_section(section: usize) {
+    PIANO_TOOLS_SECTION.with(|cell| cell.set(section as i32));
 }
 
 /// Default piano-roll window span in beats: four 4/4 bars, a usable

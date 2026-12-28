@@ -417,7 +417,7 @@
             app,
             ame_ui::app::Viewport {
                 width: 1240,
-                height: 1400,
+                height: 1800,
             },
         )
         .unwrap();
@@ -554,7 +554,7 @@
             app,
             ame_ui::app::Viewport {
                 width: 1240,
-                height: 1400,
+                height: 1800,
             },
         )
         .unwrap();
@@ -600,7 +600,7 @@
             app,
             ame_ui::app::Viewport {
                 width: 2800,
-                height: 1400,
+                height: 1800,
             },
         )
         .unwrap();
@@ -675,7 +675,7 @@
             app,
             ame_ui::app::Viewport {
                 width: 2800,
-                height: 1400,
+                height: 1800,
             },
         )
         .unwrap();

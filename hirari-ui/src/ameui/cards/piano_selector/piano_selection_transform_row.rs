@@ -204,6 +204,33 @@
                         }
                     }
                 });
-            piano_transform_buttons.push(transform_button.into());
+            match kind {
+                MidiSelectionTransform::Retrograde
+                | MidiSelectionTransform::InvertPitch
+                | MidiSelectionTransform::TransposeDown
+                | MidiSelectionTransform::TransposeUp
+                | MidiSelectionTransform::TransposeSemitoneDown
+                | MidiSelectionTransform::TransposeSemitoneUp => {
+                    piano_pitch_buttons.push(transform_button.into());
+                }
+                MidiSelectionTransform::VelocityUp
+                | MidiSelectionTransform::VelocityDown
+                | MidiSelectionTransform::Crescendo
+                | MidiSelectionTransform::Diminuendo
+                | MidiSelectionTransform::ResetVelocity
+                | MidiSelectionTransform::VelocityScaleUp
+                | MidiSelectionTransform::VelocityScaleDown
+                | MidiSelectionTransform::HumanizeSelection => {
+                    piano_velocity_buttons.push(transform_button.into());
+                }
+                MidiSelectionTransform::QuantizeStarts
+                | MidiSelectionTransform::QuantizeEnds
+                | MidiSelectionTransform::DuplicateSelection
+                | MidiSelectionTransform::OverlapTrim
+                | MidiSelectionTransform::DeleteDoubles => {
+                    piano_clean_buttons.push(transform_button.into());
+                }
+                _ => piano_transform_buttons.push(transform_button.into()),
+            }
         }
 })()

@@ -121,7 +121,7 @@
                 let next = map_state.get() + 1;
                 map_state.set(if next > 255 { 1 } else { next });
             });
-        piano_notation_buttons.push(map_button.into());
+        piano_articulation_buttons.push(map_button.into());
         let ks_core = self.core.clone();
         let ks_tracks = self.tracks.clone();
         let ks_track = self.piano_track.clone();
@@ -216,7 +216,7 @@
                     ks_tracks.set(HirariAmeApp::read_arrange_tracks(&core));
                 }
             });
-        piano_notation_buttons.push(ks_button.into());
+        piano_articulation_buttons.push(ks_button.into());
         // Articulation name field for the MAP id.
         let name_core = self.core.clone();
         let name_tracks = self.tracks.clone();
@@ -418,7 +418,7 @@
                     note.articulation = (i32::from(note.articulation) + delta).clamp(0, 127) as u8;
                     replace_notes(core, &art_notes, notes, None);
                 });
-            piano_notation_buttons.push(button.into());
+            piano_articulation_buttons.push(button.into());
         }
         // The tool row outgrows even a 1600px viewport, and a
         // HorizontalScrollView clips it with no visible affordance
@@ -470,33 +470,85 @@
         tool_rows.push(View::wrap(14, 6, tool_blocks));
         // Advanced tools dock as a separate MIDI TOOLS panel beside the
         // roll instead of inflating the roll card into a button wall.
+        // The interactive panel is an accordion (one section at a time,
+        // a handful of controls each); tests opt into the flat all-open
+        // presentation through `set_piano_advanced_tools(true)`.
+        let tools_width: u32 = if advanced_open {
+            if self.compact_layout.get() { 300 } else { 420 }
+        } else {
+            0
+        };
         let mut advanced_panel: Option<View> = None;
         if advanced_open {
+            let panel_inner_width = tools_width.saturating_sub(48);
             let mut advanced_rows: Vec<View> = vec![View::HStack(vec![
                 icons::sized_icon("tuning", 14),
                 View::Text("MIDI TOOLS".to_owned())
                     .font_size(13)
                     .weight(ame_ui::view::TextWeight::Bold),
             ])];
-            let mut push_section = |title: &str, buttons: Vec<View>| {
-                if !buttons.is_empty() {
-                    advanced_rows.push(View::Caption(title.to_owned()));
-                    advanced_rows.push(View::wrap(6, 6, buttons));
+            let sections: Vec<(&'static str, Vec<View>)> = vec![
+                ("PITCH & TIME", piano_pitch_buttons),
+                ("LENGTH & GLUE", piano_transform_buttons),
+                ("VELOCITY", piano_velocity_buttons),
+                ("CLEAN & GRID", piano_clean_buttons),
+                ("NOTATION", piano_notation_buttons),
+                ("ORNAMENTS", piano_ornament_buttons),
+                ("ARTICULATION", piano_articulation_buttons),
+                ("LABELS & LYRICS", text_field_buttons),
+                ("EXPRESSION", piano_expression_buttons),
+                ("GROOVE & QUANTIZE", groove_tool_buttons),
+                ("CHORD & ARPEGGIO", piano_chord_buttons),
+            ];
+            if crate::ameui::shell::draw_piano::piano_tools_show_all_sections() {
+                for (title, buttons) in sections {
+                    if !buttons.is_empty() {
+                        advanced_rows.push(View::Caption(title.to_owned()));
+                        advanced_rows.push(View::wrap(6, 6, buttons));
+                    }
                 }
-            };
-            push_section("LABELS & LYRICS", text_field_buttons);
-            push_section("TRANSFORM", piano_transform_buttons);
-            push_section("NOTATION & ARTICULATION", piano_notation_buttons);
-            push_section("EXPRESSION", piano_expression_buttons);
-            push_section("GROOVE & QUANTIZE", groove_tool_buttons);
-            push_section("CHORD & ARPEGGIO", piano_chord_buttons);
+            } else {
+                let open_section =
+                    crate::ameui::shell::draw_piano::piano_tools_open_section();
+                for (index, (title, buttons)) in sections.into_iter().enumerate() {
+                    if buttons.is_empty() {
+                        continue;
+                    }
+                    let opened = open_section == Some(index);
+                    let status = self.status.clone();
+                    let header = ButtonView::new(title)
+                        .content(
+                            View::HStack(vec![
+                                View::Text(title.to_owned()).font_size(11),
+                                View::Spacer,
+                                View::Text(if opened { "−" } else { "+" }.to_owned())
+                                    .font_size(12),
+                            ])
+                            .grow(1),
+                        )
+                        .small()
+                        .action_id(format!("piano.tools.section.{index}"));
+                    let header = if opened {
+                        header.secondary()
+                    } else {
+                        header.ghost()
+                    };
+                    let header = header.on_press(move |_| {
+                        crate::ameui::shell::draw_piano::toggle_piano_tools_section(index);
+                        status.set(format!("MIDI TOOLS: {title}"));
+                    });
+                    advanced_rows.push(
+                        View::from(header)
+                            .frame(Some(panel_inner_width), Some(28))
+                            .into(),
+                    );
+                    if opened {
+                        advanced_rows.push(View::wrap(6, 6, buttons));
+                    }
+                }
+            }
             advanced_panel = Some(View::Card(vec![View::VStack(advanced_rows)]));
         }
-        let tools_width = if advanced_open {
-            if self.compact_layout.get() { 300 } else { 420 }
-        } else {
-            0
-        };
         let header_reserve =
             48 + 44 + 285 + 12 + if advanced_open { tools_width + 12 } else { 0 };
         let track_scroll_width = self
