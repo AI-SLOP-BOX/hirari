@@ -100,3 +100,69 @@ fn event_list_rows_select_their_notes_in_the_piano_roll() {
         .join()
         .unwrap();
 }
+
+#[test]
+fn event_list_mute_and_delete_buttons_edit_the_note_and_undo() {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let (app, core, track) = seeded_transform_app();
+            let mut harness = ame_ui::testing::UiTestHarness::new(
+                app,
+                ame_ui::app::Viewport {
+                    width: 1600,
+                    height: 2600,
+                },
+            )
+            .unwrap();
+            let mute = harness
+                .find_button_by_action("piano.list.mute.0")
+                .expect("event list mute button must paint");
+            assert!(harness.click_button(mute).unwrap());
+            harness.refresh().unwrap();
+            assert_eq!(harness.app().status.get(), "LIST: MUTED NOTE");
+            assert!(harness
+                .app()
+                .piano_notes
+                .get()
+                .iter()
+                .find(|note| note.track_id == track && note.pitch == 60)
+                .expect("seeded note")
+                .muted);
+            let unmute = harness
+                .find_button_by_action("piano.list.mute.0")
+                .expect("event list mute button must stay");
+            assert!(harness.click_button(unmute).unwrap());
+            harness.refresh().unwrap();
+            assert_eq!(harness.app().status.get(), "LIST: UNMUTED NOTE");
+            assert!(harness
+                .app()
+                .piano_notes
+                .get()
+                .iter()
+                .filter(|note| note.track_id == track)
+                .all(|note| !note.muted));
+
+            harness.app().selected_note.set(Some(1));
+            harness.refresh().unwrap();
+            let delete = harness
+                .find_button_by_action("piano.list.delete.1")
+                .expect("event list delete button must paint");
+            assert!(harness.click_button(delete).unwrap());
+            harness.refresh().unwrap();
+            assert_eq!(harness.app().status.get(), "LIST: NOTE DELETED");
+            assert_eq!(harness.app().selected_note.get(), None);
+            assert_eq!(note_rows(harness.app(), track).len(), 2);
+            assert!(note_rows(harness.app(), track)
+                .iter()
+                .all(|row| row.0 != 62));
+            core.undo();
+            harness.app().refresh_arrange_state(&core);
+            harness.refresh().unwrap();
+            assert_eq!(note_rows(harness.app(), track).len(), 3);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
