@@ -168,6 +168,6 @@
                         }
                     }
                 });
-            piano_tool_buttons.push(transform_button.into());
+            piano_transform_buttons.push(transform_button.into());
         }
 })()

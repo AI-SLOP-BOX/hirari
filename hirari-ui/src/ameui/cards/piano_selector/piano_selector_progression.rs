@@ -109,8 +109,8 @@
                 }
                 replace_notes(core, &prog_notes, notes, None);
             });
-        piano_tool_buttons.push(preset_button.into());
-        piano_tool_buttons.push(prog_button.into());
+        piano_chord_buttons.push(preset_button.into());
+        piano_chord_buttons.push(prog_button.into());
         // Articulation map: MAP cycles the
         // articulation id; KS steps the keyswitch pitch (off, 60, down).
         let map_state = self.map_articulation_id.clone();
@@ -121,7 +121,7 @@
                 let next = map_state.get() + 1;
                 map_state.set(if next > 255 { 1 } else { next });
             });
-        piano_tool_buttons.push(map_button.into());
+        piano_notation_buttons.push(map_button.into());
         let ks_core = self.core.clone();
         let ks_tracks = self.tracks.clone();
         let ks_track = self.piano_track.clone();
@@ -216,7 +216,7 @@
                     ks_tracks.set(HirariAmeApp::read_arrange_tracks(&core));
                 }
             });
-        piano_tool_buttons.push(ks_button.into());
+        piano_notation_buttons.push(ks_button.into());
         // Articulation name field for the MAP id.
         let name_core = self.core.clone();
         let name_tracks = self.tracks.clone();
@@ -282,11 +282,7 @@
                     name_tracks.set(HirariAmeApp::read_arrange_tracks(&core));
                 }
             });
-        if self.viewport_width.get() < 1315 {
-            text_field_buttons.push(View::from(name_field).frame(Some(200), Some(28)));
-        } else {
-            piano_tool_buttons.push(name_field.into());
-        }
+        text_field_buttons.push(View::from(name_field).frame(Some(200), Some(28)));
         // Lyric editor for the selected note; commits on submit, like the
         // Lyric field. The text buffer is shared between the change
         // and submit closures so Enter commits the typed value.
@@ -332,11 +328,7 @@
                 note.lyric = lyric;
                 replace_notes(core, &lyric_notes, notes, None);
             });
-        if self.viewport_width.get() < 1315 {
-            text_field_buttons.push(View::from(lyric_field).frame(Some(240), Some(28)));
-        } else {
-            piano_tool_buttons.push(lyric_field.into());
-        }
+        text_field_buttons.push(View::from(lyric_field).frame(Some(240), Some(28)));
         // Batch 603: drum-lane name editor (drum mode only):
         // submits the selected note's pitch lane to the core
         // override table (empty text clears back to the GM name).
@@ -400,11 +392,7 @@
                     }
                 }
             });
-            if self.viewport_width.get() < 1315 {
-                text_field_buttons.push(View::from(lane_field).frame(Some(220), Some(28)));
-            } else {
-                piano_tool_buttons.push(lane_field.into());
-            }
+            text_field_buttons.push(View::from(lane_field).frame(Some(220), Some(28)));
         }
         // Articulation stepper for the selected note.
         for (label, delta) in [("ART-", -1), ("ART+", 1)] {
@@ -430,7 +418,7 @@
                     note.articulation = (i32::from(note.articulation) + delta).clamp(0, 127) as u8;
                     replace_notes(core, &art_notes, notes, None);
                 });
-            piano_tool_buttons.push(button.into());
+            piano_notation_buttons.push(button.into());
         }
         let picker_width = self.viewport_width.get().saturating_sub(48).max(480);
         // The tool row outgrows even a 1600px viewport, and a
@@ -441,33 +429,39 @@
         // pitch-contour inversion) run in Core on canonical selection
         // indexes through the same one-undo authoring path as LEGATO.
         let _ = include!("piano_selection_transform_row.rs");
-        // Below 1315px the groove group ellipsizes in row one (the
-        // cycler reads "GROO…" and APPLY/DEL go blank at 900px), so it
-        // gets its own row; the two-row split still overflows row one
-        // at 900px (HUMANIZE/SWING/TR- ellipsize), so compact widths
-        // use three tool rows, then the text-fields row, then the
-        // groove row. At or above 1315px everything stays inline at
-        // its original position on two rows, pixel-identical to before.
-        let compact = self.viewport_width.get() < 1315;
-        let mut tool_rows: Vec<View> = Vec::new();
-        if compact {
-            // Natural-width flow instead of fixed equal chunks: every
-            // tool keeps its full label and wraps onto the next line
-            // when the window narrows, instead of ellipsizing to
-            // "E…"/"CC T…"/"GROO…". Text fields and the groove group
-            // stay on their own wrapped rows as before.
-            tool_rows.push(View::wrap(6, 6, piano_tool_buttons));
-            if !text_field_buttons.is_empty() {
-                tool_rows.push(View::wrap(6, 6, text_field_buttons));
-            }
-            if !groove_tool_buttons.is_empty() {
-                tool_rows.push(View::wrap(6, 6, groove_tool_buttons));
-            }
+        // Default toolbar: core edit/lane/quantize/transform essentials
+        // only. Specialized groups live behind one MORE TOOLS toggle so
+        // the piano roll reads as a DAW toolbar rather than a wall of
+        // equal-weight buttons.
+        let advanced_open = crate::ameui::shell::draw_piano::piano_advanced_tools_visible();
+        let advanced_toggle_label = if advanced_open {
+            "FEWER TOOLS"
         } else {
-            for (offset, button) in groove_tool_buttons.into_iter().enumerate() {
-                piano_tool_buttons.insert(groove_insert_at + offset, button);
-            }
-            tool_rows.push(View::wrap(6, 6, piano_tool_buttons));
+            "MORE TOOLS"
+        };
+        let advanced_toggle_button = ButtonView::new(advanced_toggle_label)
+            .action_id("piano.tools.toggle")
+            .secondary()
+            .tooltip("Show or hide advanced transform, expression, notation, groove and chord tools")
+            .on_press(move |_| {
+                crate::ameui::shell::draw_piano::toggle_piano_advanced_tools();
+            });
+        piano_tool_buttons.push(advanced_toggle_button.into());
+        let mut tool_rows: Vec<View> = Vec::new();
+        tool_rows.push(View::wrap(6, 6, piano_tool_buttons));
+        if advanced_open {
+            let mut push_section = |title: &str, buttons: Vec<View>| {
+                if !buttons.is_empty() {
+                    tool_rows.push(View::Caption(title.to_owned()));
+                    tool_rows.push(View::wrap(6, 6, buttons));
+                }
+            };
+            push_section("LABELS & LYRICS", text_field_buttons);
+            push_section("TRANSFORM", piano_transform_buttons);
+            push_section("NOTATION & ARTICULATION", piano_notation_buttons);
+            push_section("EXPRESSION", piano_expression_buttons);
+            push_section("GROOVE & QUANTIZE", groove_tool_buttons);
+            push_section("CHORD & ARPEGGIO", piano_chord_buttons);
         }
         let mut piano_rows = vec![View::HorizontalScrollView {
             width: picker_width,

@@ -568,6 +568,7 @@
 
     #[test]
     fn arpeggio_button_places_selected_notes_at_playhead() {
+        crate::ameui::shell::draw_piano::set_piano_advanced_tools(true);
         let mut app = test_app();
         let core = app.core.clone().expect("headless core must initialize");
         let track = core.add_instrument_track();

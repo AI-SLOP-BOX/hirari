@@ -120,6 +120,9 @@ mod tests {
                 app.workspace_screen.set("MIDI".to_owned());
                 app.screen_fade_from.set("MIDI".to_owned());
                 app.screen_fade.set(1.0);
+                crate::ameui::shell::draw_piano::set_piano_advanced_tools(
+                    std::env::var("HIRARI_MIDI_SHOT_ADVANCED").is_ok(),
+                );
                 app.show_midi.set(true);
                 app.show_midi_modifiers.set(true);
                 app.piano_track.set(track);
@@ -139,6 +142,7 @@ mod tests {
                 harness
                     .render_frame_png(std::path::Path::new(&output))
                     .expect("midi shot render must succeed");
+                crate::ameui::shell::draw_piano::set_piano_advanced_tools(true);
             })
             .expect("spawn midi shot")
             .join()

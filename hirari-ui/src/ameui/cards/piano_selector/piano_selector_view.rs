@@ -40,6 +40,10 @@ impl HirariAmeApp {
         }
         let delete_core = self.core.clone();
         let mut piano_tool_buttons: Vec<View> = Vec::new();
+        let mut piano_transform_buttons: Vec<View> = Vec::new();
+        let mut piano_expression_buttons: Vec<View> = Vec::new();
+        let mut piano_notation_buttons: Vec<View> = Vec::new();
+        let mut piano_chord_buttons: Vec<View> = Vec::new();
         // Groove controls are collected separately so they can move to
         // their own row on narrow viewports (see the tool-row assembly
         // below) instead of being ellipsized in row one.
@@ -55,6 +59,8 @@ impl HirariAmeApp {
         let delete_button = ButtonView::new("DELETE")
             .action_id("piano.delete_note")
             .secondary()
+            .content(View::Text("DELETE".to_owned()).font_size(11))
+            .tooltip("Delete the selected notes (Del)")
             .on_press(move |_| {
                 if delete_core.is_none() {
                     return;
@@ -88,9 +94,12 @@ impl HirariAmeApp {
         piano_tool_buttons.push(delete_button.into());
         let drum_state = self.drum_mode.clone();
         let drum_on = self.drum_mode.get();
-        let drum_button = ButtonView::new(if drum_on { "PIANO" } else { "DRUM" })
+        let drum_label = if drum_on { "PIANO" } else { "DRUM" };
+        let drum_button = ButtonView::new(drum_label)
             .action_id("piano.drum_mode")
             .secondary()
+            .content(View::Text(drum_label.to_owned()).font_size(11))
+            .tooltip("Toggle drum lane mode (GM drum lane names)")
             .on_press(move |_| {
                 drum_state.set(!drum_on);
             });
@@ -155,6 +164,13 @@ impl HirariAmeApp {
             } else {
                 lane_button.secondary()
             };
+            let lane_button = if lane
+                == crate::ameui::shell::draw_piano::PianoControllerLane::PitchBend
+            {
+                lane_button.content(View::Text("PITCH".to_owned()).font_size(11))
+            } else {
+                lane_button
+            };
             piano_tool_buttons.push(lane_button.into());
         }
         let expr_parameter_feedback = self.transport_feedback.clone();
@@ -175,7 +191,7 @@ impl HirariAmeApp {
                 crate::ameui::shell::draw_piano::piano_note_expression_parameter_label(parameter),
             )));
         });
-        piano_tool_buttons.push(expr_parameter_button.into());
+        piano_expression_buttons.push(expr_parameter_button.into());
         // Convert the track's clip controller lanes (pitch bend / CC) into
         // per-note expression curves following the Cubase-default Note
         // Expression MIDI setup. The core conversion records one undo
@@ -222,7 +238,7 @@ impl HirariAmeApp {
                     "Note expression: {converted} points on {updated} notes"
                 )));
             });
-        piano_tool_buttons.push(convert_expr_button.into());
+        piano_expression_buttons.push(convert_expr_button.into());
         // CLEAR empties the selected controller lane through the core
         // whole-lane replace; on the VELOCITY lane it instead resets
         // every note on the track to the default velocity through
@@ -240,6 +256,7 @@ impl HirariAmeApp {
         let clear_lane_button = ButtonView::new("CLEAR")
             .action_id("piano.controller_lane_clear")
             .secondary()
+            .content(View::Text("CLEAR".to_owned()).font_size(11))
             .disabled(self.arrange_locked.get())
             .tooltip(
                 if selected_lane == crate::ameui::shell::draw_piano::PianoControllerLane::Velocity {
@@ -409,9 +426,6 @@ impl HirariAmeApp {
                 }
             });
         piano_tool_buttons.push(swing_button.into());
-        // Inline insertion point for the groove group, used to restore
-        // the exact wide-viewport placement.
-        let groove_insert_at = piano_tool_buttons.len();
         // Groove templates: cycle the selected template, apply it to the
         // selection (or the whole track), extract a new template from the
         // selection (or the whole track), and delete the selection. The
@@ -695,6 +709,7 @@ impl HirariAmeApp {
         let snap_button = ButtonView::new("SNAP TO SCALE")
             .action_id("piano.snap_to_scale")
             .secondary()
+            .content(View::Text("SNAP".to_owned()).font_size(11))
             .tooltip(
                 "Snap selected notes to the nearest pitch in the project scale (one undo entry)",
             )

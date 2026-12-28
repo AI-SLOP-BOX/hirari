@@ -1,6 +1,7 @@
 use super::*;
 
 fn seeded_transform_app() -> (HirariAmeApp, std::rc::Rc<HirariCore>, u32) {
+    crate::ameui::shell::draw_piano::set_piano_advanced_tools(true);
     let context = ame_ui::app::StateContext::default();
     let mut app = create_app(&context, None, None);
     let core = app.core.clone().expect("headless core must exist");

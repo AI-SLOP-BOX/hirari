@@ -110,6 +110,30 @@ pub(in crate::ameui) fn toggle_ghost_notes() -> bool {
     })
 }
 
+/// Advanced piano tool sections (transform/expression/notation/groove/
+/// chord) are collapsed by default so the toolbar stays compact; the
+/// MORE TOOLS toggle expands them and tests that exercise advanced
+/// controls opt in explicitly.
+thread_local! {
+    static PIANO_ADVANCED_TOOLS_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(in crate::ameui) fn piano_advanced_tools_visible() -> bool {
+    PIANO_ADVANCED_TOOLS_OPEN.with(|cell| cell.get())
+}
+
+pub(in crate::ameui) fn toggle_piano_advanced_tools() -> bool {
+    PIANO_ADVANCED_TOOLS_OPEN.with(|cell| {
+        let next = !cell.get();
+        cell.set(next);
+        next
+    })
+}
+
+pub(in crate::ameui) fn set_piano_advanced_tools(visible: bool) {
+    PIANO_ADVANCED_TOOLS_OPEN.with(|cell| cell.set(visible));
+}
+
 /// Default piano-roll window span in beats: four 4/4 bars, a usable
 /// editing zoom for note-length work out of the box. The window is active
 /// by default (manual start 0) so short notes are not squeezed into a

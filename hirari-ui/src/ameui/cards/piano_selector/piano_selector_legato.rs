@@ -328,7 +328,7 @@
                         voice,
                     );
                 });
-            piano_tool_buttons.push(button.into());
+            piano_notation_buttons.push(button.into());
         }
         // Grace toggle (batch 456): marks the effective selection
         // as grace notes (small slashed heads in notation, never
@@ -360,7 +360,7 @@
                         &grace_status,
                     );
                 });
-            piano_tool_buttons.push(grace_button.into());
+            piano_notation_buttons.push(grace_button.into());
         }
         // Repeat cycle (batch 471): advances the selected notes'
         // playback repeat count through 1/2/3/4/8/16 (the packed
@@ -473,7 +473,7 @@
                         )
                     });
                 });
-            piano_tool_buttons.push(repeat_button.into());
+            piano_notation_buttons.push(repeat_button.into());
         }
         // Stem override cycle (batch 479): auto -> up -> down ->
         // auto on the effective selection (notation authorship;
@@ -504,7 +504,7 @@
                         &stem_status,
                     );
                 });
-            piano_tool_buttons.push(stem_button.into());
+            piano_notation_buttons.push(stem_button.into());
         }
         // Fermata toggle (batch 495): marks the effective
         // selection with fermata holds (press again to clear).
@@ -534,7 +534,7 @@
                         &fermata_status,
                     );
                 });
-            piano_tool_buttons.push(fermata_button.into());
+            piano_notation_buttons.push(fermata_button.into());
         }
         // Volta ending toggles (batch 566): mark the selected
         // note(s) as the start of the 1st/2nd ending.
@@ -568,7 +568,7 @@
                         volta_ending,
                     );
                 });
-            piano_tool_buttons.push(volta_button.into());
+            piano_notation_buttons.push(volta_button.into());
         }
         // Slur toggle (batch 496): pairs the selection's first
         // and last notes (press again to clear both flags).
@@ -598,7 +598,7 @@
                         &slur_status,
                     );
                 });
-            piano_tool_buttons.push(slur_button.into());
+            piano_notation_buttons.push(slur_button.into());
         }
         // Hairpin toggles (batch 498): spans from the selection's
         // first to its last note (press again to clear).
@@ -639,7 +639,7 @@
                         crescendo,
                     );
                 });
-            piano_tool_buttons.push(hairpin_button.into());
+            piano_notation_buttons.push(hairpin_button.into());
         }
         // Breath-mark toggle (batch 499): marks the effective
         // selection (press again to clear).
@@ -669,7 +669,7 @@
                         &breath_status,
                     );
                 });
-            piano_tool_buttons.push(breath_button.into());
+            piano_notation_buttons.push(breath_button.into());
         }
         // Ornament cycler (batch 511): none -> trill -> turn ->
         // inverted turn -> mordent -> inverted mordent -> none.
@@ -699,7 +699,7 @@
                         &ornament_status,
                     );
                 });
-            piano_tool_buttons.push(ornament_button.into());
+            piano_notation_buttons.push(ornament_button.into());
         }
         // Arpeggio toggle (batch 514): marks the effective
         // selection (press again to clear).
@@ -729,7 +729,7 @@
                         &arpeggio_status,
                     );
                 });
-            piano_tool_buttons.push(arpeggio_button.into());
+            piano_notation_buttons.push(arpeggio_button.into());
         }
     include!("piano_selector_tremolo.rs")
 

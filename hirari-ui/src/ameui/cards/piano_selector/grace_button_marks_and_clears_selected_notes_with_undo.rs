@@ -6,6 +6,7 @@
             .stack_size(8 * 1024 * 1024)
             .spawn(|| {
                 let context = ame_ui::app::StateContext::default();
+                crate::ameui::shell::draw_piano::set_piano_advanced_tools(true);
                 let mut app = create_app(&context, None, None);
                 let core = app.core.clone().expect("headless core must exist");
                 let track = core.add_midi_track();
@@ -99,6 +100,7 @@
             .stack_size(8 * 1024 * 1024)
             .spawn(|| {
                 let context = ame_ui::app::StateContext::default();
+                crate::ameui::shell::draw_piano::set_piano_advanced_tools(true);
                 let mut app = create_app(&context, None, None);
                 let core = app.core.clone().expect("headless core must exist");
                 let track = core.add_midi_track();
@@ -166,6 +168,7 @@
             .stack_size(8 * 1024 * 1024)
             .spawn(|| {
                 let context = ame_ui::app::StateContext::default();
+                crate::ameui::shell::draw_piano::set_piano_advanced_tools(true);
                 let mut app = create_app(&context, None, None);
                 let core = app.core.clone().expect("headless core must exist");
                 let track = core.add_midi_track();
@@ -231,6 +234,7 @@
             .stack_size(8 * 1024 * 1024)
             .spawn(|| {
                 let context = ame_ui::app::StateContext::default();
+                crate::ameui::shell::draw_piano::set_piano_advanced_tools(true);
                 let mut app = create_app(&context, None, None);
                 let core = app.core.clone().expect("headless core must exist");
                 let track = core.add_midi_track();
@@ -286,6 +290,7 @@
             .stack_size(8 * 1024 * 1024)
             .spawn(|| {
                 let context = ame_ui::app::StateContext::default();
+                crate::ameui::shell::draw_piano::set_piano_advanced_tools(true);
                 let mut app = create_app(&context, None, None);
                 let core = app.core.clone().expect("headless core must exist");
                 let track = core.add_midi_track();
@@ -352,6 +357,7 @@
             .stack_size(8 * 1024 * 1024)
             .spawn(|| {
                 let context = ame_ui::app::StateContext::default();
+                crate::ameui::shell::draw_piano::set_piano_advanced_tools(true);
                 let mut app = create_app(&context, None, None);
                 let core = app.core.clone().expect("headless core must exist");
                 let track = core.add_midi_track();
@@ -442,6 +448,7 @@
             .stack_size(8 * 1024 * 1024)
             .spawn(|| {
                 let context = ame_ui::app::StateContext::default();
+                crate::ameui::shell::draw_piano::set_piano_advanced_tools(true);
                 let mut app = create_app(&context, None, None);
                 let core = app.core.clone().expect("headless core must exist");
                 let track = core.add_midi_track();
@@ -531,6 +538,7 @@
             .stack_size(8 * 1024 * 1024)
             .spawn(|| {
                 let context = ame_ui::app::StateContext::default();
+                crate::ameui::shell::draw_piano::set_piano_advanced_tools(true);
                 let mut app = create_app(&context, None, None);
                 let core = app.core.clone().expect("headless core must exist");
                 let track = core.add_midi_track();
@@ -594,6 +602,7 @@
             .stack_size(8 * 1024 * 1024)
             .spawn(|| {
                 let context = ame_ui::app::StateContext::default();
+                crate::ameui::shell::draw_piano::set_piano_advanced_tools(true);
                 let mut app = create_app(&context, None, None);
                 let core = app.core.clone().expect("headless core must exist");
                 let track = core.add_midi_track();
@@ -672,6 +681,7 @@
             .stack_size(8 * 1024 * 1024)
             .spawn(|| {
                 let context = ame_ui::app::StateContext::default();
+                crate::ameui::shell::draw_piano::set_piano_advanced_tools(true);
                 let mut app = create_app(&context, None, None);
                 let core = app.core.clone().expect("headless core must exist");
                 let track = core.add_midi_track();
