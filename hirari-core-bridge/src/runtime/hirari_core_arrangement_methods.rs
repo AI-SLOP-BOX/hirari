@@ -9,6 +9,7 @@ include!("hirari_core_arrangement_spatial.rs");
 include!("hirari_core_spatial_audio.rs");
 include!("hirari_core_region_formants.rs");
 include!("hirari_core_midi_modifiers.rs");
+include!("hirari_core_midi_modifiers_apply.rs");
 include!("hirari_core_arrangement_history.rs");
 include!("hirari_core_arrangement_scale.rs");
 include!("hirari_core_arrangement_project_io.rs");

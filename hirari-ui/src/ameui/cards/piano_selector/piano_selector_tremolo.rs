@@ -366,6 +366,7 @@
         let chord_button = ButtonView::new("CHORD")
             .action_id("piano.chord_insert")
             .secondary()
+            .content(View::Text("CHORD".to_owned()).font_size(10))
             .on_press(move |_| {
                 if chord_locked.get() {
                     return;
@@ -480,6 +481,7 @@
         let clear_button = ButtonView::new("DELETE ALL")
             .action_id("piano.delete_all")
             .secondary()
+            .content(View::Text("DELETE ALL".to_owned()).font_size(10))
             .on_press(move |_| {
                 if clear_locked.get() {
                     return;

@@ -68,6 +68,7 @@ impl HirariAmeApp {
         let reset_button = ButtonView::new("RESET MODIFIERS")
             .action_id("midi_mod.reset")
             .secondary()
+            .content(View::Text("RESET MODIFIERS".to_owned()).font_size(10))
             .disabled(self.core.is_none())
             .tooltip("Clear transpose, velocity shift and velocity scale")
             .on_press(move |_| {
@@ -80,6 +81,31 @@ impl HirariAmeApp {
                 } else {
                     "MIDI MODIFIERS RESET FAILED".to_owned()
                 });
+            });
+
+        let apply_core = self.core.clone();
+        let apply_notes = self.piano_notes.clone();
+        let apply_status = self.midi_modifier_status.clone();
+        let apply_button = ButtonView::new("APPLY TO NOTES")
+            .action_id("midi_mod.apply")
+            .secondary()
+            .content(View::Text("APPLY TO NOTES".to_owned()).font_size(10))
+            .disabled(self.core.is_none() || !ok)
+            .tooltip(
+                "Freeze transpose, velocity shift and velocity scale into this track's notes in one undo step, then reset the modifiers",
+            )
+            .on_press(move |_| {
+                let Some(core) = &apply_core else {
+                    apply_status.set("MIDI MODIFIERS UNAVAILABLE".to_owned());
+                    return;
+                };
+                if core.apply_track_midi_modifiers(track_id) {
+                    crate::ameui::republish_notes_from_engine(core, &apply_notes);
+                    apply_status.set("MIDI MODIFIERS APPLIED · RESET".to_owned());
+                } else {
+                    apply_status
+                        .set("MIDI MODIFIERS NOT APPLIED (NEUTRAL OR NO NOTES)".to_owned());
+                }
             });
 
         let mut rows = vec![View::HStack(vec![
@@ -97,7 +123,7 @@ impl HirariAmeApp {
                 velocity_up,
             ]));
             rows.push(View::HStack(vec![scale_down, scale_up]));
-            rows.push(View::HStack(vec![reset_button.into()]));
+            rows.push(View::HStack(vec![reset_button.into(), apply_button.into()]));
         } else {
             rows.push(View::Caption(
                 "SELECT A MIDI OR INSTRUMENT TRACK TO EDIT MIDI MODIFIERS".to_owned(),
@@ -189,6 +215,93 @@ mod tests {
                 assert_eq!(state["transpose"], 0.0);
                 assert_eq!(state["velocity_shift"], 0.0);
                 assert_eq!(state["velocity_scale"], 1.0);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn midi_modifiers_card_applies_modifiers_into_notes_undoes_and_refuses_neutral() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let track = core.add_midi_track();
+                assert_ne!(track, 0);
+                let start = core.beats_to_samples(0.0);
+                let length = core.beats_to_samples(0.25) - start;
+                core.set_midi_note(track, 60, 100, start, length);
+                app.workspace_screen.set("MIDI".to_owned());
+                app.show_genesis.set(false);
+                app.show_midi_modifiers.set(true);
+                app.piano_track.set(track);
+                app.viewport_height.set(12000);
+                app.refresh_arrange_state(&core);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 12000,
+                    },
+                )
+                .unwrap();
+
+                let apply = harness
+                    .find_button_by_action("midi_mod.apply")
+                    .expect("apply button must paint");
+                assert!(harness.click_button(apply).unwrap());
+                assert_eq!(
+                    harness.app().midi_modifier_status.get(),
+                    "MIDI MODIFIERS NOT APPLIED (NEUTRAL OR NO NOTES)"
+                );
+                harness.refresh().unwrap();
+
+                let transpose_up = harness
+                    .find_button_by_action("midi_mod.transpose_up")
+                    .expect("transpose up button must paint");
+                assert!(harness.click_button(transpose_up).unwrap());
+                harness.refresh().unwrap();
+                let velocity_down = harness
+                    .find_button_by_action("midi_mod.velocity_down")
+                    .expect("velocity down button must paint");
+                assert!(harness.click_button(velocity_down).unwrap());
+                harness.refresh().unwrap();
+
+                let apply = harness
+                    .find_button_by_action("midi_mod.apply")
+                    .expect("apply button must still paint");
+                assert!(harness.click_button(apply).unwrap());
+                assert_eq!(
+                    harness.app().midi_modifier_status.get(),
+                    "MIDI MODIFIERS APPLIED · RESET"
+                );
+                let notes = harness.app().piano_notes.get();
+                let note = notes
+                    .iter()
+                    .find(|note| note.track_id == track)
+                    .expect("applied note must stay visible");
+                assert_eq!(note.pitch, 61);
+                assert_eq!(note.velocity, 90);
+                let state: serde_json::Value =
+                    serde_json::from_str(&core.track_midi_modifiers_json(track))
+                        .expect("modifier JSON");
+                assert_eq!(state["transpose"], 0.0);
+                assert_eq!(state["velocity_shift"], 0.0);
+                assert_eq!(state["velocity_scale"], 1.0);
+
+                core.undo();
+                harness.app().refresh_arrange_state(&core);
+                harness.refresh().unwrap();
+                let notes = harness.app().piano_notes.get();
+                let note = notes
+                    .iter()
+                    .find(|note| note.track_id == track)
+                    .expect("undone note must stay visible");
+                assert_eq!(note.pitch, 60);
+                assert_eq!(note.velocity, 100);
             })
             .unwrap()
             .join()
