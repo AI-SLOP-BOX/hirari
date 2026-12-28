@@ -222,6 +222,8 @@ impl HirariCore {
                     track.midi_transpose.unwrap_or(0.0),
                     track.midi_velocity_shift.unwrap_or(0.0),
                     track.midi_velocity_scale.unwrap_or(1.0),
+                    track.midi_velocity_compression.unwrap_or(0.0),
+                    track.midi_velocity_limit.unwrap_or(127.0),
                 )
             {
                 return Err(rollback_error(anyhow::anyhow!(

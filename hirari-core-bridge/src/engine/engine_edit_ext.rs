@@ -99,6 +99,8 @@ pub trait TrackEditExt {
         transpose: f32,
         velocity_shift: f32,
         velocity_scale: f32,
+        velocity_compression: f32,
+        velocity_limit: f32,
     ) -> bool;
     fn set_hrtf_kernel(&self, tid: u32, left: Vec<f32>, right: Vec<f32>) -> bool;
     fn clear_hrtf_kernel(&self, tid: u32) -> bool;
@@ -361,6 +363,8 @@ impl TrackEditExt for crate::AudioEngine {
         transpose: f32,
         velocity_shift: f32,
         velocity_scale: f32,
+        velocity_compression: f32,
+        velocity_limit: f32,
     ) -> bool {
         unsafe {
             track_control_host::hirari_track_set_midi_modifiers(
@@ -369,6 +373,8 @@ impl TrackEditExt for crate::AudioEngine {
                 transpose,
                 velocity_shift,
                 velocity_scale,
+                velocity_compression,
+                velocity_limit,
             )
         }
     }

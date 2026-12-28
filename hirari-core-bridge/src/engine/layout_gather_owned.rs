@@ -220,6 +220,12 @@ pub(crate) unsafe fn gather_track(
         midi_velocity_scale: unsafe {
             crate::track_runtime::hirari_track_runtime_midi_modifier(runtime.cast_const(), 2)
         },
+        midi_velocity_compression: unsafe {
+            crate::track_runtime::hirari_track_runtime_midi_modifier(runtime.cast_const(), 3)
+        },
+        midi_velocity_limit: unsafe {
+            crate::track_runtime::hirari_track_runtime_midi_modifier(runtime.cast_const(), 4)
+        },
     };
     let frozen_length =
         unsafe { crate::track_frozen_store::hirari_track_frozen_store_path_len(frozen) };

@@ -375,6 +375,8 @@ pub unsafe extern "C" fn hirari_track_set_midi_modifiers(
     transpose: f32,
     velocity_shift: f32,
     velocity_scale: f32,
+    velocity_compression: f32,
+    velocity_limit: f32,
 ) -> bool {
     let Some(track) = track_ref(track) else {
         return false;
@@ -385,6 +387,8 @@ pub unsafe extern "C" fn hirari_track_set_midi_modifiers(
             transpose,
             velocity_shift,
             velocity_scale,
+            velocity_compression,
+            velocity_limit,
         )
     } {
         return false;

@@ -692,6 +692,8 @@
                 midi_transpose: None,
                 midi_velocity_shift: None,
                 midi_velocity_scale: None,
+                midi_velocity_compression: None,
+                midi_velocity_limit: None,
                 muted: false,
                 solo: false,
                 record_armed: false,

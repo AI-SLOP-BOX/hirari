@@ -11,9 +11,7 @@ fn modified_note_pitch(pitch: u8, transpose: i32) -> u8 {
 /// Applies the per-track velocity scale then shift, clamped to the
 /// MIDI note-on range 1..=127 (a zero velocity would mean note-off).
 fn modified_note_velocity(velocity: u8, shift: f32, scale: f32) -> u8 {
-    ((f32::from(velocity) * scale) + shift)
-        .round()
-        .clamp(1.0, 127.0) as u8
+    crate::track_runtime::modified_note_velocity(velocity, shift, scale, 0.0, 127.0)
 }
 
 impl EngineBlockState {
@@ -183,11 +181,12 @@ impl EngineBlockState {
         unsafe { hirari_midi_buffer_add(midi, offset, bytes.as_ptr(), size, 0) };
     }
 
-    fn midi_modifiers(&self, track: *mut c_void) -> (i32, f32, f32) {
+    fn midi_modifiers(&self, track: *mut c_void) -> (i32, f32, f32, f32, f32) {
         let Some(runtime) = self.runtime(track) else {
-            return (0, 0.0, 1.0);
+            return (0, 0.0, 1.0, 0.0, 127.0);
         };
-        let (transpose, velocity_shift, velocity_scale) = runtime.midi_modifiers();
+        let (transpose, velocity_shift, velocity_scale, compression, limit) =
+            runtime.midi_modifiers();
         let transpose = if transpose.is_finite() && velocity_scale.is_finite() {
             transpose.round() as i32
         } else {
@@ -203,7 +202,17 @@ impl EngineBlockState {
         } else {
             1.0
         };
-        (transpose, velocity_shift, velocity_scale)
+        let compression = if compression.is_finite() {
+            compression.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let limit = if limit.is_finite() {
+            limit.round().clamp(1.0, 127.0)
+        } else {
+            127.0
+        };
+        (transpose, velocity_shift, velocity_scale, compression, limit)
     }
 
     pub(super) fn note_on(
@@ -215,9 +224,16 @@ impl EngineBlockState {
         offset: u64,
         articulation: u8,
     ) {
-        let (transpose, velocity_shift, velocity_scale) = self.midi_modifiers(track);
+        let (transpose, velocity_shift, velocity_scale, compression, limit) =
+            self.midi_modifiers(track);
         let pitch = modified_note_pitch(pitch, transpose);
-        let velocity = modified_note_velocity(velocity, velocity_shift, velocity_scale);
+        let velocity = crate::track_runtime::modified_note_velocity(
+            velocity,
+            velocity_shift,
+            velocity_scale,
+            compression,
+            limit,
+        );
         let state = self.articulation(track);
         if state.is_null() {
             return;
@@ -650,5 +666,26 @@ mod midi_modifier_math_tests {
         assert_eq!(modified_note_velocity(1, -100.0, 0.25), 1);
         assert_eq!(modified_note_velocity(0, 0.0, 1.0), 1);
         assert_eq!(modified_note_velocity(127, 100.0, 4.0), 127);
+        // Compression pulls toward 64 and the limit caps the result.
+        assert_eq!(
+            crate::track_runtime::modified_note_velocity(120, 0.0, 1.0, 0.5, 127.0),
+            92
+        );
+        assert_eq!(
+            crate::track_runtime::modified_note_velocity(120, 0.0, 1.0, 0.5, 90.0),
+            90
+        );
+        assert_eq!(
+            crate::track_runtime::modified_note_velocity(20, 0.0, 1.0, 0.5, 127.0),
+            42
+        );
+        assert_eq!(
+            crate::track_runtime::modified_note_velocity(127, 0.0, 1.0, 1.0, 127.0),
+            64
+        );
+        assert_eq!(
+            crate::track_runtime::modified_note_velocity(1, 0.0, 1.0, 0.0, 30.0),
+            1
+        );
     }
 }

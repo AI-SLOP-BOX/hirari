@@ -48,10 +48,14 @@ pub unsafe extern "C" fn hirari_track_set_midi_modifiers(
     transpose: f32,
     velocity_shift: f32,
     velocity_scale: f32,
+    velocity_compression: f32,
+    velocity_limit: f32,
 ) -> bool {
     if !transpose.is_finite()
         || !velocity_shift.is_finite()
         || !velocity_scale.is_finite()
+        || !velocity_compression.is_finite()
+        || !velocity_limit.is_finite()
         || !(-crate::track_runtime::MIDI_MODIFIER_MAX_TRANSPOSE
             ..=crate::track_runtime::MIDI_MODIFIER_MAX_TRANSPOSE)
             .contains(&transpose)
@@ -61,6 +65,12 @@ pub unsafe extern "C" fn hirari_track_set_midi_modifiers(
         || !(crate::track_runtime::MIDI_MODIFIER_MIN_SCALE
             ..=crate::track_runtime::MIDI_MODIFIER_MAX_SCALE)
             .contains(&velocity_scale)
+        || !(crate::track_runtime::MIDI_MODIFIER_MIN_COMPRESSION
+            ..=crate::track_runtime::MIDI_MODIFIER_MAX_COMPRESSION)
+            .contains(&velocity_compression)
+        || !(crate::track_runtime::MIDI_MODIFIER_MIN_LIMIT
+            ..=crate::track_runtime::MIDI_MODIFIER_MAX_LIMIT)
+            .contains(&velocity_limit)
     {
         return false;
     }
@@ -73,6 +83,8 @@ pub unsafe extern "C" fn hirari_track_set_midi_modifiers(
             transpose,
             velocity_shift,
             velocity_scale,
+            velocity_compression,
+            velocity_limit,
         )
     }
 }

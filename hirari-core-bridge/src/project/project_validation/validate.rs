@@ -664,6 +664,16 @@ impl ProjectDocument {
                     || !(crate::track_runtime::MIDI_MODIFIER_MIN_SCALE
                         ..=crate::track_runtime::MIDI_MODIFIER_MAX_SCALE)
                         .contains(&value)
+            }) || track.midi_velocity_compression.is_some_and(|value| {
+                !value.is_finite()
+                    || !(crate::track_runtime::MIDI_MODIFIER_MIN_COMPRESSION
+                        ..=crate::track_runtime::MIDI_MODIFIER_MAX_COMPRESSION)
+                        .contains(&value)
+            }) || track.midi_velocity_limit.is_some_and(|value| {
+                !value.is_finite()
+                    || !(crate::track_runtime::MIDI_MODIFIER_MIN_LIMIT
+                        ..=crate::track_runtime::MIDI_MODIFIER_MAX_LIMIT)
+                        .contains(&value)
             }) {
                 bail!("track {} contains invalid MIDI modifiers", track.id);
             }

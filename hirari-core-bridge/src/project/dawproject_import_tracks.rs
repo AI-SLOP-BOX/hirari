@@ -145,6 +145,8 @@ pub(in crate::dawproject) fn build_tracks(
             midi_transpose: None,
             midi_velocity_shift: None,
             midi_velocity_scale: None,
+            midi_velocity_compression: None,
+            midi_velocity_limit: None,
             muted,
             solo: channel
                 .and_then(|node| node.attribute("solo"))

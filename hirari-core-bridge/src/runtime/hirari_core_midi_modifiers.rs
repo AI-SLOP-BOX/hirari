@@ -1,5 +1,5 @@
 impl HirariCore {
-    fn track_midi_modifier_values(&self, tid: u32) -> Option<(f32, f32, f32)> {
+    fn track_midi_modifier_values(&self, tid: u32) -> Option<(f32, f32, f32, f32, f32)> {
         if tid == 0 {
             return None;
         }
@@ -18,14 +18,22 @@ impl HirariCore {
             read("midi_transpose", 0.0),
             read("midi_velocity_shift", 0.0),
             read("midi_velocity_scale", 1.0),
+            read("midi_velocity_compression", 0.0),
+            read("midi_velocity_limit", 127.0),
         ))
     }
 
     /// The track's per-track MIDI modifiers (transpose semitones,
-    /// velocity shift, velocity scale) as JSON.
+    /// velocity shift, velocity scale, velocity compression and
+    /// velocity limit) as JSON.
     pub fn track_midi_modifiers_json(&self, tid: u32) -> String {
-        let Some((transpose, velocity_shift, velocity_scale)) =
-            self.track_midi_modifier_values(tid)
+        let Some((
+            transpose,
+            velocity_shift,
+            velocity_scale,
+            velocity_compression,
+            velocity_limit,
+        )) = self.track_midi_modifier_values(tid)
         else {
             return serde_json::json!({
                 "ok": false,
@@ -40,14 +48,16 @@ impl HirariCore {
             "transpose": transpose,
             "velocity_shift": velocity_shift,
             "velocity_scale": velocity_scale,
+            "velocity_compression": velocity_compression,
+            "velocity_limit": velocity_limit,
         })
         .to_string()
     }
 
     /// Sets the per-track MIDI modifiers applied to note playback and
-    /// live audition: transpose in -48..=48 semitones, velocity shift
-    /// in -100..=100 and velocity scale in 0.25..=4.0. Non-finite or
-    /// out-of-range values are refused before the engine is touched.
+    /// live audition, keeping the velocity compression and limit
+    /// already stored on the track: transpose in -48..=48 semitones,
+    /// velocity shift in -100..=100 and velocity scale in 0.25..=4.0.
     pub fn set_track_midi_modifiers(
         &self,
         tid: u32,
@@ -55,10 +65,39 @@ impl HirariCore {
         velocity_shift: f32,
         velocity_scale: f32,
     ) -> bool {
+        let (_, _, _, compression, limit) = self
+            .track_midi_modifier_values(tid)
+            .unwrap_or((0.0, 0.0, 1.0, 0.0, 127.0));
+        self.set_track_midi_modifiers_full(
+            tid,
+            transpose,
+            velocity_shift,
+            velocity_scale,
+            compression,
+            limit,
+        )
+    }
+
+    /// Sets all five per-track MIDI modifiers: transpose in -48..=48
+    /// semitones, velocity shift in -100..=100, velocity scale in
+    /// 0.25..=4.0, velocity compression in 0..=1 (toward velocity 64)
+    /// and velocity limit in 1..=127. Non-finite or out-of-range values
+    /// are refused before the engine is touched.
+    pub fn set_track_midi_modifiers_full(
+        &self,
+        tid: u32,
+        transpose: f32,
+        velocity_shift: f32,
+        velocity_scale: f32,
+        velocity_compression: f32,
+        velocity_limit: f32,
+    ) -> bool {
         if tid == 0
             || !transpose.is_finite()
             || !velocity_shift.is_finite()
             || !velocity_scale.is_finite()
+            || !velocity_compression.is_finite()
+            || !velocity_limit.is_finite()
             || !(-crate::track_runtime::MIDI_MODIFIER_MAX_TRANSPOSE
                 ..=crate::track_runtime::MIDI_MODIFIER_MAX_TRANSPOSE)
                 .contains(&transpose)
@@ -68,17 +107,30 @@ impl HirariCore {
             || !(crate::track_runtime::MIDI_MODIFIER_MIN_SCALE
                 ..=crate::track_runtime::MIDI_MODIFIER_MAX_SCALE)
                 .contains(&velocity_scale)
+            || !(crate::track_runtime::MIDI_MODIFIER_MIN_COMPRESSION
+                ..=crate::track_runtime::MIDI_MODIFIER_MAX_COMPRESSION)
+                .contains(&velocity_compression)
+            || !(crate::track_runtime::MIDI_MODIFIER_MIN_LIMIT
+                ..=crate::track_runtime::MIDI_MODIFIER_MAX_LIMIT)
+                .contains(&velocity_limit)
         {
             return false;
         }
         self.engine_opt().is_some_and(|engine| {
-            engine.set_track_midi_modifiers(tid, transpose, velocity_shift, velocity_scale)
+            engine.set_track_midi_modifiers(
+                tid,
+                transpose,
+                velocity_shift,
+                velocity_scale,
+                velocity_compression,
+                velocity_limit,
+            )
         })
     }
 
     /// Clears the track's MIDI modifiers back to the neutral values.
     pub fn reset_track_midi_modifiers(&self, tid: u32) -> bool {
-        self.set_track_midi_modifiers(tid, 0.0, 0.0, 1.0)
+        self.set_track_midi_modifiers_full(tid, 0.0, 0.0, 1.0, 0.0, 127.0)
     }
 }
 
@@ -97,6 +149,8 @@ mod midi_modifier_core_tests {
         assert_eq!(neutral["transpose"], 0.0);
         assert_eq!(neutral["velocity_shift"], 0.0);
         assert_eq!(neutral["velocity_scale"], 1.0);
+        assert_eq!(neutral["velocity_compression"], 0.0);
+        assert_eq!(neutral["velocity_limit"], 127.0);
 
         assert!(core.set_track_midi_modifiers(track, 12.0, -20.0, 0.5));
         let state: serde_json::Value =
@@ -110,6 +164,20 @@ mod midi_modifier_core_tests {
         assert!(!core.set_track_midi_modifiers(track, 0.0, 101.0, 1.0));
         assert!(!core.set_track_midi_modifiers(track, 0.0, 0.0, 0.1));
         assert!(!core.set_track_midi_modifiers(0, 1.0, 0.0, 1.0));
+        assert!(core.set_track_midi_modifiers_full(track, 12.0, -20.0, 0.5, 0.4, 90.0));
+        let full: serde_json::Value =
+            serde_json::from_str(&core.track_midi_modifiers_json(track)).expect("modifier JSON");
+        assert!((full["velocity_compression"].as_f64().unwrap() - 0.4).abs() < 1.0e-4);
+        assert_eq!(full["velocity_limit"], 90.0);
+        assert!(!core.set_track_midi_modifiers_full(track, 12.0, -20.0, 0.5, 1.5, 90.0));
+        assert!(!core.set_track_midi_modifiers_full(track, 12.0, -20.0, 0.5, 0.2, 0.0));
+        assert!(!core.set_track_midi_modifiers_full(track, 12.0, -20.0, 0.5, 0.2, 128.0));
+        // The three-argument setter keeps the stored compression/limit.
+        assert!(core.set_track_midi_modifiers(track, 12.0, -20.0, 0.5));
+        let kept: serde_json::Value =
+            serde_json::from_str(&core.track_midi_modifiers_json(track)).expect("modifier JSON");
+        assert!((kept["velocity_compression"].as_f64().unwrap() - 0.4).abs() < 1.0e-4);
+        assert_eq!(kept["velocity_limit"], 90.0);
         let unchanged: serde_json::Value =
             serde_json::from_str(&core.track_midi_modifiers_json(track)).expect("modifier JSON");
         assert_eq!(unchanged["transpose"], 12.0);
@@ -122,6 +190,8 @@ mod midi_modifier_core_tests {
         assert_eq!(reset["transpose"], 0.0);
         assert_eq!(reset["velocity_shift"], 0.0);
         assert_eq!(reset["velocity_scale"], 1.0);
+        assert_eq!(reset["velocity_compression"], 0.0);
+        assert_eq!(reset["velocity_limit"], 127.0);
         let missing: serde_json::Value =
             serde_json::from_str(&core.track_midi_modifiers_json(0)).expect("modifier JSON");
         assert_eq!(missing["code"], "no_track");
@@ -133,7 +203,7 @@ mod midi_modifier_core_tests {
         assert!(core.apply_audio_config(48_000, 512));
         let track = core.add_midi_track();
         assert_ne!(track, 0);
-        assert!(core.set_track_midi_modifiers(track, 7.0, 15.0, 0.75));
+        assert!(core.set_track_midi_modifiers_full(track, 7.0, 15.0, 0.75, 0.35, 90.0));
         let path = std::env::temp_dir().join(format!(
             "hirari-midi-modifiers-roundtrip-{}-{}.hirari",
             std::process::id(),
@@ -164,5 +234,7 @@ mod midi_modifier_core_tests {
         assert_eq!(state["transpose"], 7.0);
         assert_eq!(state["velocity_shift"], 15.0);
         assert_eq!(state["velocity_scale"], 0.75);
+        assert!((state["velocity_compression"].as_f64().unwrap() - 0.35).abs() < 1.0e-4);
+        assert_eq!(state["velocity_limit"], 90.0);
     }
 }

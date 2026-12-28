@@ -53,3 +53,42 @@ fn apply_track_midi_modifiers_freezes_shaping_into_notes_resets_and_undoes() {
     let clamped = core.scheduled_midi_notes.lock().unwrap().clone();
     assert_eq!((clamped[0].pitch, clamped[0].velocity), (0, 1));
 }
+
+#[test]
+fn apply_track_midi_modifiers_applies_compression_and_limit() {
+    let _guard = native_engine_test_guard();
+    let (core, track_a, track_b) = merge_test_core();
+    let notes = vec![
+        merge_test_note(track_a, 60, 120, 0, 240),
+        merge_test_note(track_a, 64, 20, 480, 240),
+        merge_test_note(track_b, 67, 120, 0, 240),
+    ];
+    assert!(core.replace_midi_note_contracts(notes, true));
+    let before = core.scheduled_midi_notes.lock().unwrap().clone();
+    assert!(core.set_track_midi_modifiers_full(track_a, 0.0, 0.0, 1.0, 0.5, 90.0));
+    assert!(core.apply_track_midi_modifiers(track_a));
+    let after = core.scheduled_midi_notes.lock().unwrap().clone();
+    let vels: Vec<u8> = after
+        .iter()
+        .filter(|note| note.track_id == track_a)
+        .map(|note| note.velocity)
+        .collect();
+    // 120 compresses to 64+56*0.5=92 then limits to 90; 20 -> 64-44*0.5=42.
+    assert_eq!(vels, vec![90, 42]);
+    assert_eq!(
+        after
+            .iter()
+            .find(|note| note.track_id == track_b)
+            .unwrap()
+            .velocity,
+        120,
+        "other tracks untouched"
+    );
+    let state: serde_json::Value =
+        serde_json::from_str(&core.track_midi_modifiers_json(track_a)).expect("modifier JSON");
+    assert_eq!(state["velocity_compression"], 0.0);
+    assert_eq!(state["velocity_limit"], 127.0);
+    core.undo();
+    assert_eq!(core.scheduled_midi_notes.lock().unwrap().clone(), before);
+}
+

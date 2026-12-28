@@ -139,9 +139,22 @@ pub(crate) unsafe fn write_track(writer: &mut LayoutWriter, track: &HirariLayout
     } else {
         1.0
     };
+    let midi_velocity_compression =
+        if (0.0..=1.0).contains(&track.midi_velocity_compression) {
+            track.midi_velocity_compression
+        } else {
+            0.0
+        };
+    let midi_velocity_limit = if (1.0..=127.0).contains(&track.midi_velocity_limit) {
+        track.midi_velocity_limit
+    } else {
+        127.0
+    };
     if track.midi_transpose != 0.0
         || track.midi_velocity_shift != 0.0
         || (midi_velocity_scale - 1.0).abs() > 1.0e-9
+        || midi_velocity_compression != 0.0
+        || (midi_velocity_limit - 127.0).abs() > 1.0e-9
     {
         writer.raw(b",\"midi_transpose\":");
         writer.number32(track.midi_transpose);
@@ -149,6 +162,10 @@ pub(crate) unsafe fn write_track(writer: &mut LayoutWriter, track: &HirariLayout
         writer.number32(track.midi_velocity_shift);
         writer.raw(b",\"midi_velocity_scale\":");
         writer.number32(midi_velocity_scale);
+        writer.raw(b",\"midi_velocity_compression\":");
+        writer.number32(midi_velocity_compression);
+        writer.raw(b",\"midi_velocity_limit\":");
+        writer.number32(midi_velocity_limit);
     }
     writer.raw(b",\"mute\":");
     writer.boolean(track.muted);

@@ -121,6 +121,8 @@ pub struct TrackRuntime {
     midi_transpose: AtomicU32,
     midi_velocity_shift: AtomicU32,
     midi_velocity_scale: AtomicU32,
+    midi_velocity_compression: AtomicU32,
+    midi_velocity_limit: AtomicU32,
     low_gain: AtomicU32,
     high_gain: AtomicU32,
     low_state_left: AtomicU32,
@@ -159,16 +161,41 @@ pub const MIDI_MODIFIER_MAX_TRANSPOSE: f32 = 48.0;
 pub const MIDI_MODIFIER_MAX_VELOCITY_SHIFT: f32 = 100.0;
 pub const MIDI_MODIFIER_MIN_SCALE: f32 = 0.25;
 pub const MIDI_MODIFIER_MAX_SCALE: f32 = 4.0;
+pub const MIDI_MODIFIER_MIN_COMPRESSION: f32 = 0.0;
+pub const MIDI_MODIFIER_MAX_COMPRESSION: f32 = 1.0;
+pub const MIDI_MODIFIER_MIN_LIMIT: f32 = 1.0;
+pub const MIDI_MODIFIER_MAX_LIMIT: f32 = 127.0;
+
+/// Applies the per-track velocity modifiers in playback order: scale and
+/// shift first, then compression toward velocity 64, then the upper
+/// velocity limit, always clamped to the MIDI note-on range 1..=127.
+pub(crate) fn modified_note_velocity(
+    velocity: u8,
+    shift: f32,
+    scale: f32,
+    compression: f32,
+    limit: f32,
+) -> u8 {
+    let scaled = (f32::from(velocity) * scale + shift).round();
+    let compressed = if compression > 0.0 {
+        (64.0 + (scaled - 64.0) * (1.0 - compression)).round()
+    } else {
+        scaled
+    };
+    compressed.min(limit).clamp(1.0, 127.0) as u8
+}
 
 impl TrackRuntime {
     /// The published MIDI modifiers as `(transpose_semitones,
     /// velocity_shift, velocity_scale)`; the realtime note callback
     /// reads this on every note-on/note-off.
-    pub(crate) fn midi_modifiers(&self) -> (f32, f32, f32) {
+    pub(crate) fn midi_modifiers(&self) -> (f32, f32, f32, f32, f32) {
         (
             read(&self.midi_transpose),
             read(&self.midi_velocity_shift),
             read(&self.midi_velocity_scale),
+            read(&self.midi_velocity_compression),
+            read(&self.midi_velocity_limit),
         )
     }
 }
@@ -266,6 +293,8 @@ pub unsafe extern "C" fn hirari_track_runtime_create(
         midi_transpose: stored(0.0),
         midi_velocity_shift: stored(0.0),
         midi_velocity_scale: stored(1.0),
+        midi_velocity_compression: stored(0.0),
+        midi_velocity_limit: stored(127.0),
         low_gain: stored(1.0),
         high_gain: stored(1.0),
         low_state_left: stored(0.0),
@@ -472,14 +501,21 @@ pub unsafe extern "C" fn hirari_track_runtime_set_midi_modifiers(
     transpose: f32,
     velocity_shift: f32,
     velocity_scale: f32,
+    velocity_compression: f32,
+    velocity_limit: f32,
 ) -> bool {
     if !transpose.is_finite()
         || !velocity_shift.is_finite()
         || !velocity_scale.is_finite()
+        || !velocity_compression.is_finite()
+        || !velocity_limit.is_finite()
         || !(-MIDI_MODIFIER_MAX_TRANSPOSE..=MIDI_MODIFIER_MAX_TRANSPOSE).contains(&transpose)
         || !(-MIDI_MODIFIER_MAX_VELOCITY_SHIFT..=MIDI_MODIFIER_MAX_VELOCITY_SHIFT)
             .contains(&velocity_shift)
         || !(MIDI_MODIFIER_MIN_SCALE..=MIDI_MODIFIER_MAX_SCALE).contains(&velocity_scale)
+        || !(MIDI_MODIFIER_MIN_COMPRESSION..=MIDI_MODIFIER_MAX_COMPRESSION)
+            .contains(&velocity_compression)
+        || !(MIDI_MODIFIER_MIN_LIMIT..=MIDI_MODIFIER_MAX_LIMIT).contains(&velocity_limit)
     {
         return false;
     }
@@ -495,6 +531,12 @@ pub unsafe extern "C" fn hirari_track_runtime_set_midi_modifiers(
     runtime
         .midi_velocity_scale
         .store(velocity_scale.to_bits(), Ordering::Relaxed);
+    runtime
+        .midi_velocity_compression
+        .store(velocity_compression.to_bits(), Ordering::Relaxed);
+    runtime
+        .midi_velocity_limit
+        .store(velocity_limit.to_bits(), Ordering::Relaxed);
     true
 }
 
@@ -505,11 +547,20 @@ pub unsafe extern "C" fn hirari_track_runtime_midi_modifier(
     state: *const c_void,
     kind: u32,
 ) -> f32 {
-    runtime(state.cast_mut()).map_or(if kind == 2 { 1.0 } else { 0.0 }, |runtime| match kind {
-        0 => read(&runtime.midi_transpose),
-        1 => read(&runtime.midi_velocity_shift),
-        _ => read(&runtime.midi_velocity_scale),
-    })
+    runtime(state.cast_mut()).map_or(
+        match kind {
+            2 => 1.0,
+            4 => 127.0,
+            _ => 0.0,
+        },
+        |runtime| match kind {
+            0 => read(&runtime.midi_transpose),
+            1 => read(&runtime.midi_velocity_shift),
+            2 => read(&runtime.midi_velocity_scale),
+            3 => read(&runtime.midi_velocity_compression),
+            _ => read(&runtime.midi_velocity_limit),
+        },
+    )
 }
 
 /// Publishes the spatial coordinates the track's panner stage would use.

@@ -256,6 +256,8 @@ impl ProjectDocument {
                 midi_transpose: track.midi_transpose,
                 midi_velocity_shift: track.midi_velocity_shift,
                 midi_velocity_scale: track.midi_velocity_scale,
+                midi_velocity_compression: track.midi_velocity_compression,
+                midi_velocity_limit: track.midi_velocity_limit,
                 muted: track.muted,
                 solo: track.solo,
                 record_armed: track.record_armed,
