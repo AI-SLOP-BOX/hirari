@@ -46,17 +46,17 @@ impl HirariAmeApp {
             .map(|core| core as *const HirariCore as usize)
             .unwrap_or(0);
         let render_button = ButtonView::new("Export mix…")
-            .content(export_action("Mix…", "waveform"))
+            .content(export_action("Export Mix", "waveform"))
             .action_id("export.render")
             .primary()
             .disabled(busy);
         let cycle_button = ButtonView::new("Export cycle…")
-            .content(export_action("Cycle…", "loop"))
+            .content(export_action("Export Cycle", "loop"))
             .action_id("export.bounce_selection")
             .secondary()
             .disabled(busy);
         let stems_button = ButtonView::new("Export stems…")
-            .content(export_action("Stems…", "mixer"))
+            .content(export_action("Export Stems", "mixer"))
             .action_id("export.stems")
             .secondary()
             .disabled(busy);
@@ -66,7 +66,7 @@ impl HirariAmeApp {
         let markers_save_open = self.save_dialog_open.clone();
         let markers_status = self.status.clone();
         let markers_button = ButtonView::new("Export markers…")
-            .content(export_action("Markers…", "loop"))
+            .content(export_action("Export Markers", "loop"))
             .action_id("export.markers")
             .secondary()
             .disabled(busy || markers_busy)
@@ -268,7 +268,7 @@ impl HirariAmeApp {
         let queue_save_dialog_open = self.save_dialog_open.clone();
         let queue_run_status = self.status.clone();
         let queue_run_button = ButtonView::new("Run export queue")
-            .content(export_action("Run queue…", "play"))
+            .content(export_action("Run queue", "play"))
             .action_id("export.queue_run")
             .secondary()
             .disabled(busy || self.export_queue_count.get() == 0 || queue_busy)

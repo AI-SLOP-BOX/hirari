@@ -176,6 +176,7 @@
                             };
                             if !screen.is_empty() {
                                 self.workspace_screen.set(screen.to_owned());
+                                self.select_midi_track_for_midi_workspace();
                             }
                         } else if let Some(kind) = action.strip_prefix("track.add.") {
                             let kind = match kind {

@@ -318,10 +318,17 @@ impl HirariAmeApp {
                 button.primary()
             } else {
                 let page = self.workspace_screen.clone();
+                let tracks_pick = self.tracks.clone();
+                let midi_track_pick = self.piano_track.clone();
                 let screen = screen.to_owned();
-                button
-                    .secondary()
-                    .on_press(move |_| page.set(screen.clone()))
+                button.secondary().on_press(move |_| {
+                    crate::ameui::view::pick_midi_track_on_workspace_enter(
+                        &screen,
+                        &tracks_pick,
+                        &midi_track_pick,
+                    );
+                    page.set(screen.clone())
+                })
             };
             let button: View = button.into();
             tabs.push(button.frame(None, Some(38)).grow(1));

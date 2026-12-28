@@ -380,6 +380,7 @@ mod tests {
                 let app = harness.app_mut();
                 app.show_genesis.set(false);
                 app.workspace_screen.set(screen.clone());
+                app.select_midi_track_for_midi_workspace();
                 app.screen_fade_from.set(screen);
                 app.screen_fade.set(1.0);
             }

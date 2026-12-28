@@ -164,6 +164,7 @@ impl HirariAmeApp {
 
     pub(in crate::ameui) fn open_spotlight_tool(&mut self, tool: SpotlightTool) {
         self.workspace_screen.set(tool.workspace().to_owned());
+        self.select_midi_track_for_midi_workspace();
         // Context-sensitive panel switch: jumping to a tool from the
         // omnibox opens that panel alone and closes the other tool
         // cards instead of stacking every previously opened panel.

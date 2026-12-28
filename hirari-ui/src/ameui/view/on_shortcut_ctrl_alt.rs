@@ -12,6 +12,7 @@ impl HirariAmeApp {
             if !modifiers.shift {
                 if let Some(screen) = workspace_shortcut_target(key) {
                     self.workspace_screen.set(screen.to_owned());
+                    self.select_midi_track_for_midi_workspace();
                     self.show_spotlight.set(false);
                     self.status.set(format!("WORKSPACE {screen}"));
                     return Some(true);
