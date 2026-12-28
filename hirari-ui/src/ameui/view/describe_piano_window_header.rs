@@ -108,14 +108,8 @@
                 View::Spacer,
             ])
         };
-        let piano_card = View::Card(vec![View::VStack(vec![
-            piano_selector,
-            piano_window_header,
-            View::canvas("piano").frame(
-                None,
-                Some(if self.compact_layout.get() { 260 } else { 420 }),
-            ),
-        ])]);
+        let piano_card =
+            self.piano_workspace_card(piano_selector, piano_window_header, piano_advanced_panel);
         if matches!(active_screen.as_str(), "MIXER") {
                 page_views.push(View::Wrap {
                     item_spacing: 6,

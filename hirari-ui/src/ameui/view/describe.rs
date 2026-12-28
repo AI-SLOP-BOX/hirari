@@ -250,7 +250,7 @@ impl HirariAmeApp {
         let plugin_strip = self.plugin_strip_view();
         let plugin_manager_card = self.plugin_manager_card_view();
         let track_presets_card = self.track_presets_card_view();
-        let piano_selector = self.piano_selector_view();
+        let (piano_selector, piano_advanced_panel) = self.piano_selector_view();
         let arrange_timeline = self.timeline_view();
         let markers_card = self.markers_card_view();
         let history_card = self.history_card_view();

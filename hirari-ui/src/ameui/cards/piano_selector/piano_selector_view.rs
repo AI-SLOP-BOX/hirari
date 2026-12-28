@@ -2,17 +2,12 @@
 
 impl HirariAmeApp {
 
-    pub(crate) fn piano_selector_view(&self) -> View {
+    pub(crate) fn piano_selector_view(&self) -> (View, Option<View>) {
 
         let tracks = self.tracks.get();
         // Piano roll (read-only for now): track picker + note canvas.
         let piano_track = self.piano_track.get();
-        let mut track_buttons: Vec<View> = vec![
-            icon("piano"),
-            View::Text("PIANO ROLL".to_owned())
-                .weight(ame_ui::view::TextWeight::Bold),
-            View::Caption("TRACK".to_owned()),
-        ];
+        let mut track_buttons: Vec<View> = Vec::new();
         for track in &tracks {
             let selector_track = self.piano_track.clone();
             let track_id = track.id;

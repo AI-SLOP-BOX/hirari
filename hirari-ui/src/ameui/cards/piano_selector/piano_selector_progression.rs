@@ -282,7 +282,7 @@
                     name_tracks.set(HirariAmeApp::read_arrange_tracks(&core));
                 }
             });
-        text_field_buttons.push(View::from(name_field).frame(Some(200), Some(28)));
+        text_field_buttons.push(View::from(name_field).frame(Some(200), Some(36)));
         // Lyric editor for the selected note; commits on submit, like the
         // Lyric field. The text buffer is shared between the change
         // and submit closures so Enter commits the typed value.
@@ -328,7 +328,7 @@
                 note.lyric = lyric;
                 replace_notes(core, &lyric_notes, notes, None);
             });
-        text_field_buttons.push(View::from(lyric_field).frame(Some(240), Some(28)));
+        text_field_buttons.push(View::from(lyric_field).frame(Some(240), Some(36)));
         // Batch 603: drum-lane name editor (drum mode only):
         // submits the selected note's pitch lane to the core
         // override table (empty text clears back to the GM name).
@@ -392,7 +392,7 @@
                     }
                 }
             });
-            text_field_buttons.push(View::from(lane_field).frame(Some(220), Some(28)));
+            text_field_buttons.push(View::from(lane_field).frame(Some(220), Some(36)));
         }
         // Articulation stepper for the selected note.
         for (label, delta) in [("ART-", -1), ("ART+", 1)] {
@@ -420,7 +420,6 @@
                 });
             piano_notation_buttons.push(button.into());
         }
-        let picker_width = self.viewport_width.get().saturating_sub(48).max(480);
         // The tool row outgrows even a 1600px viewport, and a
         // HorizontalScrollView clips it with no visible affordance
         // (the last buttons were simply cut off), so tools wrap onto
@@ -468,13 +467,21 @@
                 children,
             });
         }
-        tool_blocks.push(advanced_toggle_button.into());
         tool_rows.push(View::wrap(14, 6, tool_blocks));
+        // Advanced tools dock as a separate MIDI TOOLS panel beside the
+        // roll instead of inflating the roll card into a button wall.
+        let mut advanced_panel: Option<View> = None;
         if advanced_open {
+            let mut advanced_rows: Vec<View> = vec![View::HStack(vec![
+                icons::sized_icon("tuning", 14),
+                View::Text("MIDI TOOLS".to_owned())
+                    .font_size(13)
+                    .weight(ame_ui::view::TextWeight::Bold),
+            ])];
             let mut push_section = |title: &str, buttons: Vec<View>| {
                 if !buttons.is_empty() {
-                    tool_rows.push(View::Caption(title.to_owned()));
-                    tool_rows.push(View::wrap(6, 6, buttons));
+                    advanced_rows.push(View::Caption(title.to_owned()));
+                    advanced_rows.push(View::wrap(6, 6, buttons));
                 }
             };
             push_section("LABELS & LYRICS", text_field_buttons);
@@ -483,13 +490,39 @@
             push_section("EXPRESSION", piano_expression_buttons);
             push_section("GROOVE & QUANTIZE", groove_tool_buttons);
             push_section("CHORD & ARPEGGIO", piano_chord_buttons);
+            advanced_panel = Some(View::Card(vec![View::VStack(advanced_rows)]));
         }
-        let mut piano_rows = vec![View::HorizontalScrollView {
-            width: picker_width,
-            scroll_to: None,
-            children: vec![View::HStack(track_buttons)],
-        }
-        .scrollbar(ame_ui::view::ScrollbarVisibility::Never)];
+        let tools_width = if advanced_open {
+            if self.compact_layout.get() { 300 } else { 420 }
+        } else {
+            0
+        };
+        let header_reserve =
+            48 + 44 + 285 + 12 + if advanced_open { tools_width + 12 } else { 0 };
+        let track_scroll_width = self
+            .viewport_width
+            .get()
+            .saturating_sub(header_reserve)
+            .max(160);
+        let mut piano_rows = vec![View::AlignedStack {
+            axis: ame_ui::view::StackAxis::Horizontal,
+            spacing: 8,
+            align_items: ame_ui::view::CrossAlignment::Center,
+            children: vec![
+                icon("piano"),
+                View::Text("PIANO ROLL".to_owned())
+                    .font_size(13)
+                    .weight(ame_ui::view::TextWeight::Bold),
+                View::Caption("TRACK".to_owned()),
+                View::HorizontalScrollView {
+                    width: track_scroll_width,
+                    scroll_to: None,
+                    children: vec![View::HStack(track_buttons)],
+                }
+                .scrollbar(ame_ui::view::ScrollbarVisibility::Never),
+                advanced_toggle_button.into(),
+            ],
+        }];
         piano_rows.extend(tool_rows);
         let inspector_notes: Vec<(u32, u8, u8, f32, f32)> = self
             .piano_notes
@@ -518,6 +551,6 @@
         piano_rows.push(View::HStack(summary_views));
         let piano_selector = View::Card(vec![View::VStack(piano_rows)]);
 
-        piano_selector
+        (piano_selector, advanced_panel)
     
 })()
