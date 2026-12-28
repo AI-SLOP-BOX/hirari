@@ -239,7 +239,7 @@
         assert!(app.on_canvas_scroll("piano", wheel(0.0, -50.0, false)));
         assert_eq!(app.status.get(), "PIANO WINDOW FROM 5 BEATS");
         assert!(app.on_canvas_scroll("piano", wheel(0.0, -100.0, true)));
-        assert_eq!(app.status.get(), "PIANO ZOOM 32 BEATS");
+        assert_eq!(app.status.get(), "PIANO ZOOM 8 BEATS");
         assert!(app.on_canvas_scroll("notation", wheel(0.0, -50.0, false)));
         assert!(
             app.status.get().starts_with("SCORE WINDOW FROM "),

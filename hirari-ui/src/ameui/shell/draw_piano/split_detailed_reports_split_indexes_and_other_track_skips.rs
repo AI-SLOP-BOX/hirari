@@ -211,26 +211,29 @@
     }
 
     #[test]
-    fn piano_view_default_is_fit_all_and_static() {
+    fn piano_view_default_is_windowed_and_static() {
         reset_piano_view();
         let view = PianoViewState::default();
-        assert!(
-            !view.follow,
-            "piano defaults to the historical fit-all view"
-        );
-        assert_eq!(view.manual_start, None);
+        assert!(!view.follow, "piano defaults to follow off");
+        assert_eq!(view.manual_start, Some(0.0));
         assert_eq!(view.window_beats, PIANO_WINDOW_BEATS);
-        // Toggle off = static: with no override the whole timeline is
-        // the window whatever the playhead does, including past the
-        // selected span or back at the start.
+        assert_eq!(PIANO_WINDOW_BEATS, 16.0);
+        // Follow off = static: the default four-bar window stays put
+        // wherever the playhead sits, including past the window or back
+        // at the start.
         let starts = piano_four_four_starts(256.0);
-        for playhead in [0.0, 10.0, 63.9, 64.0, 70.0, 200.0, 255.9] {
+        for playhead in [0.0, 10.0, 15.9, 16.0, 70.0, 200.0, 255.9] {
             assert_eq!(
                 resolve_piano_window(playhead, &starts, 256.0, view),
-                (0.0, 256.0),
-                "fit-all must not page at playhead {playhead}"
+                (0.0, 16.0),
+                "default window must not page at playhead {playhead}"
             );
         }
+        // Short timelines fit entirely inside the default window.
+        assert_eq!(
+            resolve_piano_window(10.0, &starts, 8.0, view),
+            (0.0, 8.0)
+        );
         reset_piano_view();
     }
 
@@ -363,7 +366,11 @@
         // re-engages and clears the override, and breaking follow
         // freezes the last painted window.
         reset_piano_view();
-        PIANO_VIEW.with(|cell| cell.borrow_mut().last_start = 64.0);
+        PIANO_VIEW.with(|cell| {
+            let mut view = cell.borrow_mut();
+            view.manual_start = None;
+            view.last_start = 64.0;
+        });
         assert_eq!(piano_view_scroll_by(16.0), 80.0);
         let view = piano_view_snapshot();
         assert!(!view.follow, "a manual scroll breaks follow");
@@ -401,8 +408,8 @@
         for span in PIANO_WINDOW_SPANS {
             assert_eq!(sanitize_piano_window_beats(span), span);
         }
-        assert_eq!(sanitize_piano_window_beats(f64::NAN), 64.0);
-        assert_eq!(sanitize_piano_window_beats(0.0), 32.0);
+        assert_eq!(sanitize_piano_window_beats(f64::NAN), 16.0);
+        assert_eq!(sanitize_piano_window_beats(0.0), 4.0);
         assert_eq!(sanitize_piano_window_beats(999.0), 128.0);
         assert_eq!(
             sanitize_piano_window_beats(48.0),
@@ -413,19 +420,30 @@
         assert_eq!(cycle_piano_window_beats(64.0), 128.0);
         assert_eq!(
             cycle_piano_window_beats(128.0),
-            32.0,
+            4.0,
             "zoom wraps to the closest span"
         );
-        assert_eq!(cycle_piano_window_beats(f64::NAN), 128.0);
+        assert_eq!(cycle_piano_window_beats(f64::NAN), 32.0);
 
-        // The thread-local cycler only lands on selectable spans and
-        // leaves follow/manual alone.
+        // The thread-local cycler lands on selectable spans and keeps
+        // follow/manual windowing active.
         reset_piano_view();
-        assert_eq!(piano_view_cycle_zoom(), 128.0);
         assert_eq!(piano_view_cycle_zoom(), 32.0);
+        assert_eq!(piano_view_cycle_zoom(), 64.0);
         let view = piano_view_snapshot();
         assert!(!view.follow);
-        assert_eq!(view.manual_start, None);
+        assert_eq!(view.manual_start, Some(0.0));
+        // Step zoom clamps at both ends instead of wrapping.
+        reset_piano_view();
+        assert_eq!(piano_view_step_zoom(true), 8.0);
+        assert_eq!(piano_view_step_zoom(true), 4.0);
+        assert_eq!(piano_view_step_zoom(true), 4.0);
+        assert_eq!(piano_view_step_zoom(false), 8.0);
+        reset_piano_view();
+        for _ in 0..8 {
+            piano_view_step_zoom(false);
+        }
+        assert_eq!(piano_view_snapshot().window_beats, 128.0);
         reset_piano_view();
     }
 
@@ -505,7 +523,7 @@
         let followed = piano_scene_revision(7);
         // Same base revision, zoomed: the revision must move so a
         // paused canvas repaints.
-        assert_eq!(piano_view_cycle_zoom(), 128.0);
+        assert_eq!(piano_view_cycle_zoom(), 32.0);
         assert_ne!(piano_scene_revision(7), followed);
         // Manual scroll on top: moves again.
         piano_view_scroll_by(16.0);

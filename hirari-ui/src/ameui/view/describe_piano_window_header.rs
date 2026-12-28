@@ -15,28 +15,29 @@
         let piano_window_header = {
             use crate::ameui::shell::draw_piano::{
                 piano_resolved_window_start, piano_view_cycle_zoom, piano_view_scroll_by,
-                piano_view_snapshot, piano_view_toggle_follow,
+                piano_view_snapshot, piano_view_step_zoom, piano_view_toggle_follow,
             };
             let piano_view = piano_view_snapshot();
+            let scroll_step = (piano_view.window_beats * 0.5).max(2.0);
             let scroll_left_status = self.status.clone();
             let scroll_left = ButtonView::new("<")
                 .small()
                 .ghost()
                 .disabled(piano_resolved_window_start() <= 0.0)
-                .tooltip("Scroll piano window left 16 beats (breaks FOLLOW)")
+                .tooltip(format!("Scroll piano window left {scroll_step:.0} beats (breaks FOLLOW)"))
                 .action_id("piano.scroll_left")
                 .on_press(move |_| {
-                    let start = piano_view_scroll_by(-16.0);
+                    let start = piano_view_scroll_by(-scroll_step);
                     scroll_left_status.set(format!("PIANO WINDOW FROM {start:.0} BEATS"));
                 });
             let scroll_right_status = self.status.clone();
             let scroll_right = ButtonView::new(">")
                 .small()
                 .ghost()
-                .tooltip("Scroll piano window right 16 beats (breaks FOLLOW)")
+                .tooltip(format!("Scroll piano window right {scroll_step:.0} beats (breaks FOLLOW)"))
                 .action_id("piano.scroll_right")
                 .on_press(move |_| {
-                    let start = piano_view_scroll_by(16.0);
+                    let start = piano_view_scroll_by(scroll_step);
                     scroll_right_status.set(format!("PIANO WINDOW FROM {start:.0} BEATS"));
                 });
             let follow_status = self.status.clone();
@@ -65,18 +66,42 @@
             let zoom_button = ButtonView::new(format!("ZOOM {:.0}", piano_view.window_beats))
                 .small()
                 .ghost()
-                .tooltip("Piano window span (click to cycle 32 / 64 / 128 beats)")
+                .tooltip("Cycle piano window span (4 to 128 beats)")
                 .action_id("piano.zoom_cycle")
                 .on_press(move |_| {
                     let beats = piano_view_cycle_zoom();
                     zoom_status.set(format!("PIANO WINDOW {beats:.0} BEATS"));
+                });
+            let zoom_in_status = self.status.clone();
+            let zoom_in = ButtonView::new("ZOOM+")
+                .small()
+                .secondary()
+                .content(View::Text("+".to_owned()).font_size(12))
+                .tooltip("Zoom piano roll in one span step")
+                .action_id("piano.zoom_in")
+                .on_press(move |_| {
+                    let beats = piano_view_step_zoom(true);
+                    zoom_in_status.set(format!("PIANO WINDOW {beats:.0} BEATS"));
+                });
+            let zoom_out_status = self.status.clone();
+            let zoom_out = ButtonView::new("ZOOM-")
+                .small()
+                .secondary()
+                .content(View::Text("-".to_owned()).font_size(12))
+                .tooltip("Zoom piano roll out one span step")
+                .action_id("piano.zoom_out")
+                .on_press(move |_| {
+                    let beats = piano_view_step_zoom(false);
+                    zoom_out_status.set(format!("PIANO WINDOW {beats:.0} BEATS"));
                 });
             View::HStack(vec![
                 View::Text("WINDOW".to_owned()),
                 scroll_left.into(),
                 scroll_right.into(),
                 follow_button,
+                zoom_out.into(),
                 zoom_button.into(),
+                zoom_in.into(),
                 View::Spacer,
             ])
         };

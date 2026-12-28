@@ -457,17 +457,17 @@
     fn piano_zoom_and_scroll_keys_step_the_window() {
         let (mut app, _core, _track) = app_with_notes(&[60]);
         assert!(press(&mut app, "=", KeyModifiers::default()));
-        assert_eq!(app.status.get(), "PIANO ZOOM 32 BEATS");
+        assert_eq!(app.status.get(), "PIANO ZOOM 8 BEATS");
         assert_eq!(
             crate::ameui::shell::draw_piano::piano_view_snapshot().window_beats,
-            32.0
+            8.0
         );
         assert!(press(&mut app, "=", KeyModifiers::default()));
-        assert_eq!(app.status.get(), "PIANO ZOOM 32 BEATS");
+        assert_eq!(app.status.get(), "PIANO ZOOM 4 BEATS");
         assert!(press(&mut app, "-", KeyModifiers::default()));
-        assert_eq!(app.status.get(), "PIANO ZOOM 64 BEATS");
+        assert_eq!(app.status.get(), "PIANO ZOOM 8 BEATS");
         assert!(press(&mut app, "-", KeyModifiers::default()));
-        assert_eq!(app.status.get(), "PIANO ZOOM 128 BEATS");
+        assert_eq!(app.status.get(), "PIANO ZOOM 16 BEATS");
         assert!(press(&mut app, "]", KeyModifiers::default()));
         assert!(
             app.status.get().starts_with("PIANO WINDOW FROM "),

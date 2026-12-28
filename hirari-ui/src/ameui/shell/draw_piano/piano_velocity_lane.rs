@@ -110,18 +110,19 @@ pub(in crate::ameui) fn toggle_ghost_notes() -> bool {
     })
 }
 
-/// Default piano-roll window span in beats when follow/manual engages
-/// a window (the notation default span in `draw_notation.rs`).
-pub(in crate::ameui) const PIANO_WINDOW_BEATS: f64 = 64.0;
+/// Default piano-roll window span in beats: four 4/4 bars, a usable
+/// editing zoom for note-length work out of the box. The window is active
+/// by default (manual start 0) so short notes are not squeezed into a
+/// whole-timeline fit.
+pub(in crate::ameui) const PIANO_WINDOW_BEATS: f64 = 16.0;
 
-/// Selectable piano window spans, in beats (the notation spans): the
-/// header ZOOM cycler steps 32 -> 64 -> 128 -> 32. The effective span
-/// is the selected span clamped to the timeline length, so a timeline
-/// shorter than the span still fits entirely (window start 0).
-const PIANO_WINDOW_SPANS: [f64; 3] = [32.0, 64.0, 128.0];
+/// Selectable piano window spans, in beats: 1 bar through 32 bars. The
+/// header zoom controls step through these and the canvas fits the span
+/// clamped to the timeline length (short timelines fit entirely).
+const PIANO_WINDOW_SPANS: [f64; 6] = [4.0, 8.0, 16.0, 32.0, 64.0, 128.0];
 
 /// The nearest selectable span to `beats` (ties keep the smaller span;
-/// non-finite falls back to the 64-beat default). Mirrors
+/// non-finite falls back to the 16-beat default). Mirrors
 /// `sanitize_notation_window_beats`.
 fn sanitize_piano_window_beats(beats: f64) -> f64 {
     if !beats.is_finite() {
@@ -137,7 +138,7 @@ fn sanitize_piano_window_beats(beats: f64) -> f64 {
 }
 
 /// Next selectable span after `current` (sanitized first), wrapping
-/// 128 back to 32 (the header zoom cycler's step).
+/// 128 back to 4 (the header zoom cycler's step).
 fn cycle_piano_window_beats(current: f64) -> f64 {
     let current = sanitize_piano_window_beats(current);
     let index = PIANO_WINDOW_SPANS
@@ -206,12 +207,10 @@ fn piano_bar_start_at_or_before(playhead: f64, measure_starts: &[MeasureStart]) 
 /// No prefs persistence, exactly like the notation view: a relaunch
 /// starts fit-to-timeline with follow off again.
 ///
-/// One deliberate default differs from notation: notation defaults to
-/// follow ON because its windowed span was always its only mode, while
-/// the piano roll's only historical mode is fit-to-entire-timeline —
-/// so piano defaults to follow OFF with no manual override, which
-/// resolves to that same fit-all view (start 0, span = timeline)
-/// byte-identically. Toggling FOLLOW on engages the windowed mode.
+/// Piano defaults to follow OFF with a manual window start of 0 and a
+/// 16-beat span (four 4/4 bars): an immediately usable note-editing zoom
+/// rather than squeezing the whole timeline. FOLLOW ON pages the window
+/// with the playhead; scrolling/zooming keeps the windowed mode active.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(in crate::ameui) struct PianoViewState {
     /// Follow-playhead is on: the paint resolves the window through
@@ -233,7 +232,7 @@ impl Default for PianoViewState {
     fn default() -> Self {
         Self {
             follow: false,
-            manual_start: None,
+            manual_start: Some(0.0),
             window_beats: PIANO_WINDOW_BEATS,
             last_start: 0.0,
         }
@@ -244,7 +243,7 @@ thread_local! {
     static PIANO_VIEW: std::cell::RefCell<PianoViewState> = const {
         std::cell::RefCell::new(PianoViewState {
             follow: false,
-            manual_start: None,
+            manual_start: Some(0.0),
             window_beats: PIANO_WINDOW_BEATS,
             last_start: 0.0,
         })
@@ -398,19 +397,27 @@ pub(in crate::ameui) fn piano_view_scroll_by(delta_beats: f64) -> f64 {
 /// Cycle the window span 32 -> 64 -> 128 -> 32 (the header zoom
 /// button); follow/manual state is untouched. Returns the new span.
 pub(in crate::ameui) fn piano_view_cycle_zoom() -> f64 {
+    let anchor = piano_resolved_window_start();
     PIANO_VIEW.with(|cell| {
         let mut view = cell.borrow_mut();
+        if !view.follow && view.manual_start.is_none() {
+            view.manual_start = Some(anchor);
+        }
         view.window_beats = cycle_piano_window_beats(view.window_beats);
         view.window_beats
     })
 }
 
-/// Step the piano window span one notch up (zoom in -> 32) or down
+/// Step the piano window span one notch up (zoom in -> 4) or down
 /// (zoom out -> 128), clamping at the ends instead of wrapping — the
 /// keyboard +/- sibling of the header zoom cycler. Returns the new span.
 pub(in crate::ameui) fn piano_view_step_zoom(zoom_in: bool) -> f64 {
+    let anchor = piano_resolved_window_start();
     PIANO_VIEW.with(|cell| {
         let mut view = cell.borrow_mut();
+        if !view.follow && view.manual_start.is_none() {
+            view.manual_start = Some(anchor);
+        }
         let current = sanitize_piano_window_beats(view.window_beats);
         let index = PIANO_WINDOW_SPANS
             .iter()
