@@ -99,7 +99,7 @@ impl HirariAmeApp {
         let mut comp_rows: Vec<View> = Vec::with_capacity(comp_takes.len() + 3);
         comp_rows.push(View::HStack(vec![
             icon("comping"),
-            View::Text("COMPING".to_owned()),
+            View::Text("COMPING".to_owned()).font_size(13).weight(ame_ui::view::TextWeight::Bold),
         ]));
         comp_rows.push(View::HStack(vec![
             icon("waveform"),

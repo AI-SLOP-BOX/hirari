@@ -353,7 +353,7 @@ impl HirariAmeApp {
             });
         let mut rows = vec![View::HStack(vec![
             icon("chord"),
-            View::Text("CHORD PADS".to_owned()),
+            View::Text("CHORD PADS".to_owned()).font_size(13).weight(ame_ui::view::TextWeight::Bold),
             voicing_button.into(),
         ])];
         if ok && !pads.is_empty() {

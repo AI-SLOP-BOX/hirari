@@ -277,7 +277,7 @@ impl HirariAmeApp {
             View::Card(vec![View::VStack(vec![
                 View::HStack(vec![
                     icon("send"),
-                    View::Text("SENDS".to_owned()),
+                    View::Text("SENDS".to_owned()).font_size(13).weight(ame_ui::view::TextWeight::Bold),
                     icon("speaker"),
                     send_source_button.into(),
                     icon("route"),

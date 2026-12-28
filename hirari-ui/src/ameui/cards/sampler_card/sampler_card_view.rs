@@ -721,7 +721,7 @@ impl HirariAmeApp {
 
         let mut rows = vec![View::HStack(vec![
             icon("synth"),
-            View::Text("SAMPLER".to_owned()),
+            View::Text("SAMPLER".to_owned()).font_size(13).weight(ame_ui::view::TextWeight::Bold),
         ])];
     include!("sampler_card_sample_rows.rs")
     }

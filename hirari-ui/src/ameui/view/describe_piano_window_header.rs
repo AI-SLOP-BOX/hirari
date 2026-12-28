@@ -117,7 +117,10 @@
             ),
         ])]);
         if matches!(active_screen.as_str(), "MIXER") {
-                page_views.push(View::HStack(vec![
+                page_views.push(View::Wrap {
+                    item_spacing: 6,
+                    line_spacing: 6,
+                    children: vec![
                     panel_toggle(
                         "SENDS",
                         "send",
@@ -153,7 +156,8 @@
                         self.show_native_mixer_controls.get(),
                         self.show_native_mixer_controls.clone(),
                     ),
-                ]));
+                    ],
+                });
                 if self.show_native_mixer_controls.get() {
                     page_views.push(self.mixer_strips_view());
                     page_views.push(master_card);
@@ -191,7 +195,10 @@
                 }
             }
 else if matches!(active_screen.as_str(), "MIDI") {
-                page_views.push(View::HStack(vec![
+                page_views.push(View::Wrap {
+                    item_spacing: 6,
+                    line_spacing: 6,
+                    children: vec![
                     panel_toggle(
                         "CHORDS",
                         "chord",
@@ -262,7 +269,8 @@ else if matches!(active_screen.as_str(), "MIDI") {
                         self.show_sampler.get(),
                         self.show_sampler.clone(),
                     ),
-                ]));
+                    ],
+                });
                 page_views.push(piano_card);
                 if self.show_chords.get() {
                     page_views.push(chord_lane_card);

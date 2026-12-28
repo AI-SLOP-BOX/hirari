@@ -378,7 +378,7 @@
         let selected = app.render_in_place_options();
         for _ in 0..2 {
             match app.render_in_place_options_view() {
-                View::HStack(children) => {
+                View::Wrap { children, .. } => {
                     assert_eq!(children.len(), 3);
                     assert!(children
                         .iter()

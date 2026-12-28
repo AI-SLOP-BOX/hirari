@@ -152,7 +152,7 @@ impl HirariAmeApp {
 
         let mut rows = vec![View::HStack(vec![
             icon("midi"),
-            View::Text("ARPEGGIATOR".to_owned()),
+            View::Text("ARPEGGIATOR".to_owned()).font_size(13).weight(ame_ui::view::TextWeight::Bold),
         ])];
         rows.push(View::Caption(format!(
             "RATE {rate_label} · PATTERN {pattern_label} · OCTAVES {octaves} · GATE {gate}%"

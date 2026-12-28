@@ -84,7 +84,7 @@ impl HirariAmeApp {
 
         let mut rows = vec![View::HStack(vec![
             icon("midi"),
-            View::Text("MIDI MODIFIERS".to_owned()),
+            View::Text("MIDI MODIFIERS".to_owned()).font_size(13).weight(ame_ui::view::TextWeight::Bold),
         ])];
         if ok {
             rows.push(View::Caption(format!(

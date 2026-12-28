@@ -395,7 +395,7 @@ impl HirariAmeApp {
                     None
                 };
                 let mut flex_rows = vec![
-                    View::HStack(vec![icon("pitch"), View::Text("FLEX & PITCH".to_owned())]),
+                    View::HStack(vec![icon("pitch"), View::Text("FLEX & PITCH".to_owned()).font_size(13).weight(ame_ui::view::TextWeight::Bold)]),
                     View::HStack(vec![
                         View::Caption("MODE".to_owned()),
                         preserve_button.into(),

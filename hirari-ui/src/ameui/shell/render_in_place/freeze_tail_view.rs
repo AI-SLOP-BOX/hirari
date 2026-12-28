@@ -402,11 +402,15 @@ impl HirariAmeApp {
                     rip_variant_text(next)
                 )));
             });
-        View::HStack(vec![
-            View::from(dry_wet),
-            View::from(tail),
-            View::from(range_button),
-        ])
+        View::Wrap {
+            item_spacing: 4,
+            line_spacing: 4,
+            children: vec![
+                View::from(dry_wet),
+                View::from(tail),
+                View::from(range_button),
+            ],
+        }
     }
 
     pub(in crate::ameui) fn start_render_in_place(&self, track_id: u32) {

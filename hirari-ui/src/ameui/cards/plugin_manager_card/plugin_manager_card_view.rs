@@ -98,7 +98,7 @@ impl HirariAmeApp {
         let mut rows: Vec<View> = Vec::new();
         rows.push(View::HStack(vec![
             icon("effects"),
-            View::Text("PLUGIN MANAGER".to_owned()),
+            View::Text("PLUGIN MANAGER".to_owned()).font_size(13).weight(ame_ui::view::TextWeight::Bold),
             View::Caption(format!(
                 "{missing_count} missing · {changed_count} changed · \
                  {quarantined_count} quarantined · {blocklisted_count} blocklisted"

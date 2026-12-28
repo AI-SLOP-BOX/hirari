@@ -143,7 +143,7 @@ impl HirariAmeApp {
         });
         let mut views: Vec<View> = vec![
             icon("midi"),
-            View::Text("MPE".to_owned()),
+            View::Text("MPE".to_owned()).font_size(13).weight(ame_ui::view::TextWeight::Bold),
             View::HStack(vec![
                 toggle_button.into(),
                 range_button.into(),

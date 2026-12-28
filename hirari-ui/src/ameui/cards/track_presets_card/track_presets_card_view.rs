@@ -31,7 +31,7 @@ impl HirariAmeApp {
         let mut rows: Vec<View> = Vec::new();
         rows.push(View::HStack(vec![
             icon("save"),
-            View::Text("TRACK PRESETS".to_owned()),
+            View::Text("TRACK PRESETS".to_owned()).font_size(13).weight(ame_ui::view::TextWeight::Bold),
             View::Caption(format!("{preset_count} saved")),
         ]));
         rows.push(

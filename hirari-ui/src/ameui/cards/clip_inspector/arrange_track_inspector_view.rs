@@ -213,7 +213,21 @@ impl HirariAmeApp {
             .and_then(|routes| routes.as_array().cloned())
             .unwrap_or_default();
         let output_label = output_field_label(&output_routes, &tracks, track.id);
-        let input_output = section(vec![
+        let narrow_inspector = width < 190;
+        let input_row = if narrow_inspector {
+            View::Stack {
+                axis: ame_ui::view::StackAxis::Vertical,
+                spacing: 3,
+                children: vec![
+                    View::Text("Input".to_owned()).font_size(11),
+                    self.recording_input_selector(
+                        track.id,
+                        matches!(track.kind.as_str(), "Audio" | "Vocal"),
+                        width,
+                    ),
+                ],
+            }
+        } else {
             row(vec![
                 View::Text("Input".to_owned())
                     .font_size(11)
@@ -223,7 +237,10 @@ impl HirariAmeApp {
                     matches!(track.kind.as_str(), "Audio" | "Vocal"),
                     field_width,
                 ),
-            ]),
+            ])
+        };
+        let input_output = section(vec![
+            input_row,
             row(vec![
                 View::Text("Output".to_owned())
                     .font_size(11)
@@ -334,10 +351,7 @@ impl HirariAmeApp {
         let follow_feedback = self.transport_feedback.clone();
         let follow_track = track.id;
         let follow_button = ButtonView::new("FOLLOW CHORDS")
-            .content(
-                View::Center(vec![View::Text("FOLLOW".to_owned())])
-                    .frame(Some(92), Some(20)),
-            )
+            .content(View::Center(vec![View::Text("FOLLOW".to_owned())]))
             .small()
             .action_id(format!("inspector.chord_follow.{follow_track}"))
             .tooltip(
@@ -372,7 +386,7 @@ impl HirariAmeApp {
         let apply_feedback = self.transport_feedback.clone();
         let apply_track = track.id;
         let apply_button = ButtonView::new("APPLY CHORD FOLLOW")
-            .content(View::Center(vec![View::Text("APPLY".to_owned())]).frame(Some(92), Some(20)))
+            .content(View::Center(vec![View::Text("APPLY".to_owned())]))
             .small()
             .secondary()
             .action_id(format!("inspector.chord_follow_apply.{apply_track}"))

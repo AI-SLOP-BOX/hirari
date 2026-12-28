@@ -671,10 +671,13 @@ impl HirariAmeApp {
             View::from(grid_button).frame(Some(27), Some(32)),
             View::from(lock_button).frame(Some(27), Some(32)),
         ]);
-        if width >= 620 || !auto_on {
+        let show_section = if auto_on { width >= 900 } else { width >= 700 };
+        let show_auto_lane = if auto_on { width >= 800 } else { width >= 745 };
+        let show_auto_mode = if auto_on { width >= 950 } else { width >= 845 };
+        if show_section {
             toolbar_items.push(View::from(section).frame(Some(144), Some(30)));
         }
-        if width >= 620 || auto_on {
+        if show_auto_lane {
             toolbar_items
                 .push(View::from(auto_lane_button.disabled(!auto_on)).frame(Some(39), Some(32)));
         }
@@ -705,7 +708,7 @@ impl HirariAmeApp {
                     auto_mode_status.set("AUTO MODE REJECTED".to_owned());
                 }
             });
-        if width >= 620 || auto_on {
+        if show_auto_mode {
             toolbar_items.push(View::from(auto_mode_button).frame(Some(96), Some(32)));
         }
         let delete = if auto_on {

@@ -119,7 +119,7 @@
             ];
             let main_cluster = vec![
                 icon("audio"),
-                View::Text("AUDIO EDIT".to_owned()),
+                View::Text("AUDIO EDIT".to_owned()).font_size(13).weight(ame_ui::view::TextWeight::Bold),
                 View::Caption(pitch_label),
                 reverse_button.into(),
                 pitch_down.into(),

@@ -9,7 +9,7 @@ impl HirariAmeApp {
     pub(crate) fn insights_card_view(&self) -> View {
         let mut rows: Vec<View> = vec![View::HStack(vec![
             icon("spectrum"),
-            View::Text("ARRANGEMENT INSIGHTS".to_owned()),
+            View::Text("ARRANGEMENT INSIGHTS".to_owned()).font_size(13).weight(ame_ui::view::TextWeight::Bold),
         ])];
         let Some(core) = self.core.as_ref() else {
             rows.push(readable_caption(

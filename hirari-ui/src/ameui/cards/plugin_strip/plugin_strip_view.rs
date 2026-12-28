@@ -10,7 +10,7 @@ impl HirariAmeApp {
             .find(|track| track.id == self.piano_track.get())
             .map(|track| {
                 let track_id = track.id;
-                let mut rows: Vec<View> = vec![View::HStack(vec![icon("effects"), View::Text("PLUGINS".to_owned())])];
+                let mut rows: Vec<View> = vec![View::HStack(vec![icon("effects"), View::Text("PLUGINS".to_owned()).font_size(13).weight(ame_ui::view::TextWeight::Bold)])];
                 // Favorite state comes from the installed-plugin
                 // catalog JSON, matched by the internal path the row's
                 // plugin type resolves to. Only fetched on the PLUGINS

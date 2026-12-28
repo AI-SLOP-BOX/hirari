@@ -261,7 +261,7 @@ impl HirariAmeApp {
             View::Card(vec![
                 View::HStack(vec![
                     icon("project"),
-                    View::Text("TRACK STACKS".to_owned()),
+                    View::Text("TRACK STACKS".to_owned()).font_size(13).weight(ame_ui::view::TextWeight::Bold),
                     create_button.into(),
                     select_button.into(),
                     add_button.into(),

@@ -137,7 +137,7 @@ impl HirariAmeApp {
         };
 
         let mut rows = vec![
-            View::HStack(vec![icon("audio"), View::Text("SPATIAL AUDIO".to_owned())]),
+            View::HStack(vec![icon("audio"), View::Text("SPATIAL AUDIO".to_owned()).font_size(13).weight(ame_ui::view::TextWeight::Bold)]),
             View::HStack(vec![
                 layout_button.into(),
                 apply_button.into(),

@@ -615,38 +615,58 @@ impl HirariAmeApp {
         countin_row.push(low_latency_button.into());
 
         let audio_card = View::Card(vec![
-            View::HStack(vec![
-                icon("audio"),
-                View::Text("AUDIO".to_owned()),
-                device_button.into(),
-                use_button.into(),
-                rate_button.into(),
-                buffer_button.into(),
-                reconnect_button.into(),
-                View::Caption(format!(
-                    "{} devices · {} · {:.1}ms{io_rate}",
-                    audio_devices,
-                    if audio_ready { "READY" } else { "NO DEVICE" },
-                    self.io_latency_ms.get()
-                )),
-            ]),
-            View::HStack(countin_row),
-            View::HStack(history_row),
-            View::HStack(vec![
-                View::Caption("EXTERNAL SYNC".to_owned()),
-                sync_protocol_button.into(),
-                sync_source_button.into(),
-                sync_enable_button.into(),
-                View::Caption(self.ext_sync_readout.get()),
-            ]),
+            View::Wrap {
+                item_spacing: 6,
+                line_spacing: 6,
+                children: vec![
+                    icon("audio"),
+                    View::Text("AUDIO".to_owned()).font_size(13).weight(ame_ui::view::TextWeight::Bold),
+                    device_button.into(),
+                    use_button.into(),
+                    rate_button.into(),
+                    buffer_button.into(),
+                    reconnect_button.into(),
+                    View::Caption(format!(
+                        "{} devices · {} · {:.1}ms{io_rate}",
+                        audio_devices,
+                        if audio_ready { "READY" } else { "NO DEVICE" },
+                        self.io_latency_ms.get()
+                    )),
+                ],
+            },
+            View::Wrap {
+                item_spacing: 6,
+                line_spacing: 6,
+                children: countin_row,
+            },
+            View::Wrap {
+                item_spacing: 6,
+                line_spacing: 6,
+                children: history_row,
+            },
+            View::Wrap {
+                item_spacing: 6,
+                line_spacing: 6,
+                children: vec![
+                    View::Caption("EXTERNAL SYNC".to_owned()),
+                    sync_protocol_button.into(),
+                    sync_source_button.into(),
+                    sync_enable_button.into(),
+                    View::Caption(self.ext_sync_readout.get()),
+                ],
+            },
             // The FPS cycler gets its own row: appended to the sync
             // row it paints past the card's clipped edge (no paint
             // bounds), while the readout caption after the toggle
             // is harmless when clipped.
-            View::HStack(vec![
-                View::Caption("PROJECT FPS".to_owned()),
-                sync_fps_button.into(),
-            ]),
+            View::Wrap {
+                item_spacing: 6,
+                line_spacing: 6,
+                children: vec![
+                    View::Caption("PROJECT FPS".to_owned()),
+                    sync_fps_button.into(),
+                ],
+            },
         ]);
 
         audio_card

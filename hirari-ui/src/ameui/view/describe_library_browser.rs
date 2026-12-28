@@ -117,7 +117,7 @@
         // scrollable without laying out every row up front.
         library_children.push(
             View::virtual_list_variable_height(140, 32, 4, library_rows)
-                .scrollbar(ame_ui::view::ScrollbarVisibility::Always),
+                .scrollbar(ame_ui::view::ScrollbarVisibility::Auto),
         );
         let library_card = View::Card(library_children);
         if active_screen == "AUDIO" {
@@ -161,27 +161,14 @@
                 button.frame(None, Some(30))
             };
             let browser_search_state = self.library_query.clone();
-            let browser_search = TextFieldView::new(
-                self.library_query.get(),
-                // Short placeholder: the browser column is ~120 px
-                // wide at the minimum window size, and the previous
-                // "Search Sounds & Devices…" truncated mid-word.
-                "\u{00a0}\u{00a0}\u{00a0}\u{00a0}\u{00a0}\u{00a0}\u{00a0}\u{00a0}Search…",
-            )
-            .change_action_id("browser.search")
-            .submit_action_id("browser.search")
-            .on_change(move |value| browser_search_state.set(value));
+            let browser_search = TextFieldView::new(self.library_query.get(), "Search…")
+                .leading_icon("search")
+                .change_action_id("browser.search")
+                .submit_action_id("browser.search")
+                .on_change(move |value| browser_search_state.set(value));
             let search_input: View = browser_search.into();
             let mut search_layers = vec![search_input];
-            if self.library_query.get().is_empty() {
-                search_layers.push(View::Positioned {
-                    top: Some(7),
-                    right: None,
-                    bottom: None,
-                    left: Some(8),
-                    child: Box::new(icons::sized_icon("search", 15)),
-                });
-            } else {
+            if !self.library_query.get().is_empty() {
                 let clear_query = self.library_query.clone();
                 let clear_status = self.status.clone();
                 let clear: View = ButtonView::new("Clear search")
@@ -199,8 +186,8 @@
                     })
                     .into();
                 search_layers.push(View::Positioned {
-                    top: Some(4),
-                    right: Some(4),
+                    top: Some(6),
+                    right: Some(5),
                     bottom: None,
                     left: None,
                     child: Box::new(clear),
@@ -294,7 +281,7 @@
                     icons::sized_icon(glyph, 15),
                     View::Text(label.to_owned()).font_size(10),
                     View::Spacer,
-                    View::Text("⌄".to_owned()).font_size(12),
+                    icons::sized_icon("chevron_down", 10),
                 ])
                 .frame(None, Some(23))
             };
@@ -440,7 +427,7 @@
                 scroll_to: None,
                 children: vec![browser_content],
             }
-            .scrollbar(ame_ui::view::ScrollbarVisibility::Always);
+            .scrollbar(ame_ui::view::ScrollbarVisibility::Auto);
             let browser_layout = View::Stack {
                 axis: ame_ui::view::StackAxis::Vertical,
                 spacing: 4,
@@ -550,7 +537,7 @@
             scroll_to: None,
             children: vec![View::VStack(page_views)],
         }
-        .scrollbar(ame_ui::view::ScrollbarVisibility::Always);
+        .scrollbar(ame_ui::view::ScrollbarVisibility::Auto);
         // Keep the fixed shell shared; each workspace page owns its scroll state.
         let page_key = if active_screen == "MIXER" && self.show_native_mixer_controls.get() {
             "hirari.workspace.MIXER.controls".to_owned()

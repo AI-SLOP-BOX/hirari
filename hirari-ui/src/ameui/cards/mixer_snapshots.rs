@@ -347,7 +347,7 @@ impl HirariAmeApp {
             });
         let mut body = vec![View::HStack(vec![
             icon("save"),
-            View::Text("MIXER SNAPSHOTS".to_owned()).font_size(14),
+            View::Text("MIXER SNAPSHOTS".to_owned()).font_size(14).weight(ame_ui::view::TextWeight::Bold),
             View::Spacer,
             View::from(capture_button).frame(Some(78), Some(24)),
         ])];

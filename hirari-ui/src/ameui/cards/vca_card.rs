@@ -189,7 +189,7 @@ impl HirariAmeApp {
             });
         let mut body = vec![View::HStack(vec![
             icon("audio"),
-            View::Text("VCA GROUPS".to_owned()).font_size(14),
+            View::Text("VCA GROUPS".to_owned()).font_size(14).weight(ame_ui::view::TextWeight::Bold),
             View::Spacer,
             View::from(add_button).frame(Some(72), Some(24)),
         ])];

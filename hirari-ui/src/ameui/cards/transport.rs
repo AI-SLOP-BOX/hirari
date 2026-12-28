@@ -31,8 +31,17 @@ impl HirariAmeApp {
         // viewport can still be wide while the workspace and output strips
         // leave a narrow transport column.
         let compact = content_width < 622;
+        let tight = content_width < 360;
         let show_sample_rate = if compact { content_width >= 487 } else { true };
-        let button_size = if compact { 31 } else { 38 };
+        let show_tempo_slider = !tight;
+        let show_key = !tight;
+        let button_size = if tight {
+            27
+        } else if compact {
+            28
+        } else {
+            38
+        };
         let playing = self.playing.get();
         let tempo = self.tempo.get();
         let beats = self.playhead_beats.get();
@@ -381,7 +390,7 @@ impl HirariAmeApp {
             .action_id("transport.audio_settings")
             .on_press(move |_| settings_page.set("PROJECT".to_owned()));
 
-        let button_spacing = if compact { 3 } else { 5 };
+        let button_spacing = if tight || compact { 2 } else { 5 };
         let buttons = View::Stack {
             axis: ame_ui::view::StackAxis::Horizontal,
             spacing: button_spacing,
@@ -419,12 +428,17 @@ impl HirariAmeApp {
                     View::Caption(format!("SMPTE {smpte_fps} FPS")).font_size(9),
                 ],
                 _ => vec![
-                    View::Text(musical_position).font_size(23),
-                    View::Caption("BAR · BEAT · TICK".to_owned()).font_size(9),
+                    View::Text(musical_position).font_size(if tight { 21 } else { 23 }),
+                    View::Caption(if tight {
+                        "BAR·BEAT·TICK".to_owned()
+                    } else {
+                        "BAR · BEAT · TICK".to_owned()
+                    })
+                    .font_size(9),
                 ],
             },
         }
-        .frame(Some(if compact { 84 } else { 114 }), Some(48));
+        .frame(Some(if tight { 76 } else if compact { 80 } else { 114 }), Some(48));
         // Clicking the readout cycles bars/seconds/samples like a console
         // DAW's primary time display.
         let time_mode_state = self.transport_time_mode.clone();
@@ -443,7 +457,7 @@ impl HirariAmeApp {
                 View::Caption("BPM".to_owned()).font_size(9),
             ],
         }
-        .frame(Some(if compact { 48 } else { 64 }), Some(48));
+        .frame(Some(if tight { 42 } else if compact { 44 } else { 64 }), Some(48));
         let tempo_control = View::Stack {
             axis: ame_ui::view::StackAxis::Vertical,
             spacing: 0,
@@ -451,10 +465,10 @@ impl HirariAmeApp {
                 View::Caption("TEMPO".to_owned()).font_size(9),
                 View::from(tempo_slider)
                     .with_accessibility_name("Tempo")
-                    .frame(Some(if compact { 48 } else { 58 }), Some(32)),
+                    .frame(Some(if tight { 42 } else if compact { 48 } else { 58 }), Some(32)),
             ],
         }
-        .frame(Some(if compact { 48 } else { 58 }), Some(48));
+        .frame(Some(if tight { 42 } else if compact { 48 } else { 58 }), Some(48));
         let signature = View::Stack {
             axis: ame_ui::view::StackAxis::Vertical,
             spacing: 0,
@@ -464,7 +478,7 @@ impl HirariAmeApp {
             ],
         }
         // "12/8" at 16px does not fit 36px.
-        .frame(Some(if compact { 34 } else { 44 }), Some(48));
+        .frame(Some(if tight { 30 } else if compact { 32 } else { 44 }), Some(48));
         let key_label = self.core.as_ref().map_or_else(
             || "—".to_owned(),
             |core| {
@@ -494,7 +508,7 @@ impl HirariAmeApp {
                 View::Caption("KEY".to_owned()).font_size(9),
             ],
         }
-        .frame(Some(if compact { 34 } else { 48 }), Some(48));
+        .frame(Some(if tight { 30 } else if compact { 32 } else { 48 }), Some(48));
         // Before the engine reports a rate the label showed "0 Hz"; show a
         // placeholder instead of a false number.
         let sample_rate_label = if sample_rate > 0.0 {
@@ -509,18 +523,23 @@ impl HirariAmeApp {
         // Explicit spacing 0: View::HStack carries a default 10px gap which
         // added 80px here and flex-compressed every readout into ellipses
         // ("120.0" → "12…"). The spacers below own all separation.
+        let gap = if tight { 4 } else { 6 };
         let mut transport_children = vec![
             buttons,
-            View::Spacer.frame(Some(6), None),
+            View::Spacer.frame(Some(gap), None),
             position,
-            View::Spacer.frame(Some(6), None),
-            tempo_control,
-            tempo_value,
-            View::Spacer.frame(Some(6), None),
-            signature,
-            View::Spacer.frame(Some(6), None),
-            key,
+            View::Spacer.frame(Some(gap), None),
         ];
+        if show_tempo_slider {
+            transport_children.push(tempo_control);
+        }
+        transport_children.push(tempo_value);
+        transport_children.push(View::Spacer.frame(Some(gap), None));
+        transport_children.push(signature);
+        if show_key {
+            transport_children.push(View::Spacer.frame(Some(gap), None));
+            transport_children.push(key);
+        }
         if show_sample_rate {
             transport_children.extend([
                 View::Spacer.frame(Some(6), None),

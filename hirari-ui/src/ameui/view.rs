@@ -4,3 +4,4 @@ include!("view/first_error_surfaces_formatted.rs");
 include!("view/file_menu_export_markers_entry_dispatches_and_reports_dialog_conflict.rs");
 include!("view/icon_button_centering.rs");
 include!("view/piano_window_fit_button.rs");
+include!("view/compact_width_layout.rs");

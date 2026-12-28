@@ -156,6 +156,6 @@
             scroll_to: None,
             children: vec![content],
         }
-        .scrollbar(ame_ui::view::ScrollbarVisibility::Always)
+        .scrollbar(ame_ui::view::ScrollbarVisibility::Auto)
     
 })()

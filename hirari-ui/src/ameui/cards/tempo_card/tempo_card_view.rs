@@ -210,13 +210,17 @@ impl HirariAmeApp {
                     let Some(core) = &row_del_core else { return };
                     remove_signature_at_beat(core, beat, &row_del_status);
                 });
-            signature_rows.push(View::HStack(vec![
-                select_button,
-                row_num_down.into(),
-                row_num_up.into(),
-                row_den.into(),
-                row_del_button.into(),
-            ]));
+            signature_rows.push(View::Wrap {
+                item_spacing: 4,
+                line_spacing: 4,
+                children: vec![
+                    select_button,
+                    row_num_down.into(),
+                    row_num_up.into(),
+                    row_den.into(),
+                    row_del_button.into(),
+                ],
+            });
         }
         let tempo_events: Vec<(f64, f64, bool)> = self
             .core
@@ -410,7 +414,7 @@ impl HirariAmeApp {
         let mut card_children: Vec<View> = vec![
             View::HStack(vec![
                 icon("meter"),
-                View::Text("TEMPO".to_owned()),
+                View::Text("TEMPO".to_owned()).font_size(13).weight(ame_ui::view::TextWeight::Bold),
                 View::Spacer,
                 View::Caption(format!("{:.1} BPM", self.tempo.get())),
             ]),

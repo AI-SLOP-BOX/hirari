@@ -163,7 +163,7 @@ mod tests {
         // to y=1403 in a 1400px viewport.)
         let viewport = ame_ui::app::Viewport {
             width: 1586,
-            height: 1500,
+            height: 1750,
         };
         let mut harness = ame_ui::testing::UiTestHarness::new(app, viewport).unwrap();
         harness.set_full_bleed(true).unwrap();
@@ -537,7 +537,7 @@ mod tests {
         };
         let viewport = ame_ui::app::Viewport {
             width: 1586,
-            height: 1500,
+            height: 1750,
         };
         let engine_status = |core: &hirari_core_bridge::HirariCore| {
             serde_json::from_str::<serde_json::Value>(&core.external_sync_status_json())

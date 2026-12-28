@@ -366,12 +366,12 @@ impl HirariAmeApp {
         let nav_width = if vertical_rail {
             0
         } else if compact_header {
-            174
+            160
         } else {
             (viewport_width * 26 / 100).clamp(344, 416)
         };
         let output_width = if compact_header {
-            124
+            112
         } else {
             (viewport_width * 16 / 100).clamp(158, 234)
         };
@@ -688,7 +688,7 @@ impl HirariAmeApp {
                 scroll_to: None,
                 children: vec![canvas],
             }
-            .scrollbar(ame_ui::view::ScrollbarVisibility::Always)
+            .scrollbar(ame_ui::view::ScrollbarVisibility::Auto)
         } else {
             canvas
         };
