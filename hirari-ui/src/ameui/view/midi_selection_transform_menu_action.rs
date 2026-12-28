@@ -28,7 +28,7 @@ impl HirariAmeApp {
         }
         indexes.sort_unstable();
         indexes.dedup();
-        if indexes.is_empty() {
+        if indexes.is_empty() && kind.needs_selection() {
             self.set_transport_feedback("No note selected".to_owned());
             return false;
         }

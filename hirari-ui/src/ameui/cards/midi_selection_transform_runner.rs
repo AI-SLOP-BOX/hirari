@@ -34,6 +34,8 @@ pub(in crate::ameui) enum MidiSelectionTransform {
     SplitAtPlayhead,
     CropToCycle,
     ToggleMute,
+    UnmuteAllNotes,
+    DeleteMutedNotes,
 }
 
 impl MidiSelectionTransform {
@@ -68,7 +70,14 @@ impl MidiSelectionTransform {
             Self::SplitAtPlayhead => "edit.midi_transform.split_at_playhead",
             Self::CropToCycle => "edit.midi_transform.crop_to_cycle",
             Self::ToggleMute => "edit.midi_transform.toggle_mute",
+            Self::UnmuteAllNotes => "edit.midi_transform.unmute_all_notes",
+            Self::DeleteMutedNotes => "edit.midi_transform.delete_muted_notes",
         }
+    }
+
+    /// Track-wide mute cleanups run without a note selection.
+    pub(in crate::ameui) fn needs_selection(self) -> bool {
+        !matches!(self, Self::UnmuteAllNotes | Self::DeleteMutedNotes)
     }
 
     pub(in crate::ameui) fn from_menu_action_id(action_id: &str) -> Option<Self> {
@@ -102,6 +111,8 @@ impl MidiSelectionTransform {
             "edit.midi_transform.split_at_playhead" => Self::SplitAtPlayhead,
             "edit.midi_transform.crop_to_cycle" => Self::CropToCycle,
             "edit.midi_transform.toggle_mute" => Self::ToggleMute,
+            "edit.midi_transform.unmute_all_notes" => Self::UnmuteAllNotes,
+            "edit.midi_transform.delete_muted_notes" => Self::DeleteMutedNotes,
             _ => return None,
         })
     }
@@ -374,6 +385,28 @@ pub(in crate::ameui) fn run_midi_selection_transform(
             }),
             None => Err("No selected note on this track can change mute"),
         },
+        MidiSelectionTransform::UnmuteAllNotes => {
+            let changed = core.set_all_notes_muted(track_id, false);
+            if changed > 0 {
+                Ok(MidiSelectionTransformOutcome {
+                    status: format!("UNMUTED {changed} NOTES"),
+                    clear_selection: false,
+                })
+            } else {
+                Err("All notes on this track are already unmuted")
+            }
+        }
+        MidiSelectionTransform::DeleteMutedNotes => {
+            let removed = core.delete_muted_notes(track_id);
+            if removed > 0 {
+                Ok(MidiSelectionTransformOutcome {
+                    status: format!("MUTED NOTES DELETED: {removed}"),
+                    clear_selection: true,
+                })
+            } else {
+                Err("No muted notes on this track")
+            }
+        }
         MidiSelectionTransform::OverlapTrim => {
             let min_length = core
                 .beats_to_samples(f64::from(

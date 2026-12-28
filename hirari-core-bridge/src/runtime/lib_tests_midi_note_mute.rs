@@ -87,3 +87,54 @@ fn toggle_selected_notes_mute_mutes_all_then_unmutes_all_and_undoes() {
     assert_eq!(core.scheduled_midi_notes.lock().unwrap().clone(), before);
     assert_eq!(core.midi_notes_snapshot().len(), 40);
 }
+
+
+#[test]
+fn unmute_all_and_delete_muted_notes_are_track_scoped_and_undo() {
+    let _guard = native_engine_test_guard();
+    let (core, track_a, track_b) = mute_test_core_notes();
+    assert_eq!(core.set_selected_notes_muted(track_a, &[0, 2], true), 2);
+    assert_eq!(core.set_selected_notes_muted(track_b, &[3], true), 1);
+    let before = core.scheduled_midi_notes.lock().unwrap().clone();
+    let depth = core.undo_depth();
+    assert_eq!(core.set_all_notes_muted(track_a, false), 2);
+    let notes = core.scheduled_midi_notes.lock().unwrap().clone();
+    let a_muted: Vec<bool> = notes
+        .iter()
+        .filter(|note| note.track_id == track_a)
+        .map(|note| note.muted)
+        .collect();
+    assert_eq!(a_muted, vec![false, false, false]);
+    assert!(
+        notes.iter().any(|note| note.track_id == track_b && note.muted),
+        "other tracks keep their mute flags"
+    );
+    assert_eq!(core.set_all_notes_muted(track_a, false), 0, "already unmuted");
+    assert_eq!(core.undo_depth(), depth + 1);
+    core.undo();
+    assert_eq!(core.scheduled_midi_notes.lock().unwrap().clone(), before);
+
+    let depth = core.undo_depth();
+    assert_eq!(core.delete_muted_notes(track_a), 2);
+    let notes = core.scheduled_midi_notes.lock().unwrap().clone();
+    assert_eq!(
+        notes.iter().filter(|note| note.track_id == track_a).count(),
+        1,
+        "only the unmuted note of the track survives"
+    );
+    assert_eq!(
+        notes.iter().filter(|note| note.track_id == track_b).count(),
+        1,
+        "other tracks keep their muted notes"
+    );
+    assert_eq!(core.undo_depth(), depth + 1);
+    core.undo();
+    assert_eq!(core.scheduled_midi_notes.lock().unwrap().clone(), before);
+
+    let depth = core.undo_depth();
+    assert_eq!(core.delete_muted_notes(0), 0);
+    assert_eq!(core.delete_muted_notes(track_b), 1);
+    assert_eq!(core.undo_depth(), depth + 1);
+    core.undo();
+    assert_eq!(core.scheduled_midi_notes.lock().unwrap().clone(), before);
+}

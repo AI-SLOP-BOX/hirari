@@ -85,6 +85,42 @@ impl HirariAmeApp {
         // strip mapping in mixer_pointer needs no offset term.
         let hover_strip = self.mixer_hover_track.get();
         let mut x = x0 + 2.0;
+        if columns == 0 {
+            // Keep the hint clear of the master strip, which sits at the
+            // desk origin: center it in the free area to the master's right.
+            let master_right = x + 144.0 * scale_x;
+            let hint_left = master_right + 8.0;
+            let hint_width = (x0 + width - 8.0) - hint_left;
+            if hint_width >= 110.0 {
+                let center_y = y0 + height * 0.42;
+                draw_centered_text_in_rect(
+                    context,
+                    scene,
+                    &bounds,
+                    "NO TRACKS YET",
+                    hint_left,
+                    center_y,
+                    hint_width,
+                    24.0,
+                    14.0,
+                    text,
+                );
+                if hint_width >= 230.0 {
+                    draw_centered_text_in_rect(
+                        context,
+                        scene,
+                        &bounds,
+                        "Add a track in Arrange to see mixer strips here",
+                        hint_left,
+                        center_y + 28.0,
+                        hint_width,
+                        20.0,
+                        11.5,
+                        secondary,
+                    );
+                }
+            }
+        }
         // The dock uses reference-sized strips. The full Mix page widens
         // those same SVG parts to occupy its available width.
         let regular = 60.0 * scale_x;

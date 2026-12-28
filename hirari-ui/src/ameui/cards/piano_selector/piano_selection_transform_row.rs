@@ -177,6 +177,18 @@
                 "Mute or unmute the selected notes: muted notes stay editable but play silent (one undo entry)",
                 MidiSelectionTransform::ToggleMute,
             ),
+            (
+                "UNMUTE",
+                "piano.unmute_all_notes",
+                "Unmute every muted note on this track (one undo entry)",
+                MidiSelectionTransform::UnmuteAllNotes,
+            ),
+            (
+                "DEL MUTE",
+                "piano.delete_muted_notes",
+                "Delete every muted note on this track (one undo entry)",
+                MidiSelectionTransform::DeleteMutedNotes,
+            ),
         ] {
             let transform_core = self.core.clone();
             let transform_notes = self.piano_notes.clone();
@@ -211,7 +223,7 @@
                     }
                     indexes.sort_unstable();
                     indexes.dedup();
-                    if indexes.is_empty() {
+                    if indexes.is_empty() && kind.needs_selection() {
                         transform_feedback.set(Some("No note selected".to_owned()));
                         return;
                     }
@@ -239,7 +251,10 @@
             // SPLIT@ and MUTE match ButtonView icon keywords; keep their text.
             let transform_button = if matches!(
                 kind,
-                MidiSelectionTransform::SplitAtPlayhead | MidiSelectionTransform::ToggleMute
+                MidiSelectionTransform::SplitAtPlayhead
+                    | MidiSelectionTransform::ToggleMute
+                    | MidiSelectionTransform::UnmuteAllNotes
+                    | MidiSelectionTransform::DeleteMutedNotes
             ) {
                 transform_button.content(View::Text(label.to_owned()).font_size(10))
             } else {
@@ -273,7 +288,9 @@
                 | MidiSelectionTransform::OverlapTrim
                 | MidiSelectionTransform::DeleteDoubles
                 | MidiSelectionTransform::CropToCycle
-                | MidiSelectionTransform::ToggleMute => {
+                | MidiSelectionTransform::ToggleMute
+                | MidiSelectionTransform::UnmuteAllNotes
+                | MidiSelectionTransform::DeleteMutedNotes => {
                     piano_clean_buttons.push(transform_button.into());
                 }
                 _ => piano_transform_buttons.push(transform_button.into()),
