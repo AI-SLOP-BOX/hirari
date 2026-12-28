@@ -341,7 +341,8 @@
             string_number: 0,
             parenthesized: false,
             note_expression: Vec::new(),
-        });
+        
+            muted: false,});
         document.midi_events = vec![
             crate::midi::MIDIEvent {
                 beat: 1.5,

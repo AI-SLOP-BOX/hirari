@@ -104,6 +104,12 @@ pub struct MidiNoteContract {
     /// legacy documents stay byte-identical.
     #[serde(default, skip_serializing_if = "is_false")]
     pub grace: bool,
+    /// Muted (batch 1119): muted notes stay in the project and editors
+    /// (painted dimmed in the piano roll) but are excluded from the
+    /// scheduled playback snapshot. Serialized only when true, so
+    /// legacy documents stay byte-identical.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub muted: bool,
     /// Per-note stem-direction override (batch 479): `Some(true)`
     /// forces stem up, `Some(false)` forces stem down, `None`
     /// follows the voice/middle-line rules. Notation authorship

@@ -401,6 +401,9 @@ pub struct PianoNote {
     /// 456): paints as a small slashed head in notation.
     /// Carried through notes_to_contracts like take_id.
     pub grace: bool,
+    /// Muted flag mirrored from the contract (batch 1119): muted
+    /// notes stay editable but paint dimmed and play silent.
+    pub muted: bool,
     /// Per-note stem-direction override mirrored from the
     /// contract (batch 479): `None` = follow the rules.
     /// Carried through notes_to_contracts like take_id.
@@ -559,6 +562,8 @@ pub(crate) fn try_parse_midi_notes_with_onsets(
         #[serde(default)]
         grace: bool,
         #[serde(default)]
+        muted: bool,
+        #[serde(default)]
         stem_up: Option<bool>,
         #[serde(default)]
         fermata: bool,
@@ -632,6 +637,7 @@ pub(crate) fn try_parse_midi_notes_with_onsets(
                     take_id: layout.take_id,
                     voice: layout.voice.min(3),
                     grace: layout.grace,
+                    muted: layout.muted,
                     stem_up: layout.stem_up,
                     fermata: layout.fermata,
                     volta: layout.volta,
@@ -653,7 +659,8 @@ pub(crate) fn try_parse_midi_notes_with_onsets(
                     string_number: layout.string_number,
                     parenthesized: layout.parenthesized,
                     note_expression: layout.note_expression,
-                },
+                
+                    },
                 layout.start_sample,
             ))
         })

@@ -379,7 +379,8 @@ mod tests {
             string_number: 0,
             parenthesized: false,
             note_expression: curves,
-        }
+        
+            muted: false,}
     }
 
     fn point(offset_samples: u64, value: f32) -> NoteExpressionPoint {

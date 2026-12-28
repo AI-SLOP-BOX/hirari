@@ -90,7 +90,8 @@ fn note_voice_persists_and_validates() {
         string_number: 0,
         parenthesized: false,
         note_expression: Vec::new(),
-    };
+    
+        muted: false,};
     assert!(note.validate().is_ok());
     // Voice 1 (0) is skipped on serialize — legacy bytes unchanged.
     let plain = serde_json::to_string(&note).unwrap();
@@ -160,7 +161,8 @@ fn note_grace_persists_and_legacy_loads_plain() {
         string_number: 0,
         parenthesized: false,
         note_expression: Vec::new(),
-    };
+    
+        muted: false,};
     let plain = serde_json::to_string(&note).unwrap();
     assert!(!plain.contains("\"grace\""), "plain note must not serialize grace: {plain}");
     note.grace = true;
@@ -222,7 +224,8 @@ fn note_stem_up_persists_and_legacy_loads_none() {
         string_number: 0,
         parenthesized: false,
         note_expression: Vec::new(),
-    };
+    
+        muted: false,};
     let plain = serde_json::to_string(&note).unwrap();
     assert!(!plain.contains("\"stem_up\""), "auto must not serialize: {plain}");
     note.stem_up = Some(true);
@@ -287,7 +290,8 @@ fn note_fermata_persists_and_legacy_loads_unmarked() {
         string_number: 0,
         parenthesized: false,
         note_expression: Vec::new(),
-    };
+    
+        muted: false,};
     let plain = serde_json::to_string(&note).unwrap();
     assert!(!plain.contains("\"fermata\""), "plain note must not serialize fermata: {plain}");
     note.fermata = true;
@@ -348,7 +352,8 @@ fn note_slur_flags_persist_and_legacy_loads_unmarked() {
         string_number: 0,
         parenthesized: false,
         note_expression: Vec::new(),
-    };
+    
+        muted: false,};
     let plain = serde_json::to_string(&note).unwrap();
     assert!(
         !plain.contains("slur"),
@@ -419,7 +424,8 @@ fn note_hairpin_role_persists_validates_bounds_and_legacy_loads_none() {
         string_number: 0,
         parenthesized: false,
         note_expression: Vec::new(),
-    };
+    
+        muted: false,};
     let plain = serde_json::to_string(&note).unwrap();
     assert!(
         !plain.contains("hairpin"),
@@ -487,7 +493,8 @@ fn note_breath_persists_and_legacy_loads_unmarked() {
         string_number: 0,
         parenthesized: false,
         note_expression: Vec::new(),
-    };
+    
+        muted: false,};
     let plain = serde_json::to_string(&note).unwrap();
     assert!(
         !plain.contains("\"breath\""),
@@ -552,7 +559,8 @@ fn note_ottava_role_persists_validates_bounds_and_legacy_loads_none() {
         string_number: 0,
         parenthesized: false,
         note_expression: Vec::new(),
-    };
+    
+        muted: false,};
     let plain = serde_json::to_string(&note).unwrap();
     assert!(
         !plain.contains("ottava"),
@@ -623,7 +631,8 @@ fn note_ornament_persists_validates_bounds_and_legacy_loads_none() {
         string_number: 0,
         parenthesized: false,
         note_expression: Vec::new(),
-    };
+    
+        muted: false,};
     let plain = serde_json::to_string(&note).unwrap();
     assert!(
         !plain.contains("ornament"),
@@ -695,7 +704,8 @@ fn note_arpeggio_persists_and_legacy_loads_unmarked() {
         string_number: 0,
         parenthesized: false,
         note_expression: Vec::new(),
-    };
+    
+        muted: false,};
     let plain = serde_json::to_string(&note).unwrap();
     assert!(
         !plain.contains("\"arpeggio\""),

@@ -482,7 +482,8 @@ impl HirariCore {
                         string_number: 0,
                         parenthesized: false,
                         note_expression: Vec::new(),
-                    },
+                    
+                        muted: false,},
                 );
             }
             true
@@ -557,7 +558,8 @@ impl HirariCore {
                         string_number: 0,
                         parenthesized: false,
                         note_expression: Vec::new(),
-                    },
+                    
+                        muted: false,},
                 );
             }
             true

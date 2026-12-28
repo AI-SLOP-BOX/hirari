@@ -782,7 +782,8 @@
                             string_number,
                             parenthesized,
                             note_expression: Vec::new(),
-                        });
+                        
+                            muted: false,});
                     }
                 }
             }

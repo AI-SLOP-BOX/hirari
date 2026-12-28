@@ -44,7 +44,8 @@ fn note_at_hits_pitch_and_beat() {
             string_number: 0,
             parenthesized: false,
             note_expression: Vec::new(),
-        },
+        
+            muted: false,},
         PianoNote {
             track_id: 0,
             region_id: 0,
@@ -86,7 +87,8 @@ fn note_at_hits_pitch_and_beat() {
             string_number: 0,
             parenthesized: false,
             note_expression: Vec::new(),
-        },
+        
+            muted: false,},
     ];
     let geometry = piano_roll_geometry(640.0, 170.0, 128.0, &notes);
     // Pitch 72 is the top row's 3rd line down (74,73,72): y=25 hits it

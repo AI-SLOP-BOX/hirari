@@ -40,7 +40,9 @@ fn authored_transform_note(start_sample: u64) -> crate::project_contracts::MidiN
         string_number: 0,
         parenthesized: false,
         note_expression: Vec::new(),
-    }
+    
+ 
+     muted: false,}
 }
 
 fn assert_transform_preserves_authoring_state(

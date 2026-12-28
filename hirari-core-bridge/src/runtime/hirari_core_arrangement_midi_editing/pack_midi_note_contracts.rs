@@ -81,7 +81,8 @@ fn pack_midi_note_contracts_filtered(
     let audible: Vec<usize> = order
         .into_iter()
         .filter(|&index| {
-            comp.is_none_or(|comp| midi_note_audible_under_comp(&notes[index], comp))
+            !notes[index].muted
+                && comp.is_none_or(|comp| midi_note_audible_under_comp(&notes[index], comp))
         })
         .collect();
     let expanded_count: usize = audible
@@ -196,7 +197,8 @@ fn midi_contracts_from_packed(
             string_number: 0,
             parenthesized: false,
             note_expression: Vec::new(),
-        };
+        
+            muted: false,};
         if note.validate().is_err() {
             return None;
         }

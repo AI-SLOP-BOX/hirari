@@ -119,7 +119,8 @@
             string_number: 0,
             parenthesized: false,
             note_expression: Vec::new(),
-        }
+        
+            muted: false,}
     }
 
     #[test]
@@ -449,7 +450,8 @@
             string_number: 0,
             parenthesized: false,
             note_expression: Vec::new(),
-        };
+        
+            muted: false,};
         let (hx, hy) = head_at(&geometry, 64, 4.0);
         let end_x = geometry.x_for_beat(5.0) - geometry.x0;
         assert!(notation_resize_hit(

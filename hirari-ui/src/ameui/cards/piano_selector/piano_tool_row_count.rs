@@ -46,4 +46,5 @@ mod tests {
     include!("piano_select_tools_test.rs");
     include!("piano_diatonic_transpose_button.rs");
     include!("piano_split_crop_transform_buttons.rs");
+    include!("piano_mute_notes_transform_button.rs");
 }

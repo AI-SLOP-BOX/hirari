@@ -242,7 +242,8 @@ impl HirariCore {
                 string_number: 0,
                 parenthesized: false,
                 note_expression: Vec::new(),
-            });
+            
+                muted: false,});
         }
         let count = extracted.len();
         if count == 0 {

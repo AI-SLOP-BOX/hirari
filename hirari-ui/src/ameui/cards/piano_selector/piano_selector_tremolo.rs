@@ -452,7 +452,8 @@
                         string_number: 0,
                         parenthesized: false,
                         note_expression: Vec::new(),
-                    });
+                    
+                        muted: false,});
                 }
                 // Also record a chord-track event so progression-aware
                 // tooling (harmonic stapler, follow-mode voicing) sees the

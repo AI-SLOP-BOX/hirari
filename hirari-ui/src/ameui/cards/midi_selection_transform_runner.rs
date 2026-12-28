@@ -33,6 +33,7 @@ pub(in crate::ameui) enum MidiSelectionTransform {
     DiatonicUp,
     SplitAtPlayhead,
     CropToCycle,
+    ToggleMute,
 }
 
 impl MidiSelectionTransform {
@@ -66,6 +67,7 @@ impl MidiSelectionTransform {
             Self::DiatonicUp => "edit.midi_transform.diatonic_up",
             Self::SplitAtPlayhead => "edit.midi_transform.split_at_playhead",
             Self::CropToCycle => "edit.midi_transform.crop_to_cycle",
+            Self::ToggleMute => "edit.midi_transform.toggle_mute",
         }
     }
 
@@ -99,6 +101,7 @@ impl MidiSelectionTransform {
             "edit.midi_transform.diatonic_up" => Self::DiatonicUp,
             "edit.midi_transform.split_at_playhead" => Self::SplitAtPlayhead,
             "edit.midi_transform.crop_to_cycle" => Self::CropToCycle,
+            "edit.midi_transform.toggle_mute" => Self::ToggleMute,
             _ => return None,
         })
     }
@@ -360,6 +363,17 @@ pub(in crate::ameui) fn run_midi_selection_transform(
                 }
             }
         }
+        MidiSelectionTransform::ToggleMute => match core.toggle_selected_notes_mute(track_id, indexes) {
+            Some((count, true)) => Ok(MidiSelectionTransformOutcome {
+                status: format!("MUTED {count} NOTES"),
+                clear_selection: false,
+            }),
+            Some((count, false)) => Ok(MidiSelectionTransformOutcome {
+                status: format!("UNMUTED {count} NOTES"),
+                clear_selection: false,
+            }),
+            None => Err("No selected note on this track can change mute"),
+        },
         MidiSelectionTransform::OverlapTrim => {
             let min_length = core
                 .beats_to_samples(f64::from(

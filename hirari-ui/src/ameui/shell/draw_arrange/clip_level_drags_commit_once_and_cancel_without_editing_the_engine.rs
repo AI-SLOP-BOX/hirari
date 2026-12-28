@@ -466,7 +466,8 @@
                 string_number: 0,
                 parenthesized: false,
                 note_expression: Vec::new(),
-            }
+            
+                muted: false,}
         };
         assert!(core.replace_midi_note_contracts(
             vec![

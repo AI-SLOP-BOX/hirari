@@ -75,7 +75,8 @@ mod abort_poison_tests {
                 string_number: 0,
                 parenthesized: false,
                 note_expression: Vec::new(),
-            }],
+            
+                muted: false,}],
             false
         ));
         core.begin_undo_transaction("Edit MIDI Notes");

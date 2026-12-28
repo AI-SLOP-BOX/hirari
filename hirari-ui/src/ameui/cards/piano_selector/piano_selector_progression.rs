@@ -93,7 +93,8 @@
                             string_number: 0,
                             parenthesized: false,
                             note_expression: Vec::new(),
-                        });
+                        
+                            muted: false,});
                     }
                     if (0..=127).contains(&chord_root) {
                         let _ = core.add_chord_event(

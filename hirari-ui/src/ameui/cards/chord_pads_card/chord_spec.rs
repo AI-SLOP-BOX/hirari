@@ -75,7 +75,8 @@ fn chord_note(track_id: u32, pitch: u8, beat: f32, length: f32) -> PianoNote {
         string_number: 0,
         parenthesized: false,
         note_expression: Vec::new(),
-    }
+    
+        muted: false,}
 }
 
 /// Inserts one or more chords as notes on the track and records their

@@ -409,7 +409,8 @@ impl HirariAmeApp {
                     string_number: 0,
                     parenthesized: false,
                     note_expression: Vec::new(),
-                });
+                
+                    muted: false,});
             }
             PianoEditKind::Move => {
                 let Some(index) = edit.note_index else {

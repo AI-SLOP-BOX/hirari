@@ -639,7 +639,8 @@ mod undo_checked_tests {
             string_number: 0,
             parenthesized: false,
             note_expression: Vec::new(),
-        };
+        
+            muted: false,};
         assert!(replace_notes(
             &core,
             &notes_state,

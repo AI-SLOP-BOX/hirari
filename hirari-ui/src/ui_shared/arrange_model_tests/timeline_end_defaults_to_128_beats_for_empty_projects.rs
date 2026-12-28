@@ -674,7 +674,8 @@ fn piano_geometry_fits_notes_and_inverts() {
             string_number: 0,
             parenthesized: false,
             note_expression: Vec::new(),
-        },
+        
+            muted: false,},
         PianoNote {
             track_id: 0,
             pitch: 72,
@@ -716,7 +717,8 @@ fn piano_geometry_fits_notes_and_inverts() {
             string_number: 0,
             parenthesized: false,
             note_expression: Vec::new(),
-        },
+        
+            muted: false,},
     ];
     // 640px / 128 beats = 5 px/beat; pitches 58..74 = 17 rows.
     let geometry = piano_roll_geometry(640.0, 170.0, 128.0, &notes);

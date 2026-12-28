@@ -580,7 +580,8 @@ impl HirariAmeApp {
                                         string_number: 0,
                                         parenthesized: false,
                                         note_expression: Vec::new(),
-                                    });
+                                    
+                                        muted: false,});
                                     changed = true;
                                 }
                                 if changed {

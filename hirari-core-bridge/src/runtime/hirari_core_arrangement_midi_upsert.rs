@@ -56,7 +56,8 @@ fn default_legacy_note(
         string_number: 0,
         parenthesized: false,
         note_expression: Vec::new(),
-    }
+    
+        muted: false,}
 }
 
 /// Retains only sidecars whose native entry is still reachable from undo or

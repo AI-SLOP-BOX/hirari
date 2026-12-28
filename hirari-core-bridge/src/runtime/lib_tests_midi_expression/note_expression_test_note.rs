@@ -40,7 +40,9 @@ fn note_expression_test_note(track: u32) -> crate::project_contracts::MidiNoteCo
         string_number: 0,
         parenthesized: false,
         note_expression: Vec::new(),
-    }
+    
+ 
+     muted: false,}
 }
 
 fn note_expression_parameters(json: &str) -> Vec<String> {

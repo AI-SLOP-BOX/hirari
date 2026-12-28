@@ -527,7 +527,8 @@ impl HirariCore {
                     string_number: note.string_number,
                     parenthesized: note.parenthesized,
                     note_expression: Vec::new(),
-                };
+                
+                    muted: false,};
                 if contract.validate().is_err() {
                     return Err(fail(NoteImportFailure::new(
                         "invalid_imported_note",

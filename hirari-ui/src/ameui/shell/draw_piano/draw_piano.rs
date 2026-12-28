@@ -190,7 +190,7 @@ impl HirariAmeApp {
         let hover_note = self.piano_hover_note.get();
         let hover_controller = self.piano_hover_controller.get();
         let mut draw_note =
-            |pitch: u8, start_beat: f32, length_beats: f32, velocity: u8, hovered: bool| {
+            |pitch: u8, start_beat: f32, length_beats: f32, velocity: u8, hovered: bool, muted: bool| {
                 let x = x_for_beat(start_beat);
                 let note_width =
                     (f64::from(length_beats) * f64::from(geometry.px_per_beat)).max(2.0);
@@ -206,16 +206,33 @@ impl HirariAmeApp {
                 if ghost {
                     alpha *= 0.35;
                 }
+                if muted {
+                    alpha *= 0.35;
+                }
                 if hovered {
                     alpha = (alpha + 18.0).min(255.0);
                 }
+                let note_color = if muted {
+                    context.theme().secondary_text
+                } else {
+                    context.theme().accent
+                };
                 scene.fill(
                     Fill::NonZero,
                     Affine::IDENTITY,
-                    themed(context.theme().accent, alpha as u8),
+                    themed(note_color, alpha as u8),
                     None,
                     &RoundedRect::new(x, y + 1.0, x + note_width, y + row_height - 1.0, 2.0),
                 );
+                if muted {
+                    scene.stroke(
+                        &Stroke::new(0.8).with_dashes(0.0, [2.0, 2.0]),
+                        Affine::IDENTITY,
+                        themed(context.theme().secondary_text, 140),
+                        None,
+                        &RoundedRect::new(x, y + 1.0, x + note_width, y + row_height - 1.0, 2.0),
+                    );
+                }
                 if hovered {
                     scene.stroke(
                         &Stroke::new(1.2),
@@ -263,6 +280,7 @@ impl HirariAmeApp {
                             length_beats,
                             note.velocity,
                             false,
+                            note.muted,
                         );
                     }
                 } else if let Some((_, other_pitch, other_start)) = edit
@@ -275,7 +293,14 @@ impl HirariAmeApp {
                     // its own originals, ghosting the source on copy-drag.
                     if matches!(edit.kind, PianoEditKind::Move) {
                         if edit.copy {
-                            draw_note(other_pitch, other_start, length_beats, note.velocity, false);
+                            draw_note(
+                                other_pitch,
+                                other_start,
+                                length_beats,
+                                note.velocity,
+                                false,
+                                note.muted,
+                            );
                         }
                         start_beat = (other_start + edit.delta_beats).max(0.0);
                         pitch = (i32::from(other_pitch) + edit.delta_pitches).clamp(0, 127) as u8;
@@ -288,6 +313,7 @@ impl HirariAmeApp {
                 length_beats,
                 note.velocity,
                 hover_note == Some(global_index),
+                note.muted,
             );
         }
         if let Some(edit) = &self.piano_edit {
@@ -298,6 +324,7 @@ impl HirariAmeApp {
                     start.max(0.0),
                     edit.delta_beats.max(step),
                     100,
+                    false,
                     false,
                 );
             }

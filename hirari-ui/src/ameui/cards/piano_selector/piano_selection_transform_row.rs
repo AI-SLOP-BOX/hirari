@@ -171,6 +171,12 @@
                 "Trim or remove the selected notes outside the cycle range (one undo entry)",
                 MidiSelectionTransform::CropToCycle,
             ),
+            (
+                "MUTE",
+                "piano.toggle_selection_mute",
+                "Mute or unmute the selected notes: muted notes stay editable but play silent (one undo entry)",
+                MidiSelectionTransform::ToggleMute,
+            ),
         ] {
             let transform_core = self.core.clone();
             let transform_notes = self.piano_notes.clone();
@@ -230,8 +236,11 @@
                         }
                     }
                 });
-            // SPLIT@ contains the "split" icon keyword; keep its text.
-            let transform_button = if matches!(kind, MidiSelectionTransform::SplitAtPlayhead) {
+            // SPLIT@ and MUTE match ButtonView icon keywords; keep their text.
+            let transform_button = if matches!(
+                kind,
+                MidiSelectionTransform::SplitAtPlayhead | MidiSelectionTransform::ToggleMute
+            ) {
                 transform_button.content(View::Text(label.to_owned()).font_size(10))
             } else {
                 transform_button
@@ -263,7 +272,8 @@
                 | MidiSelectionTransform::DuplicateSelection
                 | MidiSelectionTransform::OverlapTrim
                 | MidiSelectionTransform::DeleteDoubles
-                | MidiSelectionTransform::CropToCycle => {
+                | MidiSelectionTransform::CropToCycle
+                | MidiSelectionTransform::ToggleMute => {
                     piano_clean_buttons.push(transform_button.into());
                 }
                 _ => piano_transform_buttons.push(transform_button.into()),

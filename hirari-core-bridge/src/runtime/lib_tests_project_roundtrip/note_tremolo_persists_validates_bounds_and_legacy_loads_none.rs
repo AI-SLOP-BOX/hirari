@@ -47,7 +47,8 @@ fn note_tremolo_persists_validates_bounds_and_legacy_loads_none() {
         string_number: 0,
         parenthesized: false,
         note_expression: Vec::new(),
-    };
+    
+        muted: false,};
     let plain = serde_json::to_string(&note).unwrap();
     assert!(
         !plain.contains("tremolo"),
@@ -114,7 +115,8 @@ fn note_gliss_flags_persist_and_legacy_loads_unmarked() {
         string_number: 0,
         parenthesized: false,
         note_expression: Vec::new(),
-    };
+    
+        muted: false,};
     let plain = serde_json::to_string(&note).unwrap();
     assert!(
         !plain.contains("gliss"),
@@ -185,7 +187,8 @@ fn note_cue_persists_and_legacy_loads_unmarked() {
         string_number: 0,
         parenthesized: false,
         note_expression: Vec::new(),
-    };
+    
+        muted: false,};
     let plain = serde_json::to_string(&note).unwrap();
     assert!(
         !plain.contains("\"cue\""),
@@ -250,7 +253,8 @@ fn note_harmonic_persists_and_legacy_loads_unmarked() {
         string_number: 0,
         parenthesized: false,
         note_expression: Vec::new(),
-    };
+    
+        muted: false,};
     let plain = serde_json::to_string(&note).unwrap();
     assert!(
         !plain.contains("\"harmonic\""),
@@ -733,7 +737,8 @@ fn note_fingering_persists_validates_bounds_and_legacy_loads_none() {
         string_number: 0,
         parenthesized: false,
         note_expression: Vec::new(),
-    };
+    
+        muted: false,};
     let plain = serde_json::to_string(&note).unwrap();
     assert!(
         !plain.contains("fingering"),

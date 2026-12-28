@@ -225,6 +225,7 @@ fn notes_to_contracts(core: &HirariCore, notes: &[PianoNote]) -> Vec<MidiNoteCon
                 take_id: note.take_id,
                 voice: note.voice.min(3),
                 grace: note.grace,
+                muted: note.muted,
                 stem_up: note.stem_up,
                 fermata: note.fermata,
                 volta: note.volta,
@@ -246,7 +247,8 @@ fn notes_to_contracts(core: &HirariCore, notes: &[PianoNote]) -> Vec<MidiNoteCon
                 string_number: note.string_number,
                 parenthesized: note.parenthesized,
                 note_expression,
-            }
+            
+                }
         })
         .collect()
 }

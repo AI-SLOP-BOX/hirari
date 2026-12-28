@@ -47,7 +47,8 @@ fn note_let_ring_persists_and_legacy_loads_unmarked() {
         string_number: 0,
         parenthesized: false,
         note_expression: Vec::new(),
-    };
+    
+        muted: false,};
     let plain = serde_json::to_string(&note).unwrap();
     assert!(
         !plain.contains("let_ring"),
@@ -112,7 +113,8 @@ fn note_slash_head_persists_and_legacy_loads_unmarked() {
         string_number: 0,
         parenthesized: false,
         note_expression: Vec::new(),
-    };
+    
+        muted: false,};
     let plain = serde_json::to_string(&note).unwrap();
     assert!(
         !plain.contains("slash_head"),
@@ -177,7 +179,8 @@ fn note_string_number_persists_validates_bounds_and_legacy_loads_none() {
         string_number: 0,
         parenthesized: false,
         note_expression: Vec::new(),
-    };
+    
+        muted: false,};
     let plain = serde_json::to_string(&note).unwrap();
     assert!(
         !plain.contains("string_number"),
@@ -245,7 +248,8 @@ fn note_parenthesized_persists_and_legacy_loads_unmarked() {
         string_number: 0,
         parenthesized: false,
         note_expression: Vec::new(),
-    };
+    
+        muted: false,};
     let plain = serde_json::to_string(&note).unwrap();
     assert!(
         !plain.contains("\"parenthesized\""),

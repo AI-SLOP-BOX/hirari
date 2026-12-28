@@ -216,7 +216,8 @@ fn an_expression_map_articulation_above_127_survives_a_project_reload() {
         string_number: 0,
         parenthesized: false,
         note_expression: Vec::new(),
-    });
+    
+        muted: false,});
     document.save_atomic(&fixture.path).unwrap();
 
     fixture
