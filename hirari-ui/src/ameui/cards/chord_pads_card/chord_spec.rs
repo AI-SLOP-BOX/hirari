@@ -547,6 +547,69 @@ impl HirariAmeApp {
                 "CHORD PADS NEED A PROJECT SCALE WITH AT LEAST THREE DEGREES".to_owned(),
             ));
         }
+        // Scale Assistant suggestions for the edited track: top three
+        // ranked scales, pressing one applies it as the project key.
+        let suggestion_core = self.core.clone();
+        let suggestion_track = self
+            .selected_clip
+            .get()
+            .map(|(track, _)| track)
+            .unwrap_or_else(|| self.piano_track.get());
+        let suggestion_status = self.chord_pad_status.clone();
+        let suggestion_response = self
+            .core
+            .as_ref()
+            .map(|core| core.suggest_scales_from_track_json(suggestion_track, 3))
+            .unwrap_or_default();
+        let suggestion_json: serde_json::Value =
+            serde_json::from_str(&suggestion_response).unwrap_or(serde_json::Value::Null);
+        let suggestions = suggestion_json["suggestions"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if !suggestions.is_empty() {
+            rows.push(readable_caption("SCALE ASSISTANT · SUGGESTED SCALES".to_owned()));
+            let mut suggestion_buttons: Vec<View> = Vec::new();
+            for (index, suggestion) in suggestions.iter().enumerate() {
+                let root = suggestion["root"].as_u64().unwrap_or(0) as i32;
+                let scale_index = suggestion["scale_index"].as_u64().unwrap_or(0) as u32;
+                let root_name = suggestion["root_name"].as_str().unwrap_or("?").to_owned();
+                let scale_name = suggestion["scale_name"].as_str().unwrap_or("?").to_owned();
+                let outside = suggestion["outside_notes"].as_u64().unwrap_or(0);
+                let label = format!("{root_name} {scale_name} · {outside} OUT");
+                let core = suggestion_core.clone();
+                let status = suggestion_status.clone();
+                let applied_message = format!("SCALE SUGGESTION APPLIED: {root_name} {scale_name}");
+                let locked = self.arrange_locked.clone();
+                let button = ButtonView::new(label.clone())
+                    .content(View::Text(label).font_size(11))
+                    .action_id(format!("chord_pads.scale_suggestion.{index}"))
+                    .secondary()
+                    .tooltip("Apply this suggested scale as the project key")
+                    .on_press(move |_| {
+                        if locked.get() {
+                            status.set("SCALE SUGGESTION: ARRANGE LOCKED".to_owned());
+                            return;
+                        }
+                        let Some(core) = &core else {
+                            status.set("CHORD PADS UNAVAILABLE".to_owned());
+                            return;
+                        };
+                        if crate::ameui::cards::tempo_card::apply_tonal_scale(
+                            core,
+                            root,
+                            scale_index,
+                            &status,
+                        ) {
+                            status.set(applied_message.clone());
+                        } else {
+                            status.set("SCALE SUGGESTION FAILED".to_owned());
+                        }
+                    });
+                suggestion_buttons.push(button.into());
+            }
+            rows.push(View::wrap(6, 6, suggestion_buttons));
+        }
         rows.push(View::HStack(vec![
             detect_button.into(),
             detect_key_button.into(),

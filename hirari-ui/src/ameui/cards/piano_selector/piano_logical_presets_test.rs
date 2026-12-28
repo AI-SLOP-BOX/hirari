@@ -122,3 +122,43 @@ fn logical_velocity_compress_preset_scales_around_64_and_reports() {
         .unwrap();
 }
 
+#[test]
+fn logical_delete_high_preset_removes_high_notes_and_undoes() {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let (app, core, track) = seeded_transform_app();
+            let start = core.beats_to_samples(3.0);
+            let end = core.beats_to_samples(3.5);
+            core.set_midi_note(track, 72, 100, start, end - start);
+            app.refresh_arrange_state(&core);
+            let mut harness = ame_ui::testing::UiTestHarness::new(
+                app,
+                ame_ui::app::Viewport {
+                    width: 1600,
+                    height: 2600,
+                },
+            )
+            .unwrap();
+            let delete_high = harness
+                .find_button_by_action("piano.logical.delete_high")
+                .expect("DEL HIGH preset must paint");
+            assert!(harness.click_button(delete_high).unwrap());
+            harness.refresh().unwrap();
+            assert_eq!(
+                harness.app().status.get(),
+                "LOGICAL DEL HIGH: 1 MATCHED · 1 CHANGED"
+            );
+            let rows = note_rows(harness.app(), track);
+            assert!(rows.iter().all(|row| row.0 != 72));
+            assert_eq!(rows.len(), 3);
+            core.undo();
+            harness.app().refresh_arrange_state(&core);
+            harness.refresh().unwrap();
+            assert_eq!(note_rows(harness.app(), track).len(), 4);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+

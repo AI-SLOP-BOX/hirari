@@ -146,6 +146,46 @@ impl HirariAmeApp {
                 ),
             ),
             (
+                "DEL HIGH",
+                "piano.logical.delete_high",
+                "Logical Editor preset: deletes notes above pitch G4 (one undo entry)",
+                serde_json::json!({
+                    "name": "Delete High Notes",
+                    "filter": {"Condition": {
+                        "target": "MainValue",
+                        "operator": "Greater",
+                        "value1": 67,
+                        "value2": 0,
+                    }},
+                    "function": "Delete",
+                    "actions": [],
+                    "cursor_position": 0,
+                    "loop_range": null,
+                    "random_seed": 1,
+                })
+                .to_string(),
+            ),
+            (
+                "DEL QUIET",
+                "piano.logical.delete_quiet",
+                "Logical Editor preset: deletes notes quieter than velocity 40 (one undo entry)",
+                serde_json::json!({
+                    "name": "Delete Quiet Notes",
+                    "filter": {"Condition": {
+                        "target": "SecondaryValue",
+                        "operator": "Less",
+                        "value1": 40,
+                        "value2": 0,
+                    }},
+                    "function": "Delete",
+                    "actions": [],
+                    "cursor_position": 0,
+                    "loop_range": null,
+                    "random_seed": 1,
+                })
+                .to_string(),
+            ),
+            (
                 "VEL EXPAND",
                 "piano.logical.velocity_expand",
                 "Logical Editor preset: expands velocities between 40 and 88 by 40% around 64 (one undo entry)",

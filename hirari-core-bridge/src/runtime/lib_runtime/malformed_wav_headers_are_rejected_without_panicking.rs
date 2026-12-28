@@ -225,6 +225,7 @@ include!("../hirari_core_midi_logical_editor.rs");
 include!("../hirari_core_midi_selection_mono.rs");
 include!("../hirari_core_midi_selection_delete.rs");
 include!("../hirari_core_midi_selection_strum.rs");
+include!("../hirari_core_midi_scale_suggestions.rs");
 include!("../hirari_core_midi_track_key_detection.rs");
 include!("../hirari_core_region_key_detection.rs");
 include!("../hirari_core_arrangement_arpeggiator.rs");

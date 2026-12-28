@@ -51,4 +51,5 @@ mod tests {
     include!("piano_logical_presets_test.rs");
     include!("piano_event_list_and_mono_test.rs");
     include!("piano_strum_transform_buttons.rs");
+    include!("piano_select_muted_test.rs");
 }
