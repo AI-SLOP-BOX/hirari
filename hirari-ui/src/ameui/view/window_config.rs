@@ -40,30 +40,31 @@ impl HirariAmeApp {
 
 
     fn __app_theme(&self) -> Theme {
-        // Professional neutral dark palette (graphite surfaces, steel-blue
-        // accent, tight radii) in the commercial-DAW register; replaces
-        // the earlier violet sampled reference.
-        let mut theme = Theme::dark().with_accent(Color::from_rgb8(77, 141, 217));
-        theme.background = Color::from_rgb8(24, 25, 27);
-        theme.surface = Color::from_rgb8(33, 34, 38);
-        theme.surface_border = Color::from_rgb8(52, 54, 60);
-        theme.text = Color::from_rgb8(232, 233, 235);
-        theme.secondary_text = Color::from_rgb8(158, 161, 168);
-        theme.placeholder_text = Color::from_rgb8(105, 108, 115);
-        // Match the compact reference labels and keep browser search text
-        // from crowding its leading SVG icon.
-        theme.body_font_size = 12.0;
-        theme.secondary_button = Color::from_rgb8(44, 45, 50);
-        theme.secondary_button_hover = Color::from_rgb8(56, 58, 64);
-        theme.secondary_button_pressed = Color::from_rgb8(70, 72, 80);
-        theme.secondary_button_text = Color::from_rgb8(230, 231, 234);
-        theme.input_background = Color::from_rgb8(20, 21, 24);
-        theme.input_border = Color::from_rgb8(52, 54, 60);
-        theme.panel_radius = 8.0;
-        theme.control_radius = 6.0;
-        theme.input_radius = 6.0;
-        theme.panel_padding_x = 20.0;
-        theme.panel_padding_y = 15.0;
+        // Deep obsidian DAW palette: near-black canvas, lifted slate
+        // panels, crisp ink, electric azure accent. Larger radii and
+        // generous panel insets give the console a modern studio-hardware
+        // feel instead of flat grey controls.
+        let mut theme = Theme::dark().with_accent(Color::from_rgb8(76, 141, 255));
+        theme.background = Color::from_rgb8(9, 11, 16);
+        theme.surface = Color::from_rgb8(20, 24, 33);
+        theme.surface_border = Color::from_rgba8(255, 255, 255, 26);
+        theme.text = Color::from_rgb8(241, 244, 249);
+        theme.secondary_text = Color::from_rgb8(157, 166, 184);
+        theme.placeholder_text = Color::from_rgb8(101, 110, 127);
+        theme.body_font_size = 13.0;
+        theme.title_font_size = 20.0;
+        theme.caption_font_size = 11.5;
+        theme.secondary_button = Color::from_rgb8(30, 36, 49);
+        theme.secondary_button_hover = Color::from_rgb8(42, 50, 68);
+        theme.secondary_button_pressed = Color::from_rgb8(55, 66, 90);
+        theme.secondary_button_text = Color::from_rgb8(228, 234, 245);
+        theme.input_background = Color::from_rgb8(13, 16, 23);
+        theme.input_border = Color::from_rgba8(255, 255, 255, 38);
+        theme.panel_radius = 14.0;
+        theme.control_radius = 8.0;
+        theme.input_radius = 8.0;
+        theme.panel_padding_x = 22.0;
+        theme.panel_padding_y = 18.0;
         theme
     }
 

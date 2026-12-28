@@ -160,13 +160,18 @@ pub(crate) fn button_icon(label: &str) -> Option<&'static str> {
     }
     let label = label.to_ascii_lowercase();
     let contains = |needle: &str| label.contains(needle);
+    let has_word = |word: &str| {
+        label
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|part| part == word)
+    };
     Some(if contains("play") || contains("start") {
         "play"
     } else if contains("pause") {
         "pause"
     } else if contains("stop") {
         "stop"
-    } else if contains("record") || contains("arm") {
+    } else if contains("record") || has_word("arm") {
         "record"
     } else if contains("loop") {
         "loop"
@@ -261,6 +266,14 @@ mod tests {
                 View::from(ButtonView::new("Export MIDI")),
             ])
         }
+    }
+
+    #[test]
+    fn harmonic_keeps_its_label_instead_of_reading_as_arm() {
+        assert_eq!(button_icon("HARMONIC"), None);
+        assert_eq!(button_icon("Arm"), Some("record"));
+        assert_eq!(button_icon("Record"), Some("record"));
+        assert_eq!(button_icon("ARM TRACK"), Some("record"));
     }
 
     #[test]

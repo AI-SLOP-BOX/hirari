@@ -375,12 +375,12 @@ impl HirariAmeApp {
         } else {
             (viewport_width * 16 / 100).clamp(158, 234)
         };
-        // Reserve the transport accessories strip (238px) plus the
+        // Reserve the transport accessories strip (250px) plus the
         // 16px horizontal padding and four 8px gaps explicitly: the
         // old 112px reserve left the 230px output meter 130px past
         // the right edge at 1440px (the master knob was clipped).
         let transport_width = viewport_width
-            .saturating_sub(nav_width + output_width + 238 + 16 + 32)
+            .saturating_sub(nav_width + output_width + 250 + 16 + 32)
             .min(680);
         let (transport, transport_accessories) = self.transport_view(transport_width);
         let transport_surface = View::Svg {

@@ -447,7 +447,7 @@ mod tests {
                     app,
                     ame_ui::app::Viewport {
                         width: 1240,
-                        height: 1400,
+                        height: 1650,
                     },
                 )
                 .unwrap();
@@ -491,6 +491,11 @@ mod tests {
                 );
 
                 harness.app().transport_feedback.set(None);
+                // The obsidian theme's larger type and padding push the
+                // sends card just past the fold; scroll it into view
+                // before driving its slider.
+                let _ = harness.scroll_at(620.0, 900.0, 0.0, -3000.0, false);
+                let _ = harness.refresh();
                 let slider = find_slider_by_action(harness.tree(), "sends.gain")
                     .expect("send gain slider must paint");
                 assert!(harness.drag_slider_to(slider, 0.9).unwrap());

@@ -540,12 +540,12 @@ impl HirariAmeApp {
             children: vec![
                 View::from(metro_button).frame(Some(30), Some(40)),
                 View::from(punch_button).frame(Some(54), Some(40)),
-                View::from(punch_in_button).frame(Some(48), Some(40)),
-                View::from(punch_out_button).frame(Some(54), Some(40)),
+                View::from(punch_in_button).frame(Some(54), Some(40)),
+                View::from(punch_out_button).frame(Some(60), Some(40)),
                 View::from(settings_button).frame(Some(36), Some(40)),
             ],
         }
-        .frame(Some(238), Some(44));
+        .frame(Some(250), Some(44));
         (transport, transport_accessories)
     }
 }

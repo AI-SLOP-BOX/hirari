@@ -117,18 +117,29 @@
         } else {
             hide_button.ghost()
         };
-        let mut heading = vec![
+        // Track-name row keeps the full remaining width: the three
+        // track-action buttons (hide / freeze / deactivate) live in a
+        // wrapping row below so the narrow inspector never crushes the
+        // name field to zero width.
+        let name_row = row(vec![
             tinted_icon(track_glyph, track.color),
             View::from(name_field).grow(1),
-            View::from(hide_button),
-        ];
-        heading.extend(freeze_control);
-        heading.push(deactivate_control);
+        ])
+        .frame(Some(width), Some(36));
+        let mut heading_controls = vec![View::from(hide_button)];
+        heading_controls.extend(freeze_control);
+        heading_controls.push(deactivate_control);
+        let track_controls = View::Wrap {
+            item_spacing: 4,
+            line_spacing: 4,
+            children: heading_controls,
+        };
         let content = View::Stack {
             axis: ame_ui::view::StackAxis::Vertical,
             spacing: 4,
             children: vec![
-                row(heading).frame(Some(width), Some(36)),
+                name_row,
+                track_controls,
                 tabs,
                 input_output,
                 monitor,
