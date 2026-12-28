@@ -366,6 +366,33 @@ mod tests {
                 }
             }
         }
+        // Optional direct workspace capture: HIRARI_SHOT_SCREEN=ARRANGE
+        // (or MIDI, MIXER, AUDIO, MASTER, PROJECT, PLUGINS) lands on that
+        // page with the screen-fade finished so GUI audits see the
+        // settled layout instead of a mid-transition frame.
+        if let Ok(screen) = std::env::var("HIRARI_SHOT_SCREEN") {
+            let screen = screen.trim().to_ascii_uppercase();
+            {
+                let app = harness.app_mut();
+                app.show_genesis.set(false);
+                app.workspace_screen.set(screen.clone());
+                app.screen_fade_from.set(screen);
+                app.screen_fade.set(1.0);
+            }
+            harness.refresh().expect("screen capture refresh");
+            let _ = harness.advance_time_by(std::time::Duration::from_millis(200));
+        }
+        if let Ok(clicks) = std::env::var("HIRARI_SHOT_CLICK_AFTER") {
+            for label in clicks.split(',') {
+                if let Some(id) = harness.find_button(label) {
+                    let _ = harness.click_button(id);
+                    let _ = harness.advance_time_by(std::time::Duration::from_millis(120));
+                    for _ in 0..10 {
+                        pump_tick(harness.app_mut());
+                    }
+                }
+            }
+        }
         harness
             .render_frame_png(std::path::Path::new(&out))
             .expect("render must succeed");

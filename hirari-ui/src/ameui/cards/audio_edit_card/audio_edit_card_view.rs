@@ -6,12 +6,9 @@ impl HirariAmeApp {
             return self.audio_edit_card_selected(track_id, clip_id);
         }
 
-            View::Card(vec![View::HStack(vec![View::Text(
-                "Select a clip in the arrangement to enable audio edits (REVERSE, PITCH±, SPLIT)."
-                    .to_owned(),
-            )
-            .font_size(12)
-            .grow(1)])])
+            View::Card(vec![readable_caption(
+                "Select a clip in Arrange to edit audio (reverse, pitch, split).",
+            )])
             }
 
     fn audio_edit_card_selected(&self, track_id: u32, clip_id: i32) -> View {

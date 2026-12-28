@@ -354,7 +354,7 @@ impl HirariAmeApp {
             scroll_to,
             children: vec![View::canvas("mixer_dock").frame(Some(canvas_width), Some(height))],
         }
-        .scrollbar(ame_ui::view::ScrollbarVisibility::Auto)
+        .scrollbar(ame_ui::view::ScrollbarVisibility::Never)
         .frame(Some(width), Some(scroll_height))
     }
 
@@ -647,7 +647,7 @@ impl HirariAmeApp {
             scroll_to: None,
             children: vec![View::HStack(strips)],
         }
-        .scrollbar(ame_ui::view::ScrollbarVisibility::Auto)
+        .scrollbar(ame_ui::view::ScrollbarVisibility::Never)
     }
 }
 

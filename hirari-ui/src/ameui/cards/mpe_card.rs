@@ -157,9 +157,8 @@ impl HirariAmeApp {
                 master_timbre * 100.0
             )),
             View::Caption(self.mpe_status.get()),
-            View::Caption(
-                "MPE: master channel 1 bend, member channels 2-16 carry per-note pitch, pressure and timbre. Live MIDI on MIDI and Instrument tracks feeds the project voice router."
-                    .to_owned(),
+            readable_caption(
+                "MPE: master channel 1 bend, member channels 2-16 carry per-note pitch, pressure and timbre. Live MIDI on MIDI and Instrument tracks feeds the project voice router.",
             ),
         ];
         let voice_lines = core

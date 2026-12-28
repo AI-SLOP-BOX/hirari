@@ -293,7 +293,7 @@
         assert!(
             texts
                 .iter()
-                .any(|text| text == "No sounds yet — SCAN a folder to fill the library"),
+                .any(|text| text == "No sounds yet — press SCAN to add a folder to the library."),
             "an empty library must point at SCAN: {texts:?}"
         );
         assert!(

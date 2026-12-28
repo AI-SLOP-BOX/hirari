@@ -9,7 +9,11 @@ impl HirariAmeApp {
         let score_save_dialog_open = self.save_dialog_open.clone();
         let score_caption = self.openutau_caption.clone();
         let open_score_button = ButtonView::new("OPEN USTX")
-            .content(icons::centered_button_icon("open", 40, 36))
+            .content(ame_kit::button_glyph(View::HStack(vec![
+                icons::sized_icon("open", 14),
+                View::Text("OPEN USTX".to_owned()).font_size(11),
+            ])))
+            .small()
             .tooltip("Open vocal score")
             .action_id("openutau.open")
             .secondary()
@@ -26,7 +30,11 @@ impl HirariAmeApp {
         let open_score_source = self.openutau_source_path.clone();
         let open_score_caption = self.openutau_caption.clone();
         let launch_openutau = ButtonView::new("LAUNCH OPENUTAU")
-            .content(icons::centered_button_icon("vocal", 40, 36))
+            .content(ame_kit::button_glyph(View::HStack(vec![
+                icons::sized_icon("vocal", 14),
+                View::Text("LAUNCH OPENUTAU".to_owned()).font_size(11),
+            ])))
+            .small()
             .tooltip("Launch OpenUtau")
             .action_id("openutau.launch")
             .secondary()
@@ -79,7 +87,11 @@ impl HirariAmeApp {
         let render_save_dialog_open = self.save_dialog_open.clone();
         let render_caption = self.openutau_caption.clone();
         let pick_render_button = ButtonView::new("PICK RENDER")
-            .content(icons::centered_button_icon("folder", 40, 36))
+            .content(ame_kit::button_glyph(View::HStack(vec![
+                icons::sized_icon("folder", 14),
+                View::Text("PICK RENDER".to_owned()).font_size(11),
+            ])))
+            .small()
             .tooltip("Choose vocal render")
             .action_id("openutau.pick_render")
             .secondary()
@@ -98,7 +110,11 @@ impl HirariAmeApp {
         let import_pending = self.pending_openutau.clone();
         let import_caption = self.openutau_caption.clone();
         let import_button = ButtonView::new("IMPORT VOCAL")
-            .content(icons::centered_button_icon("import", 40, 36))
+            .content(ame_kit::button_glyph(View::HStack(vec![
+                icons::sized_icon("import", 14),
+                View::Text("IMPORT VOCAL".to_owned()).font_size(11),
+            ])))
+            .small()
             .tooltip("Import rendered vocal audio")
             .action_id("openutau.import")
             .primary()
@@ -145,7 +161,11 @@ impl HirariAmeApp {
         let apply_consonants = self.openutau_consonants.clone();
         let apply_caption = self.openutau_caption.clone();
         let apply_button = ButtonView::new("APPLY TUNING")
-            .content(icons::centered_button_icon("check", 40, 36))
+            .content(ame_kit::button_glyph(View::HStack(vec![
+                icons::sized_icon("check", 14),
+                View::Text("APPLY".to_owned()).font_size(11),
+            ])))
+            .small()
             .tooltip("Apply vocal tuning")
             .action_id("openutau.apply_tuning")
             .primary()
@@ -170,7 +190,9 @@ impl HirariAmeApp {
         let openutau_card = View::Card(vec![View::VStack(vec![
             View::HStack(vec![
                 icon("vocal"),
-                View::Text("VOCAL SCORE".to_owned()),
+                View::Text("VOCAL SCORE".to_owned())
+                    .font_size(13)
+                    .weight(ame_ui::view::TextWeight::Bold),
                 open_score_button.into(),
                 launch_openutau.into(),
                 pick_render_button.into(),

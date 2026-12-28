@@ -688,7 +688,7 @@ impl HirariAmeApp {
                 scroll_to: None,
                 children: vec![canvas],
             }
-            .scrollbar(ame_ui::view::ScrollbarVisibility::Auto)
+            .scrollbar(ame_ui::view::ScrollbarVisibility::Never)
         } else {
             canvas
         };
@@ -712,9 +712,15 @@ impl HirariAmeApp {
         } else {
             View::ZStack(vec![
                 View::canvas("waveform").frame(None, Some(100)),
-                View::Center(vec![
-                    View::Caption("No audio clip selected".to_owned()).font_size(12)
-                ]),
+                View::Center(vec![View::VStack(vec![
+                    icons::sized_icon("waveform", 22),
+                    View::Caption("No audio clip selected".to_owned()).font_size(12),
+                    View::Caption(
+                        "Pick a clip in Arrange to inspect its waveform and edit it here."
+                            .to_owned(),
+                    )
+                    .font_size(11),
+                ])]),
             ])
         };
         let waveform_card = View::Card(vec![View::VStack(vec![

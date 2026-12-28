@@ -120,8 +120,8 @@ impl HirariAmeApp {
             .and_then(|index| notes.get(index).cloned());
         let mut views: Vec<View> = vec![icon("midi"), View::Text("NOTE EXPRESSION".to_owned()).font_size(13).weight(ame_ui::view::TextWeight::Bold)];
         let Some(note) = selected else {
-            views.push(View::Caption(
-                "Select a note in the piano roll to edit its expression curves.".to_owned(),
+            views.push(readable_caption(
+                "Select a note in the piano roll to edit its expression curves.",
             ));
             views.push(View::Caption(self.note_expr_status.get()));
             return View::Card(views);

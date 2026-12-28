@@ -106,6 +106,7 @@ impl HirariAmeApp {
         let reconnect_core = self.core.clone();
         let reconnect_status = self.status.clone();
         let reconnect_button = ButtonView::new("RECONNECT")
+            .content(View::Text("RECONNECT".to_owned()).font_size(11))
             .action_id("audio.reconnect")
             .secondary()
             .on_press(move |_| {
@@ -611,7 +612,7 @@ impl HirariAmeApp {
         }
         countin_row.push(View::Caption("PRE-ROLL".to_owned()));
         countin_row.push(View::from(preroll_selector).frame(Some(160), Some(32)));
-        countin_row.push(View::Caption("LOW LATENCY".to_owned()));
+        countin_row.push(View::Spacer.frame(Some(8), None));
         countin_row.push(low_latency_button.into());
 
         let audio_card = View::Card(vec![

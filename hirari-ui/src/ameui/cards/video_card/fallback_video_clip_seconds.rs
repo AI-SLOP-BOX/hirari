@@ -570,6 +570,7 @@ impl HirariAmeApp {
         let video_save_dialog_open = self.save_dialog_open.clone();
         let video_status = self.status.clone();
         let video_load = ButtonView::new("LOAD VIDEO")
+            .content(View::Text("LOAD VIDEO".to_owned()).font_size(11))
             .action_id("video.load")
             .secondary()
             .disabled(video_busy)
@@ -598,6 +599,7 @@ impl HirariAmeApp {
         let place_status = self.status.clone();
         let place_feedback = self.transport_feedback.clone();
         let place_button = ButtonView::new("PLACE AT PLAYHEAD")
+            .content(View::Text("PLACE".to_owned()).font_size(11))
             .action_id("video.place_at_playhead")
             .secondary()
             .disabled(self.video_asset.get().is_none())
@@ -642,7 +644,9 @@ impl HirariAmeApp {
 
         let video_card = View::Card(vec![View::HStack(vec![
             icon("video"),
-            View::Text("VIDEO".to_owned()),
+            View::Text("VIDEO".to_owned())
+                .font_size(13)
+                .weight(ame_ui::view::TextWeight::Bold),
             video_load.into(),
             place_button.into(),
             video_toggle.into(),

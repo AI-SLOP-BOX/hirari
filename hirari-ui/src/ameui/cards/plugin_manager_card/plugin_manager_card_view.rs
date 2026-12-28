@@ -285,7 +285,7 @@ impl HirariAmeApp {
                     .frame(None, Some(PLUGIN_MANAGER_ROW_HEIGHT)),
             );
         }
-        rows.push(View::Caption(effective_roots_footer(
+        rows.push(readable_caption(effective_roots_footer(
             &effective_roots,
             page_start,
             page_end,
@@ -352,7 +352,7 @@ impl HirariAmeApp {
                     .frame(None, Some(PLUGIN_MANAGER_ROW_HEIGHT)),
             );
         }
-        rows.push(View::Caption(scan_failures_footer(
+        rows.push(readable_caption(scan_failures_footer(
             &scan_failures,
             page_start,
             page_end,
@@ -503,7 +503,7 @@ impl HirariAmeApp {
                 }
             }
         }
-        rows.push(View::Caption(missing_footer(
+        rows.push(readable_caption(missing_footer(
             &missing, page_start, page_end,
         )));
 
@@ -579,7 +579,7 @@ impl HirariAmeApp {
                     .frame(None, Some(PLUGIN_MANAGER_ROW_HEIGHT)),
             );
         }
-        rows.push(View::Caption(changed_footer(
+        rows.push(readable_caption(changed_footer(
             &changed, page_start, page_end,
         )));
 
@@ -692,7 +692,7 @@ impl HirariAmeApp {
                 }
             }
         }
-        rows.push(View::Caption(quarantine_footer(
+        rows.push(readable_caption(quarantine_footer(
             &quarantined,
             page_start,
             page_end,

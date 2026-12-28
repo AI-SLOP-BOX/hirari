@@ -489,7 +489,7 @@
             scroll_to: None,
             children: vec![View::HStack(track_buttons)],
         }
-        .scrollbar(ame_ui::view::ScrollbarVisibility::Auto)];
+        .scrollbar(ame_ui::view::ScrollbarVisibility::Never)];
         piano_rows.extend(tool_rows);
         let inspector_notes: Vec<(u32, u8, u8, f32, f32)> = self
             .piano_notes

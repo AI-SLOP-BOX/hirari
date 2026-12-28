@@ -160,9 +160,8 @@ impl HirariAmeApp {
                 let events: Vec<serde_json::Value> =
                     serde_json::from_str(&core.chord_track_json()).unwrap_or_default();
                 if events.is_empty() {
-                    rows.push(View::Caption(
-                        "No chord events yet — pick a root/quality and ADD CHORD at the playhead."
-                            .to_owned(),
+                    rows.push(readable_caption(
+                        "No chord events yet — pick a root/quality and ADD CHORD at the playhead.",
                     ));
                 } else {
                     const TICKS_PER_BEAT: f64 = 960.0;

@@ -5,3 +5,4 @@ include!("view/file_menu_export_markers_entry_dispatches_and_reports_dialog_conf
 include!("view/icon_button_centering.rs");
 include!("view/piano_window_fit_button.rs");
 include!("view/compact_width_layout.rs");
+include!("view/audio_page_helpers.rs");

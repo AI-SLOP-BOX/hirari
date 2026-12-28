@@ -87,7 +87,7 @@ impl HirariAmeApp {
             View::Text("MIDI MODIFIERS".to_owned()).font_size(13).weight(ame_ui::view::TextWeight::Bold),
         ])];
         if ok {
-            rows.push(View::Caption(format!(
+            rows.push(readable_caption(format!(
                 "TRANSPOSE {transpose:+.0} st · VELOCITY {velocity_shift:+.0} · SCALE {velocity_scale:.2}×"
             )));
             rows.push(View::HStack(vec![

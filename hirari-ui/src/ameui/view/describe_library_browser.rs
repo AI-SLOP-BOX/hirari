@@ -2,6 +2,7 @@
 
         let search_state = self.library_query.clone();
         let library_search = TextFieldView::new(library_filter.clone(), "Search sounds")
+            .leading_icon("search")
             .change_action_id("library.search")
             .submit_action_id("library.search")
             .on_change(move |value| {
@@ -95,7 +96,9 @@
         };
         let mut library_header = vec![
             icon("library"),
-            View::Text("AUDIO LIBRARY".to_owned()),
+            View::Text("AUDIO LIBRARY".to_owned())
+                .font_size(13)
+                .weight(ame_ui::view::TextWeight::Bold),
             scan_button.into(),
             library_search.into(),
         ];
@@ -104,8 +107,8 @@
         }
         let mut library_children = vec![View::HStack(library_header)];
         if visible_library_assets == 0 {
-            library_children.push(View::Caption(if library_filter.trim().is_empty() {
-                "No sounds yet — SCAN a folder to fill the library".to_owned()
+            library_children.push(readable_caption(if library_filter.trim().is_empty() {
+                "No sounds yet — press SCAN to add a folder to the library.".to_owned()
             } else {
                 format!(
                     "No sounds match \"{}\" — CLEAR to reset",
@@ -114,14 +117,21 @@
             }));
         }
         // Variable-height virtual list: large sound folders stay
-        // scrollable without laying out every row up front.
-        library_children.push(
-            View::virtual_list_variable_height(140, 32, 4, library_rows)
-                .scrollbar(ame_ui::view::ScrollbarVisibility::Auto),
-        );
+        // scrollable without laying out every row up front. With no
+        // assets the empty-state caption above is the whole card.
+        if visible_library_assets > 0 {
+            library_children.push(
+                View::virtual_list_variable_height(140, 32, 4, library_rows)
+                    .scrollbar(ame_ui::view::ScrollbarVisibility::Never),
+            );
+        }
         let library_card = View::Card(library_children);
         if active_screen == "AUDIO" {
-            page_views.push(library_card);
+            // Right under the waveform and audio tools instead of at
+            // the very bottom of the page: browsing sounds is the
+            // primary AUDIO workspace job when no clip is selected.
+            let index = 3.min(page_views.len());
+            page_views.insert(index, library_card);
         }
         if active_screen == "ARRANGE" {
             let route_button = |label: &'static str, screen: &'static str, glyph: &'static str| {
@@ -427,7 +437,7 @@
                 scroll_to: None,
                 children: vec![browser_content],
             }
-            .scrollbar(ame_ui::view::ScrollbarVisibility::Auto);
+            .scrollbar(ame_ui::view::ScrollbarVisibility::Never);
             let browser_layout = View::Stack {
                 axis: ame_ui::view::StackAxis::Vertical,
                 spacing: 4,
@@ -537,7 +547,7 @@
             scroll_to: None,
             children: vec![View::VStack(page_views)],
         }
-        .scrollbar(ame_ui::view::ScrollbarVisibility::Auto);
+        .scrollbar(ame_ui::view::ScrollbarVisibility::Never);
         // Keep the fixed shell shared; each workspace page owns its scroll state.
         let page_key = if active_screen == "MIXER" && self.show_native_mixer_controls.get() {
             "hirari.workspace.MIXER.controls".to_owned()

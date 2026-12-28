@@ -29,7 +29,7 @@ impl HirariAmeApp {
                 let plugin_count = track.plugin_types.len();
                 if plugin_count == 0 {
                     rows.push(readable_caption(
-                        "No effects inserted — use + below to add one.",
+                        "No effects inserted — choose a type and press ADD to insert one.",
                     ));
                 }
                 for (index, plugin_type) in track.plugin_types.iter().enumerate() {
@@ -239,9 +239,12 @@ impl HirariAmeApp {
                     ]));
                 }
                 let add_type_state = self.add_plugin_type.clone();
-                let add_button =
-                    ButtonView::new(format!("ADD {}", plugin_name(add_type_state.get(), 0)))
-                        .content(icon("add"))
+                let add_label = format!("ADD {}", plugin_name(add_type_state.get(), 0));
+                let add_button = ButtonView::new(add_label.clone())
+                    .content(ame_kit::button_glyph(View::HStack(vec![
+                        icons::sized_icon("add", 14),
+                        View::Text(add_label.clone()).font_size(11),
+                    ])))
                         .tooltip(format!("Add {}", plugin_name(add_type_state.get(), 0)))
                         .action_id("plugin.add")
                         .secondary()
@@ -269,7 +272,10 @@ impl HirariAmeApp {
                         });
                 let cycle_state = self.add_plugin_type.clone();
                 let cycle_button = ButtonView::new("TYPE")
-                    .content(icon("plugin"))
+                    .content(ame_kit::button_glyph(View::HStack(vec![
+                        icons::sized_icon("plugin", 14),
+                        View::Text("TYPE".to_owned()).font_size(11),
+                    ])))
                     .tooltip("Choose effect type")
                     .action_id("plugin.add_type_cycle")
                     .secondary()

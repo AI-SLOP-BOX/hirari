@@ -304,13 +304,20 @@ else if matches!(active_screen.as_str(), "MIDI") {
                 }
             }
 else if matches!(active_screen.as_str(), "AUDIO") {
-                page_views.extend([
-                    waveform_card,
-                    audio_edit_card,
-                    flex_card,
-                    spatial_card,
-                    comping_card,
-                ]);
+                let audio_clip_selected = self.has_selected_audio_clip();
+                page_views.push(waveform_card);
+                if audio_clip_selected {
+                    page_views.push(audio_edit_card);
+                    page_views.push(flex_card);
+                } else {
+                    // Both empty cards are one-line hints — side by side
+                    // keeps them compact and unfilled space off the page.
+                    page_views.push(View::HStack(vec![
+                        audio_edit_card.grow(1),
+                        flex_card.grow(1),
+                    ]));
+                }
+                page_views.extend([spatial_card, comping_card]);
                 page_views.push(self.recording_recovery_card());
                 page_views.push(openutau_card);
             }

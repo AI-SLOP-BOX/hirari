@@ -426,7 +426,7 @@ impl HirariAmeApp {
             }
         } else {
             View::Card(vec![readable_caption(
-                "Select an audio clip in Arrangement to edit flex pitch.",
+                "Select an audio clip to edit Flex Pitch.",
             )])
         };
 
