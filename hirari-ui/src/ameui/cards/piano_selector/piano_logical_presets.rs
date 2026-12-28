@@ -186,6 +186,26 @@ impl HirariAmeApp {
                 .to_string(),
             ),
             (
+                "DEL MUTED",
+                "piano.logical.delete_muted",
+                "Logical Editor preset: deletes every muted note on this track (one undo entry)",
+                serde_json::json!({
+                    "name": "Delete Muted Notes",
+                    "filter": {"Condition": {
+                        "target": "Muted",
+                        "operator": "Equal",
+                        "value1": 1,
+                        "value2": 0,
+                    }},
+                    "function": "Delete",
+                    "actions": [],
+                    "cursor_position": 0,
+                    "loop_range": null,
+                    "random_seed": 1,
+                })
+                .to_string(),
+            ),
+            (
                 "VEL EXPAND",
                 "piano.logical.velocity_expand",
                 "Logical Editor preset: expands velocities between 40 and 88 by 40% around 64 (one undo entry)",
@@ -212,6 +232,7 @@ impl HirariAmeApp {
                 let locked = self.arrange_locked.clone();
                 let status = self.status.clone();
                 ButtonView::new(label)
+                    .content(View::Text(label.to_owned()).font_size(10))
                     .action_id(action_id)
                     .secondary()
                     .tooltip(tooltip)

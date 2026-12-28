@@ -602,6 +602,7 @@ fn spotlight_menu_keywords(action_id: &str) -> Option<&'static str> {
         "edit.midi_transform.make_monophonic" => Some("mono monophonic overlaps trim legato notes midi"),
         "edit.midi_transform.strum_up" => Some("strum spread chord roll up notes midi"),
         "edit.midi_transform.strum_down" => Some("strum spread chord roll down notes midi"),
+        "edit.midi_transform.legato_mono" => Some("legato mono fill next note length midi"),
         "edit.delete" => Some("remove"),
         "edit.cut" => Some("clipboard"),
         "edit.copy" => Some("clipboard"),

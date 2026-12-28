@@ -162,3 +162,41 @@ fn logical_delete_high_preset_removes_high_notes_and_undoes() {
         .unwrap();
 }
 
+#[test]
+fn logical_delete_muted_preset_removes_muted_notes_and_undoes() {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let (app, core, track) = seeded_transform_app();
+            assert_eq!(core.set_selected_notes_muted(track, &[0], true), 1);
+            app.refresh_arrange_state(&core);
+            let mut harness = ame_ui::testing::UiTestHarness::new(
+                app,
+                ame_ui::app::Viewport {
+                    width: 1600,
+                    height: 2600,
+                },
+            )
+            .unwrap();
+            let delete_muted = harness
+                .find_button_by_action("piano.logical.delete_muted")
+                .expect("DEL MUTED preset must paint");
+            assert!(harness.click_button(delete_muted).unwrap());
+            harness.refresh().unwrap();
+            assert_eq!(
+                harness.app().status.get(),
+                "LOGICAL DEL MUTED: 1 MATCHED · 1 CHANGED"
+            );
+            let rows = note_rows(harness.app(), track);
+            assert_eq!(rows.len(), 2);
+            assert!(rows.iter().all(|row| row.0 != 60));
+            core.undo();
+            harness.app().refresh_arrange_state(&core);
+            harness.refresh().unwrap();
+            assert_eq!(note_rows(harness.app(), track).len(), 3);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+

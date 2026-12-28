@@ -129,6 +129,7 @@ impl HirariAmeApp {
                     ("edit.midi_transform.make_monophonic", "Make Selected Notes Monophonic"),
                     ("edit.midi_transform.strum_up", "Strum Selected Notes Up"),
                     ("edit.midi_transform.strum_down", "Strum Selected Notes Down"),
+                    ("edit.midi_transform.legato_mono", "Legato Selected Notes (Mono)"),
                 ]
                 .into_iter()
                 .map(|(id, label)| {

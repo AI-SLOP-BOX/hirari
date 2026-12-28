@@ -213,6 +213,12 @@
                 "Spread the selected notes into a descending strum of 1/16-beat steps (one undo entry)",
                 MidiSelectionTransform::StrumDown,
             ),
+            (
+                "LEG-M",
+                "piano.legato_selection_mono",
+                "Fill or trim the selected notes to the next note start on this track, any pitch (one undo entry)",
+                MidiSelectionTransform::LegatoMono,
+            ),
         ] {
             let transform_core = self.core.clone();
             let transform_notes = self.piano_notes.clone();

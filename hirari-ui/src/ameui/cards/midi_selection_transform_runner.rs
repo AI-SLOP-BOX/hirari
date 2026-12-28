@@ -40,6 +40,7 @@ pub(in crate::ameui) enum MidiSelectionTransform {
     MakeMonophonic,
     StrumUp,
     StrumDown,
+    LegatoMono,
 }
 
 impl MidiSelectionTransform {
@@ -80,6 +81,7 @@ impl MidiSelectionTransform {
             Self::MakeMonophonic => "edit.midi_transform.make_monophonic",
             Self::StrumUp => "edit.midi_transform.strum_up",
             Self::StrumDown => "edit.midi_transform.strum_down",
+            Self::LegatoMono => "edit.midi_transform.legato_mono",
         }
     }
 
@@ -125,6 +127,7 @@ impl MidiSelectionTransform {
             "edit.midi_transform.make_monophonic" => Self::MakeMonophonic,
             "edit.midi_transform.strum_up" => Self::StrumUp,
             "edit.midi_transform.strum_down" => Self::StrumDown,
+            "edit.midi_transform.legato_mono" => Self::LegatoMono,
             _ => return None,
         })
     }
@@ -417,6 +420,17 @@ pub(in crate::ameui) fn run_midi_selection_transform(
                 })
             } else {
                 Err("No muted notes on this track")
+            }
+        }
+        MidiSelectionTransform::LegatoMono => {
+            let changed = core.legato_selected_notes_mono(track_id, indexes);
+            if changed > 0 {
+                Ok(MidiSelectionTransformOutcome {
+                    status: format!("{changed} NOTES LEGATO (MONO)"),
+                    clear_selection: false,
+                })
+            } else {
+                Err("No selected note can be legato-filled to the next note")
             }
         }
         MidiSelectionTransform::StrumUp | MidiSelectionTransform::StrumDown => {
