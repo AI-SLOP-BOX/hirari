@@ -598,6 +598,7 @@ fn spotlight_menu_keywords(action_id: &str) -> Option<&'static str> {
         "edit.midi_transform.toggle_mute" => Some("mute unmute silence notes midi"),
         "edit.midi_transform.unmute_all_notes" => Some("unmute all notes track silence midi"),
         "edit.midi_transform.delete_muted_notes" => Some("delete remove muted notes midi"),
+        "edit.midi_transform.repeat_to_cycle" => Some("repeat fill cycle locators notes loop midi"),
         "edit.delete" => Some("remove"),
         "edit.cut" => Some("clipboard"),
         "edit.copy" => Some("clipboard"),

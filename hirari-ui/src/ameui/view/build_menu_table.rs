@@ -125,6 +125,7 @@ impl HirariAmeApp {
                     ("edit.midi_transform.toggle_mute", "Mute / Unmute Notes"),
                     ("edit.midi_transform.unmute_all_notes", "Unmute All Notes on Track"),
                     ("edit.midi_transform.delete_muted_notes", "Delete Muted Notes"),
+                    ("edit.midi_transform.repeat_to_cycle", "Repeat Notes to Cycle"),
                 ]
                 .into_iter()
                 .map(|(id, label)| {

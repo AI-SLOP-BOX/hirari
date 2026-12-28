@@ -220,6 +220,7 @@ include!("../hirari_core_midi_selection_merge.rs");
 include!("../hirari_core_midi_selection_diatonic.rs");
 include!("../hirari_core_midi_selection_range.rs");
 include!("../hirari_core_midi_note_mute.rs");
+include!("../hirari_core_midi_selection_repeat.rs");
 include!("../hirari_core_midi_track_key_detection.rs");
 include!("../hirari_core_region_key_detection.rs");
 include!("../hirari_core_arrangement_arpeggiator.rs");

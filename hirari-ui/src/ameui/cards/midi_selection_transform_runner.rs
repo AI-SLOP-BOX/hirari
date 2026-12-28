@@ -36,6 +36,7 @@ pub(in crate::ameui) enum MidiSelectionTransform {
     ToggleMute,
     UnmuteAllNotes,
     DeleteMutedNotes,
+    RepeatToCycle,
 }
 
 impl MidiSelectionTransform {
@@ -72,6 +73,7 @@ impl MidiSelectionTransform {
             Self::ToggleMute => "edit.midi_transform.toggle_mute",
             Self::UnmuteAllNotes => "edit.midi_transform.unmute_all_notes",
             Self::DeleteMutedNotes => "edit.midi_transform.delete_muted_notes",
+            Self::RepeatToCycle => "edit.midi_transform.repeat_to_cycle",
         }
     }
 
@@ -113,6 +115,7 @@ impl MidiSelectionTransform {
             "edit.midi_transform.toggle_mute" => Self::ToggleMute,
             "edit.midi_transform.unmute_all_notes" => Self::UnmuteAllNotes,
             "edit.midi_transform.delete_muted_notes" => Self::DeleteMutedNotes,
+            "edit.midi_transform.repeat_to_cycle" => Self::RepeatToCycle,
             _ => return None,
         })
     }
@@ -405,6 +408,24 @@ pub(in crate::ameui) fn run_midi_selection_transform(
                 })
             } else {
                 Err("No muted notes on this track")
+            }
+        }
+        MidiSelectionTransform::RepeatToCycle => {
+            let range_start = core.cycle_start_sample();
+            let range_end = core.cycle_end_sample();
+            if range_end <= range_start {
+                Err("No cycle range")
+            } else {
+                let added =
+                    core.repeat_selected_notes_to_range(track_id, indexes, range_start, range_end);
+                if added > 0 {
+                    Ok(MidiSelectionTransformOutcome {
+                        status: format!("REPEATED {added} NOTES TO CYCLE"),
+                        clear_selection: true,
+                    })
+                } else {
+                    Err("Selection already fills the cycle range")
+                }
             }
         }
         MidiSelectionTransform::OverlapTrim => {

@@ -189,6 +189,12 @@
                 "Delete every muted note on this track (one undo entry)",
                 MidiSelectionTransform::DeleteMutedNotes,
             ),
+            (
+                "REPEAT",
+                "piano.repeat_selection_to_cycle",
+                "Repeat the selected notes to fill the cycle range (one undo entry)",
+                MidiSelectionTransform::RepeatToCycle,
+            ),
         ] {
             let transform_core = self.core.clone();
             let transform_notes = self.piano_notes.clone();
