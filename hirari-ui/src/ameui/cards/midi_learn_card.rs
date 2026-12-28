@@ -128,6 +128,10 @@ impl HirariAmeApp {
         let insert_status = self.midi_status.clone();
         let insert_core = self.core.clone();
         let insert_button = ButtonView::new("INSERT RECENT MIDI")
+            .content(ame_kit::button_glyph(View::HStack(vec![
+                icons::sized_icon("import", 14),
+                View::Text("INSERT RECENT MIDI".to_owned()).font_size(11),
+            ])))
             .action_id("midi.insert_recent")
             .secondary()
             .on_press(move |_| {
@@ -157,8 +161,8 @@ impl HirariAmeApp {
             .unwrap_or_default();
         let mut binding_rows: Vec<View> = Vec::new();
         if bindings.is_empty() {
-            binding_rows.push(View::Caption(
-                "No MIDI learn bindings — arm a macro and move a CC to create one.".to_owned(),
+            binding_rows.push(readable_caption(
+                "No MIDI learn bindings — arm a macro and move a CC to create one.",
             ));
         } else {
             for mapping in &bindings {
@@ -208,16 +212,29 @@ impl HirariAmeApp {
                 }
             });
         let mut midi_learn_views: Vec<View> = vec![
-            icon("midi"),
-            View::Text("MIDI LEARN".to_owned()),
-            View::HStack(midi_arm_buttons),
-            View::HStack(vec![insert_button.into(), unbind_all_button.into()]),
+            View::HStack(vec![
+                icon("midi"),
+                View::Text("MIDI LEARN".to_owned())
+                    .font_size(13)
+                    .weight(ame_ui::view::TextWeight::Bold),
+                View::Spacer,
+                View::Caption("ARM A MACRO · MOVE A CC".to_owned()),
+            ]),
+            View::Wrap {
+                item_spacing: 6,
+                line_spacing: 6,
+                children: midi_arm_buttons,
+            },
+            View::HStack(vec![
+                insert_button.into(),
+                unbind_all_button.into(),
+                View::Spacer,
+            ]),
         ];
         midi_learn_views.extend(binding_rows);
         midi_learn_views.push(View::Caption(self.midi_status.get()));
-        midi_learn_views.push(View::Caption(
-            "Arm a macro then move any CC control. INSERT RECENT MIDI drops the last 30 s of held Note On/Off onto the selected track (also inside LOOP ranges)."
-                .to_owned(),
+        midi_learn_views.push(readable_caption(
+            "Arm a macro then move any CC control. INSERT RECENT MIDI drops the last 30 s of held Note On/Off onto the selected track (inside LOOP ranges too).",
         ));
         // MIDI MONITOR (Cubase-style input monitor): reads the core's
         // bounded event log live at paint time, so polled host input
@@ -387,8 +404,11 @@ impl HirariAmeApp {
                 core.clear_midi_monitor();
                 monitor_status.set("MIDI MONITOR CLEARED".to_owned());
             });
-        let mut monitor_views: Vec<View> = vec![View::HStack(vec![
-            View::Text("MIDI MONITOR".to_owned()),
+        let monitor_header = View::HStack(vec![
+            icon("oscilloscope"),
+            View::Text("MIDI MONITOR".to_owned())
+                .font_size(13)
+                .weight(ame_ui::view::TextWeight::Bold),
             View::Spacer,
             monitor_filter_button.into(),
             monitor_capture_button.into(),
@@ -396,12 +416,13 @@ impl HirariAmeApp {
             monitor_export_button.into(),
             monitor_export_json_button.into(),
             monitor_clear.into(),
-        ])];
+        ]);
+        let mut monitor_lines: Vec<View> = Vec::new();
         if filtered.is_empty() {
             if captured_total == 0 {
-                monitor_views.push(View::Caption("No MIDI events captured yet.".to_owned()));
+                monitor_lines.push(View::Caption("No MIDI events captured yet.".to_owned()));
             } else {
-                monitor_views.push(View::Caption(format!(
+                monitor_lines.push(View::Caption(format!(
                     "No {} events in the last {} captured.",
                     midi_monitor_filter_label(filter),
                     captured_total
@@ -409,12 +430,33 @@ impl HirariAmeApp {
             }
         } else {
             for (timestamp, status, data1, data2) in filtered {
-                monitor_views.push(View::Caption(midi_monitor_event_label(
+                monitor_lines.push(View::Caption(midi_monitor_event_label(
                     timestamp, status, data1, data2,
                 )));
             }
         }
-        midi_learn_views.extend(monitor_views);
+        let monitor_display = View::CardStyled {
+            children: monitor_lines,
+            padding: Some(10),
+            spacing: Some(4),
+            hover_color: Some("#0D1017".to_owned()),
+            hover_border_color: Some("#FFFFFF1A".to_owned()),
+            hover_duration_ms: Some(150),
+            hover_easing: None,
+            hover_elevation: Some(0.0),
+            hover_strength: Some(0.0),
+            hover_scale: None,
+            background_color: Some("#0D1017".to_owned()),
+            border_color: Some("#FFFFFF1A".to_owned()),
+            radius: Some(10.0),
+            border: Some(true),
+            border_width: Some(1.0),
+            corner_smoothing: Some(0.35),
+            shadows: None,
+        };
+        midi_learn_views.push(ame_ui::view::Divider());
+        midi_learn_views.push(monitor_header);
+        midi_learn_views.push(monitor_display);
         let midi_learn_card = View::Card(midi_learn_views);
 
         midi_learn_card

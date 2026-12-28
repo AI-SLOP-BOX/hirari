@@ -457,6 +457,33 @@ pub(in crate::ameui) fn piano_view_step_zoom(zoom_in: bool) -> f64 {
     })
 }
 
+/// Fit the piano window to a beat range (the header FIT button):
+/// picks the smallest selectable span that holds the range with 10%
+/// padding, centers the range in the window and turns follow off.
+/// Non-finite or empty ranges are refused (None) without touching the
+/// view. Returns the new (start, span) on success.
+pub(in crate::ameui) fn piano_view_fit_range(start_beat: f64, end_beat: f64) -> Option<(f64, f64)> {
+    if !start_beat.is_finite() || !end_beat.is_finite() || end_beat <= start_beat {
+        return None;
+    }
+    let low = start_beat.max(0.0);
+    let width = (end_beat - low).max(0.25);
+    let required = width * 1.1;
+    let span = PIANO_WINDOW_SPANS
+        .iter()
+        .copied()
+        .find(|candidate| *candidate >= required)
+        .unwrap_or_else(|| *PIANO_WINDOW_SPANS.last().unwrap_or(&PIANO_WINDOW_BEATS));
+    let centered = (low + width * 0.5 - span * 0.5).max(0.0);
+    PIANO_VIEW.with(|cell| {
+        let mut view = cell.borrow_mut();
+        view.follow = false;
+        view.manual_start = Some(centered);
+        view.window_beats = span;
+    });
+    Some((centered, span))
+}
+
 /// The piano canvas scene revision: the base piano revision folded
 /// with the resolved window start, span and follow flag (the
 /// `notation_scene_revision` fold in `draw_notation.rs`). A header

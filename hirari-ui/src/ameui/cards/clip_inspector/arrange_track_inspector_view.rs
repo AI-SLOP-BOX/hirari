@@ -582,7 +582,7 @@ impl HirariAmeApp {
                 let bypass_core = self.core.clone();
                 let bypass_tracks = self.tracks.clone();
                 let bypass_button = ButtonView::new("Power")
-                    .content(icon("power"))
+                    .content(ame_kit::button_glyph(icon("power")))
                     .small()
                     .tooltip(if bypassed {
                         "Enable effect"
@@ -697,7 +697,7 @@ impl HirariAmeApp {
                 "Freeze track"
             };
             let button = ButtonView::new(label)
-                .content(icons::centered_button_icon("freeze", 28, 26))
+                .content(ame_kit::button_glyph(icons::centered_button_icon("freeze", 28, 26)))
                 .action_id(format!("inspector.freeze.{}", track.id))
                 .tooltip(if self.playing.get() {
                     "Stop playback to change track freeze"

@@ -14,8 +14,9 @@
         // like the notation window below.
         let piano_window_header = {
             use crate::ameui::shell::draw_piano::{
-                piano_resolved_window_start, piano_view_cycle_zoom, piano_view_scroll_by,
-                piano_view_snapshot, piano_view_step_zoom, piano_view_toggle_follow,
+                piano_resolved_window_start, piano_view_cycle_zoom, piano_view_fit_range,
+                piano_view_scroll_by, piano_view_snapshot, piano_view_step_zoom,
+                piano_view_toggle_follow,
             };
             let piano_view = piano_view_snapshot();
             let scroll_step = (piano_view.window_beats * 0.5).max(2.0);
@@ -94,6 +95,7 @@
                     let beats = piano_view_step_zoom(false);
                     zoom_out_status.set(format!("PIANO WINDOW {beats:.0} BEATS"));
                 });
+            let fit_button = self.piano_window_fit_button();
             View::HStack(vec![
                 View::Text("WINDOW".to_owned()),
                 scroll_left.into(),
@@ -102,6 +104,7 @@
                 zoom_out.into(),
                 zoom_button.into(),
                 zoom_in.into(),
+                fit_button.into(),
                 View::Spacer,
             ])
         };

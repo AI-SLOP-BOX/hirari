@@ -446,9 +446,30 @@
             .on_press(move |_| {
                 crate::ameui::shell::draw_piano::toggle_piano_advanced_tools();
             });
-        piano_tool_buttons.push(advanced_toggle_button.into());
         let mut tool_rows: Vec<View> = Vec::new();
-        tool_rows.push(View::wrap(6, 6, piano_tool_buttons));
+        let mut tool_blocks: Vec<View> = Vec::new();
+        for (title, buttons) in [
+            ("EDIT", piano_tool_buttons),
+            ("LANE", piano_lane_buttons),
+            ("QUANTIZE", piano_quantize_buttons),
+            ("FEEL", piano_feel_buttons),
+            ("SHAPE", piano_shape_buttons),
+            ("NUDGE", piano_nudge_buttons),
+        ] {
+            if buttons.is_empty() {
+                continue;
+            }
+            let mut children = vec![View::Caption(title.to_owned())];
+            children.extend(buttons);
+            tool_blocks.push(View::AlignedStack {
+                axis: ame_ui::view::StackAxis::Horizontal,
+                spacing: 5,
+                align_items: ame_ui::view::CrossAlignment::Center,
+                children,
+            });
+        }
+        tool_blocks.push(advanced_toggle_button.into());
+        tool_rows.push(View::wrap(14, 6, tool_blocks));
         if advanced_open {
             let mut push_section = |title: &str, buttons: Vec<View>| {
                 if !buttons.is_empty() {

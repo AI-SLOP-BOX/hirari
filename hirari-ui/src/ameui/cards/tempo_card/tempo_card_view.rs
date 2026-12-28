@@ -298,6 +298,7 @@ impl HirariAmeApp {
         let event_add_selected = self.tempo_event_selected.clone();
         let event_add_count = event_total as u32;
         let event_add = ButtonView::new("ADD EVT")
+            .content(View::Text("ADD EVT".to_owned()).font_size(11))
             .action_id("tempo.event_add")
             .secondary()
             .on_press(move |_| {

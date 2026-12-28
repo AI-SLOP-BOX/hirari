@@ -553,11 +553,11 @@ impl HirariAmeApp {
             ["audio", "midi", "piano", "vocal", "link", "send", "video"];
         let add_kind_button =
             ButtonView::new(format!("KIND:{}", ADD_TRACK_KINDS[add_kind_index].0))
-                .content(icons::centered_button_icon(
+                .content(ame_kit::button_glyph(icons::centered_button_icon(
                     ADD_TRACK_ICONS[add_kind_index],
                     28,
                     23,
-                ))
+                )))
                 .small()
                 .ghost()
                 .disabled(add_kind_locked.get())
@@ -581,7 +581,7 @@ impl HirariAmeApp {
             let locked = self.arrange_locked.clone();
             let kind_state = self.add_track_kind.clone();
             ButtonView::new("Add track")
-                .content(icons::centered_button_icon("add", 28, 23))
+                .content(ame_kit::button_glyph(icons::centered_button_icon("add", 28, 23)))
                 .small()
                 .ghost()
                 .disabled(locked.get())
@@ -620,7 +620,7 @@ impl HirariAmeApp {
             let status = self.status.clone();
             let locked = self.arrange_locked.clone();
             ButtonView::new("Duplicate track")
-                .content(icons::centered_button_icon("duplicate", 28, 23))
+                .content(ame_kit::button_glyph(icons::centered_button_icon("duplicate", 28, 23)))
                 .small()
                 .ghost()
                 .disabled(locked.get())

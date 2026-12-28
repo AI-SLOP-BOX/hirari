@@ -59,7 +59,7 @@
                     legato_status.set("LEGATO APPLIED".to_owned());
                 }
             });
-        piano_tool_buttons.push(legato_button.into());
+        piano_shape_buttons.push(legato_button.into());
         // SPLIT cuts the effective selection (primary plus Shift
         // extras, like LEGATO/DELETE) at the playhead: every selected
         // note on this track spanning the playhead becomes two notes
@@ -239,7 +239,7 @@
                     }
                 }
             });
-        piano_tool_buttons.push(split_button.into());
+        piano_shape_buttons.push(split_button.into());
         for (label, delta) in [("TR-", -1), ("TR+", 1)] {
             let transpose_core = self.core.clone();
             let transpose_notes = self.piano_notes.clone();
@@ -268,7 +268,7 @@
                     note.pitch = note.pitch.saturating_add_signed(delta).clamp(1, 127);
                     replace_notes(core, &transpose_notes, notes, None);
                 });
-            piano_tool_buttons.push(button.into());
+            piano_nudge_buttons.push(button.into());
         }
         for (label, delta) in [("VEL-", -1), ("VEL+", 1)] {
             let velocity_core = self.core.clone();
@@ -293,7 +293,7 @@
                     note.velocity = (i32::from(note.velocity) + delta).clamp(1, 127) as u8;
                     replace_notes(core, &velocity_notes, notes, None);
                 });
-            piano_tool_buttons.push(button.into());
+            piano_nudge_buttons.push(button.into());
         }
         // Notation voice assign (batch 455): V1..V4 set the notation
         // voice field (batch 453) on the effective selection — the

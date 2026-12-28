@@ -7,7 +7,12 @@ impl HirariAmeApp {
         let tracks = self.tracks.get();
         // Piano roll (read-only for now): track picker + note canvas.
         let piano_track = self.piano_track.get();
-        let mut track_buttons: Vec<View> = vec![icon("piano"), View::Text("PIANO ROLL".to_owned())];
+        let mut track_buttons: Vec<View> = vec![
+            icon("piano"),
+            View::Text("PIANO ROLL".to_owned())
+                .weight(ame_ui::view::TextWeight::Bold),
+            View::Caption("TRACK".to_owned()),
+        ];
         for track in &tracks {
             let selector_track = self.piano_track.clone();
             let track_id = track.id;
@@ -40,6 +45,11 @@ impl HirariAmeApp {
         }
         let delete_core = self.core.clone();
         let mut piano_tool_buttons: Vec<View> = Vec::new();
+        let mut piano_lane_buttons: Vec<View> = Vec::new();
+        let mut piano_quantize_buttons: Vec<View> = Vec::new();
+        let mut piano_feel_buttons: Vec<View> = Vec::new();
+        let mut piano_shape_buttons: Vec<View> = Vec::new();
+        let mut piano_nudge_buttons: Vec<View> = Vec::new();
         let mut piano_transform_buttons: Vec<View> = Vec::new();
         let mut piano_expression_buttons: Vec<View> = Vec::new();
         let mut piano_notation_buttons: Vec<View> = Vec::new();
@@ -171,7 +181,7 @@ impl HirariAmeApp {
             } else {
                 lane_button
             };
-            piano_tool_buttons.push(lane_button.into());
+            piano_lane_buttons.push(lane_button.into());
         }
         let expr_parameter_feedback = self.transport_feedback.clone();
         let expr_parameter_button = ButtonView::new(format!(
@@ -313,7 +323,7 @@ impl HirariAmeApp {
                     clear_lane_status.set(format!("{label} CLEARED (not undoable): 0 POINTS"));
                 }
             });
-        piano_tool_buttons.push(clear_lane_button.into());
+        piano_lane_buttons.push(clear_lane_button.into());
         // Engine-side MIDI transforms: quantize/humanize/swing run inside
         // the engine's native MIDI undo history (authoring metadata such as
         // lyrics and vibrato rates is preserved), scoped to the selected
@@ -352,7 +362,7 @@ impl HirariAmeApp {
         });
         let strength_state = self.quantize_strength.clone();
         let strength_button = ButtonView::new(format!(
-            "Q{}",
+            "STR {}%",
             (QUANTIZE_STRENGTHS[strength_state.get() as usize] * 100.0) as u32
         ))
         .action_id("piano.quantize_strength")
@@ -361,7 +371,8 @@ impl HirariAmeApp {
         .on_press(move |_| {
             strength_state.set((strength_state.get() + 1) % 4);
         });
-        piano_tool_buttons.push(strength_button.into());
+        piano_quantize_buttons.push(quantize_button.into());
+        piano_quantize_buttons.push(strength_button.into());
         // Input-quantize toggle for transport MIDI recording: the
         // commit path in `transport_recording.rs` reads this cell
         // (and the strength cycler above) at stop time.
@@ -378,8 +389,7 @@ impl HirariAmeApp {
         .on_press(move |_| {
             input_quantize_state.set(!input_quantize_on);
         });
-        piano_tool_buttons.push(input_quantize_button.into());
-        piano_tool_buttons.push(quantize_button.into());
+        piano_quantize_buttons.push(input_quantize_button.into());
         let humanize_core = self.core.clone();
         let humanize_notes = self.piano_notes.clone();
         let humanize_track = self.piano_track.clone();
@@ -401,7 +411,7 @@ impl HirariAmeApp {
                     republish_notes_from_engine(core, &humanize_notes);
                 }
             });
-        piano_tool_buttons.push(humanize_button.into());
+        piano_feel_buttons.push(humanize_button.into());
         let swing_core = self.core.clone();
         let swing_notes = self.piano_notes.clone();
         let swing_track = self.piano_track.clone();
@@ -425,7 +435,7 @@ impl HirariAmeApp {
                     republish_notes_from_engine(core, &swing_notes);
                 }
             });
-        piano_tool_buttons.push(swing_button.into());
+        piano_feel_buttons.push(swing_button.into());
         // Groove templates: cycle the selected template, apply it to the
         // selection (or the whole track), extract a new template from the
         // selection (or the whole track), and delete the selection. The
@@ -694,7 +704,7 @@ impl HirariAmeApp {
                 note.start_beat = ((f64::from(note.start_beat) / step).round() * step) as f32;
                 replace_notes(core, &qsel_notes, notes, None);
             });
-        piano_tool_buttons.push(qsel_button.into());
+        piano_quantize_buttons.push(qsel_button.into());
         // Scale Assistant snap: selected notes move to the nearest
         // pitch in the project tonal scale through the UI note-contract
         // replace (one undo entry per press). In-scale notes stay put,
@@ -763,7 +773,7 @@ impl HirariAmeApp {
                     snap_status.set("SCALE SNAP FAILED".to_owned());
                 }
             });
-        piano_tool_buttons.push(snap_button.into());
+        piano_quantize_buttons.push(snap_button.into());
     include!("piano_selector_legato.rs")
     }
 

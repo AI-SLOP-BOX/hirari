@@ -272,7 +272,7 @@ impl HirariAmeApp {
         let lock_layout = self.dirty_layout.clone();
         let locked = self.arrange_locked.get();
         let lock_button = ButtonView::new(if locked { "UNLOCK" } else { "LOCK" })
-            .content(icons::sized_icon("lock", 15))
+            .content(ame_kit::button_glyph(icons::sized_icon("lock", 15)))
             .small()
             .tooltip(if locked {
                 "Unlock arrangement"
@@ -326,7 +326,7 @@ impl HirariAmeApp {
         let auto_del_locked = self.arrange_locked.clone();
         let auto_del_feedback = self.transport_feedback.clone();
         let auto_del_button = ButtonView::new("DEL PT")
-            .content(icons::sized_icon("delete", 15))
+            .content(ame_kit::button_glyph(icons::sized_icon("delete", 15)))
             .small()
             .tooltip("Delete selected automation points")
             .action_id("arrange.auto_delete_point")
@@ -556,7 +556,7 @@ impl HirariAmeApp {
             let auto_state = self.auto_mode.clone();
             let dirty_layout = self.dirty_layout.clone();
             let button = ButtonView::new(label)
-                .content(icons::sized_icon(glyph, 18))
+                .content(ame_kit::button_glyph(icons::sized_icon(glyph, 18)))
                 .small()
                 .tooltip(label)
                 .action_id(format!("arrange.tool.{tool}"))
@@ -576,7 +576,7 @@ impl HirariAmeApp {
         let grid_layout = self.dirty_layout.clone();
         let grid_visible = grid_state.get();
         let grid_button = ButtonView::new("Grid")
-            .content(icons::sized_icon("grid", 16))
+            .content(ame_kit::button_glyph(icons::sized_icon("grid", 16)))
             .tooltip(if grid_visible {
                 "Hide arrangement grid"
             } else {

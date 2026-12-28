@@ -448,6 +448,26 @@
     }
 
     #[test]
+    fn piano_fit_range_picks_smallest_span_and_centers() {
+        reset_piano_view();
+        // A short range fits the smallest span (4 beats) and clamps at
+        // beat 0.
+        assert_eq!(piano_view_fit_range(0.0, 1.5), Some((0.0, 4.0)));
+        assert_eq!(piano_view_snapshot().window_beats, 4.0);
+        assert!(!piano_view_snapshot().follow);
+        // A later range keeps 10% padding and centers inside the window.
+        let (start, span) = piano_view_fit_range(48.0, 64.0).expect("range fits");
+        assert_eq!(span, 32.0, "16 beats + padding needs the 32-beat span");
+        assert_eq!(start, 40.0, "range centered: 56 - 16");
+        assert_eq!(piano_view_snapshot().manual_start, Some(40.0));
+        // Refusals leave the view untouched.
+        assert_eq!(piano_view_fit_range(4.0, 4.0), None);
+        assert_eq!(piano_view_fit_range(f64::NAN, 8.0), None);
+        assert_eq!(piano_view_snapshot().window_beats, 32.0);
+        reset_piano_view();
+    }
+
+    #[test]
     fn piano_window_offset_drives_geometry_and_pointer_add() {
         reset_piano_view();
         // 640px over a 32-beat window = 20px/beat. Construction resets

@@ -1,7 +1,7 @@
 (|| {
 
         let deactivate_button = ButtonView::new(deactivate_label)
-            .content(icons::centered_button_icon("power", 28, 26))
+            .content(ame_kit::button_glyph(icons::centered_button_icon("power", 28, 26)))
             .action_id(format!("inspector.deactivate.{deactivate_track}"))
             .tooltip(if deactivated {
                 "Activate track · resume live processing (data and settings kept)"
