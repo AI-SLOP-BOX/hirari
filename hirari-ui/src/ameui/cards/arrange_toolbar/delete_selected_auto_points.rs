@@ -257,7 +257,8 @@ impl HirariAmeApp {
             SNAP_DIVISIONS
                 .into_iter()
                 .map(|value| {
-                    SelectOption::new((value as u32).to_string(), format!("1/{}", value as u32))
+                    let division = value as u32;
+                    SelectOption::new(division.to_string(), snap_division_label(division))
                 })
                 .collect::<Vec<_>>(),
         )

@@ -308,7 +308,23 @@ enum ProjectTransition {
 
 /// Snap divisions offered by the toolbar picker (`snap_val`
 /// denominators; the step is 4 beats / division, so 1/16 snaps to 0.25).
-const SNAP_DIVISIONS: [f32; 6] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0];
+/// Triplet grids use division 6/12/24/48 (quarter/eighth/sixteenth/
+/// thirty-second triplets).
+const SNAP_DIVISIONS: [f32; 10] = [
+    1.0, 2.0, 4.0, 6.0, 8.0, 12.0, 16.0, 24.0, 32.0, 48.0,
+];
+
+/// Human label for one snap division value (e.g. 16 -> "1/16",
+/// 12 -> "1/8T").
+pub(crate) fn snap_division_label(division: u32) -> String {
+    match division {
+        6 => "1/4T".to_owned(),
+        12 => "1/8T".to_owned(),
+        24 => "1/16T".to_owned(),
+        48 => "1/32T".to_owned(),
+        other => format!("1/{other}"),
+    }
+}
 
 /// Sends of one channel into the two fixed aux return slots (slot order
 /// matches the mixer's A/B strips). Gain is the routing send 0..1 value.

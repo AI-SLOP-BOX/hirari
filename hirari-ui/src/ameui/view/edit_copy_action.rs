@@ -671,20 +671,21 @@ impl HirariAmeApp {
     }
 
     /// Shift+S / palette CYCLE SNAP: advances the snap division through
-    /// 1/1, 1/2, 1/4, 1/8, 1/16 and wraps back to 1/1, reporting the
-    /// new division on the status line.
+    /// the straight and triplet grids in increasing resolution
+    /// (1/1, 1/2, 1/4, 1/4T, 1/8, 1/8T, 1/16, 1/16T, 1/32, 1/32T) and
+    /// wraps back to 1/1, reporting the new division on the status line.
     fn cycle_snap_division_action(&self) {
-        const DIVISIONS: [u32; 5] = [1, 2, 4, 8, 16];
-        let current = self.arrange_snap_division.get() as u32;
-        let next = DIVISIONS
+        let current = self.arrange_snap_division.get();
+        let next = SNAP_DIVISIONS
             .iter()
-            .find(|division| **division > current)
+            .find(|division| **division > current + 1.0e-4)
             .copied()
-            .unwrap_or(DIVISIONS[0]);
-        self.arrange_snap_division.set(next as f32);
+            .unwrap_or(SNAP_DIVISIONS[0]);
+        self.arrange_snap_division.set(next);
         self.dirty_layout
             .set(self.dirty_layout.get().wrapping_add(1));
-        self.status.set(format!("SNAP 1/{next}"));
+        self.status
+            .set(format!("SNAP {}", snap_division_label(next as u32)));
     }
 
     /// Zoom to Cycle (Ctrl+Alt+Z / Arrange menu): fits the cycle range

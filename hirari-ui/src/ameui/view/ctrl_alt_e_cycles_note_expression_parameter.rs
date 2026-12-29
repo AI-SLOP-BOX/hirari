@@ -213,7 +213,7 @@
         let mut app = create_app(&context, None, None);
         app.show_genesis.set(false);
         app.workspace_screen.set("ARRANGE".to_owned());
-        app.arrange_snap_division.set(16.0);
+        app.arrange_snap_division.set(48.0);
         let shift = KeyModifiers {
             shift: true,
             ..Default::default()
@@ -228,7 +228,14 @@
         assert_eq!(app.arrange_snap_division.get(), 4.0);
         app.workspace_screen.set("MIDI".to_owned());
         assert!(press(&mut app, "s", shift));
+        assert_eq!(app.arrange_snap_division.get(), 6.0);
+        assert_eq!(app.status.get(), "SNAP 1/4T");
+        assert!(press(&mut app, "s", shift));
         assert_eq!(app.arrange_snap_division.get(), 8.0);
+        assert_eq!(app.status.get(), "SNAP 1/8");
+        assert!(press(&mut app, "s", shift));
+        assert_eq!(app.arrange_snap_division.get(), 12.0);
+        assert_eq!(app.status.get(), "SNAP 1/8T");
     }
 
     #[test]
