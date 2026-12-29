@@ -57,6 +57,31 @@ fn next_mix_snapshot_name(existing: &[String]) -> String {
     }
 }
 
+/// The live desk's parameter-state map in the snapshot slot format
+/// (`track_id * 4 + {0: volume, 1: pan, 2: mute, 3: solo}`) as JSON.
+fn mix_snapshot_live_states_json(tracks: &[ArrangeTrack]) -> String {
+    let mut states = std::collections::BTreeMap::<u32, f32>::new();
+    for track in tracks {
+        let base = track.id * 4;
+        states.insert(base, track.volume.clamp(0.0, 2.0));
+        states.insert(base + 1, track.pan.clamp(-1.0, 1.0));
+        states.insert(base + 2, if track.muted { 1.0 } else { 0.0 });
+        states.insert(base + 3, if track.solo { 1.0 } else { 0.0 });
+    }
+    serde_json::to_string(&states).unwrap_or_default()
+}
+
+/// Label for one changed snapshot slot (`track_id * 4 + parameter`).
+fn mix_snapshot_slot_label(id: u32) -> String {
+    let parameter = match id % 4 {
+        0 => "VOL",
+        1 => "PAN",
+        2 => "MUTE",
+        _ => "SOLO",
+    };
+    format!("T{} {}", id / 4, parameter)
+}
+
 /// Captures the live desk as the next free snapshot name into the engine
 /// store and mirrors the new row (shared by the card button and the Mixer
 /// keyboard shortcut).
@@ -291,6 +316,55 @@ impl HirariAmeApp {
                         index,
                     );
                 });
+            let diff_core = self.core.clone();
+            let diff_tracks = self.tracks.clone();
+            let diff_status = self.status.clone();
+            let diff_button = ButtonView::new("DIFF")
+                .small()
+                .secondary()
+                .action_id(format!("mixer.snapshot.diff.{index}"))
+                .tooltip("Compare this snapshot with the live mixer desk")
+                .on_press(move |_| {
+                    let Some(core) = &diff_core else {
+                        diff_status.set("MIXER SNAPSHOT FAILED: ENGINE UNAVAILABLE".to_owned());
+                        return;
+                    };
+                    let live = mix_snapshot_live_states_json(&diff_tracks.get());
+                    let response = core.diff_mix_snapshot_with_live_json(index, &live);
+                    let parsed: serde_json::Value =
+                        serde_json::from_str(&response).unwrap_or(serde_json::Value::Null);
+                    if parsed["ok"].as_bool().unwrap_or(false) {
+                        let changed = parsed["changed"].as_u64().unwrap_or(0);
+                        if changed == 0 {
+                            diff_status.set(format!("MIXER SNAPSHOT {index} MATCHES LIVE DESK"));
+                        } else {
+                            let labels: Vec<String> = parsed["diff"]
+                                .as_array()
+                                .map(|entries| {
+                                    entries
+                                        .iter()
+                                        .take(3)
+                                        .filter_map(|entry| {
+                                            entry["id"].as_u64().map(|id| {
+                                                mix_snapshot_slot_label(id as u32)
+                                            })
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            diff_status.set(format!(
+                                "MIXER SNAPSHOT {index} DIFF: {changed} CHANGED · {}",
+                                labels.join(", ")
+                            ));
+                        }
+                    } else {
+                        let code = parsed["code"]
+                            .as_str()
+                            .unwrap_or("failed")
+                            .to_ascii_uppercase();
+                        diff_status.set(format!("MIXER SNAPSHOT DIFF FAILED: {code}"));
+                    }
+                });
             let delete_core = self.core.clone();
             let delete_snapshots = self.mixer_snapshots.clone();
             let delete_status = self.status.clone();
@@ -317,6 +391,7 @@ impl HirariAmeApp {
                 View::Text(name.clone()).font_size(12),
                 View::Caption("engine".to_owned()),
                 View::Spacer,
+                View::from(diff_button).frame(Some(46), Some(24)),
                 View::from(restore_button).frame(Some(74), Some(24)),
                 View::from(delete_button).frame(Some(22), Some(24)),
             ]));
@@ -588,6 +663,63 @@ mod tests {
                 assert_eq!(
                     mix_snapshot_store_order_names(&core),
                     vec!["SNAP 01".to_owned(), "SNAP 02".to_owned()]
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+    #[test]
+    fn snapshot_diff_button_compares_the_snapshot_against_the_live_desk() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                app.show_genesis.set(false);
+                app.workspace_screen.set("MASTER".to_owned());
+                app.show_snapshots.set(true);
+                app.show_spectrum.set(false);
+                let track = core.add_audio_track();
+                assert_ne!(track, 0);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1240,
+                        height: 1400,
+                    },
+                )
+                .unwrap();
+                core.set_track_fader(track, 0.3);
+                harness.app().refresh_arrange_state(&core);
+                let _ = harness.refresh();
+                let capture = harness
+                    .find_button_by_action("mixer.snapshot.capture")
+                    .expect("capture button must paint");
+                let _ = harness.click_button(capture);
+                let _ = harness.refresh();
+                let diff = harness
+                    .find_button_by_action("mixer.snapshot.diff.0")
+                    .expect("diff button must paint");
+                let _ = harness.click_button(diff);
+                let _ = harness.refresh();
+                assert_eq!(
+                    harness.app().status.get(),
+                    format!("MIXER SNAPSHOT 0 MATCHES LIVE DESK"),
+                    "unchanged desk must compare clean"
+                );
+                core.set_track_fader(track, 0.9);
+                harness.app().refresh_arrange_state(&core);
+                let _ = harness.refresh();
+                let diff = harness
+                    .find_button_by_action("mixer.snapshot.diff.0")
+                    .expect("diff button must still paint");
+                let _ = harness.click_button(diff);
+                let _ = harness.refresh();
+                assert_eq!(
+                    harness.app().status.get(),
+                    format!("MIXER SNAPSHOT 0 DIFF: 1 CHANGED · T{track} VOL")
                 );
             })
             .unwrap()

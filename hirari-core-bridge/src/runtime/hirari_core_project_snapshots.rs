@@ -59,6 +59,57 @@ impl HirariCore {
         serde_json::json!({"ok": true, "operation": "diff_mix_snapshots", "first": first, "second": second, "diff": snapshots.diff_snapshots(first, second)}).to_string()
     }
 
+    /// Compares one stored mix snapshot against a live parameter-state
+    /// map (`{slot_id: value}` JSON, the same shape capture accepts).
+    /// Returns the changed slots as `{id, snapshot, live}` records so the
+    /// MixConsole card can report what recalling the snapshot would change.
+    pub fn diff_mix_snapshot_with_live_json(&self, index: usize, states_json: &str) -> String {
+        let live: std::collections::BTreeMap<u32, f32> = match serde_json::from_str(states_json) {
+            Ok(states) => states,
+            Err(_) => {
+                return serde_json::json!({"ok": false, "code": "invalid_states"}).to_string()
+            }
+        };
+        if live.values().any(|value| !value.is_finite()) {
+            return serde_json::json!({"ok": false, "code": "invalid_states"}).to_string();
+        }
+        let Ok(snapshots) = self.mix_snapshots.lock() else {
+            return serde_json::json!({"ok": false, "code": "snapshot_lock_failed"}).to_string();
+        };
+        let Some(snapshot) = snapshots.snapshots.get(index) else {
+            return serde_json::json!({"ok": false, "code": "snapshot_not_found"}).to_string();
+        };
+        let mut ids: Vec<u32> = snapshot
+            .parameter_states
+            .keys()
+            .chain(live.keys())
+            .copied()
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut diff = Vec::new();
+        for id in ids {
+            let saved = snapshot.parameter_states.get(&id).copied().unwrap_or(0.0);
+            let current = live.get(&id).copied().unwrap_or(0.0);
+            if (saved - current).abs() > 1.0e-6 {
+                diff.push(serde_json::json!({
+                    "id": id,
+                    "snapshot": saved,
+                    "live": current,
+                }));
+            }
+        }
+        serde_json::json!({
+            "ok": true,
+            "operation": "diff_mix_snapshot_live",
+            "index": index,
+            "name": snapshot.name,
+            "changed": diff.len(),
+            "diff": diff,
+        })
+        .to_string()
+    }
+
     pub fn recall_mix_snapshot_json(&self, index: usize) -> String {
         let Ok(snapshots) = self.mix_snapshots.lock() else {
             return "{\"ok\":false,\"code\":\"snapshot_lock_failed\"}".into();
