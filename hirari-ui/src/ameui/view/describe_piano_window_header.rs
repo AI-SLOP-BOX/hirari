@@ -267,6 +267,9 @@ else if matches!(active_screen.as_str(), "MIDI") {
                     ],
                 });
                 page_views.push(piano_card);
+                if self.piano_track.get() != 0 {
+                    page_views.push(self.track_versions_card_view());
+                }
                 if self.show_chords.get() {
                     page_views.push(chord_lane_card);
                 }

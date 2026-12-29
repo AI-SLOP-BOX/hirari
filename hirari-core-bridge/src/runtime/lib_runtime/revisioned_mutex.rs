@@ -223,6 +223,8 @@ pub struct HirariCore {
     pub(crate) midi_monitor_capture_enabled: std::sync::atomic::AtomicBool,
     pub(crate) review_notes: std::sync::Mutex<crate::review_notes::ReviewNoteStore>,
     pub(crate) control_room: RevisionedMutex<crate::control_room::ControlRoomState>,
+    /// Per-track MIDI version snapshots (session store).
+    track_versions: std::sync::Mutex<crate::track_versions::TrackVersionState>,
     /// Canonical chord-track events shared by composition UI, generators, and API clients.
     chord_track: RevisionedMutex<Vec<crate::harmonic::ChordEvent>>,
     /// Per-track chord-follow opt-ins (apply-on-demand pitch snapping).

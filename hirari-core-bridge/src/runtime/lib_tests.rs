@@ -67,3 +67,4 @@ fn engine_event_ops_contract() {
     assert!(!crate::engine_event_ops::execute_vocal_remover(std::ptr::null_mut(), 1));
     assert_eq!(crate::engine_event_ops::get_track_correlation(std::ptr::null_mut(), 1), 1.0);
 }
+include!("lib_tests_track_versions.rs");

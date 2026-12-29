@@ -75,6 +75,7 @@ impl HirariCore {
             midi_monitor_capture_enabled: std::sync::atomic::AtomicBool::new(true),
             review_notes: std::sync::Mutex::new(crate::review_notes::ReviewNoteStore::new()),
             control_room: RevisionedMutex::new(crate::control_room::ControlRoomState::default()),
+            track_versions: std::sync::Mutex::new(crate::track_versions::TrackVersionState::default()),
             chord_track: RevisionedMutex::new(Vec::new()),
             chord_follow_tracks: RevisionedMutex::new(Vec::new()),
             track_visuals: RevisionedMutex::new(Vec::new()),

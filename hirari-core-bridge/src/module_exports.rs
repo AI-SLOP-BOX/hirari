@@ -6,6 +6,8 @@ pub mod adsr_envelope;
 pub mod advanced_export_engine;
 #[path = "tracks/alternatives.rs"]
 pub mod alternatives;
+#[path = "tracks/track_versions.rs"]
+pub mod track_versions;
 #[path = "analysis/analysis_engine.rs"]
 pub mod analysis_engine;
 #[path = "analysis/analysis_views.rs"]

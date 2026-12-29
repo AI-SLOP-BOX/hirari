@@ -42,6 +42,7 @@ mod synth_card;
 pub(in crate::ameui) mod tempo_card;
 mod timeline;
 pub(crate) mod track_presets_card;
+mod track_versions_card;
 pub(in crate::ameui) mod transport;
 mod video_card;
 
