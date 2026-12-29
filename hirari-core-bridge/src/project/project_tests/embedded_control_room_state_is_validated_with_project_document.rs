@@ -169,6 +169,7 @@
             mix_snapshots: Vec::new(),
             ara2_document: None,
             key_signature_events: Vec::new(),
+            track_versions: Vec::new(),
         };
         assert!(document.validate().is_err());
 

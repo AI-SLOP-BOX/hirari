@@ -409,6 +409,7 @@ impl HirariCore {
             .lock()
             .map_err(|_| anyhow::anyhow!("chord track lock poisoned"))?
             .clone();
+        document.track_versions = self.track_versions_document();
         // Chord-follow opt-ins ride on the document tracks; the core
         // mirror is authoritative at save time (the native layout JSON
         // carries no such flag).

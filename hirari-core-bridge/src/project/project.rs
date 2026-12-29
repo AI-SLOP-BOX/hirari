@@ -189,6 +189,9 @@ pub struct ProjectDocument {
     /// serialize while empty so those files stay byte-identical.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub key_signature_events: Vec<crate::project_contracts::KeySignatureEventContract>,
+    /// Per-track MIDI version snapshots. Empty in legacy documents and skipped on serialize while empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub track_versions: Vec<crate::track_versions::TrackVersionDocument>,
     #[serde(default)]
     pub arranger_sections: Vec<crate::project_contracts::ArrangerSectionContract>,
     /// Groove templates. Empty in legacy documents; the

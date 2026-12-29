@@ -754,6 +754,7 @@
             mix_snapshots: Vec::new(),
             ara2_document: None,
             key_signature_events: Vec::new(),
+            track_versions: Vec::new(),
         };
         document.metadata.tracks_count = 2;
         assert!(document.validate().is_err());

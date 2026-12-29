@@ -584,6 +584,7 @@ fn ara_auto_bind_document(
         mix_snapshots: Vec::new(),
         ara2_document: None,
         key_signature_events: Vec::new(),
+        track_versions: Vec::new(),
     }
 }
 

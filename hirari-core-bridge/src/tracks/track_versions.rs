@@ -2,6 +2,7 @@
 //! created/recalled/deleted/renamed per track without touching other tracks.
 
 use crate::project_contracts::MidiNoteContract;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// One saved version of a track's note list.
@@ -43,5 +44,50 @@ impl TrackVersionState {
                 notes: current_notes,
             }],
         })
+    }
+}
+
+/// Persisted version entry (project document contract).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct TrackVersionEntryDocument {
+    pub id: u32,
+    pub name: String,
+    pub notes: Vec<MidiNoteContract>,
+}
+
+/// Persisted version table for one track (project document contract).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct TrackVersionDocument {
+    pub track_id: u32,
+    pub next_id: u32,
+    #[serde(default)]
+    pub active: Option<u32>,
+    #[serde(default)]
+    pub versions: Vec<TrackVersionEntryDocument>,
+}
+
+impl TrackVersionDocument {
+    /// Admission check for persisted version tables: non-zero ids, unique
+    /// version ids, non-empty <=64-character names and an active version
+    /// that exists when set.
+    pub fn validate(&self) -> bool {
+        self.track_id != 0
+            && self.next_id > 0
+            && self.versions.len() <= 128
+            && self.versions.iter().all(|version| {
+                version.id != 0
+                    && version.id < self.next_id
+                    && !version.name.trim().is_empty()
+                    && version.name.len() <= 64
+                    && !version.name.contains('\0')
+            })
+            && self.versions.iter().enumerate().all(|(index, version)| {
+                self.versions[..index]
+                    .iter()
+                    .all(|previous| previous.id != version.id)
+            })
+            && self
+                .active
+                .map_or(true, |active| self.versions.iter().any(|v| v.id == active))
     }
 }

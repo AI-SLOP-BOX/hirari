@@ -1,5 +1,43 @@
 (|| {
 
+        // Restore saved MIDI track versions with native-id remapping: track
+        // ids map through native_track_ids and note region ids through
+        // native_region_ids. Malformed persisted entries refuse the load.
+        let mut restored_versions =
+            Vec::with_capacity(document.track_versions.len());
+        for entry in &document.track_versions {
+            if !entry.validate() {
+                return Err(rollback_error(anyhow::anyhow!(
+                    "loaded project contains an invalid track version table"
+                )));
+            }
+            let native_track = *native_track_ids.get(&entry.track_id).ok_or_else(|| {
+                rollback_error(anyhow::anyhow!(
+                    "track version table references an unknown track"
+                ))
+            })?;
+            let mut mapped = entry.clone();
+            mapped.track_id = native_track;
+            for version in &mut mapped.versions {
+                for note in &mut version.notes {
+                    note.track_id = native_track;
+                    if note.region_id != 0 {
+                        note.region_id = *native_region_ids.get(&note.region_id).ok_or_else(|| {
+                            rollback_error(anyhow::anyhow!(
+                                "track version note references an unknown region"
+                            ))
+                        })?;
+                    }
+                }
+            }
+            restored_versions.push(mapped);
+        }
+        if !self.restore_track_versions_document(restored_versions) {
+            return Err(rollback_error(anyhow::anyhow!(
+                "failed to restore track versions"
+            )));
+        }
+
         let (control_room_runtime, control_room_mirror) =
             match persisted_control_room.as_ref() {
                 Some(state) => crate::control_room_runtime::ControlRoomRuntimeSnapshot::from_state(

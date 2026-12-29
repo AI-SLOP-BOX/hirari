@@ -25,6 +25,75 @@ impl HirariCore {
     /// Lists one track's saved versions as JSON:
     /// `{ok, track_id, active, versions: [{id, name, note_count, active}]}`.
     /// The first call seeds the implicit Version 1 from the current notes.
+    /// Captures every track's version table for project persistence.
+    pub(crate) fn track_versions_document(
+        &self,
+    ) -> Vec<crate::track_versions::TrackVersionDocument> {
+        let Ok(state) = self.track_versions.lock() else {
+            return Vec::new();
+        };
+        state
+            .tracks
+            .iter()
+            .map(|(track_id, track)| crate::track_versions::TrackVersionDocument {
+                track_id: *track_id,
+                next_id: track.next_id,
+                active: track.active,
+                versions: track
+                    .versions
+                    .iter()
+                    .map(|version| crate::track_versions::TrackVersionEntryDocument {
+                        id: version.id,
+                        name: version.name.clone(),
+                        notes: version.notes.clone(),
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    /// Replaces the session version store from persisted document tables
+    /// (native ids already remapped by the caller).
+    pub(crate) fn restore_track_versions_document(
+        &self,
+        documents: Vec<crate::track_versions::TrackVersionDocument>,
+    ) -> bool {
+        let mut next = crate::track_versions::TrackVersionState::default();
+        for document in documents {
+            if !document.validate() || next.tracks.contains_key(&document.track_id) {
+                return false;
+            }
+            let versions = document
+                .versions
+                .into_iter()
+                .map(|version| TrackVersion {
+                    id: version.id,
+                    name: version.name,
+                    notes: version.notes,
+                })
+                .collect();
+            next.tracks.insert(
+                document.track_id,
+                TrackVersionTrack {
+                    next_id: document.next_id,
+                    active: document.active,
+                    versions,
+                },
+            );
+        }
+        let Ok(mut state) = self.track_versions.lock() else {
+            return false;
+        };
+        *state = next;
+        true
+    }
+
+    pub(crate) fn clear_track_versions(&self) {
+        if let Ok(mut state) = self.track_versions.lock() {
+            state.tracks.clear();
+        }
+    }
+
     pub fn track_versions_json(&self, track_id: u32) -> String {
         if track_id == 0 {
             return serde_json::json!({

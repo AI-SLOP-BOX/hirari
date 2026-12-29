@@ -444,6 +444,7 @@ pub fn import_dawproject_file(
         mix_snapshots: Vec::new(),
         ara2_document: None,
         key_signature_events: Vec::new(),
+        track_versions: Vec::new(),
     };
     document
         .validate()

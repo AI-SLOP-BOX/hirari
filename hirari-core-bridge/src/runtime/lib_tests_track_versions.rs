@@ -73,3 +73,52 @@ fn track_versions_capture_recall_delete_rename_are_track_scoped_and_undoable() {
     assert!(core.capture_track_version(track, "").is_some());
     assert_eq!(core.capture_track_version(0, "x"), None);
 }
+
+#[test]
+fn track_versions_persist_through_project_save_and_load() {
+    let _guard = crate::tests::native_engine_test_guard();
+    let core = crate::HirariCore::new_offline().expect("offline core must initialize");
+    let track = core.add_midi_track();
+    assert_ne!(track, 0);
+    core.set_midi_note(track, 60, 100, 0, 480);
+    assert!(core.track_versions_json(track).contains("Version 1"));
+    let v2 = core
+        .capture_track_version(track, "Saved Bridge")
+        .expect("capture succeeds");
+    assert_eq!(v2, 2);
+    core.set_midi_note(track, 67, 100, 960, 240);
+    let v3 = core
+        .capture_track_version(track, "Final Chorus")
+        .expect("capture succeeds");
+    assert_eq!(v3, 3);
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let path = std::env::temp_dir().join(format!(
+        "hirari-track-versions-{}-{unique}.hirari",
+        std::process::id()
+    ));
+    let path_text = path.to_str().expect("temp path");
+    assert!(core.save_project(path_text));
+    let before = core.track_versions_json(track);
+    let reloaded = crate::HirariCore::new().expect("core must initialize");
+    assert!(reloaded.load_project(path_text));
+    assert_eq!(reloaded.track_versions_json(track), before);
+    let json: serde_json::Value =
+        serde_json::from_str(&reloaded.track_versions_json(track)).expect("versions JSON");
+    assert_eq!(json["active"], 3);
+    assert_eq!(json["versions"].as_array().expect("versions").len(), 3);
+    assert_eq!(json["versions"][1]["name"], "Saved Bridge");
+    // The reloaded store can still recall older content with undo.
+    assert!(reloaded.recall_track_version(track, 2));
+    let notes: Vec<(u8, u64)> = reloaded
+        .scheduled_midi_notes
+        .lock()
+        .expect("notes lock")
+        .iter()
+        .filter(|note| note.track_id == track)
+        .map(|note| (note.pitch, note.start_sample))
+        .collect();
+    assert_eq!(notes, vec![(60, 0)]);
+    let _ = std::fs::remove_file(path);
+}
