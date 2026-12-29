@@ -237,6 +237,12 @@ pub(in crate::ameui) enum PianoControllerLane {
     PitchBend,
     Mod,
     Expression,
+    /// Sustain pedal controller (CC64) clip lane.
+    Sustain,
+    /// Channel volume controller (CC7) clip lane.
+    Volume,
+    /// Channel pan controller (CC10) clip lane.
+    Pan,
     /// The selected note's own expression curve for the cycled parameter
     /// (a graphical Note Expression editor lane, not a clip controller
     /// lane: dragging writes the note's expression points through the core).
@@ -244,11 +250,14 @@ pub(in crate::ameui) enum PianoControllerLane {
 }
 
 impl PianoControllerLane {
-    pub(in crate::ameui) const ALL: [Self; 5] = [
+    pub(in crate::ameui) const ALL: [Self; 8] = [
         Self::Velocity,
         Self::PitchBend,
         Self::Mod,
         Self::Expression,
+        Self::Sustain,
+        Self::Volume,
+        Self::Pan,
         Self::NoteExpression,
     ];
 
@@ -258,6 +267,9 @@ impl PianoControllerLane {
             Self::PitchBend => "PITCHBEND",
             Self::Mod => "MOD",
             Self::Expression => "EXPRESSION",
+            Self::Sustain => "SUSTAIN",
+            Self::Volume => "VOLUME",
+            Self::Pan => "PAN",
             Self::NoteExpression => "NOTE EXPR",
         }
     }
@@ -269,6 +281,9 @@ impl PianoControllerLane {
             Self::PitchBend => "PITCHBEND",
             Self::Mod => "MOD CC1",
             Self::Expression => "EXPRESSION CC11",
+            Self::Sustain => "SUSTAIN CC64",
+            Self::Volume => "VOLUME CC7",
+            Self::Pan => "PAN CC10",
             Self::NoteExpression => "NOTE EXPRESSION",
         }
     }
@@ -282,6 +297,9 @@ impl PianoControllerLane {
             Self::PitchBend => Some(ClipControllerKind::PitchBend),
             Self::Mod => Some(ClipControllerKind::Cc { number: 1 }),
             Self::Expression => Some(ClipControllerKind::Cc { number: 11 }),
+            Self::Sustain => Some(ClipControllerKind::Cc { number: 64 }),
+            Self::Volume => Some(ClipControllerKind::Cc { number: 7 }),
+            Self::Pan => Some(ClipControllerKind::Cc { number: 10 }),
         }
     }
 
@@ -296,6 +314,9 @@ impl PianoControllerLane {
             Self::PitchBend => "piano.controller_lane.pitchbend",
             Self::Mod => "piano.controller_lane.mod_cc1",
             Self::Expression => "piano.controller_lane.expression_cc11",
+            Self::Sustain => "piano.controller_lane.sustain_cc64",
+            Self::Volume => "piano.controller_lane.volume_cc7",
+            Self::Pan => "piano.controller_lane.pan_cc10",
             Self::NoteExpression => "piano.controller_lane.note_expression",
         }
     }
@@ -560,6 +581,9 @@ pub(in crate::ameui) fn controller_lane_y(
         PianoControllerLane::Velocity
         | PianoControllerLane::Mod
         | PianoControllerLane::Expression
+        | PianoControllerLane::Sustain
+        | PianoControllerLane::Volume
+        | PianoControllerLane::Pan
         | PianoControllerLane::NoteExpression => lane_y_for_cc(canvas_height, value),
     }
 }
@@ -575,6 +599,9 @@ pub(in crate::ameui) fn controller_value_at_lane_y(
         PianoControllerLane::Velocity
         | PianoControllerLane::Mod
         | PianoControllerLane::Expression
+        | PianoControllerLane::Sustain
+        | PianoControllerLane::Volume
+        | PianoControllerLane::Pan
         | PianoControllerLane::NoteExpression => cc_at_lane_y(canvas_height, y),
     }
 }

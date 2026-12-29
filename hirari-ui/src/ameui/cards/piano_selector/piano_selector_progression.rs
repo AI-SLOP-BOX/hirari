@@ -451,6 +451,7 @@
         for (title, buttons) in [
             ("EDIT", piano_tool_buttons),
             ("LANE", piano_lane_buttons),
+            ("CC", piano_cc_buttons),
             ("QUANTIZE", piano_quantize_buttons),
             ("FEEL", piano_feel_buttons),
             ("SHAPE", piano_shape_buttons),

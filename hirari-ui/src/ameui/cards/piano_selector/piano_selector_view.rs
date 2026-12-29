@@ -41,6 +41,7 @@ impl HirariAmeApp {
         let delete_core = self.core.clone();
         let mut piano_tool_buttons: Vec<View> = Vec::new();
         let mut piano_lane_buttons: Vec<View> = Vec::new();
+        let mut piano_cc_buttons: Vec<View> = Vec::new();
         let mut piano_quantize_buttons: Vec<View> = Vec::new();
         let mut piano_feel_buttons: Vec<View> = Vec::new();
         let mut piano_shape_buttons: Vec<View> = Vec::new();
@@ -161,6 +162,15 @@ impl HirariAmeApp {
                     crate::ameui::shell::draw_piano::PianoControllerLane::Expression => {
                         "Show the expression (CC11) lane below the roll"
                     }
+                    crate::ameui::shell::draw_piano::PianoControllerLane::Sustain => {
+                        "Show the sustain pedal (CC64) lane below the roll"
+                    }
+                    crate::ameui::shell::draw_piano::PianoControllerLane::Volume => {
+                        "Show the channel volume (CC7) lane below the roll"
+                    }
+                    crate::ameui::shell::draw_piano::PianoControllerLane::Pan => {
+                        "Show the channel pan (CC10) lane below the roll"
+                    }
                     crate::ameui::shell::draw_piano::PianoControllerLane::NoteExpression => {
                         "Show the selected note's expression curve lane (drag to draw it; EXPR PARAM cycles the parameter)"
                     }
@@ -181,7 +191,17 @@ impl HirariAmeApp {
             } else {
                 lane_button
             };
-            piano_lane_buttons.push(lane_button.into());
+            // Extended CC lanes sit in their own CC block for compact fit.
+            if matches!(
+                lane,
+                crate::ameui::shell::draw_piano::PianoControllerLane::Sustain
+                    | crate::ameui::shell::draw_piano::PianoControllerLane::Volume
+                    | crate::ameui::shell::draw_piano::PianoControllerLane::Pan
+            ) {
+                piano_cc_buttons.push(lane_button.into());
+            } else {
+                piano_lane_buttons.push(lane_button.into());
+            }
         }
         let expr_parameter_feedback = self.transport_feedback.clone();
         let expr_parameter_button = ButtonView::new(format!(

@@ -309,6 +309,13 @@
         assert!(press(&mut app, "l", ctrl_alt));
         assert_eq!(piano_controller_lane(), PianoControllerLane::Expression);
         assert!(press(&mut app, "l", ctrl_alt));
+        assert_eq!(piano_controller_lane(), PianoControllerLane::Sustain);
+        assert_eq!(app.status.get(), "CONTROLLER LANE SUSTAIN");
+        assert!(press(&mut app, "l", ctrl_alt));
+        assert_eq!(piano_controller_lane(), PianoControllerLane::Volume);
+        assert!(press(&mut app, "l", ctrl_alt));
+        assert_eq!(piano_controller_lane(), PianoControllerLane::Pan);
+        assert!(press(&mut app, "l", ctrl_alt));
         assert_eq!(piano_controller_lane(), PianoControllerLane::NoteExpression);
         assert!(press(&mut app, "l", ctrl_alt));
         assert_eq!(piano_controller_lane(), PianoControllerLane::Velocity);

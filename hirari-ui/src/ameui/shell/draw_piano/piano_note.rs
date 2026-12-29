@@ -446,6 +446,24 @@
             PianoControllerLane::Expression.kind(),
             Some(ClipControllerKind::Cc { number: 11 })
         );
+        assert_eq!(
+            PianoControllerLane::Sustain.kind(),
+            Some(ClipControllerKind::Cc { number: 64 })
+        );
+        assert_eq!(
+            PianoControllerLane::Volume.kind(),
+            Some(ClipControllerKind::Cc { number: 7 })
+        );
+        assert_eq!(
+            PianoControllerLane::Pan.kind(),
+            Some(ClipControllerKind::Cc { number: 10 })
+        );
+        assert_eq!(PianoControllerLane::Sustain.label(), "SUSTAIN");
+        assert_eq!(PianoControllerLane::Volume.label(), "VOLUME");
+        assert_eq!(PianoControllerLane::Pan.label(), "PAN");
+        assert_eq!(PianoControllerLane::Sustain.commit_label(), "SUSTAIN CC64");
+        assert_eq!(PianoControllerLane::Volume.commit_label(), "VOLUME CC7");
+        assert_eq!(PianoControllerLane::Pan.commit_label(), "PAN CC10");
         assert_eq!(PianoControllerLane::Velocity.label(), "VELOCITY");
         assert_eq!(PianoControllerLane::PitchBend.label(), "PITCHBEND");
         assert_eq!(PianoControllerLane::Mod.label(), "MOD");
@@ -471,6 +489,9 @@
             PianoControllerLane::PitchBend,
             PianoControllerLane::Mod,
             PianoControllerLane::Expression,
+            PianoControllerLane::Sustain,
+            PianoControllerLane::Volume,
+            PianoControllerLane::Pan,
             PianoControllerLane::NoteExpression,
             PianoControllerLane::Velocity,
         ] {
