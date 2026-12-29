@@ -103,6 +103,7 @@ fn checkpoint_restores_model_and_maps_persisted_cue_buses() {
             talkback: true,
             talkback_gain: 1.7,
             talkback_input_channel: 5,
+            monitor_level: 1.0,
             cue_gain_db: -3.0,
             reference_track: Some("reference.wav".into()),
             reference_enabled: true,
@@ -167,6 +168,42 @@ fn checkpoint_restores_model_and_maps_persisted_cue_buses() {
             &std::collections::HashSet::new(),
         )
         .is_err());
+        hirari_control_room_state_destroy(state);
+    }
+}
+
+#[test]
+fn monitor_level_scales_the_published_monitor_gain() {
+    let state = hirari_control_room_state_create();
+    unsafe {
+        assert!(hirari_control_room_set_monitor_level(state, 0.5));
+        assert!((hirari_control_room_monitor_gain(state) - 0.5).abs() < 1.0e-6);
+        assert!(hirari_control_room_set_monitor_level(state, 2.0));
+        assert!((hirari_control_room_monitor_gain(state) - 2.0).abs() < 1.0e-6);
+        assert!(!hirari_control_room_set_monitor_level(state, -0.1));
+        assert!(!hirari_control_room_set_monitor_level(state, 4.1));
+        assert!(!hirari_control_room_set_monitor_level(state, f32::NAN));
+        assert!(hirari_control_room_set_dim_db(state, -6.0));
+        hirari_control_room_set_dim(state, true);
+        let expected = 2.0_f32 * 10.0_f32.powf(-6.0 / 20.0);
+        assert!((hirari_control_room_monitor_gain(state) - expected).abs() < 1.0e-6);
+
+        let persisted = crate::control_room::ControlRoomState {
+            monitor_level: 1.5,
+            ..Default::default()
+        };
+        assert!(persisted.validate());
+        assert!((persisted.effective_monitor_gain() - 1.5).abs() < 1.0e-6);
+        assert!(crate::control_room::ControlRoomState::default().validate());
+        assert_eq!(
+            crate::control_room::ControlRoomState::default().monitor_level,
+            1.0
+        );
+        let invalid = crate::control_room::ControlRoomState {
+            monitor_level: 4.5,
+            ..Default::default()
+        };
+        assert!(!invalid.validate());
         hirari_control_room_state_destroy(state);
     }
 }

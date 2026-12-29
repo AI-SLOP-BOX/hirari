@@ -77,6 +77,7 @@ impl HirariAmeApp {
         path: &std::path::Path,
     ) -> Result<(), String> {
         let view = notation_view_snapshot();
+        let _systems_guard = NotationPdfSystemsGuard::enter(view.pdf_systems_per_page);
         let span = sanitize_notation_window_beats(view.window_beats);
         let track_id = self.piano_track.get();
         let end_beat = self
@@ -104,7 +105,7 @@ impl HirariAmeApp {
             });
             // Batch 570: non-final systems justify to the slot
             // width; the final system keeps its natural width.
-            let justified = system_index + 1 < systems.len();
+            let justified = system_index + 1 < systems.len() || view.pdf_justify_last;
             let image = self.render_score_image_at(
                 notation_pdf_system_canvas_width_justified(*sys_span, paper, justified),
                 NOTATION_PDF_EXPORT_SCALE,
@@ -190,6 +191,7 @@ impl HirariAmeApp {
         path: &std::path::Path,
     ) -> Result<(), String> {
         let view = notation_view_snapshot();
+        let _systems_guard = NotationPdfSystemsGuard::enter(view.pdf_systems_per_page);
         let span = sanitize_notation_window_beats(view.window_beats);
         let track_id = self.piano_track.get();
         let end_beat = self
@@ -219,7 +221,7 @@ impl HirariAmeApp {
                 });
                 // Batch 570: non-final systems justify to the
                 // slot width; the final keeps its natural width.
-                let justified = system_index + 1 < systems.len();
+                let justified = system_index + 1 < systems.len() || view.pdf_justify_last;
                 self.capture_score_scene_at(notation_pdf_system_canvas_width_justified(
                     *sys_span, paper, justified,
                 ))
@@ -240,7 +242,7 @@ impl HirariAmeApp {
             // Batch 552 natural widths; batch 570 justifies
             // non-final systems to the slot width (same width
             // the capture above used).
-            let justified = i + 1 < systems.len();
+            let justified = i + 1 < systems.len() || view.pdf_justify_last;
             let canvas_w = f64::from(notation_pdf_system_canvas_width_justified(
                 systems[i].1,
                 paper,

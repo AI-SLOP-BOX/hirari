@@ -233,6 +233,12 @@ pub(in crate::ameui) struct NotationViewState {
     /// 1=A4 portrait, 2=Letter landscape (see
     /// [`notation_pdf_paper`]). Session-only like the span.
     pub(in crate::ameui) pdf_paper: u8,
+    /// Score-PDF systems-per-page override: 0 = paper default
+    /// (2 landscape / 3 portrait), 2/3/4 = fixed slots per page.
+    pub(in crate::ameui) pdf_systems_per_page: u8,
+    /// Whether the final system is justified to the slot width too
+    /// (engraved publications often stretch the last line).
+    pub(in crate::ameui) pdf_justify_last: bool,
 }
 
 impl Default for NotationViewState {
@@ -242,6 +248,8 @@ impl Default for NotationViewState {
             manual_start: None,
             window_beats: NOTATION_WINDOW_BEATS,
             pdf_paper: 0,
+            pdf_systems_per_page: 0,
+            pdf_justify_last: false,
         }
     }
 }
@@ -253,6 +261,8 @@ thread_local! {
             manual_start: None,
             window_beats: NOTATION_WINDOW_BEATS,
             pdf_paper: 0,
+            pdf_systems_per_page: 0,
+            pdf_justify_last: false,
         })
     };
 }
@@ -295,10 +305,82 @@ pub(in crate::ameui) fn notation_view_cycle_pdf_paper() -> u8 {
     })
 }
 
+/// Session override for [`notation_pdf_systems_per_page`], active
+/// while an all-pages export runs (the guard restores it on drop so
+/// a failed export never leaks the layout into later renders/tests).
+thread_local! {
+    static NOTATION_PDF_SYSTEMS_OVERRIDE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// RAII scope applying `setting` (0=paper default, 2/3/4 forced) to
+/// the pagination helpers for the duration of one export.
+pub(in crate::ameui) struct NotationPdfSystemsGuard {
+    previous: usize,
+}
+
+impl NotationPdfSystemsGuard {
+    pub(in crate::ameui) fn enter(setting: u8) -> Self {
+        let forced = if (2..=4).contains(&setting) {
+            usize::from(setting)
+        } else {
+            0
+        };
+        let previous = NOTATION_PDF_SYSTEMS_OVERRIDE.with(|cell| cell.replace(forced));
+        Self { previous }
+    }
+}
+
+impl Drop for NotationPdfSystemsGuard {
+    fn drop(&mut self) {
+        NOTATION_PDF_SYSTEMS_OVERRIDE.with(|cell| cell.set(self.previous));
+    }
+}
+
+pub(in crate::ameui) fn notation_pdf_systems_set_override(forced: usize) {
+    NOTATION_PDF_SYSTEMS_OVERRIDE.with(|cell| {
+        cell.set(if (0..=4).contains(&forced) { forced } else { 0 })
+    });
+}
+
+pub(in crate::ameui) fn notation_pdf_systems_label(setting: u8) -> String {
+    match setting {
+        2 => "2/PG".to_owned(),
+        3 => "3/PG".to_owned(),
+        4 => "4/PG".to_owned(),
+        _ => "AUTO".to_owned(),
+    }
+}
+
+pub(in crate::ameui) fn notation_view_cycle_pdf_systems() -> u8 {
+    const OPTIONS: [u8; 4] = [0, 2, 3, 4];
+    NOTATION_VIEW.with(|cell| {
+        let mut view = cell.borrow_mut();
+        let pos = OPTIONS
+            .iter()
+            .position(|option| *option == view.pdf_systems_per_page)
+            .unwrap_or(0);
+        view.pdf_systems_per_page = OPTIONS[(pos + 1) % OPTIONS.len()];
+        view.pdf_systems_per_page
+    })
+}
+
+pub(in crate::ameui) fn notation_view_toggle_pdf_justify_last() -> bool {
+    NOTATION_VIEW.with(|cell| {
+        let mut view = cell.borrow_mut();
+        view.pdf_justify_last = !view.pdf_justify_last;
+        view.pdf_justify_last
+    })
+}
+
 /// Systems stacked per page in all-pages exports (batch 548):
-/// 2 on landscape paper, 3 on portrait. Pure so the raster
-/// and vector writers share the pagination geometry.
+/// 2 on landscape paper, 3 on portrait, or the active session/export
+/// override (2/3/4) when one is set. Pure so the raster and vector
+/// writers share the pagination geometry.
 fn notation_pdf_systems_per_page(paper: (u32, u32)) -> usize {
+    let forced = NOTATION_PDF_SYSTEMS_OVERRIDE.with(|cell| cell.get());
+    if (2..=4).contains(&forced) {
+        return forced;
+    }
     if paper.1 > paper.0 {
         3
     } else {

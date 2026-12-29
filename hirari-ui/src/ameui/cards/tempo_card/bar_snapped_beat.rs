@@ -276,6 +276,65 @@ pub(in crate::ameui) fn apply_ramp_toggle(
     }
 }
 
+/// Moves the selected tempo event by `delta_beats` through the engine's
+/// `move_tempo_event` (base event, non-positive targets, occupied beats
+/// and missing selections are refused with a status reason). The moved
+/// event is reselected after the map re-sorts.
+pub(in crate::ameui) fn apply_tempo_event_move(
+    core: &HirariCore,
+    selected: &ame_ui::app::State<u32>,
+    delta_beats: f64,
+    status: &ame_ui::app::State<String>,
+) -> bool {
+    if !delta_beats.is_finite() || delta_beats.abs() < 1.0e-6 {
+        return false;
+    }
+    let events = parse_tempo_events(&core.get_tempo_events());
+    let Some((beat, bpm, _)) = events.get(selected.get() as usize).copied() else {
+        status.set("NO TEMPO EVENT SELECTED".to_owned());
+        return false;
+    };
+    let target = beat + delta_beats;
+    if beat <= 0.0 || target <= 0.0 {
+        status.set("TEMPO EVENT MOVE REFUSED".to_owned());
+        return false;
+    }
+    if events
+        .iter()
+        .any(|(existing, _, _)| (existing - target).abs() < 1.0e-4)
+    {
+        status.set("TEMPO EVENT TARGET OCCUPIED".to_owned());
+        return false;
+    }
+    // The engine keys tempo events by sample, and sample<->world-beat
+    // conversion under a varying tempo can drift a moved node off the
+    // requested beat (the tempo-graph drag has the same constraint), so
+    // remove the old node and re-set it at the exact target beat with
+    // its BPM and ramp preserved, restoring the old node on failure.
+    let existing_ramp = events
+        .get(selected.get() as usize)
+        .map(|(_, _, ramp)| *ramp)
+        .unwrap_or(false);
+    if !core.remove_tempo_event(beat) {
+        status.set("TEMPO EVENT MOVE REFUSED".to_owned());
+        return false;
+    }
+    if !core.set_tempo_event(target, bpm, existing_ramp) {
+        let _ = core.set_tempo_event(beat, bpm, existing_ramp);
+        status.set("TEMPO EVENT MOVE REFUSED".to_owned());
+        return false;
+    }
+    let moved = parse_tempo_events(&core.get_tempo_events());
+    if let Some(index) = moved
+        .iter()
+        .position(|(existing, _, _)| (existing - target).abs() < 1.0e-3)
+    {
+        selected.set(index as u32);
+    }
+    status.set(format!("TEMPO EVENT → {target:.2} BEATS · {bpm:.1} BPM"));
+    true
+}
+
 /// One tap-tempo press (the TAP TEMPO button delegates here). Extracted
 /// so tests can drive the second tap through the same handler when the
 /// harness centre-click hits the retained-layout fragility (AmeUI #118)

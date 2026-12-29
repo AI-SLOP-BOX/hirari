@@ -174,6 +174,7 @@ impl HirariCore {
                     "active_output": s.monitor_outputs.get(s.active_output).cloned(),
                     "active_output_gain": s.monitor_output_gains.get(s.active_output).copied().unwrap_or(1.0),
                     "active_output_enabled": s.monitor_output_enabled.get(s.active_output).copied().unwrap_or(true),
+                    "monitor_level": s.monitor_level,
                     "monitor_gain": s.effective_monitor_gain(),
                     "dim": s.dim,
                     "dim_db": s.dim_db,
@@ -201,6 +202,14 @@ impl HirariCore {
         }
         if !self.set_control_room_dim_db(state.dim_db) {
             return false;
+        }
+        if self.engine_opt().is_some() {
+            unsafe {
+                crate::control_room_runtime::hirari_control_room_set_monitor_level(
+                    self.control_room_handle(),
+                    state.monitor_level,
+                )
+            };
         }
         if self.engine_opt().is_some() {
             let handle = self.control_room_handle();

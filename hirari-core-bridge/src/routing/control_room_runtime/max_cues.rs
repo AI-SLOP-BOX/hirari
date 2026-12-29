@@ -30,6 +30,7 @@ struct Model {
     active_speaker: usize,
     dim_db: f32,
     dim_gain: f32,
+    monitor_level: f32,
     talkback_gain: f32,
     dim: bool,
     talkback: bool,
@@ -47,6 +48,7 @@ impl Model {
             active_speaker: 0,
             dim_db: -20.0,
             dim_gain: 0.1,
+            monitor_level: 1.0,
             talkback_gain: 1.0,
             dim: false,
             talkback: false,
@@ -152,6 +154,7 @@ impl ControlRoomRuntimeSnapshot {
                     active_speaker: state.active_output,
                     dim_db: state.dim_db,
                     dim_gain: 10.0_f32.powf(state.dim_db / 20.0),
+                    monitor_level: state.monitor_level,
                     talkback_gain: state.talkback_gain,
                     dim: state.dim,
                     talkback: state.talkback,
@@ -241,7 +244,9 @@ impl ControlRoomRuntime {
             .get(model.active_speaker)
             .filter(|speaker| speaker.enabled)
             .map_or(0.0, |speaker| {
-                speaker.gain * if model.dim { model.dim_gain } else { 1.0 }
+                speaker.gain
+                    * model.monitor_level.clamp(0.0, 4.0)
+                    * if model.dim { model.dim_gain } else { 1.0 }
             });
         self.monitor_gain.store(gain.to_bits(), Ordering::Release);
     }
@@ -469,6 +474,23 @@ pub unsafe extern "C" fn hirari_control_room_set_speaker_enabled(
         return false;
     };
     speaker.enabled = enabled;
+    state.publish_monitor_gain(&model);
+    true
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hirari_control_room_set_monitor_level(
+    handle: *mut c_void,
+    level: f32,
+) -> bool {
+    let Some(state) = (unsafe { state(handle) }) else {
+        return false;
+    };
+    if !valid_gain(level) {
+        return false;
+    }
+    let mut model = state.lock_model();
+    model.monitor_level = level;
     state.publish_monitor_gain(&model);
     true
 }

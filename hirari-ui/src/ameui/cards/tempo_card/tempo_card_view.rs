@@ -331,6 +331,33 @@ impl HirariAmeApp {
                     );
                 }
             });
+        // Move the selected tempo event by one snap step (Cubase-style
+        // tempo-map node nudging; refuses the base event and occupied
+        // beats through the engine's move_tempo_event).
+        let make_event_move_button =
+            |label: &'static str, action: &'static str, direction: f64| -> View {
+                let core = self.core.clone();
+                let selected = self.tempo_event_selected.clone();
+                let snap = self.arrange_snap_division.clone();
+                let status = self.status.clone();
+                ButtonView::new(label)
+                    .action_id(action)
+                    .secondary()
+                    .tooltip("Move the selected tempo event one snap step (base event and occupied beats are refused)")
+                    .on_press(move |_| {
+                        let Some(core) = &core else { return };
+                        let step = 4.0 / f64::from(snap.get().max(1.0));
+                        let _ = apply_tempo_event_move(
+                            core,
+                            &selected,
+                            direction * step,
+                            &status,
+                        );
+                    })
+                    .into()
+            };
+        let event_beat_down = make_event_move_button("BEAT-", "tempo.event_beat_prev", -1.0);
+        let event_beat_up = make_event_move_button("BEAT+", "tempo.event_beat_next", 1.0);
         // Project key: root/scale cyclers over the same tonal state the
         // transport KEY readout and piano-roll scale ghosting consume.
         let key_root = self
@@ -453,9 +480,15 @@ impl HirariAmeApp {
                 key_detect_button.into(),
             ]),
             View::grid(
-                3,
+                5,
                 8,
-                vec![event_prev.into(), event_next.into(), View::Spacer],
+                vec![
+                    event_prev.into(),
+                    event_next.into(),
+                    event_beat_down,
+                    event_beat_up,
+                    View::Spacer,
+                ],
             ),
             View::Caption(event_summary),
             View::grid(

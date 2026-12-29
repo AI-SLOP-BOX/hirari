@@ -406,6 +406,55 @@
                             crate::ameui::shell::draw_notation::notation_pdf_paper_label(index)
                         ));
                     });
+                    let systems_status = self.status.clone();
+                    let systems_label =
+                        crate::ameui::shell::draw_notation::notation_pdf_systems_label(
+                            crate::ameui::shell::draw_notation::notation_view_snapshot()
+                                .pdf_systems_per_page,
+                        );
+                    let systems_button = ButtonView::new(systems_label.clone())
+                        .content(View::Text(systems_label).font_size(10))
+                        .small()
+                        .secondary()
+                    .tooltip(
+                        "Score PDF systems per page (click to cycle AUTO / 2 / 3 / 4 slots per page)",
+                    )
+                    .action_id("notation.pdf_systems_cycle")
+                    .on_press(move |_| {
+                        let setting =
+                            crate::ameui::shell::draw_notation::notation_view_cycle_pdf_systems();
+                        systems_status.set(format!(
+                            "SCORE PDF SYSTEMS: {}",
+                            crate::ameui::shell::draw_notation::notation_pdf_systems_label(setting)
+                        ));
+                    });
+                    let justify_status = self.status.clone();
+                    let justify_label = if crate::ameui::shell::draw_notation::notation_view_snapshot()
+                        .pdf_justify_last
+                    {
+                        "JUST LAST"
+                    } else {
+                        "LEFT LAST"
+                    };
+                    let justify_button = ButtonView::new(justify_label)
+                        .small()
+                        .secondary()
+                        .tooltip(
+                            "Score PDF final system alignment (LEFT LAST keeps the natural width; JUST LAST stretches it to the page slot)",
+                        )
+                        .action_id("notation.pdf_justify_last_toggle")
+                        .on_press(move |_| {
+                            let justified =
+                                crate::ameui::shell::draw_notation::notation_view_toggle_pdf_justify_last();
+                            justify_status.set(
+                                if justified {
+                                    "SCORE PDF LAST SYSTEM: JUSTIFIED"
+                                } else {
+                                    "SCORE PDF LAST SYSTEM: LEFT"
+                                }
+                                .to_owned(),
+                            );
+                        });
 View::Card(vec![View::VStack(vec![
                         View::HStack(vec![
                             icon("note"),
@@ -433,6 +482,8 @@ View::Card(vec![View::VStack(vec![
                         View::HStack(vec![
                             View::Spacer,
                             View::from(paper_button).frame(Some(84), Some(30)),
+                            View::from(systems_button).frame(Some(64), Some(30)),
+                            View::from(justify_button).frame(Some(84), Some(30)),
                             View::from(score_export_button).frame(Some(84), Some(30)),
                             View::from(score_pdf_export_button).frame(Some(84), Some(30)),
                             View::from(score_all_button).frame(Some(96), Some(30)),

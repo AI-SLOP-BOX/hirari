@@ -141,6 +141,11 @@ mod tests {
                 if std::env::var("HIRARI_MIDI_SHOT_STEP_INPUT").is_ok() {
                     crate::ameui::shell::draw_piano::set_piano_step_input(true);
                 }
+                if std::env::var("HIRARI_MIDI_SHOT_SHOW_NOTATION").is_ok() {
+                    app.show_midi.set(false);
+                    app.show_midi_modifiers.set(false);
+                    app.show_notation.set(true);
+                }
                 app.piano_track.set(track);
                 app.arrange_snap_division.set(4.0);
                 app.refresh_arrange_state(&core);
@@ -237,6 +242,53 @@ mod tests {
         // Keep the app's own viewport-height state in step with the audit
         // viewport so tall (e.g. 1600x1400) captures fill the frame.
         harness.app_mut().viewport_height.set(viewport.height);
+        if std::env::var("HIRARI_SHOT_AUDIO_CLIP").is_ok() {
+            let dir = std::env::temp_dir().join(format!("hirari-shot-audio-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).ok();
+            let wav = dir.join("clip.wav");
+            let samples: Vec<f32> = (0..24_000)
+                .flat_map(|i| {
+                    let v = (0.25
+                        * (2.0 * std::f64::consts::PI * 220.0 * i as f64 / 48_000.0).sin())
+                        as f32;
+                    [v, v]
+                })
+                .collect();
+            if hirari_core_bridge::export::write_wav_pcm16(&wav, &samples, 48_000, 2).is_ok() {
+                let app = harness.app_mut();
+                if let Some(core) = app.core.clone() {
+                    let track = core.add_audio_track();
+                    assert_ne!(track, 0, "audio track for clip shot");
+                    assert!(core.add_region(track, &wav.to_string_lossy(), 0.0));
+                    for _ in 0..10 {
+                        pump_tick(app);
+                    }
+                    app.refresh_arrange_state(&core);
+                    if let Some((tid, cid)) = app
+                        .tracks
+                        .get()
+                        .iter()
+                        .find_map(|item| {
+                            item.clips
+                                .first()
+                                .filter(|clip| clip.id > 0)
+                                .map(|clip| (item.id, clip.id))
+                        })
+                    {
+                        assert!(core.upsert_region_processing_step(
+                            tid,
+                            cid as u32,
+                            1,
+                            "gain",
+                            -6.0,
+                            true,
+                        ));
+                        app.selected_clip.set(Some((tid, cid)));
+                        app.workspace_screen.set("AUDIO".to_owned());
+                    }
+                }
+            }
+        }
         let _ = harness.refresh();
         let out = std::env::var("HIRARI_SHOT").unwrap_or_else(|_| "/tmp/hirari-shot.png".into());
         // Optional cycle-brace probe: paint a requested loop range without

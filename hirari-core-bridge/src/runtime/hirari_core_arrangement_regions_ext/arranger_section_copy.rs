@@ -366,6 +366,63 @@ impl HirariCore {
             .is_ok()
     }
 
+    /// Renders the enabled DOP chain into the preview sampler without
+    /// applying it (listening evaluation / A-B). `with_chain == false`
+    /// auditions the unprocessed source for comparison.
+    pub fn preview_region_processing_chain(&self, tid: u32, rid: u32) -> bool {
+        self.run_region_process(tid, rid, RegionProcessPlan::PreviewFromHistory)
+            .is_ok()
+    }
+
+    pub fn preview_region_source(&self, tid: u32, rid: u32) -> bool {
+        self.run_region_process(tid, rid, RegionProcessPlan::DryPreview)
+            .is_ok()
+    }
+
+    pub fn preview_region_processing_chain_diagnostic_json(&self, tid: u32, rid: u32) -> String {
+        match self.run_region_process(tid, rid, RegionProcessPlan::PreviewFromHistory) {
+            Ok(outcome) => serde_json::json!({
+                "ok": true,
+                "operation": "preview_region_processing_chain",
+                "track_id": tid,
+                "region_id": rid,
+                "applied": outcome.applied,
+                "changed": outcome.changed,
+            })
+            .to_string(),
+            Err(code) => serde_json::json!({
+                "ok": false,
+                "code": code,
+                "retryable": false,
+                "track_id": tid,
+                "region_id": rid,
+            })
+            .to_string(),
+        }
+    }
+
+    pub fn preview_region_source_diagnostic_json(&self, tid: u32, rid: u32) -> String {
+        match self.run_region_process(tid, rid, RegionProcessPlan::DryPreview) {
+            Ok(outcome) => serde_json::json!({
+                "ok": true,
+                "operation": "preview_region_source",
+                "track_id": tid,
+                "region_id": rid,
+                "applied": outcome.applied,
+                "changed": outcome.changed,
+            })
+            .to_string(),
+            Err(code) => serde_json::json!({
+                "ok": false,
+                "code": code,
+                "retryable": false,
+                "track_id": tid,
+                "region_id": rid,
+            })
+            .to_string(),
+        }
+    }
+
     pub fn apply_region_processing_chain_diagnostic_json(&self, tid: u32, rid: u32) -> String {
         match self.run_region_process(tid, rid, RegionProcessPlan::FromHistory) {
             Ok(outcome) => serde_json::json!({

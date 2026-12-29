@@ -60,6 +60,7 @@ pub unsafe extern "C" fn hirari_control_room_validate(handle: *mut c_void) -> bo
     if model.speakers.is_empty()
         || model.active_speaker >= model.speakers.len()
         || model.cues.len() > MAX_CUES
+        || !valid_gain(model.monitor_level)
     {
         return false;
     }

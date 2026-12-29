@@ -441,4 +441,57 @@ mod tests {
         }
         assert_eq!(app.control_room_speaker_gains.get().get(1), Some(&3.0));
     }
+
+    #[test]
+    fn monitor_level_slider_scales_control_room_gain() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                app.workspace_screen.set("MASTER".to_owned());
+                app.show_control_room.set(true);
+                app.show_spectrum.set(false);
+                app.show_genesis.set(false);
+                for _ in 0..12 {
+                    app.poll_engine();
+                }
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1240,
+                        height: 1000,
+                    },
+                )
+                .unwrap();
+                let slider = {
+                    let mut nodes = vec![&harness.tree().root];
+                    let mut found = None;
+                    while let Some(node) = nodes.pop() {
+                        if let ame_ui::view::ViewKind::Slider { action_id, .. } = &node.kind {
+                            if action_id.as_deref() == Some("control_room.monitor_level") {
+                                found = Some(node.id);
+                                break;
+                            }
+                        }
+                        nodes.extend(&node.children);
+                    }
+                    found
+                }
+                .expect("monitor level slider must paint");
+                assert!(harness.drag_slider_to(slider, 0.5).unwrap());
+                assert!((core.control_room_monitor_level() - 2.0).abs() < 0.05);
+                assert!((core.control_room_monitor_gain() - 2.0).abs() < 0.05);
+                assert!(core.control_room_json().contains("\"monitor_level\""));
+                assert!(core.set_control_room_dim_db(-20.0));
+                core.set_control_room_dim(true);
+                assert!((core.control_room_monitor_gain() - 0.2).abs() < 0.05);
+                assert!(!core.set_control_room_monitor_level(f32::NAN));
+                assert!(!core.set_control_room_monitor_level(-1.0));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 }

@@ -326,6 +326,11 @@ enum RegionProcessPlan {
         file_name: &'static str,
     },
     FromHistory,
+    /// Render the enabled chain into the preview sampler without
+    /// touching the region or its undo history (DOP audition).
+    PreviewFromHistory,
+    /// Render the unprocessed source into the preview sampler (A/B dry).
+    DryPreview,
 }
 
 /// One destructive sample-editor process op; see

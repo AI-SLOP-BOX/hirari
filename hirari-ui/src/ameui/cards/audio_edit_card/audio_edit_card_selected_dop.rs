@@ -714,20 +714,65 @@
                         },
                     ));
                 });
-            let mut dop_rows: Vec<View> = vec![View::HStack(vec![
-                View::Caption(format!("DOP · {} STEP(S)", dop_steps.len())),
-                dop_add_gain,
-                dop_add_normalize,
-                dop_add_dc,
-                dop_add_reverse,
-                dop_add_pitch,
-                dop_add_pitch_formant,
-                dop_add_formant,
-                dop_add_fade_in,
-                dop_add_fade_out,
-                dop_apply.into(),
-                dop_clear.into(),
-            ])];
+            let dop_audition_core = self.core.clone();
+            let dop_audition_feedback = self.transport_feedback.clone();
+            let dop_audition = ButtonView::new("AUDITION")
+                .action_id("audioedit.dop.audition")
+                .secondary()
+                .tooltip("Audition the enabled DOP chain through the preview sampler without applying it")
+                .on_press(move |_| {
+                    let Some(core) = &dop_audition_core else {
+                        dop_audition_feedback.set(Some("DOP UNAVAILABLE".to_owned()));
+                        return;
+                    };
+                    dop_audition_feedback.set(Some(
+                        if core.preview_region_processing_chain(track_id, clip_id as u32) {
+                            "DOP AUDITION PLAYING".to_owned()
+                        } else {
+                            "DOP AUDITION FAILED".to_owned()
+                        },
+                    ));
+                });
+            let dop_dry_core = self.core.clone();
+            let dop_dry_feedback = self.transport_feedback.clone();
+            let dop_dry = ButtonView::new("DRY")
+                .action_id("audioedit.dop.audition_dry")
+                .secondary()
+                .tooltip("Audition the unprocessed clip audio for A/B comparison")
+                .on_press(move |_| {
+                    let Some(core) = &dop_dry_core else {
+                        dop_dry_feedback.set(Some("DOP UNAVAILABLE".to_owned()));
+                        return;
+                    };
+                    dop_dry_feedback.set(Some(
+                        if core.preview_region_source(track_id, clip_id as u32) {
+                            "DOP DRY AUDITION PLAYING".to_owned()
+                        } else {
+                            "DOP DRY AUDITION FAILED".to_owned()
+                        },
+                    ));
+                });
+            let mut dop_rows: Vec<View> = vec![
+                View::HStack(vec![
+                    View::Caption(format!("DOP · {} STEP(S)", dop_steps.len())),
+                    dop_add_gain,
+                    dop_add_normalize,
+                    dop_add_dc,
+                    dop_add_reverse,
+                    dop_add_pitch,
+                    dop_add_pitch_formant,
+                    dop_add_formant,
+                    dop_add_fade_in,
+                    dop_add_fade_out,
+                    dop_apply.into(),
+                    dop_clear.into(),
+                ]),
+                View::HStack(vec![
+                    View::Caption("DOP PREVIEW".to_owned()),
+                    dop_audition.into(),
+                    dop_dry.into(),
+                ]),
+            ];
     include!("audio_edit_card_selected_dop_step.rs")
 
 })()

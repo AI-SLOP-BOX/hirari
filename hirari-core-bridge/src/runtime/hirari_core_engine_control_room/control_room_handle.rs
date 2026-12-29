@@ -286,6 +286,31 @@ impl HirariCore {
         unsafe { crate::control_room_runtime::hirari_control_room_monitor_gain(self.control_room_handle()) }
     }
 
+    pub fn control_room_monitor_level(&self) -> f32 {
+        self.control_room
+            .lock()
+            .map(|state| state.monitor_level)
+            .unwrap_or(1.0)
+    }
+    pub fn set_control_room_monitor_level(&self, level: f32) -> bool {
+        if !level.is_finite() || !(0.0..=4.0).contains(&level) {
+            return false;
+        }
+        let applied = unsafe {
+            crate::control_room_runtime::hirari_control_room_set_monitor_level(
+                self.control_room_handle(),
+                level,
+            )
+        };
+        if !applied {
+            return false;
+        }
+        self.control_room
+            .lock()
+            .map(|mut state| state.set_monitor_level(level))
+            .unwrap_or(false)
+    }
+
     pub fn set_automation_data(
         &self,
         track_id: u32,

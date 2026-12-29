@@ -539,6 +539,7 @@ mod tests {
     include!("score_pdf_all_pages_slices_windows_and_counts_pages.rs");
     include!("vector_gradient_repeat_reflect_extend_decodes.rs");
     include!("score_pdf_vector_all_export_renders_every_window.rs");
+    include!("score_pdf_layout_settings_test.rs");
     include!("tempo_marks_follow_the_zoom_span.rs");
     include!("breath_geometry_sits_above_staff_top_and_layout_carries_flag.rs");
     include!("final_barline_ends_last_measure_inside_window.rs");

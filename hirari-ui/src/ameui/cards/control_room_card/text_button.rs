@@ -459,6 +459,34 @@ impl HirariAmeApp {
                 tb_button.into(),
                 test_tone_button.into(),
             ]));
+            let monitor_level = self
+                .core
+                .as_ref()
+                .map_or(1.0, |core| core.control_room_monitor_level());
+            let monitor_core = self.core.clone();
+            let monitor_feedback = self.transport_feedback.clone();
+            let monitor_slider = SliderView::new(monitor_level, 0.0, 4.0)
+                .action_id("control_room.monitor_level")
+                .on_change(move |value| {
+                    let clamped = value.clamp(0.0, 4.0);
+                    if let Some(core) = &monitor_core {
+                        let report = monitor_feedback.clone();
+                        engine_checked(
+                            core.set_control_room_monitor_level(clamped),
+                            "Set monitor level",
+                            move |msg| {
+                                if report.get().as_deref() != Some(msg.as_str()) {
+                                    report.set(Some(msg));
+                                }
+                            },
+                        );
+                    }
+                });
+            speaker_views.push(View::HStack(vec![
+                View::Caption("MONITOR".to_owned()),
+                monitor_slider.into(),
+                View::Caption(format!("LEVEL {:.2}", monitor_level)),
+            ]));
             // Reference audition: pick an audio track as the monitor
             // reference and toggle its audition. The core stores the
             // selected track's name, auto-enables the audition when a

@@ -570,6 +570,8 @@
             manual_start: Some(128.0),
             window_beats: 64.0,
             pdf_paper: 0,
+            pdf_systems_per_page: 0,
+            pdf_justify_last: false,
         };
         assert_eq!(
             resolve_notation_window_start(10.0, &starts, 0.0, manual),

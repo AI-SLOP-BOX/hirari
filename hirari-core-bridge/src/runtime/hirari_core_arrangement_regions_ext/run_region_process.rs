@@ -133,13 +133,18 @@ impl HirariCore {
 
         // Resolve the ops and the persisted history before reading audio:
         // an unknown operation or empty chain must leave the region alone.
+        let preview_only = matches!(
+            &plan,
+            RegionProcessPlan::PreviewFromHistory | RegionProcessPlan::DryPreview
+        );
         let (ops, undo_label, file_name, kept_steps) = match plan {
             RegionProcessPlan::Fixed {
                 ops,
                 undo_label,
                 file_name,
             } => (ops, undo_label, file_name, None),
-            RegionProcessPlan::FromHistory => {
+            RegionProcessPlan::DryPreview => (Vec::new(), "Preview DOP Source", "dry", None),
+            RegionProcessPlan::FromHistory | RegionProcessPlan::PreviewFromHistory => {
                 let history = region
                     .get("processing_history")
                     .and_then(serde_json::Value::as_array)
@@ -391,6 +396,11 @@ impl HirariCore {
                     outcome.changed = true;
                 }
             }
+        }
+        if preview_only {
+            engine.set_preview_sample(&interleaved, source_rate);
+            engine.trigger_preview_sample();
+            return Ok(outcome);
         }
         if !outcome.changed {
             return Ok(outcome);

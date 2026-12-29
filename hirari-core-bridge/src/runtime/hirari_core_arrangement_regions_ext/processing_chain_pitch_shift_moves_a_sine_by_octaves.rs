@@ -253,3 +253,48 @@
 
         let _ = std::fs::remove_dir_all(&directory);
     }
+
+    #[test]
+    fn dop_preview_auditions_chain_and_source_without_mutating_region() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let directory = fixture_directory("dop-preview");
+        let frames = 12_000u32;
+        let (track, region) = seed_region(&core, &directory, frames, |frame| {
+            let sine = (frame as f32 / 48_000.0 * 220.0 * std::f32::consts::TAU).sin();
+            (sine * 0.4 * 32_767.0) as i16
+        });
+        let before = read_region_samples(&core, track, region, frames);
+        assert!(core.append_region_processing(track, region, 1, "reverse", 0.0, true));
+        let diagnostic: serde_json::Value =
+            serde_json::from_str(&core.preview_region_processing_chain_diagnostic_json(track, region))
+                .expect("preview diagnostic JSON");
+        assert_eq!(diagnostic["ok"], true);
+        assert_eq!(diagnostic["operation"], "preview_region_processing_chain");
+        assert_eq!(diagnostic["applied"], 1);
+        assert_eq!(diagnostic["changed"], true);
+        // Auditioning never applies the chain or mutates audio/history.
+        assert_eq!(read_region_samples(&core, track, region, frames), before);
+        let history: serde_json::Value =
+            serde_json::from_str(&core.region_processing_history_json(track, region))
+                .expect("history JSON");
+        assert_eq!(history["steps"].as_array().map_or(0, Vec::len), 1);
+        assert!(core.preview_region_processing_chain(track, region));
+        assert_eq!(read_region_samples(&core, track, region, frames), before);
+        // Dry preview renders the source and also leaves the chain intact.
+        let dry: serde_json::Value =
+            serde_json::from_str(&core.preview_region_source_diagnostic_json(track, region))
+                .expect("dry preview JSON");
+        assert_eq!(dry["ok"], true);
+        assert_eq!(dry["operation"], "preview_region_source");
+        assert_eq!(read_region_samples(&core, track, region, frames), before);
+        // Refusals mirror the apply path: an empty chain cannot audition.
+        assert!(core.clear_region_processing(track, region));
+        let missing: serde_json::Value =
+            serde_json::from_str(&core.preview_region_processing_chain_diagnostic_json(track, region))
+                .expect("empty chain preview JSON");
+        assert_eq!(missing["ok"], false);
+        assert_eq!(missing["code"], "no_enabled_processing_steps");
+        assert!(core.preview_region_source(track, region));
+        let _ = std::fs::remove_dir_all(&directory);
+    }

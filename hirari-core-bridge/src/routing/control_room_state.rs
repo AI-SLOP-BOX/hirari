@@ -28,6 +28,10 @@ pub struct ControlRoomState {
     pub talkback_gain: f32,
     #[serde(default)]
     pub talkback_input_channel: u32,
+    /// User monitor level applied before DIM on the active monitor output
+    /// (0..=4 linear, 1.0 = unity).
+    #[serde(default = "default_monitor_level")]
+    pub monitor_level: f32,
     pub cue_gain_db: f32,
     pub reference_track: Option<String>,
     pub reference_enabled: bool,
@@ -48,6 +52,7 @@ impl Default for ControlRoomState {
             talkback: false,
             talkback_gain: 1.0,
             talkback_input_channel: 0,
+            monitor_level: 1.0,
             cue_gain_db: 0.0,
             reference_track: None,
             reference_enabled: false,
@@ -57,6 +62,7 @@ impl Default for ControlRoomState {
     }
 }
 fn default_monitor_output_gains() -> Vec<f32> { vec![1.0] }
+fn default_monitor_level() -> f32 { 1.0 }
 fn default_monitor_output_enabled() -> Vec<bool> { vec![true] }
 impl ControlRoomState {
     pub fn validate(&self) -> bool {
@@ -80,6 +86,8 @@ impl ControlRoomState {
             && self.talkback_gain.is_finite()
             && (0.0..=4.0).contains(&self.talkback_gain)
             && self.talkback_input_channel < 32
+            && self.monitor_level.is_finite()
+            && (0.0..=4.0).contains(&self.monitor_level)
             && self.cue_gain_db.is_finite()
             && (-120.0..=24.0).contains(&self.cue_gain_db)
             && self
@@ -290,12 +298,21 @@ impl ControlRoomState {
         self.reference_enabled = enabled;
         true
     }
-    pub fn effective_monitor_gain(&self) -> f32 {
-        if self.dim {
-            10.0f32.powf(self.dim_db / 20.0)
-        } else {
-            1.0
+    pub fn set_monitor_level(&mut self, level: f32) -> bool {
+        if !level.is_finite() || !(0.0..=4.0).contains(&level) {
+            return false;
         }
+        self.monitor_level = level;
+        true
+    }
+    pub fn effective_monitor_gain(&self) -> f32 {
+        let level = self.monitor_level.clamp(0.0, 4.0);
+        level
+            * if self.dim {
+                10.0f32.powf(self.dim_db / 20.0)
+            } else {
+                1.0
+            }
     }
     pub fn effective_talkback_gain(&self) -> f32 {
         if self.talkback {
