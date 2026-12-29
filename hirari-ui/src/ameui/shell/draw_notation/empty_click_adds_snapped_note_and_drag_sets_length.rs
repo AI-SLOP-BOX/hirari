@@ -369,9 +369,9 @@
             .unwrap();
         let mut lines = pdf[xref_pos..].split(|byte| *byte == b'\n');
         assert_eq!(lines.next(), Some(b"xref".as_slice()));
-        assert_eq!(lines.next(), Some(b"0 7".as_slice()));
+        assert_eq!(lines.next(), Some(b"0 8".as_slice()));
         assert!(lines.next().expect("free entry").ends_with(b"f "));
-        for object in 1..=6usize {
+        for object in 1..=7usize {
             let line = lines.next().expect("xref entry");
             let offset: usize = std::str::from_utf8(&line[..10])
                 .unwrap()

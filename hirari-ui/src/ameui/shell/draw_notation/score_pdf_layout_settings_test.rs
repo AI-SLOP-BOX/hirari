@@ -57,3 +57,55 @@
         notation_pdf_systems_set_override(saved_override);
         NOTATION_VIEW.with(|cell| *cell.borrow_mut() = saved);
     }
+
+    #[test]
+    fn score_pdf_publication_title_and_page_numbers() {
+        let rgba = [255u8, 0, 0, 255];
+        let raster = score_pdf_bytes_systems_paper_with_title(
+            &[vec![(1u32, 1u32, &rgba[..])], vec![(1u32, 1u32, &rgba[..])]],
+            (842, 595),
+            "My (Song)",
+        )
+        .expect("raster publication PDF");
+        let rcontains = |needle: &[u8]| raster.windows(needle.len()).any(|w| w == needle);
+        assert!(rcontains(b"/Font << /F1"));
+        assert!(rcontains(b"/BaseFont /Helvetica"));
+        assert!(rcontains(b"(My \\(Song\\))"), "escaped title");
+        assert!(rcontains(b"(Page 1 / 2)"), "first page footer");
+        assert!(rcontains(b"(Page 2 / 2)"), "last page footer");
+        assert!(rcontains(b"/Title (My \\(Song\\))"), "info title");
+        assert!(rcontains(b"/Kids [3 0 R 6 0 R]"), "page ids stay stable");
+
+        let single = score_pdf_bytes_multi_paper_with_title(
+            &[(1u32, 1u32, &rgba[..])],
+            (595, 842),
+            "Score Draft",
+        )
+        .expect("single-page publication PDF");
+        let scontains = |needle: &[u8]| single.windows(needle.len()).any(|w| w == needle);
+        assert!(scontains(b"/BaseFont /Helvetica"));
+        assert!(scontains(b"(Score Draft)"));
+        assert!(scontains(b"(Page 1 / 1)"));
+
+        let mut scene = vello::Scene::new();
+        scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::from_rgba8(255, 0, 0, 255),
+            None,
+            &Rect::new(0.0, 0.0, 10.0, 20.0),
+        );
+        let vector = score_pdf_vector_bytes_paper_with_title(
+            &scene,
+            1280.0,
+            520.0,
+            (842, 595),
+            "Vector (Score)",
+        )
+        .expect("vector publication PDF");
+        let vcontains = |needle: &[u8]| vector.windows(needle.len()).any(|w| w == needle);
+        assert!(vcontains(b"/BaseFont /Helvetica"));
+        assert!(vcontains(b"(Vector \\(Score\\))"));
+        assert!(vcontains(b"(Page 1 / 1)"));
+        assert!(vcontains(b"1.0000 0.0000 0.0000 rg"));
+    }

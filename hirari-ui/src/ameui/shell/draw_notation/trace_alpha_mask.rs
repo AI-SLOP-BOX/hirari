@@ -151,6 +151,14 @@ fn score_pdf_bytes_systems_paper(
     pages: &[Vec<(u32, u32, &[u8])>],
     paper: (u32, u32),
 ) -> Result<Vec<u8>, String> {
+    score_pdf_bytes_systems_paper_with_title(pages, paper, "Hirari score")
+}
+
+fn score_pdf_bytes_systems_paper_with_title(
+    pages: &[Vec<(u32, u32, &[u8])>],
+    paper: (u32, u32),
+    title: &str,
+) -> Result<Vec<u8>, String> {
     if pages.is_empty() {
         return Err("PDF needs at least one page".to_owned());
     }
@@ -191,7 +199,8 @@ fn score_pdf_bytes_systems_paper(
             image_ids,
         });
     }
-    let info_id = next_id;
+    let font_id = next_id;
+    let info_id = next_id + 1;
     let kids = layouts
         .iter()
         .map(|layout| format!("{} 0 R", layout.page_id))
@@ -218,10 +227,17 @@ fn score_pdf_bytes_systems_paper(
                 slot + 1
             ));
         }
+        content.push_str(&score_pdf_page_decoration_ops(
+            page_index,
+            pages.len(),
+            title,
+            page_w_pt,
+            page_h_pt,
+        ));
         objects.push(
             format!(
                 "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_w_pt} {page_h_pt}] \
-/Resources << /XObject << {xobject_dict} >> >> /Contents {} 0 R >>\n",
+/Resources << /XObject << {xobject_dict} >> /Font << /F1 {font_id} 0 R >> >> /Contents {} 0 R >>\n",
                 layout.content_id
             )
             .into_bytes(),
@@ -237,7 +253,14 @@ fn score_pdf_bytes_systems_paper(
             objects.push(image_object.clone());
         }
     }
-    objects.push(b"<< /Producer (Hirari) /Title (Hirari score) >>\n".to_vec());
+    objects.push(SCORE_PDF_FONT_OBJECT.to_vec());
+    objects.push(
+        format!(
+            "<< /Producer (Hirari) /Title ({}) >>\n",
+            score_pdf_escape_text(title)
+        )
+        .into_bytes(),
+    );
     debug_assert_eq!(objects.len(), info_id);
 
     let mut pdf = b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n".to_vec();

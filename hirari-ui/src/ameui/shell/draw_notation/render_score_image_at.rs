@@ -23,6 +23,26 @@ impl HirariAmeApp {
     /// paints, rendered offscreen at 1280x520 logical at 2x (see the
     /// export test) through `ame_ui::render_canvas_offscreen`, then
     /// written with `save_png_rgba`.
+    /// Document title used on printed score PDFs: the saved project's
+    /// file stem (without the dirty marker), else the untitled session
+    /// name, falling back to "Hirari score".
+    fn score_pdf_document_title(&self) -> String {
+        let name = self
+            .project_path
+            .borrow()
+            .as_deref()
+            .and_then(|path| std::path::Path::new(path).file_stem())
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| self.untitled_project_name.get().to_owned());
+        let name = name.trim().trim_end_matches('*').trim().to_owned();
+        if name.is_empty() {
+            "Hirari score".to_owned()
+        } else {
+            name
+        }
+    }
+
     pub(in crate::ameui) fn export_score_png(&self, path: &std::path::Path) -> Result<(), String> {
         let image = self.render_score_image(NOTATION_EXPORT_SCALE)?;
         ame_ui::save_png_rgba(image.width(), image.height(), image.as_raw(), path)
@@ -36,8 +56,12 @@ impl HirariAmeApp {
     pub(in crate::ameui) fn export_score_pdf(&self, path: &std::path::Path) -> Result<(), String> {
         let image = self.render_score_image(NOTATION_PDF_EXPORT_SCALE)?;
         let paper = notation_pdf_paper(notation_view_snapshot().pdf_paper);
-        let bytes =
-            score_pdf_bytes_multi_paper(&[(image.width(), image.height(), image.as_raw())], paper)?;
+        let title = self.score_pdf_document_title();
+        let bytes = score_pdf_bytes_multi_paper_with_title(
+            &[(image.width(), image.height(), image.as_raw())],
+            paper,
+            &title,
+        )?;
         std::fs::write(path, bytes).map_err(|error| format!("PDF write failed: {error}"))
     }
 
@@ -122,7 +146,8 @@ impl HirariAmeApp {
         let per_page = notation_pdf_systems_per_page(paper);
         let pages: Vec<Vec<(u32, u32, &[u8])>> =
             refs.chunks(per_page).map(|chunk| chunk.to_vec()).collect();
-        let bytes = score_pdf_bytes_systems_paper(&pages, paper)?;
+        let title = self.score_pdf_document_title();
+        let bytes = score_pdf_bytes_systems_paper_with_title(&pages, paper, &title)?;
         std::fs::write(path, bytes).map_err(|error| format!("PDF write failed: {error}"))
     }
 
@@ -173,11 +198,13 @@ impl HirariAmeApp {
         path: &std::path::Path,
     ) -> Result<(), String> {
         let scene = self.capture_score_scene()?;
-        let bytes = score_pdf_vector_bytes_paper(
+        let title = self.score_pdf_document_title();
+        let bytes = score_pdf_vector_bytes_paper_with_title(
             &scene,
             f64::from(NOTATION_EXPORT_WIDTH),
             f64::from(NOTATION_EXPORT_HEIGHT),
             notation_pdf_paper(notation_view_snapshot().pdf_paper),
+            &title,
         )?;
         std::fs::write(path, bytes).map_err(|error| format!("PDF write failed: {error}"))
     }
@@ -261,7 +288,8 @@ impl HirariAmeApp {
                     f64::from(paper.1),
                 )?);
         }
-        let bytes = assemble_vector_pdf_pages(&pages, paper);
+        let title = self.score_pdf_document_title();
+        let bytes = assemble_vector_pdf_pages_with_title(&pages, paper, &title);
         std::fs::write(path, bytes).map_err(|error| format!("PDF write failed: {error}"))
     }
 

@@ -191,9 +191,20 @@ fn score_pdf_vector_bytes_paper(
     canvas_h: f64,
     paper: (u32, u32),
 ) -> Result<Vec<u8>, String> {
-    Ok(assemble_vector_pdf(
-        &[decode_vector_page(scene, canvas_w, canvas_h, paper)?],
+    score_pdf_vector_bytes_paper_with_title(scene, canvas_w, canvas_h, paper, "Hirari score")
+}
+
+fn score_pdf_vector_bytes_paper_with_title(
+    scene: &vello::Scene,
+    canvas_w: f64,
+    canvas_h: f64,
+    paper: (u32, u32),
+    title: &str,
+) -> Result<Vec<u8>, String> {
+    Ok(assemble_vector_pdf_pages_with_title(
+        &[vec![decode_vector_page(scene, canvas_w, canvas_h, paper)?]],
         paper,
+        title,
     ))
 }
 
@@ -316,6 +327,14 @@ fn assemble_vector_pdf(pages: &[VectorPageContent], paper: (u32, u32)) -> Vec<u8
 /// decoded systems; per-system content is concatenated with
 /// image/ExtGState names rebased onto the page namespace.
 fn assemble_vector_pdf_pages(pages: &[Vec<VectorPageContent>], paper: (u32, u32)) -> Vec<u8> {
+    assemble_vector_pdf_pages_with_title(pages, paper, "Hirari score")
+}
+
+fn assemble_vector_pdf_pages_with_title(
+    pages: &[Vec<VectorPageContent>],
+    paper: (u32, u32),
+    title: &str,
+) -> Vec<u8> {
     let (page_w_pt, page_h_pt) = paper;
     // Object layout: 1 catalog, 2 pages, then per page (page,
     // content, image (+smask) objects, ExtGState), info last.
@@ -361,7 +380,8 @@ fn assemble_vector_pdf_pages(pages: &[Vec<VectorPageContent>], paper: (u32, u32)
             gs_ids,
         });
     }
-    let info_id = next_id;
+    let font_id = next_id;
+    let info_id = next_id + 1;
     let kids = layouts
         .iter()
         .map(|layout| format!("{} 0 R", layout.page_id))
@@ -372,7 +392,7 @@ fn assemble_vector_pdf_pages(pages: &[Vec<VectorPageContent>], paper: (u32, u32)
         b"<< /Type /Catalog /Pages 2 0 R >>\n".to_vec(),
         format!("<< /Type /Pages /Kids [{kids}] /Count {} >>\n", pages.len()).into_bytes(),
     ];
-    for (page, layout) in pages.iter().zip(&layouts) {
+    for (page_index, (page, layout)) in pages.iter().zip(&layouts).enumerate() {
         let xobject_dict = layout
             .image_ids
             .iter()
@@ -409,6 +429,7 @@ fn assemble_vector_pdf_pages(pages: &[Vec<VectorPageContent>], paper: (u32, u32)
                 resources.push_str(&format!("/Pattern << {pattern_dict}>> "));
             }
         }
+        resources.push_str(&format!("/Font << /F1 {font_id} 0 R >> "));
         resources.push_str(">>");
         objects.push(
             format!(
@@ -452,6 +473,13 @@ fn assemble_vector_pdf_pages(pages: &[Vec<VectorPageContent>], paper: (u32, u32)
                 pattern_base += system.patterns.len();
             }
         }
+        merged_content.push_str(&score_pdf_page_decoration_ops(
+            page_index,
+            pages.len(),
+            title,
+            page_w_pt,
+            page_h_pt,
+        ));
         objects.push(
             format!(
                 "<< /Length {} >>\nstream\n{}endstream\n",
@@ -499,7 +527,14 @@ fn assemble_vector_pdf_pages(pages: &[Vec<VectorPageContent>], paper: (u32, u32)
             }
         }
     }
-    objects.push(b"<< /Producer (Hirari) /Title (Hirari score vector) >>\n".to_vec());
+    objects.push(SCORE_PDF_FONT_OBJECT.to_vec());
+    objects.push(
+        format!(
+            "<< /Producer (Hirari) /Title ({}) >>\n",
+            score_pdf_escape_text(title)
+        )
+        .into_bytes(),
+    );
     debug_assert_eq!(objects.len(), info_id);
 
     let mut pdf = b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n".to_vec();

@@ -9,5 +9,6 @@ include!("draw_notation/notation_geometry.rs");
 include!("draw_notation/paint_notation_rest.rs");
 include!("draw_notation/notation_fingering_position.rs");
 include!("draw_notation/notation_pdf_system_windows.rs");
+include!("draw_notation/score_pdf_publication.rs");
 include!("draw_notation/trace_alpha_mask.rs");
 include!("draw_notation/register_gradient_pattern.rs");

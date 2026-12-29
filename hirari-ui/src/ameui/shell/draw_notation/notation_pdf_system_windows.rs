@@ -306,6 +306,14 @@ fn score_pdf_bytes_multi_paper(
     images: &[(u32, u32, &[u8])],
     paper: (u32, u32),
 ) -> Result<Vec<u8>, String> {
+    score_pdf_bytes_multi_paper_with_title(images, paper, "Hirari score")
+}
+
+fn score_pdf_bytes_multi_paper_with_title(
+    images: &[(u32, u32, &[u8])],
+    paper: (u32, u32),
+    title: &str,
+) -> Result<Vec<u8>, String> {
     let (page_w_pt, page_h_pt) = paper;
     if images.is_empty() {
         return Err("PDF needs at least one page".to_owned());
@@ -325,8 +333,16 @@ fn score_pdf_bytes_multi_paper(
     let disp_h = disp_w / aspect;
     let content_x = (f64::from(page_w_pt) - disp_w) / 2.0;
     let content_y = (f64::from(page_h_pt) - disp_h) / 2.0;
-    let content =
+    let mut content =
         format!("q\n{disp_w:.2} 0 0 {disp_h:.2} {content_x:.2} {content_y:.2} cm\n/Im1 Do\nQ\n");
+    let font_id = 3 + images.len() * 3;
+    content.push_str(&score_pdf_page_decoration_ops(
+        0,
+        images.len(),
+        title,
+        page_w_pt,
+        page_h_pt,
+    ));
     let kids = (0..images.len())
         .map(|i| format!("{} 0 R", 3 + i * 3))
         .collect::<Vec<_>>()
@@ -346,7 +362,7 @@ fn score_pdf_bytes_multi_paper(
         objects.push(
             format!(
                 "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_w_pt} {page_h_pt}] \
-/Resources << /XObject << /Im1 {image_id} 0 R >> >> /Contents {contents_id} 0 R >>\n"
+/Resources << /XObject << /Im1 {image_id} 0 R >> /Font << /F1 {font_id} 0 R >> >> /Contents {contents_id} 0 R >>\n"
             )
             .into_bytes(),
         );
@@ -359,7 +375,14 @@ fn score_pdf_bytes_multi_paper(
             .into_bytes(),
         );
     }
-    objects.push(b"<< /Producer (Hirari) /Title (Hirari score) >>\n".to_vec());
+    objects.push(SCORE_PDF_FONT_OBJECT.to_vec());
+    objects.push(
+        format!(
+            "<< /Producer (Hirari) /Title ({}) >>\n",
+            score_pdf_escape_text(title)
+        )
+        .into_bytes(),
+    );
     let info_id = objects.len();
 
     let mut pdf = b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n".to_vec();
