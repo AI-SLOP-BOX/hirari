@@ -365,6 +365,69 @@ impl HirariAmeApp {
                         diff_status.set(format!("MIXER SNAPSHOT DIFF FAILED: {code}"));
                     }
                 });
+            let prev_button = if index > 0 {
+                let prev_core = self.core.clone();
+                let prev_status = self.status.clone();
+                let prev_index = index - 1;
+                let button = ButtonView::new("DIFF PREV")
+                    .small()
+                    .secondary()
+                    .action_id(format!("mixer.snapshot.diff_prev.{index}"))
+                    .tooltip("Compare this snapshot with the previous snapshot")
+                    .on_press(move |_| {
+                        let Some(core) = &prev_core else {
+                            prev_status
+                                .set("MIXER SNAPSHOT FAILED: ENGINE UNAVAILABLE".to_owned());
+                            return;
+                        };
+                        let response = core.diff_mix_snapshots_json(prev_index, index);
+                        let parsed: serde_json::Value =
+                            serde_json::from_str(&response).unwrap_or(serde_json::Value::Null);
+                        if parsed["ok"].as_bool().unwrap_or(false) {
+                            let changed = parsed["diff"]
+                                .as_array()
+                                .map(|entries| entries.len())
+                                .unwrap_or(0);
+                            if changed == 0 {
+                                prev_status.set(format!(
+                                    "MIXER SNAPSHOT {prev_index}→{index} IDENTICAL"
+                                ));
+                            } else {
+                                let labels: Vec<String> = parsed["diff"]
+                                    .as_array()
+                                    .map(|entries| {
+                                        entries
+                                            .iter()
+                                            .take(3)
+                                            .filter_map(|entry| {
+                                                entry
+                                                    .as_array()
+                                                    .and_then(|pair| pair.first())
+                                                    .and_then(|id| id.as_u64())
+                                                    .map(|id| {
+                                                        mix_snapshot_slot_label(id as u32)
+                                                    })
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                prev_status.set(format!(
+                                    "MIXER SNAPSHOT {prev_index}→{index} DIFF: {changed} CHANGED · {}",
+                                    labels.join(", ")
+                                ));
+                            }
+                        } else {
+                            let code = parsed["code"]
+                                .as_str()
+                                .unwrap_or("failed")
+                                .to_ascii_uppercase();
+                            prev_status.set(format!("MIXER SNAPSHOT DIFF FAILED: {code}"));
+                        }
+                    });
+                Some(button)
+            } else {
+                None
+            };
             let delete_core = self.core.clone();
             let delete_snapshots = self.mixer_snapshots.clone();
             let delete_status = self.status.clone();
@@ -387,14 +450,20 @@ impl HirariAmeApp {
                     let _ =
                         delete_mix_snapshot_state(core, &delete_snapshots, &delete_status, index);
                 });
-            rows.push(View::HStack(vec![
+            let mut row = vec![
                 View::Text(name.clone()).font_size(12),
                 View::Caption("engine".to_owned()),
                 View::Spacer,
+            ];
+            if let Some(prev_button) = prev_button {
+                row.push(View::from(prev_button).frame(Some(66), Some(24)));
+            }
+            row.extend([
                 View::from(diff_button).frame(Some(46), Some(24)),
                 View::from(restore_button).frame(Some(74), Some(24)),
                 View::from(delete_button).frame(Some(22), Some(24)),
-            ]));
+            ]);
+            rows.push(View::HStack(row));
         }
         let capture_core = self.core.clone();
         let capture_tracks = self.tracks.clone();
@@ -420,12 +489,35 @@ impl HirariAmeApp {
                     &capture_status,
                 );
             });
-        let mut body = vec![View::HStack(vec![
+        let clear_core = self.core.clone();
+        let clear_snapshots = self.mixer_snapshots.clone();
+        let clear_status = self.status.clone();
+        let clear_button = ButtonView::new("CLEAR ALL")
+            .small()
+            .secondary()
+            .action_id("mixer.snapshot.clear_all")
+            .tooltip("Remove every mixer snapshot from the project")
+            .on_press(move |_| {
+                let Some(core) = &clear_core else {
+                    clear_status.set("MIXER SNAPSHOT FAILED: ENGINE UNAVAILABLE".to_owned());
+                    return;
+                };
+                core.clear_mix_snapshots();
+                clear_snapshots.set(Vec::new());
+                clear_status.set("MIXER SNAPSHOTS CLEARED".to_owned());
+            });
+        let mut header = vec![
             icon("save"),
-            View::Text("MIXER SNAPSHOTS".to_owned()).font_size(14).weight(ame_ui::view::TextWeight::Bold),
+            View::Text("MIXER SNAPSHOTS".to_owned())
+                .font_size(14)
+                .weight(ame_ui::view::TextWeight::Bold),
             View::Spacer,
-            View::from(capture_button).frame(Some(78), Some(24)),
-        ])];
+        ];
+        if !snapshot_names.is_empty() {
+            header.push(View::from(clear_button).frame(Some(72), Some(24)));
+        }
+        header.push(View::from(capture_button).frame(Some(78), Some(24)));
+        let mut body = vec![View::HStack(header)];
         if snapshot_names.is_empty() {
             body.push(View::Caption(
                 "No mixer snapshots. Capture the desk before a rough balance so you can return to it."
@@ -438,292 +530,4 @@ impl HirariAmeApp {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn delete_then_restore_applies_the_remaining_snapshot() {
-        std::thread::Builder::new()
-            .stack_size(8 * 1024 * 1024)
-            .spawn(|| {
-                let context = ame_ui::app::StateContext::default();
-                let app = create_app(&context, None, None);
-                let core = app.core.clone().expect("headless core must exist");
-                app.show_genesis.set(false);
-                app.workspace_screen.set("MASTER".to_owned());
-                app.show_snapshots.set(true);
-                // The spectrum panel defaults on and would push the
-                // snapshots card below the test viewport fold.
-                app.show_spectrum.set(false);
-                let track = core.add_audio_track();
-                assert_ne!(track, 0);
-
-                let fader_of = |app: &HirariAmeApp| {
-                    app.tracks
-                        .get()
-                        .iter()
-                        .find(|item| item.id == track)
-                        .map(|item| item.volume)
-                        .expect("track must be mirrored")
-                };
-                let capture_at = |harness: &mut ame_ui::testing::UiTestHarness<HirariAmeApp>,
-                                  volume: f32| {
-                    core.set_track_fader(track, volume);
-                    harness.app().refresh_arrange_state(&core);
-                    assert!(
-                        (fader_of(harness.app()) - volume).abs() < 0.01,
-                        "mirror must carry fader {volume}"
-                    );
-                    let _ = harness.refresh();
-                    let capture = harness
-                        .find_button_by_action("mixer.snapshot.capture")
-                        .expect("capture button must paint");
-                    // The click may error rebuilding the retained layout
-                    // with the new row inserted (same pattern as the
-                    // markers card tests); assert the result instead.
-                    let _ = harness.click_button(capture);
-                    let _ = harness.refresh();
-                };
-
-                let mut harness = ame_ui::testing::UiTestHarness::new(
-                    app,
-                    ame_ui::app::Viewport {
-                        width: 1240,
-                        height: 1400,
-                    },
-                )
-                .unwrap();
-
-                // Capture A (fader 0.3), then B (fader 0.75).
-                capture_at(&mut harness, 0.3);
-                capture_at(&mut harness, 0.75);
-                let names: Vec<String> = harness
-                    .app()
-                    .mixer_snapshots
-                    .get()
-                    .iter()
-                    .map(|(name, _)| name.clone())
-                    .collect();
-                assert_eq!(
-                    names.len(),
-                    2,
-                    "two captures must mirror two rows: {names:?}"
-                );
-
-                // Delete A (row 0) through its button.
-                let delete = harness
-                    .find_button_by_action("mixer.snapshot.delete.0")
-                    .expect("delete button must paint on row A");
-                let _ = harness.click_button(delete);
-                let _ = harness.refresh();
-                let remaining: Vec<String> = harness
-                    .app()
-                    .mixer_snapshots
-                    .get()
-                    .iter()
-                    .map(|(name, _)| name.clone())
-                    .collect();
-                assert_eq!(remaining, vec![names[1].clone()], "only B's row may remain");
-                let catalog = core.mix_snapshot_catalog_json();
-                assert!(
-                    catalog.contains(&names[1]) && !catalog.contains(&names[0]),
-                    "the engine store must drop A as well: {catalog}"
-                );
-
-                // Move the desk away, then restore the remaining row.
-                // It must apply B (0.75); applying A's 0.3 would mean
-                // the local delete desynced the list from the engine.
-                core.set_track_fader(track, 0.1);
-                harness.app().refresh_arrange_state(&core);
-                let _ = harness.refresh();
-                let restore = harness
-                    .find_button_by_action("mixer.snapshot.restore.0")
-                    .expect("restore button must paint on the remaining row");
-                let _ = harness.click_button(restore);
-                let _ = harness.refresh();
-                let applied = fader_of(harness.app());
-                assert!(
-                    (applied - 0.75).abs() < 0.01,
-                    "restore after delete must apply B's fader 0.75, got {applied}"
-                );
-            })
-            .unwrap()
-            .join()
-            .unwrap();
-    }
-
-    #[test]
-    fn snapshot_recall_name_parses_only_ok_named_envelopes() {
-        assert_eq!(
-            mix_snapshot_name_from_recall(r#"{"ok":true,"index":0,"name":"SNAP 01"}"#).as_deref(),
-            Some("SNAP 01")
-        );
-        // Refusals and malformed envelopes end the store-order probe.
-        assert_eq!(
-            mix_snapshot_name_from_recall(r#"{"ok":false,"code":"snapshot_not_found"}"#),
-            None
-        );
-        assert_eq!(mix_snapshot_name_from_recall(r#"{"ok":true}"#), None);
-        assert_eq!(mix_snapshot_name_from_recall("not json"), None);
-        assert_eq!(mix_snapshot_name_from_recall(""), None);
-    }
-
-    #[test]
-    fn next_snapshot_name_never_reuses_a_live_name() {
-        assert_eq!(next_mix_snapshot_name(&[]), "SNAP 01");
-        assert_eq!(
-            next_mix_snapshot_name(&["SNAP 01".to_owned(), "SNAP 02".to_owned()]),
-            "SNAP 03"
-        );
-        // Delete-then-capture: the count alone would reuse SNAP 02 and
-        // overwrite the surviving snapshot in place.
-        assert_eq!(next_mix_snapshot_name(&["SNAP 02".to_owned()]), "SNAP 03");
-        // The engine dedups case-insensitively, so the check must too.
-        assert_eq!(next_mix_snapshot_name(&["snap 01".to_owned()]), "SNAP 02");
-    }
-
-    #[test]
-    fn engine_only_snapshot_paints_and_restores_after_mirror_loss() {
-        std::thread::Builder::new()
-            .stack_size(8 * 1024 * 1024)
-            .spawn(|| {
-                let context = ame_ui::app::StateContext::default();
-                let app = create_app(&context, None, None);
-                let core = app.core.clone().expect("headless core must exist");
-                app.show_genesis.set(false);
-                app.workspace_screen.set("MASTER".to_owned());
-                app.show_snapshots.set(true);
-                // The spectrum panel defaults on and would push the
-                // snapshots card below the test viewport fold.
-                app.show_spectrum.set(false);
-                let track = core.add_audio_track();
-                assert_ne!(track, 0);
-
-                let fader_of = |app: &HirariAmeApp| {
-                    app.tracks
-                        .get()
-                        .iter()
-                        .find(|item| item.id == track)
-                        .map(|item| item.volume)
-                        .expect("track must be mirrored")
-                };
-
-                let mut harness = ame_ui::testing::UiTestHarness::new(
-                    app,
-                    ame_ui::app::Viewport {
-                        width: 1240,
-                        height: 1400,
-                    },
-                )
-                .unwrap();
-
-                // Capture SNAP 01 at fader 0.3 through the card button.
-                core.set_track_fader(track, 0.3);
-                harness.app().refresh_arrange_state(&core);
-                let _ = harness.refresh();
-                let capture = harness
-                    .find_button_by_action("mixer.snapshot.capture")
-                    .expect("capture button must paint");
-                // The click may error rebuilding the retained layout
-                // with the new row inserted (same pattern as the
-                // delete/restore test above); assert the result instead.
-                let _ = harness.click_button(capture);
-                let _ = harness.refresh();
-                assert_eq!(
-                    mix_snapshot_store_order_names(&core),
-                    vec!["SNAP 01".to_owned()]
-                );
-
-                // Simulate a UI restart/reload: the session mirror is
-                // gone, but the engine store still holds the snapshot.
-                harness.app().mixer_snapshots.set(Vec::new());
-                core.set_track_fader(track, 0.9);
-                harness.app().refresh_arrange_state(&core);
-                let _ = harness.refresh();
-                let restore = harness
-                    .find_button_by_action("mixer.snapshot.restore.0")
-                    .expect("engine-only snapshot must paint a restore row");
-                let _ = harness.click_button(restore);
-                let _ = harness.refresh();
-                let applied = fader_of(harness.app());
-                assert!(
-                    (applied - 0.3).abs() < 0.01,
-                    "restore must apply the engine-only snapshot's fader 0.3, got {applied}"
-                );
-
-                // Capturing again must not reuse SNAP 01 (which would
-                // overwrite it in place): the engine name derives from
-                // the store, not the empty mirror.
-                let capture = harness
-                    .find_button_by_action("mixer.snapshot.capture")
-                    .expect("capture button must still paint");
-                let _ = harness.click_button(capture);
-                let _ = harness.refresh();
-                assert_eq!(
-                    mix_snapshot_store_order_names(&core),
-                    vec!["SNAP 01".to_owned(), "SNAP 02".to_owned()]
-                );
-            })
-            .unwrap()
-            .join()
-            .unwrap();
-    }
-    #[test]
-    fn snapshot_diff_button_compares_the_snapshot_against_the_live_desk() {
-        std::thread::Builder::new()
-            .stack_size(8 * 1024 * 1024)
-            .spawn(|| {
-                let context = ame_ui::app::StateContext::default();
-                let app = create_app(&context, None, None);
-                let core = app.core.clone().expect("headless core must exist");
-                app.show_genesis.set(false);
-                app.workspace_screen.set("MASTER".to_owned());
-                app.show_snapshots.set(true);
-                app.show_spectrum.set(false);
-                let track = core.add_audio_track();
-                assert_ne!(track, 0);
-                let mut harness = ame_ui::testing::UiTestHarness::new(
-                    app,
-                    ame_ui::app::Viewport {
-                        width: 1240,
-                        height: 1400,
-                    },
-                )
-                .unwrap();
-                core.set_track_fader(track, 0.3);
-                harness.app().refresh_arrange_state(&core);
-                let _ = harness.refresh();
-                let capture = harness
-                    .find_button_by_action("mixer.snapshot.capture")
-                    .expect("capture button must paint");
-                let _ = harness.click_button(capture);
-                let _ = harness.refresh();
-                let diff = harness
-                    .find_button_by_action("mixer.snapshot.diff.0")
-                    .expect("diff button must paint");
-                let _ = harness.click_button(diff);
-                let _ = harness.refresh();
-                assert_eq!(
-                    harness.app().status.get(),
-                    format!("MIXER SNAPSHOT 0 MATCHES LIVE DESK"),
-                    "unchanged desk must compare clean"
-                );
-                core.set_track_fader(track, 0.9);
-                harness.app().refresh_arrange_state(&core);
-                let _ = harness.refresh();
-                let diff = harness
-                    .find_button_by_action("mixer.snapshot.diff.0")
-                    .expect("diff button must still paint");
-                let _ = harness.click_button(diff);
-                let _ = harness.refresh();
-                assert_eq!(
-                    harness.app().status.get(),
-                    format!("MIXER SNAPSHOT 0 DIFF: 1 CHANGED · T{track} VOL")
-                );
-            })
-            .unwrap()
-            .join()
-            .unwrap();
-    }
-}
+include!("mixer_snapshots_tests.rs");
