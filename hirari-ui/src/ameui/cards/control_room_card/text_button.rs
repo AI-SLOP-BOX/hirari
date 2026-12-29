@@ -444,6 +444,8 @@ impl HirariAmeApp {
             let mut speaker_views = vec![View::HStack(vec![
                 icon("headphones"),
                 View::Text("CTRL ROOM".to_owned()),
+                View::Spacer,
+                self.window_detach_button("control-room", "DETACH"),
             ])];
             speaker_views.push(View::HStack(vec![
                 dim_checkbox.into(),

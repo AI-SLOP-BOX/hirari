@@ -56,6 +56,11 @@
             workspace_item("workspace.plugins", "Browse  Ctrl+Alt+5", "PLUGINS"),
             workspace_item("workspace.master", "Master  Ctrl+Alt+6", "MASTER"),
             workspace_item("workspace.project", "Session  Ctrl+Alt+7", "PROJECT"),
+            Item::separator(),
+            item("window.detach.midi", "Detached MIDI Editor"),
+            item("window.detach.score", "Detached Score"),
+            item("window.detach.control_room", "Detached Control Room"),
+            item("window.detach.tempo_map", "Detached Tempo & Meter"),
         ];
         let help = vec![
             item("help.shortcuts", "Keyboard Shortcuts…"),

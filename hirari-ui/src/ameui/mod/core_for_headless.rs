@@ -384,6 +384,7 @@ pub fn create_app(
         ara_editor_parent_published: false,
         ara_editor_content_scale_published: 0.0,
         editor_content_scale: 0.0,
+        window_manager: std::cell::RefCell::new(None),
         plugin_parameter_page: context.state(None),
         plugin_parameter_query: context.state(String::new()),
         selected_note: context.state(None),

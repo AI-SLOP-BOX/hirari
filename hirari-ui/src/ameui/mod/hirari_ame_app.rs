@@ -427,6 +427,7 @@ pub struct HirariAmeApp {
     ///delivered yet — the poll seeds it once from the native window, after which the hook is authoritative and the window is no longer
     ///polled per tick).
     editor_content_scale: f64,
+    window_manager: std::cell::RefCell<Option<ame_ui::app::WindowManager>>,
     ///Parameter page for the last explicitly paged track and insert.
     plugin_parameter_page: State<Option<(u32, u32, usize)>>,
     plugin_parameter_query: State<String>,
@@ -794,7 +795,6 @@ pub struct HirariAmeApp {
     ///Go to Position modal: bar.beat.tick text field visibility and draft.
     goto_position_open: State<bool>,
     goto_position_text: State<String>,
-    ///About modal visibility (`help.about`). Separate from `close_confirm`: that cell's overlay is the close-specific save/discard prompt,
-    ///so it cannot generalize to About.
+    ///About modal visibility (`help.about`), separate from `close_confirm`.
     about_open: State<bool>,
 }

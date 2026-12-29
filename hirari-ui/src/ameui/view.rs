@@ -7,3 +7,4 @@ include!("view/piano_window_fit_button.rs");
 include!("view/piano_card_assembly.rs");
 include!("view/compact_width_layout.rs");
 include!("view/audio_page_helpers.rs");
+include!("view/detached_windows.rs");

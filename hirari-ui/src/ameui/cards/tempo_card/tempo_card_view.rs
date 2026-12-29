@@ -443,6 +443,7 @@ impl HirariAmeApp {
                 icon("meter"),
                 View::Text("TEMPO".to_owned()).font_size(13).weight(ame_ui::view::TextWeight::Bold),
                 View::Spacer,
+                self.window_detach_button("tempo-map", "DETACH"),
                 View::Caption(format!("{:.1} BPM", self.tempo.get())),
             ]),
             // The tempo map itself: nodes, ramp/step segments and the

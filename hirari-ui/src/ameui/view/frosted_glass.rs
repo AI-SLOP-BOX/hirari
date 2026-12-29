@@ -674,6 +674,8 @@ include!("on_shortcut_ctrl_alt.rs");
 
 impl App for HirariAmeApp {
     fn window_config(&self) -> WindowConfig { self.__app_window_config() }
+    fn window_config_for(&self, key: &str) -> WindowConfig { self.__app_window_config_for(key) }
+    fn window_view_with_state(&mut self, key: &str, state: &mut ame_ui::app::ViewStateStore) -> View { self.__app_window_view_with_state(key, state) }
     fn exit_requested(&self) -> bool { self.__app_exit_requested() }
     fn on_close_requested(&mut self) -> bool { self.__app_on_close_requested() }
     fn full_bleed_layout(&self) -> bool { self.__app_full_bleed_layout() }

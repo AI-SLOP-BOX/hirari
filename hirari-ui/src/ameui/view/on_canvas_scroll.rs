@@ -129,6 +129,12 @@ impl HirariAmeApp {
 
 
     fn __app_view(&mut self) -> View {
+        #[cfg(test)]
+        if let Ok(key) = std::env::var("HIRARI_SHOT_DETACHED_VIEW") {
+            if let Some(view) = self.detached_window_view(&key) {
+                return view;
+            }
+        }
         // While a load worker owns the Core, skip building the whole
         // workspace: describe() would read Core state mid-hydration
         // every frame for a tree the overlay immediately covers. The

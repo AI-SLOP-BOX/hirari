@@ -8,6 +8,9 @@ impl HirariAmeApp {
         value: &Option<ame_ui::event::ActionValue>,
     ) {
 
+    if self.handle_detached_window_action(action_id) {
+        return;
+    }
     if matches!(action_id, "spotlight.query") {
                         if let Some(ame_ui::event::ActionValue::Text(query)) = value {
                             self.run_first_spotlight_match(query);

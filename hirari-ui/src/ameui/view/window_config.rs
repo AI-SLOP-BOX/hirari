@@ -127,9 +127,10 @@ impl HirariAmeApp {
     }
 
 
-    fn __app_on_window_manager_ready(&mut self, _manager: ame_ui::app::WindowManager) {
-        // The native window is registered by now: capture its handle
-        // for ARA/VST3 editor-view attach (diagnostics card).
+    fn __app_on_window_manager_ready(&mut self, manager: ame_ui::app::WindowManager) {
+        // Keep the managed-window handle for detached editor windows and
+        // capture the primary window handle for ARA/VST3 editor attach.
+        *self.window_manager.borrow_mut() = Some(manager);
         self.refresh_ara_editor_parent();
     }
 

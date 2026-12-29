@@ -481,6 +481,7 @@ View::Card(vec![View::VStack(vec![
                         // trailing buttons to unreadable stubs.
                         View::HStack(vec![
                             View::Spacer,
+                            self.window_detach_button("score", "DETACH SCORE"),
                             View::from(paper_button).frame(Some(84), Some(30)),
                             View::from(systems_button).frame(Some(64), Some(30)),
                             View::from(justify_button).frame(Some(84), Some(30)),

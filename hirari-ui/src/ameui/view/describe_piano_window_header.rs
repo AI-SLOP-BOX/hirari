@@ -105,6 +105,7 @@
                 zoom_button.into(),
                 zoom_in.into(),
                 fit_button.into(),
+                self.window_detach_button("midi-editor", "DETACH MIDI"),
                 View::Spacer,
             ])
         };
