@@ -118,6 +118,9 @@
         if modifiers.control || modifiers.alt || modifiers.super_key {
             return false;
         }
+        if self.piano_step_input_key(key, modifiers) {
+            return true;
+        }
         if matches!(key, "Named(Delete)" | "Named(Backspace)")
             && modifiers.shift
             && self.workspace_screen.get() == "ARRANGE"

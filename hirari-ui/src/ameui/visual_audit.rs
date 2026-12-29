@@ -138,6 +138,9 @@ mod tests {
                     app.show_midi.set(false);
                     app.show_midi_modifiers.set(true);
                 }
+                if std::env::var("HIRARI_MIDI_SHOT_STEP_INPUT").is_ok() {
+                    crate::ameui::shell::draw_piano::set_piano_step_input(true);
+                }
                 app.piano_track.set(track);
                 app.arrange_snap_division.set(4.0);
                 app.refresh_arrange_state(&core);

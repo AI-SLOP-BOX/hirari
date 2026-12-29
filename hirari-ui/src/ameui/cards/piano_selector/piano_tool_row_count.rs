@@ -57,4 +57,5 @@ mod tests {
     include!("piano_cc_lanes_test.rs");
     include!("piano_duplicate_bar_button.rs");
     include!("piano_quantize_lengths_and_invert_test.rs");
+    include!("piano_step_input_test.rs");
 }

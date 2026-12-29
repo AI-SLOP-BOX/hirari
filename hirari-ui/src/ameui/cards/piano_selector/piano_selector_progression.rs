@@ -446,6 +446,7 @@
             .on_press(move |_| {
                 crate::ameui::shell::draw_piano::toggle_piano_advanced_tools();
             });
+        piano_tool_buttons.push(self.piano_step_input_toggle_button());
         let mut tool_rows: Vec<View> = Vec::new();
         let mut tool_blocks: Vec<View> = Vec::new();
         for (title, buttons) in [
@@ -470,6 +471,9 @@
             });
         }
         tool_rows.push(View::wrap(14, 6, tool_blocks));
+        if let Some(step_row) = self.piano_step_input_toolbar() {
+            tool_rows.push(step_row);
+        }
         // Advanced tools dock as a separate MIDI TOOLS panel beside the
         // roll instead of inflating the roll card into a button wall.
         // The interactive panel is an accordion (one section at a time,
