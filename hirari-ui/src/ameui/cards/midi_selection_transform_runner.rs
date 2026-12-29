@@ -44,6 +44,7 @@ pub(in crate::ameui) enum MidiSelectionTransform {
     SplitAtGrid,
     DivideBy2,
     DivideBy4,
+    DuplicateNextBar,
 }
 
 impl MidiSelectionTransform {
@@ -88,6 +89,7 @@ impl MidiSelectionTransform {
             Self::SplitAtGrid => "edit.midi_transform.split_at_grid",
             Self::DivideBy2 => "edit.midi_transform.divide_by_2",
             Self::DivideBy4 => "edit.midi_transform.divide_by_4",
+            Self::DuplicateNextBar => "edit.midi_transform.duplicate_next_bar",
         }
     }
 
@@ -137,6 +139,7 @@ impl MidiSelectionTransform {
             "edit.midi_transform.split_at_grid" => Self::SplitAtGrid,
             "edit.midi_transform.divide_by_2" => Self::DivideBy2,
             "edit.midi_transform.divide_by_4" => Self::DivideBy4,
+            "edit.midi_transform.duplicate_next_bar" => Self::DuplicateNextBar,
             _ => return None,
         })
     }
@@ -441,6 +444,17 @@ pub(in crate::ameui) fn run_midi_selection_transform(
                 })
             } else {
                 Err("No selected note crosses a grid line")
+            }
+        }
+        MidiSelectionTransform::DuplicateNextBar => {
+            let copied = core.duplicate_selected_notes_to_next_bar(track_id, indexes);
+            if copied > 0 {
+                Ok(MidiSelectionTransformOutcome {
+                    status: format!("{copied} NOTES DUPLICATED TO NEXT BAR"),
+                    clear_selection: false,
+                })
+            } else {
+                Err("Duplicate to next bar needs selected notes on this track")
             }
         }
         MidiSelectionTransform::DivideBy2 | MidiSelectionTransform::DivideBy4 => {

@@ -250,3 +250,47 @@ fn logical_channel_10_preset_sets_note_channels_and_undoes() {
         .unwrap();
 }
 
+#[test]
+fn logical_mirror_60_preset_mirrors_pitches_around_c4_and_undoes() {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let (app, core, track) = seeded_transform_app();
+            let mut harness = ame_ui::testing::UiTestHarness::new(
+                app,
+                ame_ui::app::Viewport {
+                    width: 1600,
+                    height: 2600,
+                },
+            )
+            .unwrap();
+            let mirror = harness
+                .find_button_by_action("piano.logical.mirror_60")
+                .expect("MIRROR 60 preset must paint");
+            assert!(harness.click_button(mirror).unwrap());
+            harness.refresh().unwrap();
+            assert_eq!(
+                harness.app().status.get(),
+                "LOGICAL MIRROR 60: 3 MATCHED · 2 CHANGED"
+            );
+            let mut pitches: Vec<u8> = note_rows(harness.app(), track)
+                .into_iter()
+                .map(|row| row.0)
+                .collect();
+            pitches.sort_unstable();
+            assert_eq!(pitches, vec![56, 58, 60]);
+            core.undo();
+            harness.app().refresh_arrange_state(&core);
+            harness.refresh().unwrap();
+            let mut pitches: Vec<u8> = note_rows(harness.app(), track)
+                .into_iter()
+                .map(|row| row.0)
+                .collect();
+            pitches.sort_unstable();
+            assert_eq!(pitches, vec![60, 62, 64]);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+

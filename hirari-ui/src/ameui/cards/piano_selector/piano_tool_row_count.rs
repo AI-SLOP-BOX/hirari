@@ -55,4 +55,5 @@ mod tests {
     include!("piano_legato_mono_button.rs");
     include!("piano_grid_split_and_divide_test.rs");
     include!("piano_cc_lanes_test.rs");
+    include!("piano_duplicate_bar_button.rs");
 }

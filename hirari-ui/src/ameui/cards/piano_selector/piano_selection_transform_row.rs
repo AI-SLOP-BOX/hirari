@@ -237,6 +237,12 @@
                 "Divide the selected notes into four equal ratchet pieces (one undo entry)",
                 MidiSelectionTransform::DivideBy4,
             ),
+            (
+                "DUP BAR",
+                "piano.duplicate_selection_next_bar",
+                "Duplicate the selected notes one meter bar later (one undo entry)",
+                MidiSelectionTransform::DuplicateNextBar,
+            ),
         ] {
             let transform_core = self.core.clone();
             let transform_notes = self.piano_notes.clone();

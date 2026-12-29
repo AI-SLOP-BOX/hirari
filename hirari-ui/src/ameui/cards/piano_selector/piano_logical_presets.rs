@@ -281,6 +281,31 @@ impl HirariAmeApp {
                 .to_string(),
             ),
             (
+                "MIRROR 60",
+                "piano.logical.mirror_60",
+                "Logical Editor preset: mirrors pitches around C4 (0..120 mapped to 120..0; one undo entry)",
+                serde_json::json!({
+                    "name": "Mirror Around C4",
+                    "filter": {"Condition": {
+                        "target": "MainValue",
+                        "operator": "InsideRange",
+                        "value1": 0,
+                        "value2": 120,
+                    }},
+                    "function": "Transform",
+                    "actions": [{
+                        "target": "MainValue",
+                        "operation": "Mirror",
+                        "parameter1": 60.0,
+                        "parameter2": 0.0,
+                    }],
+                    "cursor_position": 0,
+                    "loop_range": null,
+                    "random_seed": 1,
+                })
+                .to_string(),
+            ),
+            (
                 "VEL EXPAND",
                 "piano.logical.velocity_expand",
                 "Logical Editor preset: expands velocities between 40 and 88 by 40% around 64 (one undo entry)",
