@@ -620,6 +620,7 @@
                 let add_core = self.core.clone();
                 let add_feedback = self.transport_feedback.clone();
                 ButtonView::new(label)
+                    .content(View::Text(label.to_owned()).font_size(11))
                     .action_id(action)
                     .secondary()
                     .tooltip("Append a Direct Offline Processing step to this clip's chain")
@@ -675,6 +676,14 @@
                 "audioedit.dop.add_fade_out",
                 "fade_out",
                 0.01,
+            );
+            let dop_add_phase =
+                add_dop_step("DOP +PHASE", "audioedit.dop.add_phase", "invert_phase", 0.0);
+            let dop_add_swap = add_dop_step(
+                "DOP +SWAP L/R",
+                "audioedit.dop.add_swap",
+                "swap_channels",
+                0.0,
             );
             let dop_apply_core = self.core.clone();
             let dop_apply_feedback = self.transport_feedback.clone();
@@ -766,6 +775,11 @@
                     dop_add_fade_out,
                     dop_apply.into(),
                     dop_clear.into(),
+                ]),
+                View::HStack(vec![
+                    View::Caption("DOP PROCESS".to_owned()),
+                    dop_add_phase,
+                    dop_add_swap,
                 ]),
                 View::HStack(vec![
                     View::Caption("DOP PREVIEW".to_owned()),

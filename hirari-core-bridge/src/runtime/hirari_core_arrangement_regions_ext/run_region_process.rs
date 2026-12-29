@@ -395,6 +395,57 @@ impl HirariCore {
                     outcome.applied += 1;
                     outcome.changed = true;
                 }
+                RegionProcessOp::InvertPhase => {
+                    let peak = interleaved
+                        .iter()
+                        .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+                    if outcome.applied == 0 {
+                        outcome.peak_before = peak;
+                    }
+                    if peak == 0.0 {
+                        continue;
+                    }
+                    for sample in &mut interleaved {
+                        *sample = -*sample;
+                    }
+                    outcome.applied += 1;
+                    outcome.changed = true;
+                }
+                RegionProcessOp::SwapChannels => {
+                    if channels_usize < 2 {
+                        continue;
+                    }
+                    let mut differs = false;
+                    for frame in 0..span_usize {
+                        for channel in (0..channels_usize).step_by(2) {
+                            if channel + 1 < channels_usize
+                                && interleaved[frame * channels_usize + channel]
+                                    != interleaved[frame * channels_usize + channel + 1]
+                            {
+                                differs = true;
+                                break;
+                            }
+                        }
+                        if differs {
+                            break;
+                        }
+                    }
+                    if !differs {
+                        continue;
+                    }
+                    for frame in 0..span_usize {
+                        for channel in (0..channels_usize).step_by(2) {
+                            if channel + 1 < channels_usize {
+                                interleaved.swap(
+                                    frame * channels_usize + channel,
+                                    frame * channels_usize + channel + 1,
+                                );
+                            }
+                        }
+                    }
+                    outcome.applied += 1;
+                    outcome.changed = true;
+                }
             }
         }
         if preview_only {

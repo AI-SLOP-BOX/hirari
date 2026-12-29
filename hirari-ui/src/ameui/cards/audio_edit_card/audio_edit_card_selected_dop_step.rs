@@ -89,6 +89,8 @@
                     "formant_shift" => format!("FORMANT {:+.2} st", parameter),
                     "fade_in" => format!("FADE IN {:.2} s", parameter),
                     "fade_out" => format!("FADE OUT {:.2} s", parameter),
+                    "invert_phase" => "PHASE INVERT".to_owned(),
+                    "swap_channels" => "SWAP L/R".to_owned(),
                     other => format!("{} {:.2}", other.to_uppercase(), parameter),
                 };
                 dop_rows.push(View::HStack(vec![

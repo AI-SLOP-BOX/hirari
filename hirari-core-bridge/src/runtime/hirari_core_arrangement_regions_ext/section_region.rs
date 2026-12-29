@@ -361,6 +361,8 @@ enum RegionProcessOp {
     FadeOut {
         seconds: f64,
     },
+    InvertPhase,
+    SwapChannels,
 }
 
 impl RegionProcessOp {
@@ -400,6 +402,11 @@ impl RegionProcessOp {
             "fade_out" | "fadeout" | "fade-out" => RegionProcessOp::FadeOut {
                 seconds: f64::from(parameter),
             },
+            "invert_phase" | "invert-phase" | "phase_invert" | "invert_polarity"
+            | "polarity_invert" => RegionProcessOp::InvertPhase,
+            "swap_channels" | "swap-channels" | "swap_lr" | "stereo_flip" => {
+                RegionProcessOp::SwapChannels
+            }
             _ => return None,
         };
         Some(op)
@@ -454,6 +461,8 @@ impl RegionProcessOp {
             RegionProcessOp::FormantShift { .. } => "formant-shift",
             RegionProcessOp::FadeIn { .. } => "fade-in",
             RegionProcessOp::FadeOut { .. } => "fade-out",
+            RegionProcessOp::InvertPhase => "invert-phase",
+            RegionProcessOp::SwapChannels => "swap-channels",
         }
     }
 
@@ -475,6 +484,8 @@ impl RegionProcessOp {
             RegionProcessOp::FormantShift { .. } => "Formant Shift Region",
             RegionProcessOp::FadeIn { .. } => "Fade In Region",
             RegionProcessOp::FadeOut { .. } => "Fade Out Region",
+            RegionProcessOp::InvertPhase => "Invert Region Phase",
+            RegionProcessOp::SwapChannels => "Swap Region Channels",
         }
     }
 }

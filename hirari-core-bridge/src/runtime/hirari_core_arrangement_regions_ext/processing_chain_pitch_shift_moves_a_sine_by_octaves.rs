@@ -298,3 +298,101 @@
         assert!(core.preview_region_source(track, region));
         let _ = std::fs::remove_dir_all(&directory);
     }
+
+    #[test]
+    fn processing_chain_phase_invert_and_channel_swap_ops() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let directory = fixture_directory("dop-phase-swap");
+        let frames: u32 = 4_800;
+        let (track, region) = seed_region(&core, &directory, frames, |frame| {
+            if frame % 2 == 0 { 8192 } else { -8192 }
+        });
+        let before = read_region_samples(&core, track, region, frames);
+        // Invert phase flips every sample's polarity, undo restores.
+        assert!(core.append_region_processing(track, region, 1, "invert_phase", 0.0, true));
+        assert!(core.apply_region_processing_chain(track, region));
+        let inverted = read_region_samples(&core, track, region, frames);
+        assert_eq!(inverted.len(), before.len());
+        for (a, b) in before.iter().zip(&inverted) {
+            assert!((*a + *b).abs() < 1.0e-5, "polarity flipped: {a} vs {b}");
+        }
+        core.undo();
+        assert_eq!(read_region_samples(&core, track, region, frames), before);
+
+        // Swap channels only changes stereo (left/right exchange).
+        assert!(core.clear_region_processing(track, region));
+        assert!(core.append_region_processing(track, region, 2, "swap_channels", 0.0, true));
+        // Mono swap is a no-op (no enabled change, apply reports success without edit).
+        assert!(core.apply_region_processing_chain(track, region));
+        let after_mono = read_region_samples(&core, track, region, frames);
+        assert_eq!(after_mono, before, "mono channels cannot swap");
+
+        // Stereo fixture for swap verification.
+        let stereo_wav = directory.join("stereo.wav");
+        let stereo_frames: u32 = 1_024;
+        let mut samples = Vec::with_capacity(stereo_frames as usize * 2);
+        for frame in 0..stereo_frames {
+            let left = if frame % 64 < 32 { 0.5f32 } else { -0.25 };
+            let right = -left * 0.5;
+            samples.push(left);
+            samples.push(right);
+        }
+        hirari_core_bridge_export_write(&stereo_wav, &samples);
+        let stereo_track = core.add_audio_track();
+        assert!(core.add_region(stereo_track, &stereo_wav.to_string_lossy(), 0.0));
+        let layout: serde_json::Value =
+            serde_json::from_str(&core.get_project_layout_json()).expect("layout JSON");
+        let stereo_region = layout
+            .as_array()
+            .and_then(|tracks| {
+                tracks
+                    .iter()
+                    .find(|t| t["id"].as_u64() == Some(u64::from(stereo_track)))
+            })
+            .and_then(|t| t["regions"].as_array())
+            .and_then(|regions| regions.first())
+            .and_then(|region| region["id"].as_u64())
+            .expect("stereo region id") as u32;
+        assert!(core.append_region_processing(
+            stereo_track,
+            stereo_region,
+            1,
+            "swap_channels",
+            0.0,
+            true
+        ));
+        assert!(core.apply_region_processing_chain(stereo_track, stereo_region));
+        let mut expected = Vec::new();
+        for frame in 0..stereo_frames as usize {
+            expected.push(samples[frame * 2 + 1]);
+            expected.push(samples[frame * 2]);
+        }
+        let swapped_lr = read_stereo_region_samples(&core, stereo_track, stereo_region, stereo_frames);
+        assert_eq!(swapped_lr.len(), expected.len());
+        for (a, b) in swapped_lr.iter().zip(&expected) {
+            assert!((*a - *b).abs() < 1.0e-4, "swapped {a} vs {b}");
+        }
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    fn hirari_core_bridge_export_write(path: &std::path::Path, samples: &[f32]) {
+        assert!(crate::export::write_wav_pcm16(path, samples, 48_000, 2).is_ok());
+    }
+
+    fn read_stereo_region_samples(
+        core: &HirariCore,
+        track: u32,
+        region: u32,
+        frames: u32,
+    ) -> Vec<f32> {
+        let response = core.ara2_read_region_audio_json(track, region, 0, frames, 2);
+        let value: serde_json::Value =
+            serde_json::from_str(&response).expect("ara2 stereo read response");
+        value["samples"]
+            .as_array()
+            .expect("ara2 samples must be an array")
+            .iter()
+            .map(|sample| sample.as_f64().unwrap_or(f64::NAN) as f32)
+            .collect()
+    }
