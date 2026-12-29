@@ -229,6 +229,7 @@ include!("../hirari_core_midi_scale_suggestions.rs");
 include!("../hirari_core_midi_selection_legato_mono.rs");
 include!("../hirari_core_midi_selection_grid_split.rs");
 include!("../hirari_core_midi_selection_duplicate_bar.rs");
+include!("../hirari_core_midi_selection_quantize_lengths.rs");
 include!("../hirari_core_midi_track_key_detection.rs");
 include!("../hirari_core_region_key_detection.rs");
 include!("../hirari_core_arrangement_arpeggiator.rs");

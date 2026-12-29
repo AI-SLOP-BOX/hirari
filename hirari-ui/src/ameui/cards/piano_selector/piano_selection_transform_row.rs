@@ -243,6 +243,12 @@
                 "Duplicate the selected notes one meter bar later (one undo entry)",
                 MidiSelectionTransform::DuplicateNextBar,
             ),
+            (
+                "Q-LEN",
+                "piano.quantize_selection_lengths",
+                "Quantize the selected note lengths to the nearest snap step (one undo entry)",
+                MidiSelectionTransform::QuantizeLengths,
+            ),
         ] {
             let transform_core = self.core.clone();
             let transform_notes = self.piano_notes.clone();

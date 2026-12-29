@@ -2,7 +2,7 @@ impl HirariAmeApp {
     /// Logical-editor style selection presets for the MIDI page: pick
     /// notes on the edited track by rule without editing anything.
     pub(in crate::ameui) fn piano_select_tool_buttons(&self) -> Vec<View> {
-        const RULES: [(&str, &str, &str, &str); 10] = [
+        const RULES: [(&str, &str, &str, &str); 11] = [
             (
                 "ALL",
                 "piano.select_tool.all",
@@ -63,6 +63,12 @@ impl HirariAmeApp {
                 "Select notes longer than one snap step on this track",
                 "long",
             ),
+            (
+                "INVERT",
+                "piano.select_tool.invert",
+                "Invert the current note selection on this track",
+                "invert",
+            ),
         ];
         let notes_state = self.piano_notes.clone();
         let selected_state = self.selected_note.clone();
@@ -109,6 +115,8 @@ impl HirariAmeApp {
                                 .is_some_and(|note| note.track_id == track_id)
                         });
                         let grid = 4.0 / f64::from(snap_state.get().max(1.0));
+                        let current_primary = selected_state.get();
+                        let current_multi = multi_state.get();
                         let mut chosen: Vec<usize> = match rule {
                             "all" => on_track.clone(),
                             "same" => {
@@ -156,6 +164,13 @@ impl HirariAmeApp {
                                 .copied()
                                 .filter(|i| f64::from(notes[*i].length_beats) > grid + 1.0e-4)
                                 .collect(),
+                            "invert" => on_track
+                                .iter()
+                                .copied()
+                                .filter(|i| {
+                                    current_primary != Some(*i) && !current_multi.contains(i)
+                                })
+                                .collect(),
                             "in_scale" | "out_scale" => {
                                 let Some(core) = &core else {
                                     status.set("NO SCALE".to_owned());
@@ -194,6 +209,7 @@ impl HirariAmeApp {
                             status.set(match rule {
                                 "in_scale" => "NO NOTES IN SCALE".to_owned(),
                                 "out_scale" => "ALL NOTES IN SCALE".to_owned(),
+                                "invert" => "ALL NOTES SELECTED".to_owned(),
                                 _ => format!("NO NOTES MATCH {label}"),
                             });
                             return;

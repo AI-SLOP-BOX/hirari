@@ -56,4 +56,5 @@ mod tests {
     include!("piano_grid_split_and_divide_test.rs");
     include!("piano_cc_lanes_test.rs");
     include!("piano_duplicate_bar_button.rs");
+    include!("piano_quantize_lengths_and_invert_test.rs");
 }

@@ -134,6 +134,7 @@ impl HirariAmeApp {
                     ("edit.midi_transform.divide_by_2", "Divide Selected Notes by 2"),
                     ("edit.midi_transform.divide_by_4", "Divide Selected Notes by 4"),
                     ("edit.midi_transform.duplicate_next_bar", "Duplicate Selection to Next Bar"),
+                    ("edit.midi_transform.quantize_lengths", "Quantize Note Lengths to Grid"),
                 ]
                 .into_iter()
                 .map(|(id, label)| {

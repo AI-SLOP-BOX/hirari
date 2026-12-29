@@ -45,6 +45,7 @@ pub(in crate::ameui) enum MidiSelectionTransform {
     DivideBy2,
     DivideBy4,
     DuplicateNextBar,
+    QuantizeLengths,
 }
 
 impl MidiSelectionTransform {
@@ -90,6 +91,7 @@ impl MidiSelectionTransform {
             Self::DivideBy2 => "edit.midi_transform.divide_by_2",
             Self::DivideBy4 => "edit.midi_transform.divide_by_4",
             Self::DuplicateNextBar => "edit.midi_transform.duplicate_next_bar",
+            Self::QuantizeLengths => "edit.midi_transform.quantize_lengths",
         }
     }
 
@@ -140,6 +142,7 @@ impl MidiSelectionTransform {
             "edit.midi_transform.divide_by_2" => Self::DivideBy2,
             "edit.midi_transform.divide_by_4" => Self::DivideBy4,
             "edit.midi_transform.duplicate_next_bar" => Self::DuplicateNextBar,
+            "edit.midi_transform.quantize_lengths" => Self::QuantizeLengths,
             _ => return None,
         })
     }
@@ -444,6 +447,18 @@ pub(in crate::ameui) fn run_midi_selection_transform(
                 })
             } else {
                 Err("No selected note crosses a grid line")
+            }
+        }
+        MidiSelectionTransform::QuantizeLengths => {
+            let grid = core.beats_to_samples(step_beats).max(1);
+            let changed = core.quantize_selected_notes_lengths(track_id, indexes, grid);
+            if changed > 0 {
+                Ok(MidiSelectionTransformOutcome {
+                    status: format!("{changed} NOTE LENGTHS QUANTIZED"),
+                    clear_selection: false,
+                })
+            } else {
+                Err("No selected note length would change")
             }
         }
         MidiSelectionTransform::DuplicateNextBar => {

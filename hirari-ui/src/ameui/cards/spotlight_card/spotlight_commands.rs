@@ -607,6 +607,7 @@ fn spotlight_menu_keywords(action_id: &str) -> Option<&'static str> {
         "edit.midi_transform.divide_by_2" => Some("divide ratchet double retrigger notes midi"),
         "edit.midi_transform.divide_by_4" => Some("divide ratchet quadruple retrigger notes midi"),
         "edit.midi_transform.duplicate_next_bar" => Some("duplicate copy next bar notes midi"),
+        "edit.midi_transform.quantize_lengths" => Some("quantize snap length duration grid notes midi"),
         "edit.delete" => Some("remove"),
         "edit.cut" => Some("clipboard"),
         "edit.copy" => Some("clipboard"),
