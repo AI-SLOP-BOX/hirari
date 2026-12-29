@@ -206,6 +206,81 @@ impl HirariAmeApp {
                 .to_string(),
             ),
             (
+                "CH 1",
+                "piano.logical.channel_1",
+                "Logical Editor preset: sets every note on this track to MIDI channel 1 (one undo entry)",
+                serde_json::json!({
+                    "name": "Set Channel 1",
+                    "filter": {"Condition": {
+                        "target": "Kind",
+                        "operator": "Equal",
+                        "value1": 0,
+                        "value2": 0,
+                    }},
+                    "function": "Transform",
+                    "actions": [{
+                        "target": "Channel",
+                        "operation": "SetFixed",
+                        "parameter1": 0.0,
+                        "parameter2": 0.0,
+                    }],
+                    "cursor_position": 0,
+                    "loop_range": null,
+                    "random_seed": 1,
+                })
+                .to_string(),
+            ),
+            (
+                "CH 10",
+                "piano.logical.channel_10",
+                "Logical Editor preset: sets every note on this track to MIDI channel 10 (drums; one undo entry)",
+                serde_json::json!({
+                    "name": "Set Channel 10",
+                    "filter": {"Condition": {
+                        "target": "Kind",
+                        "operator": "Equal",
+                        "value1": 0,
+                        "value2": 0,
+                    }},
+                    "function": "Transform",
+                    "actions": [{
+                        "target": "Channel",
+                        "operation": "SetFixed",
+                        "parameter1": 9.0,
+                        "parameter2": 0.0,
+                    }],
+                    "cursor_position": 0,
+                    "loop_range": null,
+                    "random_seed": 1,
+                })
+                .to_string(),
+            ),
+            (
+                "RAND PITCH",
+                "piano.logical.random_pitch",
+                "Logical Editor preset: shifts pitches within 12..115 by a deterministic -2..+2 semitones (one undo entry)",
+                serde_json::json!({
+                    "name": "Randomize Pitch 2",
+                    "filter": {"Condition": {
+                        "target": "MainValue",
+                        "operator": "InsideRange",
+                        "value1": 12,
+                        "value2": 115,
+                    }},
+                    "function": "Transform",
+                    "actions": [{
+                        "target": "MainValue",
+                        "operation": "SetRelativeRandomBetween",
+                        "parameter1": -2.0,
+                        "parameter2": 2.0,
+                    }],
+                    "cursor_position": 0,
+                    "loop_range": null,
+                    "random_seed": 1,
+                })
+                .to_string(),
+            ),
+            (
                 "VEL EXPAND",
                 "piano.logical.velocity_expand",
                 "Logical Editor preset: expands velocities between 40 and 88 by 40% around 64 (one undo entry)",

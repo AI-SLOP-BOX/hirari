@@ -32,3 +32,37 @@ fn select_tool_muted_picks_only_muted_notes_on_the_track() {
         .join()
         .unwrap();
 }
+
+#[test]
+fn select_tool_long_picks_notes_longer_than_one_snap_step() {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let (mut app, _core, _track) = seeded_transform_app();
+            app.arrange_snap_division.set(16.0);
+            let mut harness = ame_ui::testing::UiTestHarness::new(
+                app,
+                ame_ui::app::Viewport {
+                    width: 1600,
+                    height: 2600,
+                },
+            )
+            .unwrap();
+            let long = harness
+                .find_button_by_action("piano.select_tool.long")
+                .expect("LONG selection button must paint");
+            assert!(harness.click_button(long).unwrap());
+            harness.refresh().unwrap();
+            assert_eq!(
+                harness.app().status.get(),
+                "SELECTED 1 NOTES · LONG"
+            );
+            let selected = harness.app().selected_note.get().expect("primary selected");
+            let notes = harness.app().piano_notes.get();
+            assert_eq!(notes[selected].pitch, 62);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+

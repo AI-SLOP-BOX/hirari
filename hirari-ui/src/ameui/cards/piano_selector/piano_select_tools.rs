@@ -2,7 +2,7 @@ impl HirariAmeApp {
     /// Logical-editor style selection presets for the MIDI page: pick
     /// notes on the edited track by rule without editing anything.
     pub(in crate::ameui) fn piano_select_tool_buttons(&self) -> Vec<View> {
-        const RULES: [(&str, &str, &str, &str); 9] = [
+        const RULES: [(&str, &str, &str, &str); 10] = [
             (
                 "ALL",
                 "piano.select_tool.all",
@@ -56,6 +56,12 @@ impl HirariAmeApp {
                 "piano.select_tool.muted",
                 "Select every muted note on this track",
                 "muted",
+            ),
+            (
+                "LONG",
+                "piano.select_tool.long",
+                "Select notes longer than one snap step on this track",
+                "long",
             ),
         ];
         let notes_state = self.piano_notes.clone();
@@ -144,6 +150,11 @@ impl HirariAmeApp {
                                 .iter()
                                 .copied()
                                 .filter(|i| notes[*i].muted)
+                                .collect(),
+                            "long" => on_track
+                                .iter()
+                                .copied()
+                                .filter(|i| f64::from(notes[*i].length_beats) > grid + 1.0e-4)
                                 .collect(),
                             "in_scale" | "out_scale" => {
                                 let Some(core) = &core else {

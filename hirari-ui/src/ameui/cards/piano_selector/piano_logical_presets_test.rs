@@ -200,3 +200,53 @@ fn logical_delete_muted_preset_removes_muted_notes_and_undoes() {
         .unwrap();
 }
 
+#[test]
+fn logical_channel_10_preset_sets_note_channels_and_undoes() {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let (app, core, track) = seeded_transform_app();
+            let mut harness = ame_ui::testing::UiTestHarness::new(
+                app,
+                ame_ui::app::Viewport {
+                    width: 1600,
+                    height: 2600,
+                },
+            )
+            .unwrap();
+            let ch10 = harness
+                .find_button_by_action("piano.logical.channel_10")
+                .expect("CH 10 preset must paint");
+            assert!(harness.click_button(ch10).unwrap());
+            harness.refresh().unwrap();
+            assert_eq!(
+                harness.app().status.get(),
+                "LOGICAL CH 10: 3 MATCHED · 3 CHANGED"
+            );
+            let notes: serde_json::Value =
+                serde_json::from_str(&core.midi_notes_json()).expect("notes JSON");
+            let channels: Vec<u64> = notes
+                .as_array()
+                .expect("notes array")
+                .iter()
+                .filter(|note| note["track_id"].as_u64() == Some(u64::from(track)))
+                .map(|note| note["midi_channel"].as_u64().unwrap_or(0))
+                .collect();
+            assert_eq!(channels, vec![9, 9, 9]);
+            core.undo();
+            harness.app().refresh_arrange_state(&core);
+            harness.refresh().unwrap();
+            let notes: serde_json::Value =
+                serde_json::from_str(&core.midi_notes_json()).expect("notes JSON");
+            assert!(notes
+                .as_array()
+                .expect("notes array")
+                .iter()
+                .filter(|note| note["track_id"].as_u64() == Some(u64::from(track)))
+                .all(|note| note["midi_channel"].as_u64().unwrap_or(0) == 0));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
