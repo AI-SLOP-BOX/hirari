@@ -225,6 +225,8 @@ pub struct HirariCore {
     pub(crate) control_room: RevisionedMutex<crate::control_room::ControlRoomState>,
     /// Per-track MIDI version snapshots (session store).
     track_versions: std::sync::Mutex<crate::track_versions::TrackVersionState>,
+    /// Explicit score-PDF system breaks (sorted unique beats).
+    score_system_breaks: RevisionedMutex<Vec<f64>>,
     /// Canonical chord-track events shared by composition UI, generators, and API clients.
     chord_track: RevisionedMutex<Vec<crate::harmonic::ChordEvent>>,
     /// Per-track chord-follow opt-ins (apply-on-demand pitch snapping).

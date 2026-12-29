@@ -86,6 +86,15 @@ impl HirariAmeApp {
             &meter_events,
             &self.key_signature_events.get(),
         ));
+        if let Some(core) = &self.core {
+            if let Ok(value) =
+                serde_json::from_str::<serde_json::Value>(&core.score_system_breaks_json())
+            {
+                if let Some(breaks) = value.get("breaks").and_then(serde_json::Value::as_array) {
+                    beats.extend(breaks.iter().filter_map(serde_json::Value::as_f64));
+                }
+            }
+        }
         beats
     }
 

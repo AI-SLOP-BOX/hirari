@@ -38,6 +38,12 @@
             )));
         }
 
+        if !self.restore_score_system_breaks(document.score_system_breaks.clone()) {
+            return Err(rollback_error(anyhow::anyhow!(
+                "loaded project contains invalid score system breaks"
+            )));
+        }
+
         let (control_room_runtime, control_room_mirror) =
             match persisted_control_room.as_ref() {
                 Some(state) => crate::control_room_runtime::ControlRoomRuntimeSnapshot::from_state(

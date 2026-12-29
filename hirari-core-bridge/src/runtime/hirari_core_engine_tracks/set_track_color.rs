@@ -338,6 +338,7 @@ impl HirariCore {
         self.reset_markers();
         self.reset_repeat_sections();
         self.clear_track_versions();
+        self.clear_score_system_breaks();
         self.reset_drum_lane_names();
     }
     pub fn duplicate_track(&self, id: u32) -> u32 {

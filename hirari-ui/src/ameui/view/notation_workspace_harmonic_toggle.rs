@@ -455,6 +455,62 @@
                                 .to_owned(),
                             );
                         });
+                    {
+                        let playhead = self.playhead_beats.get();
+                        let break_beat = self
+                            .measure_starts
+                            .get()
+                            .iter()
+                            .rev()
+                            .filter(|measure| f64::from(measure.beat) <= playhead + 1.0e-4)
+                            .map(|measure| f64::from(measure.beat))
+                            .next()
+                            .unwrap_or(0.0);
+                        let add_core = self.core.clone();
+                        let add_status = self.status.clone();
+                        let add_button = ButtonView::new("BRK+")
+                            .content(View::Text("BRK+".to_owned()).font_size(10))
+                            .small()
+                            .secondary()
+                            .tooltip("Add a score-PDF system break at this bar")
+                            .action_id("notation.add_system_break")
+                            .on_press(move |_| {
+                                let Some(core) = &add_core else {
+                                    add_status.set("SYSTEM BREAK FAILED".to_owned());
+                                    return;
+                                };
+                                add_status.set(
+                                    if core.add_score_system_break(break_beat) {
+                                        format!("SYSTEM BREAK @ {break_beat:.2}")
+                                    } else {
+                                        "SYSTEM BREAK FAILED".to_owned()
+                                    },
+                                );
+                            });
+                        let del_core = self.core.clone();
+                        let del_status = self.status.clone();
+                        let del_button = ButtonView::new("BRK-")
+                            .content(View::Text("BRK-".to_owned()).font_size(10))
+                            .small()
+                            .secondary()
+                            .tooltip("Remove the score-PDF system break at this bar")
+                            .action_id("notation.remove_system_break")
+                            .on_press(move |_| {
+                                let Some(core) = &del_core else {
+                                    del_status.set("SYSTEM BREAK REMOVE FAILED".to_owned());
+                                    return;
+                                };
+                                del_status.set(
+                                    if core.remove_score_system_break(break_beat) {
+                                        format!("SYSTEM BREAK REMOVED @ {break_beat:.2}")
+                                    } else {
+                                        "NO SYSTEM BREAK AT THIS BAR".to_owned()
+                                    },
+                                );
+                            });
+                        notation_voice_views.push(add_button.into());
+                        notation_voice_views.push(del_button.into());
+                    }
 View::Card(vec![View::VStack(vec![
                         View::HStack(vec![
                             icon("note"),

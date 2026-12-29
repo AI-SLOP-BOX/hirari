@@ -192,6 +192,9 @@ pub struct ProjectDocument {
     /// Per-track MIDI version snapshots. Empty in legacy documents and skipped on serialize while empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub track_versions: Vec<crate::track_versions::TrackVersionDocument>,
+    /// Manual score-PDF system break beats. Empty in legacy documents.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub score_system_breaks: Vec<f64>,
     #[serde(default)]
     pub arranger_sections: Vec<crate::project_contracts::ArrangerSectionContract>,
     /// Groove templates. Empty in legacy documents; the

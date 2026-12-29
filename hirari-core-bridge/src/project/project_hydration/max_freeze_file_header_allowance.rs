@@ -618,6 +618,7 @@ impl ProjectDocument {
             ara2_document: None,
             key_signature_events: Vec::new(),
             track_versions: Vec::new(),
+            score_system_breaks: Vec::new(),
         };
         let mut document = document;
         if let Some(project_dir) = &project_dir {

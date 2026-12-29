@@ -109,3 +109,16 @@
         assert!(vcontains(b"(Page 1 / 1)"));
         assert!(vcontains(b"1.0000 0.0000 0.0000 rg"));
     }
+
+    #[test]
+    fn manual_system_breaks_reach_pdf_layout_break_beats() {
+        let context = ame_ui::app::StateContext::default();
+        let app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.add_score_system_break(24.0));
+        let breaks = app.notation_pdf_break_beats();
+        assert!(breaks.iter().any(|beat| (*beat - 24.0).abs() < 1.0e-6));
+        assert!(core.remove_score_system_break(24.0));
+        let breaks = app.notation_pdf_break_beats();
+        assert!(!breaks.iter().any(|beat| (*beat - 24.0).abs() < 1.0e-6));
+    }
