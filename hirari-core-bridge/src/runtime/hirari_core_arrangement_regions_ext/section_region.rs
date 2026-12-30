@@ -366,6 +366,10 @@ enum RegionProcessOp {
     TimeStretch {
         ratio: f32,
     },
+    MonoSum,
+    StereoWidth {
+        width: f32,
+    },
 }
 
 impl RegionProcessOp {
@@ -413,6 +417,10 @@ impl RegionProcessOp {
             "time_stretch" | "timestretch" | "time-stretch" | "stretch" => {
                 RegionProcessOp::TimeStretch { ratio: parameter }
             }
+            "mono" | "mono_sum" | "monosum" | "downmix_mono" => RegionProcessOp::MonoSum,
+            "stereo_width" | "stereowidth" | "stereo-width" | "width" => {
+                RegionProcessOp::StereoWidth { width: parameter }
+            }
             _ => return None,
         };
         Some(op)
@@ -452,6 +460,11 @@ impl RegionProcessOp {
             {
                 Err("invalid_time_stretch_ratio")
             }
+            RegionProcessOp::StereoWidth { width }
+                if !width.is_finite() || !(0.0..=2.0).contains(&width) =>
+            {
+                Err("invalid_stereo_width")
+            }
             _ => Ok(()),
         }
     }
@@ -475,6 +488,8 @@ impl RegionProcessOp {
             RegionProcessOp::InvertPhase => "invert-phase",
             RegionProcessOp::SwapChannels => "swap-channels",
             RegionProcessOp::TimeStretch { .. } => "time-stretch",
+            RegionProcessOp::MonoSum => "mono-sum",
+            RegionProcessOp::StereoWidth { .. } => "stereo-width",
         }
     }
 
@@ -499,6 +514,8 @@ impl RegionProcessOp {
             RegionProcessOp::InvertPhase => "Invert Region Phase",
             RegionProcessOp::SwapChannels => "Swap Region Channels",
             RegionProcessOp::TimeStretch { .. } => "Time Stretch Region",
+            RegionProcessOp::MonoSum => "Mono Sum Region",
+            RegionProcessOp::StereoWidth { .. } => "Stereo Width Region",
         }
     }
 }
@@ -721,9 +738,12 @@ fn time_stretch_interleaved(
     Ok(())
 }
 
+include!("region_process_stereo_ops.rs");
+
 #[cfg(test)]
 mod region_process_tests {
     include!("write_process_fixture_wav.rs");
     include!("processing_chain_pitch_shift_moves_a_sine_by_octaves.rs");
     include!("processing_chain_time_stretch_resizes_region.rs");
+    include!("processing_chain_mono_and_stereo_width.rs");
 }

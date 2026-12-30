@@ -8,4 +8,5 @@ mod tests {
     include!("dop_audition_buttons_test.rs");
     include!("dop_phase_swap_test.rs");
     include!("dop_time_stretch_test.rs");
+    include!("dop_mono_width_test.rs");
 }

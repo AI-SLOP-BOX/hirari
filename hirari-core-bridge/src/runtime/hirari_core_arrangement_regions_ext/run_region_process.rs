@@ -411,6 +411,22 @@ impl HirariCore {
                     outcome.applied += 1;
                     outcome.changed = true;
                 }
+                RegionProcessOp::MonoSum => {
+                    if apply_mono_sum(&mut interleaved, channels_usize, span_usize) {
+                        outcome.applied += 1;
+                        outcome.changed = true;
+                    }
+                }
+                RegionProcessOp::StereoWidth { width } => {
+                    if !width.is_finite()
+                        || (width - 1.0).abs() < 1.0e-6
+                        || !apply_stereo_width(&mut interleaved, channels_usize, span_usize, width)
+                    {
+                        continue;
+                    }
+                    outcome.applied += 1;
+                    outcome.changed = true;
+                }
                 RegionProcessOp::TimeStretch { ratio } => {
                     let peak = interleaved
                         .iter()
