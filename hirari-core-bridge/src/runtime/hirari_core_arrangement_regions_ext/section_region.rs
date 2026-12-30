@@ -739,6 +739,7 @@ fn time_stretch_interleaved(
 }
 
 include!("region_process_stereo_ops.rs");
+include!("processing_step_parameter.rs");
 
 #[cfg(test)]
 mod region_process_tests {
@@ -746,4 +747,5 @@ mod region_process_tests {
     include!("processing_chain_pitch_shift_moves_a_sine_by_octaves.rs");
     include!("processing_chain_time_stretch_resizes_region.rs");
     include!("processing_chain_mono_and_stereo_width.rs");
+    include!("processing_step_parameter_adjust.rs");
 }

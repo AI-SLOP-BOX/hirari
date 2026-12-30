@@ -96,7 +96,42 @@
                     "stereo_width" => format!("STEREO WIDTH x{:.2}", parameter),
                     other => format!("{} {:.2}", other.to_uppercase(), parameter),
                 };
-                dop_rows.push(View::HStack(vec![
+                let parameterizable = matches!(
+                    operation.as_str(),
+                    "gain"
+                        | "gain_db"
+                        | "region_gain"
+                        | "normalize"
+                        | "normalize_peak"
+                        | "normalize_peak_to"
+                        | "pitch_shift"
+                        | "pitchshift"
+                        | "pitch-shift"
+                        | "pitch"
+                        | "pitch_shift_formant"
+                        | "pitch_shift_preserve_formant"
+                        | "pitch_preserve_formant"
+                        | "formant_pitch_shift"
+                        | "formant_shift"
+                        | "formantshift"
+                        | "formant-shift"
+                        | "formant"
+                        | "fade_in"
+                        | "fadein"
+                        | "fade-in"
+                        | "fade_out"
+                        | "fadeout"
+                        | "fade-out"
+                        | "time_stretch"
+                        | "timestretch"
+                        | "time-stretch"
+                        | "stretch"
+                        | "stereo_width"
+                        | "stereowidth"
+                        | "stereo-width"
+                        | "width"
+                );
+                let mut row_children: Vec<View> = vec![
                     View::Caption(format!(
                         "#{step_id} {step_label}{}",
                         if *enabled { "" } else { " (BYPASS)" }
@@ -104,8 +139,59 @@
                     toggle.into(),
                     up.into(),
                     down.into(),
-                    remove.into(),
-                ]));
+                ];
+                if parameterizable {
+                    let param_down_core = self.core.clone();
+                    let param_down_feedback = self.transport_feedback.clone();
+                    let param_down = ButtonView::new("P-")
+                        .content(View::Text("P-".to_owned()).font_size(10))
+                        .small()
+                        .secondary()
+                        .action_id(format!("audioedit.dop.param_down.{step_id}"))
+                        .tooltip("Decrease this DOP step's parameter by one step")
+                        .on_press(move |_| {
+                            let Some(core) = &param_down_core else { return };
+                            param_down_feedback.set(Some(
+                                if core.adjust_region_processing_step_parameter(
+                                    track_id,
+                                    clip_id as u32,
+                                    step_id,
+                                    -1,
+                                ) {
+                                    "DOP PARAM UPDATED".to_owned()
+                                } else {
+                                    "DOP PARAM LIMIT".to_owned()
+                                },
+                            ));
+                        });
+                    let param_up_core = self.core.clone();
+                    let param_up_feedback = self.transport_feedback.clone();
+                    let param_up = ButtonView::new("P+")
+                        .content(View::Text("P+".to_owned()).font_size(10))
+                        .small()
+                        .secondary()
+                        .action_id(format!("audioedit.dop.param_up.{step_id}"))
+                        .tooltip("Increase this DOP step's parameter by one step")
+                        .on_press(move |_| {
+                            let Some(core) = &param_up_core else { return };
+                            param_up_feedback.set(Some(
+                                if core.adjust_region_processing_step_parameter(
+                                    track_id,
+                                    clip_id as u32,
+                                    step_id,
+                                    1,
+                                ) {
+                                    "DOP PARAM UPDATED".to_owned()
+                                } else {
+                                    "DOP PARAM LIMIT".to_owned()
+                                },
+                            ));
+                        });
+                    row_children.push(param_down.into());
+                    row_children.push(param_up.into());
+                }
+                row_children.push(remove.into());
+                dop_rows.push(View::HStack(row_children));
             }
             // Below ~1315px the single top row crushes the fade
             // sliders to 0px (measured at 900x600); wrap the fade
