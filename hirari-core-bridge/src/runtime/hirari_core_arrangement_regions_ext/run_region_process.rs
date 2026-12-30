@@ -188,7 +188,7 @@ impl HirariCore {
         // Read the audible span per channel at the native source rate,
         // in bounded chunks (the flatten-comp pattern).
         let channels_usize = channels as usize;
-        let span_usize = usize::try_from(span_frames).map_err(|_| "region_span_too_large")?;
+        let mut span_usize = usize::try_from(span_frames).map_err(|_| "region_span_too_large")?;
         let mut interleaved = vec![0.0f32; span_usize * channels_usize];
         const READ_CHUNK_FRAMES: u64 = 8192;
         let mut written: u64 = 0;
@@ -408,6 +408,30 @@ impl HirariCore {
                     for sample in &mut interleaved {
                         *sample = -*sample;
                     }
+                    outcome.applied += 1;
+                    outcome.changed = true;
+                }
+                RegionProcessOp::TimeStretch { ratio } => {
+                    let peak = interleaved
+                        .iter()
+                        .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+                    if !ratio.is_finite() || !(0.25..=4.0).contains(&ratio) || peak == 0.0 {
+                        continue;
+                    }
+                    if (ratio - 1.0).abs() < 1.0e-6 {
+                        continue;
+                    }
+                    if outcome.applied == 0 {
+                        outcome.peak_before = peak;
+                    }
+                    time_stretch_interleaved(
+                        &mut interleaved,
+                        channels_usize,
+                        span_usize,
+                        source_rate,
+                        ratio,
+                    )?;
+                    span_usize = interleaved.len() / channels_usize;
                     outcome.applied += 1;
                     outcome.changed = true;
                 }

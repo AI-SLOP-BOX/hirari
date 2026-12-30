@@ -685,6 +685,7 @@
                 "swap_channels",
                 0.0,
             );
+            let (dop_add_stretch_half, dop_add_stretch_double) = include!("audio_edit_card_selected_dop_stretch.rs");
             let dop_apply_core = self.core.clone();
             let dop_apply_feedback = self.transport_feedback.clone();
             let dop_apply_refresh = self.tracks.clone();
@@ -780,6 +781,8 @@
                     View::Caption("DOP PROCESS".to_owned()),
                     dop_add_phase,
                     dop_add_swap,
+                    dop_add_stretch_half,
+                    dop_add_stretch_double,
                 ]),
                 View::HStack(vec![
                     View::Caption("DOP PREVIEW".to_owned()),

@@ -91,6 +91,7 @@
                     "fade_out" => format!("FADE OUT {:.2} s", parameter),
                     "invert_phase" => "PHASE INVERT".to_owned(),
                     "swap_channels" => "SWAP L/R".to_owned(),
+                    "time_stretch" => format!("TIME STRETCH x{:.2}", parameter),
                     other => format!("{} {:.2}", other.to_uppercase(), parameter),
                 };
                 dop_rows.push(View::HStack(vec![

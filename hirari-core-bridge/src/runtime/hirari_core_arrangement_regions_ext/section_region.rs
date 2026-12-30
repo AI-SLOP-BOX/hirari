@@ -363,6 +363,9 @@ enum RegionProcessOp {
     },
     InvertPhase,
     SwapChannels,
+    TimeStretch {
+        ratio: f32,
+    },
 }
 
 impl RegionProcessOp {
@@ -407,6 +410,9 @@ impl RegionProcessOp {
             "swap_channels" | "swap-channels" | "swap_lr" | "stereo_flip" => {
                 RegionProcessOp::SwapChannels
             }
+            "time_stretch" | "timestretch" | "time-stretch" | "stretch" => {
+                RegionProcessOp::TimeStretch { ratio: parameter }
+            }
             _ => return None,
         };
         Some(op)
@@ -441,6 +447,11 @@ impl RegionProcessOp {
             {
                 Err("invalid_fade_seconds")
             }
+            RegionProcessOp::TimeStretch { ratio }
+                if !ratio.is_finite() || !(0.25..=4.0).contains(&ratio) =>
+            {
+                Err("invalid_time_stretch_ratio")
+            }
             _ => Ok(()),
         }
     }
@@ -463,6 +474,7 @@ impl RegionProcessOp {
             RegionProcessOp::FadeOut { .. } => "fade-out",
             RegionProcessOp::InvertPhase => "invert-phase",
             RegionProcessOp::SwapChannels => "swap-channels",
+            RegionProcessOp::TimeStretch { .. } => "time-stretch",
         }
     }
 
@@ -486,6 +498,7 @@ impl RegionProcessOp {
             RegionProcessOp::FadeOut { .. } => "Fade Out Region",
             RegionProcessOp::InvertPhase => "Invert Region Phase",
             RegionProcessOp::SwapChannels => "Swap Region Channels",
+            RegionProcessOp::TimeStretch { .. } => "Time Stretch Region",
         }
     }
 }
@@ -571,7 +584,7 @@ fn spectral_stretch_interleaved(
     let latency_pad = (kernel.input_latency().max(0) + kernel.output_latency().max(0)) as usize;
     let chunk = 64usize;
     let total = latency_pad.checked_add(span).ok_or("pitch_shift_failed")?;
-    let mut inputs: Vec<Vec<f32>> = vec![vec![0.0f32; chunk]; channels];
+    let mut inputs: Vec<Vec<f32>> = vec![vec![0.0f32; chunk * 4 + 2]; channels];
     let mut outputs: Vec<Vec<f32>> = vec![vec![0.0f32; chunk]; channels];
     let mut offset = 0usize;
     while offset < total {
@@ -614,8 +627,103 @@ fn spectral_stretch_interleaved(
     Ok(())
 }
 
+/// Offline time stretch through the Signalsmith stretch kernel: the
+/// interleaved span is resampled in time by `ratio` (>1 longer/slower,
+/// <1 shorter/faster) preserving pitch, and the buffer is replaced by
+/// the stretched span. The kernel delays its output by input_latency +
+/// output_latency samples: the matching input pre-roll and output pad
+/// are derived from the ratio so output sample 0 lines up with input
+/// sample 0, and the streamed chunks keep the kernel continuous.
+fn time_stretch_interleaved(
+    interleaved: &mut Vec<f32>,
+    channels: usize,
+    span: usize,
+    sample_rate: f64,
+    ratio: f32,
+) -> Result<(), &'static str> {
+    if channels == 0 || span == 0 {
+        return Ok(());
+    }
+    if interleaved.len() != span * channels {
+        return Err("time_stretch_failed");
+    }
+    if !ratio.is_finite() || !(0.25..=4.0).contains(&ratio) {
+        return Err("invalid_time_stretch_ratio");
+    }
+    if (ratio - 1.0).abs() < 1.0e-6 {
+        return Ok(());
+    }
+    let target = (span as f64 * f64::from(ratio)).round();
+    if !target.is_finite() || target < 2.0 || target > 64_000_000.0 {
+        return Err("time_stretch_failed");
+    }
+    let target = target as usize;
+    let mut kernel = crate::signalsmith_stretch::SignalsmithStretch::new();
+    kernel.preset_default(channels, sample_rate as f32, true);
+    let input_latency = kernel.input_latency().max(0) as f64;
+    let output_latency = kernel.output_latency().max(0) as f64;
+    let latency_pad = (input_latency * f64::from(ratio) + output_latency).round() as usize;
+    let tail_input = ((latency_pad as f64) * span as f64 / target as f64).round() as usize;
+    let total_output = latency_pad.checked_add(target).ok_or("time_stretch_failed")?;
+    let total_input = tail_input.checked_add(span).ok_or("time_stretch_failed")?;
+    let input_at = |virtual_index: usize| -> usize {
+        ((virtual_index as u128 * total_input as u128) / total_output as u128) as usize
+    };
+    let chunk = 64usize;
+    let mut inputs: Vec<Vec<f32>> = vec![vec![0.0f32; chunk * 4 + 2]; channels];
+    let mut outputs: Vec<Vec<f32>> = vec![vec![0.0f32; chunk]; channels];
+    let mut stretched = vec![0.0f32; target * channels];
+    let mut offset = 0usize;
+    while offset < total_output {
+        let frames = (total_output - offset).min(chunk);
+        let input_start = input_at(offset);
+        let input_end = input_at(offset + frames);
+        let input_count = input_end.saturating_sub(input_start);
+        if input_count == 0 {
+            return Err("time_stretch_failed");
+        }
+        for (channel, buffer) in inputs.iter_mut().enumerate() {
+            for (index, sample) in buffer[..input_count].iter_mut().enumerate() {
+                let source = input_start + index;
+                *sample = if source < span {
+                    interleaved[source * channels + channel]
+                } else {
+                    0.0
+                };
+            }
+        }
+        for buffer in &mut outputs {
+            for sample in &mut buffer[..frames] {
+                *sample = 0.0;
+            }
+        }
+        {
+            let input_slices: Vec<&[f32]> = inputs.iter().map(|b| &b[..input_count]).collect();
+            let mut output_slices: Vec<&mut [f32]> =
+                outputs.iter_mut().map(|b| &mut b[..frames]).collect();
+            kernel.process(&input_slices, input_count, &mut output_slices, frames);
+        }
+        for (channel, buffer) in outputs.iter().enumerate() {
+            for (index, sample) in buffer[..frames].iter().enumerate() {
+                let global = offset + index;
+                if global >= latency_pad {
+                    let out_index = global - latency_pad;
+                    if out_index < target {
+                        stretched[out_index * channels + channel] =
+                            if sample.is_finite() { *sample } else { 0.0 };
+                    }
+                }
+            }
+        }
+        offset += frames;
+    }
+    *interleaved = stretched;
+    Ok(())
+}
+
 #[cfg(test)]
 mod region_process_tests {
     include!("write_process_fixture_wav.rs");
     include!("processing_chain_pitch_shift_moves_a_sine_by_octaves.rs");
+    include!("processing_chain_time_stretch_resizes_region.rs");
 }

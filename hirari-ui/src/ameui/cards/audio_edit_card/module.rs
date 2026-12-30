@@ -7,4 +7,5 @@ mod tests {
     include!("variaudio_formants_button_reports_the_segment_formant.rs");
     include!("dop_audition_buttons_test.rs");
     include!("dop_phase_swap_test.rs");
+    include!("dop_time_stretch_test.rs");
 }
