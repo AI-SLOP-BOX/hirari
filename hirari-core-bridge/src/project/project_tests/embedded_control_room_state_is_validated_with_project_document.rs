@@ -173,6 +173,7 @@
             score_system_breaks: Vec::new(),
             score_page_breaks: Vec::new(),
             score_publication: Default::default(),
+            workspace_layouts: Default::default(),
         };
         assert!(document.validate().is_err());
 

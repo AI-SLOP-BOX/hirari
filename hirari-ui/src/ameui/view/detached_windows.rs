@@ -195,15 +195,47 @@ impl HirariAmeApp {
             DETACHED_TEMPO_MAP => ("Hirari — Tempo & Meter", 620.0, 640.0, 480.0, 420.0),
             _ => return self.__app_window_config(),
         };
+        let (width, height) = self
+            .active_workspace_window_size(key)
+            .map(|(saved_width, saved_height)| {
+                (f64::from(saved_width), f64::from(saved_height))
+            })
+            .unwrap_or((width, height));
         WindowConfig {
             title: title.to_owned(),
-            width,
-            height,
+            width: width.max(min_width),
+            height: height.max(min_height),
             min_width,
             min_height,
             titlebar_hidden: cfg!(target_os = "linux"),
             ..WindowConfig::default()
         }
+    }
+
+    /// Saved active-workspace width/height for a detached window key, when
+    /// the active layout lists it visible. Invalid/missing data falls back
+    /// to the built-in default window size.
+    pub(in crate::ameui) fn active_workspace_window_size(&self, key: &str) -> Option<(u32, u32)> {
+        let core = self.core.as_ref()?;
+        let value: serde_json::Value =
+            serde_json::from_str(&core.active_workspace_layout_json()).ok()?;
+        if value.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+            return None;
+        }
+        let windows = value.get("layout")?.get("windows")?.as_array()?;
+        let window = windows
+            .iter()
+            .find(|window| window.get("id").and_then(serde_json::Value::as_str) == Some(key))?;
+        if !window
+            .get("visible")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        let width = u32::try_from(window.get("width")?.as_u64()?).ok()?;
+        let height = u32::try_from(window.get("height")?.as_u64()?).ok()?;
+        (width > 0 && height > 0).then_some((width, height))
     }
 
     pub(in crate::ameui) fn __app_window_view_with_state(

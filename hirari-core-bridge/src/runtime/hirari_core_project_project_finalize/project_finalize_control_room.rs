@@ -53,6 +53,11 @@
                 "loaded project contains invalid score publication metadata"
             )));
         }
+        if !self.restore_workspace_layouts(document.workspace_layouts.clone()) {
+            return Err(rollback_error(anyhow::anyhow!(
+                "loaded project contains invalid workspace layouts"
+            )));
+        }
 
         let (control_room_runtime, control_room_mirror) =
             match persisted_control_room.as_ref() {

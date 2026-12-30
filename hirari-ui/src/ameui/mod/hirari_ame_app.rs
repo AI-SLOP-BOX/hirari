@@ -306,8 +306,7 @@ pub struct HirariAmeApp {
     ///Outbound link gating the cadenced snapshot publication. Pending video load; set by the LOAD VIDEO dialog, drained by the poll via
     ///`core.load_video`.
     pending_video_load: DialogSlot,
-    ///Path picked via LOAD VIDEO (or a dropped video file), kept regardless of whether the preview decoder accepted it: clip placement
-    ///needs only the file plus a container-probed duration, and platforms without a decoder (Linux) fail the preview load while placement
+    ///Path picked via LOAD VIDEO (or a dropped video file), kept regardless of whether the preview decoder accepted it: clip placement needs only the file plus a container-probed duration, and platforms without a decoder (Linux) fail the preview load while placement
     ///still works. Set by the dialog drain in `poll_engine` and the video drop route; consumed by the VIDEO card's PLACE AT PLAYHEAD
     ///button. (Round-15 P3-14 deviation: no existing state retained the picked path — the core service tracks only successful preview
     ///decodes.)
@@ -317,6 +316,7 @@ pub struct HirariAmeApp {
     ///Moufu card toggle.
     show_moufu: State<bool>,
     show_insights: State<bool>,
+    workspace_layout_name: State<String>,
     ///Selected tempo-event index in the engine's tempo map.
     tempo_event_selected: State<u32>,
     ///Ramp mode for the next ADD EVT: true = linear ramp, false = step.

@@ -70,3 +70,4 @@ fn engine_event_ops_contract() {
 include!("lib_tests_track_versions.rs");
 include!("lib_tests_score_breaks.rs");
 include!("lib_tests_score_publication.rs");
+include!("lib_tests_workspace_layouts.rs");

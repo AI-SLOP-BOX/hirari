@@ -3,6 +3,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WorkspaceLayout {
     pub name: String,
+    /// Active workspace screen captured with the layout (empty for legacy layouts).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub screen: String,
     pub windows: Vec<WorkspaceWindow>,
     pub scale: f32,
 }
@@ -22,6 +25,9 @@ pub struct WorkspaceRegistry {
     pub active: Option<String>,
 }
 impl WorkspaceRegistry {
+    pub fn is_empty(&self) -> bool {
+        self.layouts.is_empty() && self.active.is_none()
+    }
     pub fn layout_names(&self) -> Vec<String> {
         self.layouts.iter().map(|l| l.name.clone()).collect()
     }
@@ -89,6 +95,8 @@ impl WorkspaceLayout {
     pub fn validate(&self) -> bool {
         !self.name.trim().is_empty()
             && self.name.len() <= 128
+            && self.screen.len() <= 32
+            && !self.screen.chars().any(char::is_control)
             && self.windows.len() <= 256
             && self.scale.is_finite()
             && (0.25..=4.0).contains(&self.scale)
@@ -170,6 +178,7 @@ mod tests {
     fn validates_layout_bounds() {
         let l = WorkspaceLayout {
             name: "main".into(),
+            screen: "ARRANGE".into(),
             windows: vec![WorkspaceWindow {
                 id: "arrange".into(),
                 x: 0,
@@ -186,6 +195,7 @@ mod tests {
     fn workspace_json_roundtrip_rejects_invalid_layouts() {
         let l = WorkspaceLayout {
             name: "main".into(),
+            screen: String::new(),
             windows: vec![],
             scale: 1.0,
         };

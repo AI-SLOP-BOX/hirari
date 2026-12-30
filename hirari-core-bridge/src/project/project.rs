@@ -202,6 +202,9 @@ pub struct ProjectDocument {
     /// Empty in legacy documents and skipped on serialize while empty.
     #[serde(default, skip_serializing_if = "crate::score_publication::ScorePublicationDocument::is_empty")]
     pub score_publication: crate::score_publication::ScorePublicationDocument,
+    /// Named editor workspace layouts. Empty in legacy documents.
+    #[serde(default, skip_serializing_if = "crate::workspace::WorkspaceRegistry::is_empty")]
+    pub workspace_layouts: crate::workspace::WorkspaceRegistry,
     #[serde(default)]
     pub arranger_sections: Vec<crate::project_contracts::ArrangerSectionContract>,
     /// Groove templates. Empty in legacy documents; the

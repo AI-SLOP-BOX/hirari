@@ -485,6 +485,7 @@ else if matches!(active_screen.as_str(), "PROJECT") {
                 page_views.push(history_card);
                 page_views.push(pool_card);
                 page_views.push(versions_card);
+                page_views.push(self.workspace_layouts_card_view());
             } else {
                 // ARRANGE is composed into the full editing desk below,
                 // alongside the browser, inspector and mixer dock.
