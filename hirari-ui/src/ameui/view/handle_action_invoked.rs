@@ -37,6 +37,22 @@ impl HirariAmeApp {
     }
     if matches!(action_id, "library.scan") { self.open_library_scan_dialog(); return; }
     if matches!(action_id, "window.close") { self.request_close(); return; }
+    if matches!(action_id, "notation.export_pdf_parts") {
+        match self.export_score_pdf_parts() {
+            Ok((exported, skipped)) => {
+                let message = format!(
+                    "SCORE PARTS EXPORTED: {exported} PDF{} (SKIPPED {skipped})",
+                    if exported == 1 { "" } else { "S" }
+                );
+                self.status.set(message.clone());
+                self.set_transport_feedback(message);
+            }
+            Err(error) => {
+                self.status.set(format!("SCORE PARTS EXPORT FAILED: {error}"));
+            }
+        }
+        return;
+    }
     if matches!(action_id, "project.new" | "spotlight.new project") {
                         if self.show_spotlight.get() {
                             self.note_spotlight_special_recent(SpotlightCommand::New);

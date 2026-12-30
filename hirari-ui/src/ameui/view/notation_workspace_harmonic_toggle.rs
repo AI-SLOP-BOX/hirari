@@ -385,6 +385,12 @@
                                 score_vecall_status
                                     .set("CHOOSE SCORE PDF DESTINATION".to_owned());
                             });
+                    let score_parts_button = ButtonView::new("PARTS")
+                        .content(View::Text("PARTS".to_owned()).font_size(10))
+                        .small()
+                        .secondary()
+                        .tooltip("Export one PDF per MIDI track with notes into the project's score-parts folder")
+                        .action_id("notation.export_pdf_parts");
                     let paper_status = self.status.clone();
                     let paper_button = ButtonView::new(
                         crate::ameui::shell::draw_notation::notation_pdf_paper_label(
@@ -701,6 +707,7 @@ View::Card(vec![View::VStack(vec![
                             View::from(score_all_button).frame(Some(96), Some(30)),
                             View::from(score_vec_button).frame(Some(96), Some(30)),
                             View::from(score_vecall_button).frame(Some(96), Some(30)),
+                            View::from(score_parts_button).frame(Some(72), Some(30)),
                         ]),
                         publication_row,
                         View::canvas("notation").frame(None, Some(260)),

@@ -586,6 +586,7 @@ fn assemble_vector_pdf_pages_with_publication(
 }include!("draw_notation.rs");
 include!("render_score_image_at.rs");
 include!("score_publication_export.rs");
+include!("score_parts_export.rs");
 
 
 #[cfg(test)]

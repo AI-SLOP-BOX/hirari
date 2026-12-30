@@ -11,3 +11,4 @@ include!("view/detached_window_geometry.rs");
 include!("view/detached_windows.rs");
 include!("view/notation_break_buttons_test.rs");
 include!("view/score_publication_fields_test.rs");
+include!("view/score_parts_export_test.rs");
