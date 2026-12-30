@@ -8,6 +8,8 @@ pub mod advanced_export_engine;
 pub mod alternatives;
 #[path = "tracks/track_versions.rs"]
 pub mod track_versions;
+#[path = "tracks/audio_track_versions.rs"]
+pub mod audio_track_versions;
 #[path = "project/score_publication.rs"]
 pub mod score_publication;
 #[path = "analysis/analysis_engine.rs"]

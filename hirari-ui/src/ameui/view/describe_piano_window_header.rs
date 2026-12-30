@@ -315,6 +315,7 @@ else if matches!(active_screen.as_str(), "AUDIO") {
                         flex_card.grow(1),
                     ]));
                 }
+                page_views.push(self.audio_track_versions_card_view());
                 page_views.extend([spatial_card, comping_card]);
                 page_views.push(self.recording_recovery_card());
                 page_views.push(openutau_card);

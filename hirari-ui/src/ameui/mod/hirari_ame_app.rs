@@ -9,8 +9,7 @@ pub struct HirariAmeApp {
     recording_inputs: State<Vec<hirari_core_bridge::project::TrackAudioInputAssignment>>,
     recording_active: State<bool>,
     recording_processing: State<bool>,
-    ///Pending audio placement plus the MIDI notes already committed alongside it (mixed armed takes; 0 for audio-only takes), whether those
-    ///notes were input-quantized at commit, and how many cycle passes they folded from.
+    ///Pending audio placement plus the MIDI notes already committed alongside it (mixed armed takes; 0 for audio-only takes), whether those notes were input-quantized at commit, and how many cycle passes they folded from.
     pending_recording: Option<(
         hirari_core_bridge::PendingRecordingBatch,
         usize,
@@ -317,6 +316,7 @@ pub struct HirariAmeApp {
     show_moufu: State<bool>,
     show_insights: State<bool>,
     workspace_layout_name: State<String>,
+    audio_track_version_name: State<String>,
     ///Selected tempo-event index in the engine's tempo map.
     tempo_event_selected: State<u32>,
     ///Ramp mode for the next ADD EVT: true = linear ramp, false = step.

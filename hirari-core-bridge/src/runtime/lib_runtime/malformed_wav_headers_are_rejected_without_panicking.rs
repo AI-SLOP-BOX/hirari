@@ -231,6 +231,7 @@ include!("../hirari_core_midi_selection_grid_split.rs");
 include!("../hirari_core_midi_selection_duplicate_bar.rs");
 include!("../hirari_core_midi_selection_quantize_lengths.rs");
 include!("../hirari_core_track_versions.rs");
+include!("../hirari_core_audio_track_versions.rs");
 include!("../hirari_core_score_breaks.rs");
 include!("../hirari_core_score_publication.rs");
 include!("../hirari_core_workspace_layouts.rs");

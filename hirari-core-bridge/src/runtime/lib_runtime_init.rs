@@ -76,6 +76,7 @@ impl HirariCore {
             review_notes: std::sync::Mutex::new(crate::review_notes::ReviewNoteStore::new()),
             control_room: RevisionedMutex::new(crate::control_room::ControlRoomState::default()),
             track_versions: std::sync::Mutex::new(crate::track_versions::TrackVersionState::default()),
+            audio_track_versions: std::sync::Mutex::new(crate::audio_track_versions::AudioTrackVersionState::default()),
             score_system_breaks: RevisionedMutex::new(Vec::new()),
             score_page_breaks: RevisionedMutex::new(Vec::new()),
             score_publication: RevisionedMutex::new(crate::score_publication::ScorePublicationDocument::default()),

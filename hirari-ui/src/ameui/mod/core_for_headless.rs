@@ -318,6 +318,7 @@ pub fn create_app(
         show_moufu: context.state(false),
         show_insights: context.state(false),
         workspace_layout_name: context.state(String::new()),
+        audio_track_version_name: context.state(String::new()),
         tempo_event_selected: context.state(0u32),
         tempo_event_ramp: context.state(true),
         quantize_strength: context.state(0u32),

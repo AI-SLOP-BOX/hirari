@@ -68,6 +68,7 @@ fn engine_event_ops_contract() {
     assert_eq!(crate::engine_event_ops::get_track_correlation(std::ptr::null_mut(), 1), 1.0);
 }
 include!("lib_tests_track_versions.rs");
+include!("lib_tests_audio_track_versions.rs");
 include!("lib_tests_score_breaks.rs");
 include!("lib_tests_score_publication.rs");
 include!("lib_tests_workspace_layouts.rs");
