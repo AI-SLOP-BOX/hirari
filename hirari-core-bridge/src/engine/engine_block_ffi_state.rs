@@ -5,14 +5,17 @@ use super::*;
 /// telemetry display range 0..=4) for the control thread to read.
 pub(crate) unsafe fn hirari_engine_block_publish_dsp_load(state: *const c_void, load: f32) {
     if let Some(state) = block(state) {
-        let load = if load.is_finite() {
-            load.clamp(0.0, 4.0)
-        } else {
-            0.0
-        };
+        let raw = if load.is_finite() { load } else { 0.0 };
+        let load = raw.clamp(0.0, 4.0);
+        let bits = load.to_bits();
+        state.dsp_load_bits.store(bits, Ordering::Relaxed);
         state
-            .dsp_load_bits
-            .store(load.to_bits(), Ordering::Relaxed);
+            .dsp_load_peak_bits
+            .fetch_max(bits, Ordering::Relaxed);
+        state.callback_count.fetch_add(1, Ordering::Relaxed);
+        if raw > 1.0 {
+            state.budget_overruns.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -20,6 +23,28 @@ pub(crate) unsafe fn hirari_engine_block_dsp_load(state: *const c_void) -> f32 {
     block(state).map_or(0.0, |state| {
         f32::from_bits(state.dsp_load_bits.load(Ordering::Relaxed))
     })
+}
+
+pub(crate) unsafe fn hirari_engine_block_dsp_load_peak(state: *const c_void) -> f32 {
+    block(state).map_or(0.0, |state| {
+        f32::from_bits(state.dsp_load_peak_bits.load(Ordering::Relaxed))
+    })
+}
+
+pub(crate) unsafe fn hirari_engine_block_callback_count(state: *const c_void) -> u64 {
+    block(state).map_or(0, |state| state.callback_count.load(Ordering::Relaxed))
+}
+
+pub(crate) unsafe fn hirari_engine_block_budget_overruns(state: *const c_void) -> u64 {
+    block(state).map_or(0, |state| state.budget_overruns.load(Ordering::Relaxed))
+}
+
+pub(crate) unsafe fn hirari_engine_block_reset_dsp_metrics(state: *const c_void) {
+    if let Some(state) = block(state) {
+        state.dsp_load_peak_bits.store(0, Ordering::Relaxed);
+        state.callback_count.store(0, Ordering::Relaxed);
+        state.budget_overruns.store(0, Ordering::Relaxed);
+    }
 }
 
 pub unsafe extern "C" fn hirari_engine_block_set_config_transition(
@@ -156,6 +181,9 @@ pub unsafe extern "C" fn hirari_engine_block_create(
         generation: AtomicU64::new(1),
         device_sample_rate: AtomicU64::new(44100f64.to_bits()),
         dsp_load_bits: AtomicU32::new(0),
+        dsp_load_peak_bits: AtomicU32::new(0),
+        callback_count: AtomicU64::new(0),
+        budget_overruns: AtomicU64::new(0),
         device_block_frames: AtomicU32::new(512),
         config_transition: AtomicBool::new(false),
         range_overflow: AtomicBool::new(false),

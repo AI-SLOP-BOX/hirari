@@ -301,6 +301,32 @@ impl HirariAmeApp {
             } else {
                 "ARA SDK · not vendored (SDK-neutral contract)".to_owned()
             };
+            let performance: serde_json::Value =
+                serde_json::from_str(&core.engine_performance_json()).unwrap_or_default();
+            let load_peak = dsp_cpu_percent(
+                performance["dsp_load_peak"].as_f64().unwrap_or(0.0) as f32,
+            );
+            let callbacks = performance["callback_count"].as_u64().unwrap_or(0);
+            let budget_overruns = performance["budget_overruns"].as_u64().unwrap_or(0);
+            let reset_core = self.core.clone();
+            let reset_status = self.status.clone();
+            let reset_metrics = ButtonView::new("RESET METRICS")
+                .content(View::Text("RESET METRICS".to_owned()).font_size(10))
+                .small()
+                .secondary()
+                .action_id("diagnostics.reset_metrics")
+                .on_press(move |_| {
+                    reset_status.set(
+                        if reset_core
+                            .as_ref()
+                            .is_some_and(|core| core.reset_engine_performance_metrics())
+                        {
+                            "ENGINE METRICS RESET".to_owned()
+                        } else {
+                            "ENGINE METRICS RESET FAILED".to_owned()
+                        },
+                    );
+                });
             let mut rows = vec![
                 View::HStack(vec![
                     icon("cpu"),
@@ -315,6 +341,12 @@ impl HirariAmeApp {
                     View::Caption(format!("WATCHDOG {watchdog}")),
                     View::Caption(range_label.to_owned()),
                     recover_button.into(),
+                ]),
+                View::HStack(vec![
+                    View::Caption(format!("DSP PEAK {load_peak:.0}%")),
+                    View::Caption(format!("CALLBACKS {callbacks}")),
+                    View::Caption(format!("BUDGET OVER {budget_overruns}")),
+                    reset_metrics.into(),
                 ]),
             ];
             rows.push(View::HStack(vec![icon("audio"), View::Caption(ara_label)]));

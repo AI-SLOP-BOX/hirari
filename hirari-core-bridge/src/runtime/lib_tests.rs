@@ -71,6 +71,7 @@ include!("lib_tests_track_versions.rs");
 include!("lib_tests_audio_track_versions.rs");
 include!("lib_tests_time_warp.rs");
 include!("lib_tests_engine_dsp_load.rs");
+include!("lib_tests_engine_performance.rs");
 include!("lib_tests_score_breaks.rs");
 include!("lib_tests_score_publication.rs");
 include!("lib_tests_workspace_layouts.rs");

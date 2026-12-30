@@ -239,6 +239,43 @@ pub fn runtime_telemetry(engine: &AudioEngine, core: &HirariUnifiedEngine) -> Ve
     ]
 }
 
+/// Engine callback performance counters (current load, peak load,
+/// measured callbacks, budget overruns) for diagnostics.
+pub fn engine_performance_snapshot(
+    engine: &AudioEngine,
+    core: &HirariUnifiedEngine,
+) -> (f32, f32, u64, u64) {
+    let _ = engine;
+    let state = block_handle(core);
+    if state.is_null() {
+        return (0.0, 0.0, 0, 0);
+    }
+    unsafe {
+        (
+            crate::engine_block_host::hirari_engine_block_dsp_load(state),
+            crate::engine_block_host::hirari_engine_block_dsp_load_peak(state),
+            crate::engine_block_host::hirari_engine_block_callback_count(state),
+            crate::engine_block_host::hirari_engine_block_budget_overruns(state),
+        )
+    }
+}
+
+/// Clears the peak load, callback count and budget overrun counters.
+pub fn reset_engine_performance_snapshot(
+    engine: &AudioEngine,
+    core: &HirariUnifiedEngine,
+) -> bool {
+    let _ = engine;
+    let state = block_handle(core);
+    if state.is_null() {
+        return false;
+    }
+    unsafe {
+        crate::engine_block_host::hirari_engine_block_reset_dsp_metrics(state);
+    }
+    true
+}
+
 fn bounce_session(core: &HirariUnifiedEngine) -> *mut c_void {
     core.bounce_session_state() as *mut c_void
 }

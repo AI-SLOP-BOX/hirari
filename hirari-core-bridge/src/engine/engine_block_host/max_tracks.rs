@@ -357,6 +357,12 @@ pub struct EngineBlockState {
     device_block_frames: AtomicU32,
     /// Latest device-callback DSP load (processing time / block budget), f32 bits.
     dsp_load_bits: AtomicU32,
+    /// Peak measured callback load since the last reset, f32 bits.
+    dsp_load_peak_bits: AtomicU32,
+    /// Device callbacks measured since the last reset.
+    callback_count: AtomicU64,
+    /// Callbacks whose measured processing time exceeded their block budget.
+    budget_overruns: AtomicU64,
     config_transition: AtomicBool,
     range_overflow: AtomicBool,
     monitor_offset: AtomicU32,
