@@ -438,6 +438,68 @@ impl HirariAmeApp {
                     key_detect_status.set("KEY DETECT FAILED: key_apply_failed".to_owned());
                 }
             });
+        // Time Warp (Cubase-style): move the nearest barline to the
+        // playhead by rewriting the preceding tempo event through Core.
+        let warp_core = self.core.clone();
+        let warp_measures = self.measure_starts.clone();
+        let warp_playhead = self.playhead_beats.clone();
+        let warp_status = self.status.clone();
+        let warp_tempo = self.tempo.clone();
+        let time_warp_button = ButtonView::new("WARP BAR")
+            .content(View::Text("WARP BAR".to_owned()).font_size(11))
+            .action_id("tempo.time_warp_bar")
+            .secondary()
+            .tooltip("Time warp the nearest barline to the playhead by adjusting the preceding tempo")
+            .on_press(move |_| {
+                let Some(core) = &warp_core else {
+                    warp_status.set("TIME WARP FAILED: engine_unavailable".to_owned());
+                    return;
+                };
+                let playhead = warp_playhead.get();
+                let starts: Vec<f64> = warp_measures
+                    .get()
+                    .iter()
+                    .map(|measure| f64::from(measure.beat))
+                    .filter(|beat| beat.is_finite())
+                    .collect();
+                if starts.iter().any(|beat| (*beat - playhead).abs() <= 1.0e-4) {
+                    warp_status.set("TIME WARP: ALREADY ON BARLINE".to_owned());
+                    return;
+                }
+                let Some(target_beat) = starts
+                    .iter()
+                    .copied()
+                    .filter(|beat| *beat > 1.0e-6)
+                    .min_by(|a, b| {
+                        (*a - playhead)
+                            .abs()
+                            .total_cmp(&(*b - playhead).abs())
+                    })
+                else {
+                    warp_status.set("TIME WARP: NO BARLINE TARGET".to_owned());
+                    return;
+                };
+                let target_sample = core.get_playhead();
+                if target_sample == 0 {
+                    warp_status.set("TIME WARP: PLAYHEAD AT START".to_owned());
+                    return;
+                }
+                let response =
+                    core.time_warp_beat_to_sample_json(target_beat, target_sample);
+                let value: serde_json::Value =
+                    serde_json::from_str(&response).unwrap_or_default();
+                if value["ok"].as_bool() == Some(true) {
+                    let bpm = value["bpm"].as_f64().unwrap_or(f64::from(warp_tempo.get()));
+                    let mapped = value["mapped_sample"].as_u64().unwrap_or(target_sample);
+                    warp_tempo.set(bpm as f32);
+                    warp_status.set(format!(
+                        "TIME WARP: BAR @ {target_beat:.2} → SAMPLE {mapped} · {bpm:.1} BPM"
+                    ));
+                } else {
+                    let code = value["code"].as_str().unwrap_or("time_warp_failed");
+                    warp_status.set(format!("TIME WARP FAILED: {code}"));
+                }
+            });
         let mut card_children: Vec<View> = vec![
             View::HStack(vec![
                 icon("meter"),
@@ -497,6 +559,10 @@ impl HirariAmeApp {
                 8,
                 vec![event_ramp.into(), event_add.into(), event_del_button.into()],
             ),
+            View::HStack(vec![
+                View::Caption("TIME WARP".to_owned()),
+                time_warp_button.into(),
+            ]),
         ]);
         // Signature strip (one row per signature event) goes LAST:
         // the engine's signature count can change between frames as
