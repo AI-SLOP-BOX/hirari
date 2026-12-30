@@ -314,6 +314,16 @@ fn score_pdf_bytes_multi_paper_with_title(
     paper: (u32, u32),
     title: &str,
 ) -> Result<Vec<u8>, String> {
+    score_pdf_bytes_multi_paper_with_publication(images, paper, title, "", "")
+}
+
+fn score_pdf_bytes_multi_paper_with_publication(
+    images: &[(u32, u32, &[u8])],
+    paper: (u32, u32),
+    title: &str,
+    subtitle: &str,
+    composer: &str,
+) -> Result<Vec<u8>, String> {
     let (page_w_pt, page_h_pt) = paper;
     if images.is_empty() {
         return Err("PDF needs at least one page".to_owned());
@@ -336,10 +346,12 @@ fn score_pdf_bytes_multi_paper_with_title(
     let mut content =
         format!("q\n{disp_w:.2} 0 0 {disp_h:.2} {content_x:.2} {content_y:.2} cm\n/Im1 Do\nQ\n");
     let font_id = 3 + images.len() * 3;
-    content.push_str(&score_pdf_page_decoration_ops(
+    content.push_str(&score_pdf_page_decoration_ops_full(
         0,
         images.len(),
         title,
+        subtitle,
+        composer,
         page_w_pt,
         page_h_pt,
     ));
@@ -376,13 +388,7 @@ fn score_pdf_bytes_multi_paper_with_title(
         );
     }
     objects.push(SCORE_PDF_FONT_OBJECT.to_vec());
-    objects.push(
-        format!(
-            "<< /Producer (Hirari) /Title ({}) >>\n",
-            score_pdf_escape_text(title)
-        )
-        .into_bytes(),
-    );
+    objects.push(score_pdf_info_dict(title, composer).into_bytes());
     let info_id = objects.len();
 
     let mut pdf = b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n".to_vec();

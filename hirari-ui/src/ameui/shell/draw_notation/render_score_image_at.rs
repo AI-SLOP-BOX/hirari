@@ -18,53 +18,6 @@ impl HirariAmeApp {
         )
     }
 
-    /// Exports the current notation window as a PNG (batch 429,
-    /// AmeUI #124): the same follow-playhead window `draw_notation`
-    /// paints, rendered offscreen at 1280x520 logical at 2x (see the
-    /// export test) through `ame_ui::render_canvas_offscreen`, then
-    /// written with `save_png_rgba`.
-    /// Document title used on printed score PDFs: the saved project's
-    /// file stem (without the dirty marker), else the untitled session
-    /// name, falling back to "Hirari score".
-    fn score_pdf_document_title(&self) -> String {
-        let name = self
-            .project_path
-            .borrow()
-            .as_deref()
-            .and_then(|path| std::path::Path::new(path).file_stem())
-            .map(|stem| stem.to_string_lossy().into_owned())
-            .filter(|name| !name.trim().is_empty())
-            .unwrap_or_else(|| self.untitled_project_name.get().to_owned());
-        let name = name.trim().trim_end_matches('*').trim().to_owned();
-        if name.is_empty() {
-            "Hirari score".to_owned()
-        } else {
-            name
-        }
-    }
-
-    pub(in crate::ameui) fn export_score_png(&self, path: &std::path::Path) -> Result<(), String> {
-        let image = self.render_score_image(NOTATION_EXPORT_SCALE)?;
-        ame_ui::save_png_rgba(image.width(), image.height(), image.as_raw(), path)
-    }
-
-    /// Exports the current notation window as a print-ready PDF
-    /// (batch 540): the same offscreen painter at 3x, embedded as a
-    /// FlateDecode RGB image on an A4 landscape page. This is a raster
-    /// print export of the current window, not vector engraving
-    /// (declared).
-    pub(in crate::ameui) fn export_score_pdf(&self, path: &std::path::Path) -> Result<(), String> {
-        let image = self.render_score_image(NOTATION_PDF_EXPORT_SCALE)?;
-        let paper = notation_pdf_paper(notation_view_snapshot().pdf_paper);
-        let title = self.score_pdf_document_title();
-        let bytes = score_pdf_bytes_multi_paper_with_title(
-            &[(image.width(), image.height(), image.as_raw())],
-            paper,
-            &title,
-        )?;
-        std::fs::write(path, bytes).map_err(|error| format!("PDF write failed: {error}"))
-    }
-
     /// System break beats for all-pages exports (batch 570/579):
     /// labelled rehearsal marks plus meter/key change beats
     /// (the same beats the painter doubles bars at), merged as
@@ -183,8 +136,14 @@ impl HirariAmeApp {
             .iter()
             .map(|(start, end)| refs[*start..*end].to_vec())
             .collect();
-        let title = self.score_pdf_document_title();
-        let bytes = score_pdf_bytes_systems_paper_with_title(&pages, paper, &title)?;
+        let (title, subtitle, composer) = self.score_pdf_publication_fields();
+        let bytes = score_pdf_bytes_systems_paper_with_publication(
+            &pages,
+            paper,
+            &title,
+            &subtitle,
+            &composer,
+        )?;
         std::fs::write(path, bytes).map_err(|error| format!("PDF write failed: {error}"))
     }
 
@@ -235,13 +194,15 @@ impl HirariAmeApp {
         path: &std::path::Path,
     ) -> Result<(), String> {
         let scene = self.capture_score_scene()?;
-        let title = self.score_pdf_document_title();
-        let bytes = score_pdf_vector_bytes_paper_with_title(
+        let (title, subtitle, composer) = self.score_pdf_publication_fields();
+        let bytes = score_pdf_vector_bytes_paper_with_publication(
             &scene,
             f64::from(NOTATION_EXPORT_WIDTH),
             f64::from(NOTATION_EXPORT_HEIGHT),
             notation_pdf_paper(notation_view_snapshot().pdf_paper),
             &title,
+            &subtitle,
+            &composer,
         )?;
         std::fs::write(path, bytes).map_err(|error| format!("PDF write failed: {error}"))
     }
@@ -326,8 +287,14 @@ impl HirariAmeApp {
             }
             pages.push(page);
         }
-        let title = self.score_pdf_document_title();
-        let bytes = assemble_vector_pdf_pages_with_title(&pages, paper, &title);
+        let (title, subtitle, composer) = self.score_pdf_publication_fields();
+        let bytes = assemble_vector_pdf_pages_with_publication(
+            &pages,
+            paper,
+            &title,
+            &subtitle,
+            &composer,
+        );
         std::fs::write(path, bytes).map_err(|error| format!("PDF write failed: {error}"))
     }
 

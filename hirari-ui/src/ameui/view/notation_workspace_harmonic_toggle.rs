@@ -563,6 +563,109 @@
                         notation_voice_views.push(add_button.into());
                         notation_voice_views.push(del_button.into());
                     }
+let publication_row = {
+                        let (title, subtitle, composer) = self.score_pdf_publication_metadata();
+                        let commit_field = |which: u8,
+                                            value: String,
+                                            core: Option<
+                            std::rc::Rc<hirari_core_bridge::HirariCore>,
+                        >|
+                         -> Option<bool> {
+                            let core = core?;
+                            let (current_title, current_subtitle, current_composer) =
+                                serde_json::from_str::<serde_json::Value>(
+                                    &core.score_publication_json(),
+                                )
+                                .map(|json| {
+                                    (
+                                        json.get("title")
+                                            .and_then(serde_json::Value::as_str)
+                                            .unwrap_or_default()
+                                            .to_owned(),
+                                        json.get("subtitle")
+                                            .and_then(serde_json::Value::as_str)
+                                            .unwrap_or_default()
+                                            .to_owned(),
+                                        json.get("composer")
+                                            .and_then(serde_json::Value::as_str)
+                                            .unwrap_or_default()
+                                            .to_owned(),
+                                    )
+                                })
+                                .unwrap_or_default();
+                            let (title, subtitle, composer) = match which {
+                                0 => (value, current_subtitle, current_composer),
+                                1 => (current_title, value, current_composer),
+                                _ => (current_title, current_subtitle, value),
+                            };
+                            Some(core.set_score_publication(&title, &subtitle, &composer))
+                        };
+                        let make_field = |which: u8,
+                                          initial: String,
+                                          placeholder: &'static str,
+                                          action: &'static str,
+                                          core: Option<
+                            std::rc::Rc<hirari_core_bridge::HirariCore>,
+                        >,
+                                          status: ame_ui::app::State<String>| {
+                            let change_commit = commit_field.clone();
+                            let change_core = core.clone();
+                            let submit_commit = commit_field.clone();
+                            let submit_core = core.clone();
+                            let submit_status = status.clone();
+                            TextFieldView::new(initial, placeholder)
+                                .change_action_id(action)
+                                .submit_action_id(action)
+                                .on_change(move |value| {
+                                    let _ = change_commit(which, value, change_core.clone());
+                                })
+                                .on_submit_value(move |value| {
+                                    let outcome = submit_commit(which, value, submit_core.clone());
+                                    submit_status.set(match outcome {
+                                        Some(true) => "SCORE PDF INFO SAVED".to_owned(),
+                                        Some(false) => {
+                                            "SCORE PDF INFO INVALID (80 CHARS MAX, NO CONTROL CHARS)"
+                                                .to_owned()
+                                        }
+                                        None => "SCORE PDF INFO UNAVAILABLE".to_owned(),
+                                    });
+                                })
+                        };
+                        let title_field = make_field(
+                            0,
+                            title.clone(),
+                            "score PDF title",
+                            "score_publication.title",
+                            self.core.clone(),
+                            self.status.clone(),
+                        );
+                        let subtitle_field = make_field(
+                            1,
+                            subtitle.clone(),
+                            "score PDF subtitle",
+                            "score_publication.subtitle",
+                            self.core.clone(),
+                            self.status.clone(),
+                        );
+                        let composer_field = make_field(
+                            2,
+                            composer.clone(),
+                            "score PDF composer",
+                            "score_publication.composer",
+                            self.core.clone(),
+                            self.status.clone(),
+                        );
+                        View::Wrap {
+                            item_spacing: 6,
+                            line_spacing: 4,
+                            children: vec![
+                                View::Caption("SCORE PDF INFO".to_owned()),
+                                View::from(title_field).frame(Some(190), Some(30)),
+                                View::from(subtitle_field).frame(Some(170), Some(30)),
+                                View::from(composer_field).frame(Some(180), Some(30)),
+                            ],
+                        }
+                    };
 View::Card(vec![View::VStack(vec![
                         View::HStack(vec![
                             icon("note"),
@@ -599,6 +702,7 @@ View::Card(vec![View::VStack(vec![
                             View::from(score_vec_button).frame(Some(96), Some(30)),
                             View::from(score_vecall_button).frame(Some(96), Some(30)),
                         ]),
+                        publication_row,
                         View::canvas("notation").frame(None, Some(260)),
                     ])])
     

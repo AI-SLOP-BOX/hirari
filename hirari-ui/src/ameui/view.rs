@@ -9,3 +9,4 @@ include!("view/compact_width_layout.rs");
 include!("view/audio_page_helpers.rs");
 include!("view/detached_windows.rs");
 include!("view/notation_break_buttons_test.rs");
+include!("view/score_publication_fields_test.rs");

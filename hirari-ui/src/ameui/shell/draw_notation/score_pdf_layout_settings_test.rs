@@ -111,6 +111,72 @@
     }
 
     #[test]
+    fn score_pdf_publication_subtitle_and_composer_lines() {
+        let rgba = [255u8, 0, 0, 255];
+        let raster = score_pdf_bytes_systems_paper_with_publication(
+            &[vec![(1u32, 1u32, &rgba[..])]],
+            (842, 595),
+            "Dawn Suite",
+            "Op. 12",
+            "A. Composer",
+        )
+        .expect("raster publication PDF");
+        let rcontains = |needle: &[u8]| raster.windows(needle.len()).any(|w| w == needle);
+        assert!(rcontains(b"(Dawn Suite)"), "title line");
+        assert!(rcontains(b"(Op. 12)"), "subtitle line");
+        assert!(rcontains(b"(A. Composer)"), "composer line");
+        assert!(rcontains(b"/Author (A. Composer)"), "composer as PDF author");
+        let single = score_pdf_bytes_multi_paper_with_publication(
+            &[(1u32, 1u32, &rgba[..])],
+            (595, 842),
+            "Dawn Suite",
+            "Op. 12",
+            "A. Composer",
+        )
+        .expect("single-page publication PDF");
+        let scontains = |needle: &[u8]| single.windows(needle.len()).any(|w| w == needle);
+        assert!(scontains(b"(Dawn Suite)"));
+        assert!(scontains(b"(Op. 12)"));
+        assert!(scontains(b"(A. Composer)"));
+        assert!(scontains(b"/Author (A. Composer)"));
+        let with_subtitle = score_pdf_bytes_systems_paper_with_publication(
+            &[vec![(1u32, 1u32, &rgba[..])], vec![(1u32, 1u32, &rgba[..])]],
+            (842, 595),
+            "Dawn Suite",
+            "",
+            "A. Composer",
+        )
+        .expect("two-page publication PDF");
+        let tcontains = |needle: &[u8]| with_subtitle.windows(needle.len()).any(|w| w == needle);
+        assert!(tcontains(b"(Dawn Suite)"));
+        assert!(tcontains(b"(A. Composer)"));
+        assert!(!tcontains(b"(Op. 12)"));
+        let mut scene = vello::Scene::new();
+        scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::from_rgba8(255, 0, 0, 255),
+            None,
+            &Rect::new(0.0, 0.0, 10.0, 20.0),
+        );
+        let vector = score_pdf_vector_bytes_paper_with_publication(
+            &scene,
+            1280.0,
+            520.0,
+            (842, 595),
+            "Dawn Suite",
+            "Op. 12",
+            "A. Composer",
+        )
+        .expect("vector publication PDF");
+        let vcontains = |needle: &[u8]| vector.windows(needle.len()).any(|w| w == needle);
+        assert!(vcontains(b"(Dawn Suite)"));
+        assert!(vcontains(b"(Op. 12)"));
+        assert!(vcontains(b"(A. Composer)"));
+        assert!(vcontains(b"/Author (A. Composer)"));
+    }
+
+    #[test]
     fn manual_system_breaks_reach_pdf_layout_break_beats() {
         let context = ame_ui::app::StateContext::default();
         let app = create_app(&context, None, None);

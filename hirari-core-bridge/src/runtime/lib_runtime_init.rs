@@ -78,6 +78,7 @@ impl HirariCore {
             track_versions: std::sync::Mutex::new(crate::track_versions::TrackVersionState::default()),
             score_system_breaks: RevisionedMutex::new(Vec::new()),
             score_page_breaks: RevisionedMutex::new(Vec::new()),
+            score_publication: RevisionedMutex::new(crate::score_publication::ScorePublicationDocument::default()),
             chord_track: RevisionedMutex::new(Vec::new()),
             chord_follow_tracks: RevisionedMutex::new(Vec::new()),
             track_visuals: RevisionedMutex::new(Vec::new()),

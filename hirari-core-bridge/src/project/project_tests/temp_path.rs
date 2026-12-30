@@ -757,6 +757,7 @@
             track_versions: Vec::new(),
             score_system_breaks: Vec::new(),
             score_page_breaks: Vec::new(),
+            score_publication: Default::default(),
         };
         document.metadata.tracks_count = 2;
         assert!(document.validate().is_err());

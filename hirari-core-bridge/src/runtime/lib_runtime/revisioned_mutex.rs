@@ -229,6 +229,8 @@ pub struct HirariCore {
     score_system_breaks: RevisionedMutex<Vec<f64>>,
     /// Explicit score-PDF page breaks (sorted unique beats).
     score_page_breaks: RevisionedMutex<Vec<f64>>,
+    /// Optional printed score publication title, subtitle and composer.
+    score_publication: RevisionedMutex<crate::score_publication::ScorePublicationDocument>,
     /// Canonical chord-track events shared by composition UI, generators, and API clients.
     chord_track: RevisionedMutex<Vec<crate::harmonic::ChordEvent>>,
     /// Per-track chord-follow opt-ins (apply-on-demand pitch snapping).

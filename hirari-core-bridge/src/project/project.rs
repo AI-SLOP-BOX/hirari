@@ -198,6 +198,10 @@ pub struct ProjectDocument {
     /// Manual score-PDF page break beats. Empty in legacy documents.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub score_page_breaks: Vec<f64>,
+    /// Optional printed score title, subtitle and composer (batch 1146).
+    /// Empty in legacy documents and skipped on serialize while empty.
+    #[serde(default, skip_serializing_if = "crate::score_publication::ScorePublicationDocument::is_empty")]
+    pub score_publication: crate::score_publication::ScorePublicationDocument,
     #[serde(default)]
     pub arranger_sections: Vec<crate::project_contracts::ArrangerSectionContract>,
     /// Groove templates. Empty in legacy documents; the

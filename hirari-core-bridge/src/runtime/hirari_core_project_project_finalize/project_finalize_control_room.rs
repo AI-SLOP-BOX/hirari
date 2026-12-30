@@ -48,6 +48,11 @@
                 "loaded project contains invalid score page breaks"
             )));
         }
+        if !self.restore_score_publication(document.score_publication.clone()) {
+            return Err(rollback_error(anyhow::anyhow!(
+                "loaded project contains invalid score publication metadata"
+            )));
+        }
 
         let (control_room_runtime, control_room_mirror) =
             match persisted_control_room.as_ref() {
