@@ -216,11 +216,17 @@ pub fn runtime_telemetry(engine: &AudioEngine, core: &HirariUnifiedEngine) -> Ve
             .filter(|sample| sample.is_finite())
             .fold(0.0f32, |best, sample| best.max(sample.abs()))
     };
+    let measured_load = unsafe { crate::engine_block_host::hirari_engine_block_dsp_load(state) };
+    let dsp_load = if measured_load.is_finite() {
+        measured_load.max(telemetry.dsp_load)
+    } else {
+        telemetry.dsp_load
+    };
     let device_running = audio_driver_host::hirari_audio_driver_host_is_running(
         engine.audio_driver_host() as *mut c_void,
     );
     vec![
-        telemetry.dsp_load,
+        dsp_load,
         peak(&telemetry.peaks_left),
         peak(&telemetry.peaks_right),
         telemetry.correlation,

@@ -355,6 +355,8 @@ pub struct EngineBlockState {
     /// registration inputs for live audio routing instead of asking C++.
     device_sample_rate: AtomicU64,
     device_block_frames: AtomicU32,
+    /// Latest device-callback DSP load (processing time / block budget), f32 bits.
+    dsp_load_bits: AtomicU32,
     config_transition: AtomicBool,
     range_overflow: AtomicBool,
     monitor_offset: AtomicU32,

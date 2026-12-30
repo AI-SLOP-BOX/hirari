@@ -1,6 +1,27 @@
 //! FFI surface for engine block config/marker/scale state, split out.
 use super::*;
 
+/// Publishes the latest measured callback DSP load (clamped to the
+/// telemetry display range 0..=4) for the control thread to read.
+pub(crate) unsafe fn hirari_engine_block_publish_dsp_load(state: *const c_void, load: f32) {
+    if let Some(state) = block(state) {
+        let load = if load.is_finite() {
+            load.clamp(0.0, 4.0)
+        } else {
+            0.0
+        };
+        state
+            .dsp_load_bits
+            .store(load.to_bits(), Ordering::Relaxed);
+    }
+}
+
+pub(crate) unsafe fn hirari_engine_block_dsp_load(state: *const c_void) -> f32 {
+    block(state).map_or(0.0, |state| {
+        f32::from_bits(state.dsp_load_bits.load(Ordering::Relaxed))
+    })
+}
+
 pub unsafe extern "C" fn hirari_engine_block_set_config_transition(
     state: *mut c_void,
     transition: u8,
@@ -134,6 +155,7 @@ pub unsafe extern "C" fn hirari_engine_block_create(
         test_tone: AtomicBool::new(false),
         generation: AtomicU64::new(1),
         device_sample_rate: AtomicU64::new(44100f64.to_bits()),
+        dsp_load_bits: AtomicU32::new(0),
         device_block_frames: AtomicU32::new(512),
         config_transition: AtomicBool::new(false),
         range_overflow: AtomicBool::new(false),

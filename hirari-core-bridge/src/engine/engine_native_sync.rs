@@ -251,6 +251,8 @@ impl HirariUnifiedEngine {
                 wrap, buffers, num_channels, num_samples,
             );
         }
+        let sample_rate = self.get_sample_rate();
+        let started = std::time::Instant::now();
         let mut offset: u32 = 0;
         while offset < num_samples {
             // Rust owns the engine block cap, the transport and the
@@ -271,6 +273,14 @@ impl HirariUnifiedEngine {
             }
             unsafe { self.process_block(wrap, offset, chunk) };
             offset += chunk;
+        }
+        if sample_rate.is_finite() && sample_rate > 0.0 && num_samples > 0 {
+            let elapsed = started.elapsed().as_secs_f64();
+            let budget = f64::from(num_samples) / sample_rate;
+            let load = (elapsed / budget) as f32;
+            unsafe {
+                crate::engine_block_host::hirari_engine_block_publish_dsp_load(block, load);
+            }
         }
         unsafe {
             crate::engine_input_block::hirari_input_blocks_end_monitor(input_blocks);
