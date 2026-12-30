@@ -195,6 +195,9 @@ pub struct ProjectDocument {
     /// Manual score-PDF system break beats. Empty in legacy documents.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub score_system_breaks: Vec<f64>,
+    /// Manual score-PDF page break beats. Empty in legacy documents.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub score_page_breaks: Vec<f64>,
     #[serde(default)]
     pub arranger_sections: Vec<crate::project_contracts::ArrangerSectionContract>,
     /// Groove templates. Empty in legacy documents; the

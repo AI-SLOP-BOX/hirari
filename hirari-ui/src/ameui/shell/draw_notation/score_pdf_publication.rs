@@ -58,3 +58,29 @@ fn score_pdf_page_decoration_ops(
 /// before `/Info`, so existing page/content/image ids stay stable).
 const SCORE_PDF_FONT_OBJECT: &[u8] =
     b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\n";
+
+/// Splits systems into page ranges: a manual page break at a system's
+/// start beat forces a new page before that system, and each page holds
+/// at most `per_page` systems (1..=4).
+fn notation_pdf_page_ranges(
+    system_starts: &[f64],
+    page_breaks: &[f64],
+    per_page: usize,
+) -> Vec<(usize, usize)> {
+    let per_page = per_page.clamp(1, 8);
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    for index in 0..system_starts.len() {
+        let forced = page_breaks
+            .iter()
+            .any(|beat| (beat - system_starts[index]).abs() < 1.0e-6);
+        if index > start && (forced || index - start >= per_page) {
+            ranges.push((start, index));
+            start = index;
+        }
+    }
+    if start < system_starts.len() {
+        ranges.push((start, system_starts.len()));
+    }
+    ranges
+}

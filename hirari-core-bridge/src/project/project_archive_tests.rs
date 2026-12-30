@@ -88,6 +88,7 @@ fn project(path: &str) -> ProjectDocument {
         key_signature_events: Vec::new(),
         track_versions: Vec::new(),
         score_system_breaks: Vec::new(),
+        score_page_breaks: Vec::new(),
     }
 }
 

@@ -69,6 +69,27 @@ impl HirariAmeApp {
     /// labelled rehearsal marks plus meter/key change beats
     /// (the same beats the painter doubles bars at), merged as
     /// the desired-break set for [`notation_pdf_system_windows`]' DP.
+    /// Manual score-PDF page breaks stored in Core (sorted unique beats).
+    fn notation_pdf_page_breaks(&self) -> Vec<f64> {
+        let Some(core) = &self.core else {
+            return Vec::new();
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&core.score_page_breaks_json())
+        else {
+            return Vec::new();
+        };
+        value
+            .get("breaks")
+            .and_then(serde_json::Value::as_array)
+            .map(|breaks| {
+                breaks
+                    .iter()
+                    .filter_map(serde_json::Value::as_f64)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     fn notation_pdf_break_beats(&self) -> Vec<f64> {
         let mut beats: Vec<f64> = self
             .markers
@@ -95,6 +116,7 @@ impl HirariAmeApp {
                 }
             }
         }
+        beats.extend(self.notation_pdf_page_breaks());
         beats
     }
 
@@ -151,10 +173,16 @@ impl HirariAmeApp {
             .map(|(w, h, raw)| (*w, *h, raw.as_slice()))
             .collect();
         // Batch 548: stack systems per page (2 landscape / 3
-        // portrait) instead of one window per page.
+        // portrait); manual page breaks and the systems-per-page
+        // setting split the pages here.
         let per_page = notation_pdf_systems_per_page(paper);
-        let pages: Vec<Vec<(u32, u32, &[u8])>> =
-            refs.chunks(per_page).map(|chunk| chunk.to_vec()).collect();
+        let system_starts: Vec<f64> = systems.iter().map(|(start, _)| *start).collect();
+        let page_breaks = self.notation_pdf_page_breaks();
+        let ranges = notation_pdf_page_ranges(&system_starts, &page_breaks, per_page);
+        let pages: Vec<Vec<(u32, u32, &[u8])>> = ranges
+            .iter()
+            .map(|(start, end)| refs[*start..*end].to_vec())
+            .collect();
         let title = self.score_pdf_document_title();
         let bytes = score_pdf_bytes_systems_paper_with_title(&pages, paper, &title)?;
         std::fs::write(path, bytes).map_err(|error| format!("PDF write failed: {error}"))
@@ -266,36 +294,37 @@ impl HirariAmeApp {
         NOTATION_VIEW.with(|cell| *cell.borrow_mut() = saved);
         let scenes = collected?;
         // Batch 548: decode each system into its page slot
-        // (2 per landscape page / 3 per portrait) and assemble
-        // multi-system pages.
+        // (2 per landscape page / 3 per portrait); manual page
+        // breaks and the systems-per-page setting split pages.
         let per_page = notation_pdf_systems_per_page(paper);
-        let mut pages: Vec<Vec<VectorPageContent>> = Vec::new();
-        for (i, scene) in scenes.iter().enumerate() {
-            let slot_in_page = i % per_page;
-            if slot_in_page == 0 {
-                pages.push(Vec::new());
-            }
-            // Batch 552 natural widths; batch 570 justifies
-            // non-final systems to the slot width (same width
-            // the capture above used).
-            let justified = i + 1 < systems.len() || view.pdf_justify_last;
-            let canvas_w = f64::from(notation_pdf_system_canvas_width_justified(
-                systems[i].1,
-                paper,
-                justified,
-            ));
-            let aspect = canvas_w / f64::from(NOTATION_EXPORT_HEIGHT);
-            let rect = notation_pdf_system_slot(paper, aspect, slot_in_page);
-            pages
-                .last_mut()
-                .expect("page just pushed")
-                .push(decode_vector_page_rect(
+        let system_starts: Vec<f64> = systems.iter().map(|(start, _)| *start).collect();
+        let page_breaks = self.notation_pdf_page_breaks();
+        let ranges = notation_pdf_page_ranges(&system_starts, &page_breaks, per_page);
+        let mut pages: Vec<Vec<VectorPageContent>> = Vec::with_capacity(ranges.len());
+        for (range_start, range_end) in ranges {
+            let mut page: Vec<VectorPageContent> = Vec::with_capacity(range_end - range_start);
+            for (slot_in_page, i) in (range_start..range_end).enumerate() {
+                let scene = &scenes[i];
+                // Batch 552 natural widths; batch 570 justifies
+                // non-final systems to the slot width (same width
+                // the capture above used).
+                let justified = i + 1 < systems.len() || view.pdf_justify_last;
+                let canvas_w = f64::from(notation_pdf_system_canvas_width_justified(
+                    systems[i].1,
+                    paper,
+                    justified,
+                ));
+                let aspect = canvas_w / f64::from(NOTATION_EXPORT_HEIGHT);
+                let rect = notation_pdf_system_slot(paper, aspect, slot_in_page);
+                page.push(decode_vector_page_rect(
                     scene,
                     canvas_w,
                     f64::from(NOTATION_EXPORT_HEIGHT),
                     rect,
                     f64::from(paper.1),
                 )?);
+            }
+            pages.push(page);
         }
         let title = self.score_pdf_document_title();
         let bytes = assemble_vector_pdf_pages_with_title(&pages, paper, &title);

@@ -122,3 +122,20 @@
         let breaks = app.notation_pdf_break_beats();
         assert!(!breaks.iter().any(|beat| (*beat - 24.0).abs() < 1.0e-6));
     }
+
+    #[test]
+    fn manual_page_breaks_split_pdf_page_ranges() {
+        // Six systems of 80 beats, 2 systems per page; a manual page break
+        // at the third system's start fills page 1 early and respects the
+        // remaining page capacity.
+        let starts = [0.0, 80.0, 160.0, 240.0, 320.0, 400.0];
+        let ranges = notation_pdf_page_ranges(&starts, &[], 2);
+        assert_eq!(ranges, vec![(0, 2), (2, 4), (4, 6)]);
+        let ranges = notation_pdf_page_ranges(&starts, &[80.0], 2);
+        assert_eq!(ranges, vec![(0, 1), (1, 3), (3, 5), (5, 6)]);
+        let ranges = notation_pdf_page_ranges(&starts, &[160.0], 2);
+        assert_eq!(ranges, vec![(0, 2), (2, 4), (4, 6)]);
+        let ranges = notation_pdf_page_ranges(&starts, &[0.0, 400.0], 4);
+        assert_eq!(ranges, vec![(0, 4), (4, 5), (5, 6)]);
+        assert_eq!(notation_pdf_page_ranges(&[], &[16.0], 2), Vec::new());
+    }

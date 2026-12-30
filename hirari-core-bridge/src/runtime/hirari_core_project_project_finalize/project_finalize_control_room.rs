@@ -43,6 +43,11 @@
                 "loaded project contains invalid score system breaks"
             )));
         }
+        if !self.restore_score_page_breaks(document.score_page_breaks.clone()) {
+            return Err(rollback_error(anyhow::anyhow!(
+                "loaded project contains invalid score page breaks"
+            )));
+        }
 
         let (control_room_runtime, control_room_mirror) =
             match persisted_control_room.as_ref() {

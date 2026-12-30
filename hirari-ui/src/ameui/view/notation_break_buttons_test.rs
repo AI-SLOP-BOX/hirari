@@ -51,6 +51,21 @@ mod notation_break_buttons_tests {
                     harness.app().status.get(),
                     "NO SYSTEM BREAK AT THIS BAR"
                 );
+                let page_add = harness
+                    .find_button_by_action("notation.add_page_break")
+                    .expect("PG+ button must paint");
+                assert!(harness.click_button(page_add).unwrap());
+                harness.refresh().unwrap();
+                assert_eq!(harness.app().status.get(), "PAGE BREAK @ 4.00");
+                let json: serde_json::Value =
+                    serde_json::from_str(&core.score_page_breaks_json()).expect("page breaks JSON");
+                assert_eq!(json["breaks"][0], 4.0);
+                let page_remove = harness
+                    .find_button_by_action("notation.remove_page_break")
+                    .expect("PG- button must paint");
+                assert!(harness.click_button(page_remove).unwrap());
+                harness.refresh().unwrap();
+                assert_eq!(harness.app().status.get(), "PAGE BREAK REMOVED @ 4.00");
             })
             .unwrap()
             .join()

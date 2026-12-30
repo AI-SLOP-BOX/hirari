@@ -411,6 +411,7 @@ impl HirariCore {
             .clone();
         document.track_versions = self.track_versions_document();
         document.score_system_breaks = self.score_system_breaks_snapshot();
+        document.score_page_breaks = self.score_page_breaks_snapshot();
         // Chord-follow opt-ins ride on the document tracks; the core
         // mirror is authoritative at save time (the native layout JSON
         // carries no such flag).
