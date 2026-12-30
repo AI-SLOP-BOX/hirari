@@ -5,6 +5,15 @@ fn workspace_layout_card_saves_recalls_and_deletes_layouts() {
     std::thread::Builder::new()
         .stack_size(8 * 1024 * 1024)
         .spawn(|| {
+            let _config =
+                crate::ui_shared::preferences::IsolatedConfigEnv::enter("workspace-layout-geometry");
+            assert!(write_detached_window_geometry(
+                DETACHED_MIDI_EDITOR,
+                333,
+                222,
+                1040,
+                720
+            ));
             let context = ame_ui::app::StateContext::default();
             let mut app = create_app(&context, None, None);
             let core = app.core.clone().expect("headless core must exist");
@@ -54,6 +63,10 @@ fn workspace_layout_card_saves_recalls_and_deletes_layouts() {
                 .find(|window| window["id"] == DETACHED_MIDI_EDITOR)
                 .expect("midi detached entry");
             assert_eq!(midi["visible"], false);
+            assert_eq!(midi["x"], 333);
+            assert_eq!(midi["y"], 222);
+            assert_eq!(midi["width"], 1040);
+            assert_eq!(midi["height"], 720);
 
             harness
                 .app()
@@ -102,6 +115,15 @@ fn workspace_layout_card_saves_recalls_and_deletes_layouts() {
             let config = harness.app().__app_window_config_for(DETACHED_MIDI_EDITOR);
             assert_eq!(config.width, 1000.0);
             assert_eq!(config.height, 760.0);
+            assert!(config.restore_geometry.is_some());
+            let restored = ame_ui::app::WindowGeometry::load_from_path(
+                &detached_window_geometry_path(DETACHED_MIDI_EDITOR),
+            )
+            .expect("recall must write the persisted window geometry");
+            assert_eq!(restored.x, Some(120));
+            assert_eq!(restored.y, Some(90));
+            assert_eq!(restored.width, 1000.0);
+            assert_eq!(restored.height, 760.0);
 
             harness.app().workspace_screen.set("PROJECT".to_owned());
             harness.refresh().unwrap();

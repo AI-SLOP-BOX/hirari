@@ -208,6 +208,7 @@ impl HirariAmeApp {
             min_width,
             min_height,
             titlebar_hidden: cfg!(target_os = "linux"),
+            restore_geometry: Some(detached_window_geometry_path(key)),
             ..WindowConfig::default()
         }
     }

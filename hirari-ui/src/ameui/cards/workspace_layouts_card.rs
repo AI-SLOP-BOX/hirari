@@ -1,6 +1,7 @@
 use crate::ameui::*;
 use crate::ameui::view::{
-    DETACHED_CONTROL_ROOM, DETACHED_MIDI_EDITOR, DETACHED_SCORE, DETACHED_TEMPO_MAP,
+    detached_window_geometry_path, write_detached_window_geometry, DETACHED_CONTROL_ROOM,
+    DETACHED_MIDI_EDITOR, DETACHED_SCORE, DETACHED_TEMPO_MAP,
 };
 
 type LayoutWindowSpec = (&'static str, u32, u32, i32, i32);
@@ -120,14 +121,28 @@ impl HirariAmeApp {
                     .unwrap_or(0);
                     name = format!("Workspace {}", count + 1);
                 }
-                let specs_clone = specs.clone();
-                let visible: Vec<(LayoutWindowSpec, bool)> = specs_clone
+                let visible: Vec<(LayoutWindowSpec, bool)> = specs
+                    .clone()
                     .into_iter()
-                    .map(|spec| {
+                    .map(|(key, default_width, default_height, default_x, default_y)| {
                         let is_open = manager
                             .as_ref()
-                            .is_some_and(|manager| manager.is_open(spec.0));
-                        (spec, is_open)
+                            .is_some_and(|manager| manager.is_open(key));
+                        let persisted =
+                            ame_ui::app::WindowGeometry::load_from_path(&detached_window_geometry_path(
+                                key,
+                            ));
+                        let (width, height, x, y) = persisted
+                            .map(|geometry| {
+                                (
+                                    geometry.width.round().clamp(1.0, 16384.0) as u32,
+                                    geometry.height.round().clamp(1.0, 16384.0) as u32,
+                                    geometry.x.unwrap_or(default_x),
+                                    geometry.y.unwrap_or(default_y),
+                                )
+                            })
+                            .unwrap_or((default_width, default_height, default_x, default_y));
+                        ((key, width, height, x, y), is_open)
                     })
                     .collect();
                 let json = workspace_layout_json_from_parts(
@@ -232,39 +247,57 @@ impl HirariAmeApp {
                         recall_fade_from.set(saved_screen);
                         recall_fade.set(1.0);
                     }
-                    if let Some(manager) = &recall_manager {
-                        let windows = layout
-                            .get("windows")
-                            .and_then(serde_json::Value::as_array)
-                            .cloned()
-                            .unwrap_or_default();
-                        for key in [
-                            DETACHED_MIDI_EDITOR,
-                            DETACHED_SCORE,
-                            DETACHED_CONTROL_ROOM,
-                            DETACHED_TEMPO_MAP,
-                        ] {
-                            let entry = windows.iter().find(|window| {
-                                window.get("id").and_then(serde_json::Value::as_str) == Some(key)
-                            });
-                            let visible = entry
-                                .and_then(|window| window.get("visible"))
-                                .and_then(serde_json::Value::as_bool)
-                                .unwrap_or(false);
-                            if visible {
-                                let x = entry
-                                    .and_then(|window| window.get("x"))
-                                    .and_then(serde_json::Value::as_i64)
-                                    .unwrap_or(60) as i32;
-                                let y = entry
-                                    .and_then(|window| window.get("y"))
-                                    .and_then(serde_json::Value::as_i64)
-                                    .unwrap_or(60) as i32;
-                                if !manager.open_at_physical(key, x, y) {
-                                    let _ = manager.open(key);
+                    let windows = layout
+                        .get("windows")
+                        .and_then(serde_json::Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    for key in [
+                        DETACHED_MIDI_EDITOR,
+                        DETACHED_SCORE,
+                        DETACHED_CONTROL_ROOM,
+                        DETACHED_TEMPO_MAP,
+                    ] {
+                        let entry = windows.iter().find(|window| {
+                            window.get("id").and_then(serde_json::Value::as_str) == Some(key)
+                        });
+                        let Some(entry) = entry else {
+                            if let Some(manager) = &recall_manager {
+                                if manager.is_open(key) {
+                                    let _ = manager.close(key);
                                 }
-                            } else if manager.is_open(key) {
+                            }
+                            continue;
+                        };
+                        let visible = entry
+                            .get("visible")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false);
+                        let x = entry
+                            .get("x")
+                            .and_then(serde_json::Value::as_i64)
+                            .unwrap_or(60) as i32;
+                        let y = entry
+                            .get("y")
+                            .and_then(serde_json::Value::as_i64)
+                            .unwrap_or(60) as i32;
+                        let width = entry
+                            .get("width")
+                            .and_then(serde_json::Value::as_u64)
+                            .and_then(|value| u32::try_from(value).ok())
+                            .unwrap_or(1000);
+                        let height = entry
+                            .get("height")
+                            .and_then(serde_json::Value::as_u64)
+                            .and_then(|value| u32::try_from(value).ok())
+                            .unwrap_or(700);
+                        let _ = write_detached_window_geometry(key, x, y, width, height);
+                        if let Some(manager) = &recall_manager {
+                            if manager.is_open(key) {
                                 let _ = manager.close(key);
+                            }
+                            if visible {
+                                let _ = manager.open(key);
                             }
                         }
                     }
