@@ -338,6 +338,7 @@ impl HirariCore {
         self.reset_markers();
         self.reset_repeat_sections();
         self.clear_track_versions();
+        self.clear_audio_track_versions();
         self.clear_score_system_breaks();
         self.clear_score_page_breaks();
         self.clear_score_publication();

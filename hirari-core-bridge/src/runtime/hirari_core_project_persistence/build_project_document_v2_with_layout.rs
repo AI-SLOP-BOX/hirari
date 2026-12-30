@@ -410,6 +410,7 @@ impl HirariCore {
             .map_err(|_| anyhow::anyhow!("chord track lock poisoned"))?
             .clone();
         document.track_versions = self.track_versions_document();
+        document.audio_track_versions = self.audio_track_versions_document();
         document.score_system_breaks = self.score_system_breaks_snapshot();
         document.score_page_breaks = self.score_page_breaks_snapshot();
         document.score_publication = self.score_publication_snapshot();

@@ -92,6 +92,72 @@ impl HirariCore {
         }
     }
 
+    pub(crate) fn audio_track_versions_document(
+        &self,
+    ) -> Vec<crate::audio_track_versions::AudioTrackVersionDocument> {
+        let Ok(state) = self.audio_track_versions.lock() else {
+            return Vec::new();
+        };
+        state
+            .tracks
+            .iter()
+            .map(|(track_id, track)| crate::audio_track_versions::AudioTrackVersionDocument {
+                track_id: *track_id,
+                next_id: track.next_id.max(1),
+                active: track.active,
+                versions: track
+                    .versions
+                    .iter()
+                    .map(
+                        |version| crate::audio_track_versions::AudioTrackVersionEntryDocument {
+                            id: version.id,
+                            name: version.name.clone(),
+                            regions: version.regions.clone(),
+                            warp_markers: version.warp_markers.clone(),
+                            hitpoints: version.hitpoints.clone(),
+                        },
+                    )
+                    .collect(),
+            })
+            .collect()
+    }
+
+    pub(crate) fn restore_audio_track_versions_document(
+        &self,
+        documents: Vec<crate::audio_track_versions::AudioTrackVersionDocument>,
+    ) -> bool {
+        let mut next = crate::audio_track_versions::AudioTrackVersionState::default();
+        for document in documents {
+            if !document.validate() || next.tracks.contains_key(&document.track_id) {
+                return false;
+            }
+            let versions = document
+                .versions
+                .into_iter()
+                .map(|version| AudioTrackVersion {
+                    id: version.id,
+                    name: version.name,
+                    regions: version.regions,
+                    warp_markers: version.warp_markers,
+                    hitpoints: version.hitpoints,
+                })
+                .collect();
+            next.tracks.insert(
+                document.track_id,
+                AudioTrackVersionTrack {
+                    next_id: document.next_id.max(1),
+                    active: document.active,
+                    versions,
+                },
+            );
+        }
+        let Ok(mut state) = self.audio_track_versions.lock() else {
+            return false;
+        };
+        *state = next;
+        true
+    }
+
     pub fn audio_track_versions_json(&self, track_id: u32) -> String {
         if track_id == 0 {
             return serde_json::json!({

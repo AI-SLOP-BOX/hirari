@@ -38,6 +38,38 @@
             )));
         }
 
+        // Restore audio region versions with the track id remapped; snapshot
+        // region ids stay internal to each version and only need consistency
+        // with their own warp markers/hitpoints, while every region's
+        // track_id follows the native track.
+        let mut restored_audio_versions =
+            Vec::with_capacity(document.audio_track_versions.len());
+        for entry in &document.audio_track_versions {
+            if !entry.validate() {
+                return Err(rollback_error(anyhow::anyhow!(
+                    "loaded project contains an invalid audio track version table"
+                )));
+            }
+            let native_track = *native_track_ids.get(&entry.track_id).ok_or_else(|| {
+                rollback_error(anyhow::anyhow!(
+                    "audio track version table references an unknown track"
+                ))
+            })?;
+            let mut mapped = entry.clone();
+            mapped.track_id = native_track;
+            for version in &mut mapped.versions {
+                for region in &mut version.regions {
+                    region.track_id = native_track;
+                }
+            }
+            restored_audio_versions.push(mapped);
+        }
+        if !self.restore_audio_track_versions_document(restored_audio_versions) {
+            return Err(rollback_error(anyhow::anyhow!(
+                "failed to restore audio track versions"
+            )));
+        }
+
         if !self.restore_score_system_breaks(document.score_system_breaks.clone()) {
             return Err(rollback_error(anyhow::anyhow!(
                 "loaded project contains invalid score system breaks"
