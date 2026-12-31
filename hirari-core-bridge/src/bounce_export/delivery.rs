@@ -623,9 +623,12 @@ pub fn select_wave_container(
 
 #[path = "delivery_adm.rs"]
 mod adm;
+#[path = "delivery_broadcast.rs"]
+mod broadcast;
 #[path = "delivery_loudness.rs"]
 mod loudness;
 pub use adm::*;
+pub use broadcast::*;
 pub use loudness::*;
 
 #[cfg(test)]

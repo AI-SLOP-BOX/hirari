@@ -237,6 +237,7 @@ include!("../hirari_core_engine_performance.rs");
 include!("../hirari_core_engine_latency.rs");
 include!("../hirari_core_score_breaks.rs");
 include!("../hirari_core_score_publication.rs");
+include!("../hirari_core_broadcast_delivery.rs");
 include!("../hirari_core_workspace_layouts.rs");
 include!("../hirari_core_midi_track_key_detection.rs");
 include!("../hirari_core_region_key_detection.rs");
