@@ -25,6 +25,8 @@ struct ReaperRppTrack {
     mute: bool,
     solo: bool,
     items: Vec<ReaperRppItem>,
+    volume_points: Vec<(f64, f64)>,
+    pan_points: Vec<(f64, f64)>,
 }
 
 impl Default for ReaperRppTrack {
@@ -36,6 +38,8 @@ impl Default for ReaperRppTrack {
             mute: false,
             solo: false,
             items: Vec::new(),
+            volume_points: Vec::new(),
+            pan_points: Vec::new(),
         }
     }
 }
@@ -124,6 +128,10 @@ fn parse_reaper_project_text(text: &str) -> Result<ParsedReaperProject, (&'stati
             } else if head == "ITEM" {
                 current_item = Some(ReaperRppItem::default());
                 stack.push("ITEM");
+            } else if head == "VOLENV2" {
+                stack.push("VOLENV2");
+            } else if head == "PANENV2" {
+                stack.push("PANENV2");
             } else if head == "SOURCE" {
                 let audio = tokens.iter().skip(1).any(|token| {
                     matches!(
@@ -226,6 +234,24 @@ fn parse_reaper_project_text(text: &str) -> Result<ParsedReaperProject, (&'stati
                     track.solo = tokens[2] == "1";
                 }
             }
+            "PT" if matches!(context, Some("VOLENV2") | Some("PANENV2")) && tokens.len() >= 3 => {
+                if let Some(track) = current_track.as_mut() {
+                    let position = tokens[1].parse::<f64>().ok();
+                    let value = tokens[2].parse::<f64>().ok();
+                    if let (Some(position), Some(value)) = (position, value) {
+                        if position.is_finite() && position >= 0.0 && value.is_finite() {
+                            let envelope = if context == Some("VOLENV2") {
+                                &mut track.volume_points
+                            } else {
+                                &mut track.pan_points
+                            };
+                            if envelope.len() < 8192 {
+                                envelope.push((position, value));
+                            }
+                        }
+                    }
+                }
+            }
             "POSITION" if context == Some("ITEM") => {
                 if let Some(item) = current_item.as_mut() {
                     if let Some(position) = tokens.get(1).and_then(|value| value.parse::<f64>().ok())
@@ -258,6 +284,30 @@ fn parse_reaper_project_text(text: &str) -> Result<ParsedReaperProject, (&'stati
         return Err(("not_reaper_project", "the file is not a REAPER project".to_owned()));
     }
     Ok(project)
+}
+
+fn rpp_automation_points(
+    points: &[(f64, f64)],
+    sample_rate: f64,
+    min_value: f64,
+    max_value: f64,
+) -> Vec<f64> {
+    let mut by_time = std::collections::BTreeMap::new();
+    for (seconds, value) in points {
+        if !seconds.is_finite() || !value.is_finite() || *seconds < 0.0 {
+            continue;
+        }
+        let sample = (*seconds * sample_rate).round();
+        if !sample.is_finite() || sample < 0.0 || sample > u64::MAX as f64 {
+            continue;
+        }
+        by_time.insert(sample as u64, value.clamp(min_value, max_value));
+    }
+    by_time
+        .into_iter()
+        .take(8192)
+        .flat_map(|(time, value)| [time as f64, value, 0.0])
+        .collect()
 }
 
 fn rpp_resolve_audio_path(rpp_path: &str, file: &str) -> std::path::PathBuf {
@@ -358,6 +408,8 @@ impl HirariCore {
         }
         let mut imported_tracks = 0usize;
         let mut imported_regions = 0usize;
+        let mut imported_automation_envelopes = 0usize;
+        let mut imported_automation_points = 0usize;
         let mut skipped_items = 0usize;
         let mut missing_files: Vec<String> = Vec::new();
         let mut midi_notes: Vec<crate::project_contracts::MidiNoteContract> = Vec::new();
@@ -396,6 +448,17 @@ impl HirariCore {
             }
             if track.solo {
                 let _ = self.set_solo_checked(track_id, true);
+            }
+            for (parameter_id, points, min_value, max_value) in [
+                (0u32, &track.volume_points, 0.0, 2.0),
+                (1u32, &track.pan_points, -1.0, 1.0),
+            ] {
+                let packed = rpp_automation_points(points, sample_rate, min_value, max_value);
+                let point_count = packed.len() / 3;
+                if point_count > 0 && self.set_automation_data(track_id, parameter_id, packed) {
+                    imported_automation_envelopes += 1;
+                    imported_automation_points += point_count;
+                }
             }
             for item in &track.items {
                 if let Some(midi_file) = item
@@ -534,6 +597,8 @@ impl HirariCore {
             "skipped_items": skipped_items,
             "missing_files": missing_files,
             "midi_notes": imported_midi_notes,
+            "automation_envelopes": imported_automation_envelopes,
+            "automation_points": imported_automation_points,
             "tempo_imported": tempo_imported,
         }))
     }

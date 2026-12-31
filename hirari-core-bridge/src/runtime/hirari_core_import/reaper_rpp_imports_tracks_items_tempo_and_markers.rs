@@ -69,6 +69,18 @@ mod reaper_import_tests {
     NAME "Drums"
     VOLPAN 0.5 0.25 -1 -1
     MUTESOLO 0 1 0
+    <VOLENV2
+      ACT 1 -1
+      DEFSHAPE 0 -1 -1
+      VOLTYPE 1
+      PT 0 1 0 0 0 0 0
+      PT 0.5 0.5 0 0 0 0 0
+    >
+    <PANENV2
+      ACT 1 -1
+      PT 0 0 0 0 0 0 0
+      PT 1 0.5 0 0 0 0 0
+    >
     <ITEM
       POSITION 2
       LENGTH 1
@@ -119,6 +131,8 @@ mod reaper_import_tests {
         assert_eq!(report["markers"], 1);
         assert_eq!(report["skipped_items"], 1);
         assert_eq!(report["midi_notes"], 1);
+        assert_eq!(report["automation_envelopes"], 2);
+        assert_eq!(report["automation_points"], 4);
         assert_eq!(report["tempo_imported"], true);
         assert_eq!(report["missing_files"][0], "missing.wav");
         assert_eq!(report["missing_files"][1], "missing.mid");
@@ -130,6 +144,18 @@ mod reaper_import_tests {
         assert_eq!(tracks[1]["name"], "Bass Notes");
         let regions = tracks[0]["regions"].as_array().expect("regions");
         assert_eq!(regions.len(), 1);
+        let volume_envelope = tracks[0]["volume_automation"]
+            .as_array()
+            .expect("volume automation");
+        assert_eq!(volume_envelope.len(), 2);
+        assert_eq!(volume_envelope[0]["value"], 1.0);
+        assert_eq!(volume_envelope[1]["value"], 0.5);
+        let pan_envelope = tracks[0]["pan_automation"]
+            .as_array()
+            .expect("pan automation");
+        assert_eq!(pan_envelope.len(), 2);
+        assert_eq!(pan_envelope[0]["value"], 0.0);
+        assert_eq!(pan_envelope[1]["value"], 0.5);
         let bass_id = tracks[1]["id"].as_u64().expect("bass id") as u64;
         let notes: serde_json::Value =
             serde_json::from_str(&core.midi_notes_json()).expect("notes JSON");
