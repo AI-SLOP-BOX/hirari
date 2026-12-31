@@ -204,3 +204,49 @@ fn offline_bounce_compensates_compressor_lookahead_across_tracks() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+
+#[test]
+fn offline_bounce_pdc_alignment_soak_is_stable() {
+    let _guard = crate::tests::native_engine_test_guard();
+    let core = crate::HirariCore::new_offline().expect("offline core must initialize");
+    assert!(core.apply_audio_config(48_000, 512));
+    let dir = std::env::temp_dir().join(format!(
+        "hirari-pdc-soak-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let impulse = dir.join("impulse.wav");
+    pdc_impulse_wav(&impulse, 4_800);
+    let processed = core.add_audio_track();
+    let clean = core.add_audio_track();
+    assert!(core.add_plugin(processed, 1));
+    assert!(core.set_plugin_parameter(processed, 0, 0, 1.0));
+    assert!(core.set_plugin_parameter(processed, 0, 6, 0.5));
+    assert!(core.add_region(processed, impulse.to_str().unwrap(), 0.0));
+    assert!(core.add_region(clean, impulse.to_str().unwrap(), 0.0));
+    let mut baseline: Option<(u64, Vec<usize>)> = None;
+    for cycle in 0..24 {
+        let out = dir.join(format!("mix-{cycle}.wav"));
+        assert!(core.bounce_project(out.to_str().unwrap(), 0), "bounce {cycle}");
+        let bytes = std::fs::read(&out).expect("bounce output");
+        let nonzero = pdc_wav_nonzero_frames(&bytes);
+        assert_eq!(
+            nonzero.len(),
+            1,
+            "cycle {cycle} must keep one aligned impulse frame, got {nonzero:?}"
+        );
+        let observed = (bytes.len() as u64, nonzero);
+        if let Some((len, frames)) = &baseline {
+            assert_eq!(observed.0, *len, "cycle {cycle} output length drifted");
+            assert_eq!(observed.1, *frames, "cycle {cycle} PDC alignment drifted");
+        } else {
+            baseline = Some(observed);
+        }
+        let _ = std::fs::remove_file(&out);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
