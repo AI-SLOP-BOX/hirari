@@ -121,6 +121,42 @@
                 }
             }
         }
+        // Ableton Live Set migration import dialog result.
+        if !self.save_dialog_open.get() {
+            let mut imported = false;
+            for (handle, outcomes) in drain_dialog_outcome_groups(&self.pending_ableton_import) {
+                if imported {
+                    break;
+                }
+                for outcome in outcomes {
+                    if imported {
+                        break;
+                    }
+                    match dialog_picked_path(outcome) {
+                        Ok(Some(path)) => {
+                            discard_dialog_queue(&handle);
+                            clear_dialog_slot(&self.pending_ableton_import);
+                            imported = true;
+                            if self.arrange_locked.get() {
+                                self.set_transport_feedback("Arrange is locked".to_owned());
+                            } else {
+                                let diagnostic = core
+                                    .import_ableton_live_set_diagnostic_json(&path.to_string_lossy());
+                                self.report_ableton_import_result(
+                                    &core,
+                                    &diagnostic,
+                                    &path.to_string_lossy(),
+                                );
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            self.set_transport_feedback(format!("Ableton import failed: {error}"))
+                        }
+                    }
+                }
+            }
+        }
         // Export-queue execution dialog result: arm an async queue run
         // into the picked folder. The drive below starts the front job
         // on the render worker and returns immediately; each later job

@@ -546,6 +546,7 @@ fn spotlight_menu_keywords(action_id: &str) -> Option<&'static str> {
         "project.import_midi" => Some("smf"),
         "project.import_musicxml" => Some("score xml"),
         "project.import_reaper" => Some("rpp migrate"),
+        "project.import_als" => Some("live set ableton"),
         "project.save" => Some("write"),
         "project.save_as" => Some("write copy"),
         "project.save_as_template" => Some("starter"),

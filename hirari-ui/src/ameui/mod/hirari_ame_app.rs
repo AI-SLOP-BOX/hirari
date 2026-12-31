@@ -636,8 +636,9 @@ pub struct HirariAmeApp {
     pending_midi_monitor_export: DialogSlot,
     ///MusicXML import path; a .musicxml/.xml/.mxl pick-file dialog drops its path here and the poll runs the engine import.
     pending_musicxml_import: DialogSlot,
-    ///REAPER migration import path; a .rpp pick-file dialog drops its path here and the poll runs the core import + report overlay.
+    ///REAPER/Ableton migration import paths; pick dialogs drop paths here and the poll runs the import + report overlay.
     pending_daw_import: DialogSlot,
+    pending_ableton_import: DialogSlot,
     ///JSON report of the latest migration import shown in the completion overlay (empty when no report is open).
     migration_report: State<String>,
     ///Archive destination folder; a folder-pick dialog drops its path here and the poll runs the engine project archive into it.
@@ -648,8 +649,7 @@ pub struct HirariAmeApp {
     freeze_progress: State<u8>,
     freeze_cancelling: State<bool>,
     project_load_request: State<Option<(std::path::PathBuf, bool)>>,
-    ///Async project save in flight (batch 490): the core save worker owns the thread; this records what completion must do on harvest
-    ///(manual saves stamp path/clean/transition, autosaves only log).
+    ///Async project save in flight (batch 490): completion stamps path/clean/transition, autosaves only log.
     save_request: State<Option<crate::ameui::shell::close_guard::SaveRequest>>,
     ///Async project archive in flight (batch 491).
     archive_request: State<Option<crate::ameui::shell::close_guard::ArchiveRequest>>,

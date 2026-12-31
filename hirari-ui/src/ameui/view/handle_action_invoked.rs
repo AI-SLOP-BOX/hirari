@@ -100,6 +100,7 @@ impl HirariAmeApp {
     if matches!(action_id, "project.import_midi") { self.open_midi_import_dialog(); return; }
     if matches!(action_id, "project.import_musicxml") { self.open_musicxml_import_dialog(); return; }
     if matches!(action_id, "project.import_reaper") { self.open_reaper_import_dialog(); return; }
+    if matches!(action_id, "project.import_als") { self.open_ableton_import_dialog(); return; }
     if matches!(action_id, "project.undo") {
                         if let Some(core) = &self.core {
                             let name = core.undo_top_name();

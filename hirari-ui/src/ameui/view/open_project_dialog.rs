@@ -159,6 +159,22 @@ impl HirariAmeApp {
         store_dialog_handle(&self.pending_daw_import, dialog.pick_file_handle());
     }
 
+    /// Pick-file behind `project.import_als`: an Ableton Live Set
+    /// (`.als`) imported as a migration aid under the same guards.
+    pub(in crate::ameui) fn open_ableton_import_dialog(&self) {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return;
+        }
+        if self.save_dialog_open.get() || dialog_slot_pending(&self.pending_ableton_import) {
+            self.set_transport_feedback("IMPORT ABLETON: ANOTHER FILE DIALOG IS OPEN".to_owned());
+            return;
+        }
+        let dialog = ame_ui::platform::NativeFileDialog::new()
+            .add_filter("Ableton Live Set", &["als"]);
+        store_dialog_handle(&self.pending_ableton_import, dialog.pick_file_handle());
+    }
+
     /// Reports one engine note-import diagnostic (dialog drain or file
     /// drop) on the status + feedback lines. Success refreshes the
     /// arrange track mirror first so the new tracks paint immediately;

@@ -509,6 +509,7 @@ pub fn create_app(
         pending_midi_monitor_export: new_dialog_slot(),
         pending_musicxml_import: new_dialog_slot(),
         pending_daw_import: new_dialog_slot(),
+        pending_ableton_import: new_dialog_slot(),
         migration_report: context.state(String::new()),
         pending_archive: new_dialog_slot(),
         audio_export_request: RefCell::new(None),

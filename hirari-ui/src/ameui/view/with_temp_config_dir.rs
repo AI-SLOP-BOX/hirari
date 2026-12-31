@@ -383,9 +383,12 @@
         assert_eq!(file_items[open_at + 2].label, "Import MusicXML…");
         assert_eq!(file_items[open_at + 3].action_id, "project.import_reaper");
         assert_eq!(file_items[open_at + 3].label, "Import REAPER Project…");
+        assert_eq!(file_items[open_at + 4].action_id, "project.import_als");
+        assert_eq!(file_items[open_at + 4].label, "Import Ableton Live Set…");
         assert!(!file_items[open_at + 1].disabled);
         assert!(!file_items[open_at + 2].disabled);
         assert!(!file_items[open_at + 3].disabled);
+        assert!(!file_items[open_at + 4].disabled);
     }
 
     #[test]

@@ -190,7 +190,7 @@ impl HirariAmeApp {
                     .press_scale(0.97)
                     .tooltip("Import a REAPER .RPP project")
                     .into(),
-                View::Caption("Drop .RPP / .mid / .musicxml / audio anywhere".to_owned()),
+                View::Caption("Drop .RPP / .als / .mid / .musicxml / audio anywhere".to_owned()),
             ]));
             let genesis = frosted_frame(genesis_rows, "#161322F0", "#5C517A", 18.0, 24, 14, 24)
                 // Exact frame (not just a cap) so both cards share one

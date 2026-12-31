@@ -11,6 +11,7 @@ pub(in crate::ameui) enum DropImportKind {
     Midi,
     MusicXml,
     ReaperProject,
+    AbletonLiveSet,
     Video,
 }
 
@@ -29,6 +30,8 @@ pub(in crate::ameui) fn drop_import_kind(path: &str) -> DropImportKind {
         DropImportKind::MusicXml
     } else if extension.eq_ignore_ascii_case("rpp") {
         DropImportKind::ReaperProject
+    } else if extension.eq_ignore_ascii_case("als") {
+        DropImportKind::AbletonLiveSet
     } else if extension.eq_ignore_ascii_case("mp4")
         || extension.eq_ignore_ascii_case("mov")
         || extension.eq_ignore_ascii_case("mkv")
@@ -110,6 +113,55 @@ impl HirariAmeApp {
         }
     }
 
+    /// Reports an Ableton Live Set migration import with the same
+    /// overlay/status surface as the REAPER importer.
+    pub(in crate::ameui) fn report_ableton_import_result(
+        &self,
+        core: &HirariCore,
+        diagnostic: &str,
+        path: &str,
+    ) {
+        let mut value: serde_json::Value = serde_json::from_str(diagnostic).unwrap_or_default();
+        if value.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
+            self.refresh_arrange_state(core);
+            self.markers.set(parse_markers(&core.markers_json()));
+            let tracks = value.get("tracks").and_then(serde_json::Value::as_u64).unwrap_or(0);
+            let regions = value.get("regions").and_then(serde_json::Value::as_u64).unwrap_or(0);
+            let midi_notes = value
+                .get("midi_notes")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let markers = value.get("markers").and_then(serde_json::Value::as_u64).unwrap_or(0);
+            let missing = value
+                .get("missing_files")
+                .and_then(serde_json::Value::as_array)
+                .map_or(0, Vec::len);
+            value["source"] = serde_json::Value::String("Ableton Live Set (.als)".to_owned());
+            value["file"] = serde_json::Value::String(
+                std::path::Path::new(path)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("Live Set.als")
+                    .to_owned(),
+            );
+            self.status.set(format!(
+                "ABLETON LIVE SET IMPORTED: {tracks} TRACKS · {regions} CLIPS · {midi_notes} NOTES · {markers} MARKERS"
+            ));
+            self.set_transport_feedback(if missing > 0 {
+                format!("Ableton import: {missing} missing sample file(s)")
+            } else {
+                "Ableton import complete".to_owned()
+            });
+            self.migration_report.set(value.to_string());
+        } else {
+            let code = value
+                .get("code")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("failed");
+            self.set_transport_feedback(format!("Ableton import failed: {code}"));
+        }
+    }
+
     pub(in crate::ameui) fn on_file_dropped(&mut self, path: &str, x: Option<f64>, y: Option<f64>) {
         let Some(core) = self.core.clone() else {
             return;
@@ -140,6 +192,15 @@ impl HirariAmeApp {
                 }
                 let diagnostic = core.import_reaper_project_diagnostic_json(path);
                 self.report_reaper_import_result(&core, &diagnostic, path);
+                return;
+            }
+            DropImportKind::AbletonLiveSet => {
+                if self.arrange_locked.get() {
+                    self.set_transport_feedback("Arrange is locked".to_owned());
+                    return;
+                }
+                let diagnostic = core.import_ableton_live_set_diagnostic_json(path);
+                self.report_ableton_import_result(&core, &diagnostic, path);
                 return;
             }
             DropImportKind::Video => {
@@ -323,6 +384,14 @@ mod tests {
             drop_import_kind("SESSION.RPP"),
             DropImportKind::ReaperProject
         );
+        assert_eq!(
+            drop_import_kind("session.als"),
+            DropImportKind::AbletonLiveSet
+        );
+        assert_eq!(
+            drop_import_kind("SESSION.ALS"),
+            DropImportKind::AbletonLiveSet
+        );
     }
 
     #[test]
@@ -358,6 +427,49 @@ mod tests {
         assert_eq!(
             app.transport_feedback.get().as_deref(),
             Some("REAPER import: 1 missing audio file(s)")
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dropped_ableton_live_set_imports_tracks_and_reports_missing_samples() {
+        let base = std::env::temp_dir().join(format!("hirari-als-drop-{}", std::process::id()));
+        std::fs::create_dir_all(&base).expect("temp dir must create");
+        let als = base.join("session.als");
+        std::fs::write(
+            &als,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<Ableton LiveSet="11.0">
+  <LiveSet>
+    <Tracks>
+      <AudioTrack Id="0">
+        <Name><EffectiveName Value="Dropped Live"/></Name>
+        <ClipSlotList>
+          <ClipSlot><ClipSlot><Value>
+            <AudioClip Id="0">
+              <CurrentStart Value="0"/>
+              <FileRef><RelativePath Value="absent.wav"/></FileRef>
+            </AudioClip>
+          </Value></ClipSlot></ClipSlot>
+        </ClipSlotList>
+      </AudioTrack>
+    </Tracks>
+  </LiveSet>
+</Ableton>
+"#,
+        )
+        .expect("als must write");
+        let (mut app, core) = drop_app();
+        app.on_file_dropped(&als.to_string_lossy(), None, None);
+        let layout: serde_json::Value =
+            serde_json::from_str(&core.get_project_layout_json()).expect("layout JSON");
+        let tracks = layout.as_array().expect("track list");
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0]["name"], "Dropped Live");
+        assert!(app.status.get().starts_with("ABLETON LIVE SET IMPORTED:"));
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Ableton import: 1 missing sample file(s)")
         );
         let _ = std::fs::remove_dir_all(&base);
     }

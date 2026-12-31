@@ -21,6 +21,7 @@ impl HirariAmeApp {
             item("project.import_midi", "Import MIDI…"),
             item("project.import_musicxml", "Import MusicXML…"),
             item("project.import_reaper", "Import REAPER Project…"),
+            item("project.import_als", "Import Ableton Live Set…"),
             item("project.save", "Save  Ctrl+S"),
             item("project.save_as", "Save As…  Ctrl+Shift+S"),
             item("project.save_as_template", "Save as Template…"),

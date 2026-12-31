@@ -276,6 +276,33 @@ mod migration_ui_tests {
         assert_eq!(harness.app().workspace_screen.get(), "ARRANGE");
         assert!(harness.app().migration_report.get().is_empty());
     }
+
+    #[test]
+    fn ableton_import_dialog_arms_slot_and_guards_double_open() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        ame_ui::platform::test_hooks::set_next_file_dialog(
+            std::env::temp_dir().join("hirari-ableton-arm.als"),
+        );
+        invoke(&mut app, "project.import_als");
+        assert_eq!(
+            app.pending_ableton_import.borrow().len(),
+            1,
+            "the Ableton pick must occupy its pending slot"
+        );
+        app.save_dialog_open.set(true);
+        invoke(&mut app, "project.import_als");
+        assert_eq!(
+            app.pending_ableton_import.borrow().len(),
+            1,
+            "a second pick while a dialog is open must not stack"
+        );
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("IMPORT ABLETON: ANOTHER FILE DIALOG IS OPEN")
+        );
+    }
 }
 
 #[cfg(test)]
