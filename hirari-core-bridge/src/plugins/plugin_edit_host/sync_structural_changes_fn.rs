@@ -417,12 +417,22 @@ pub unsafe extern "C" fn hirari_plugin_edit_set_parameter_without_undo(
     if !value.is_finite() {
         return false;
     }
-    chain_edit(host, track_id, |chain, _| {
+    let Some((applied, latency_changed)) = chain_edit(host, track_id, |chain, _| {
+        let latency_before =
+            unsafe { hirari_effect_chain_total_latency_samples(chain as *const c_void) };
         let applied =
             unsafe { hirari_effect_chain_set_parameter(chain, plugin_index, parameter_id, value) };
-        (applied, applied)
-    })
-    .unwrap_or(false)
+        let latency_changed = applied
+            && latency_before
+                != unsafe { hirari_effect_chain_total_latency_samples(chain as *const c_void) };
+        (applied, (applied, latency_changed))
+    }) else {
+        return false;
+    };
+    if applied && latency_changed {
+        sync_structural_changes(host);
+    }
+    applied
 }
 
 /// Owns the loaded preset until the request finishes.

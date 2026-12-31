@@ -78,3 +78,37 @@ fn bypassing_lookahead_compressor_clears_and_restores_pdc() {
     assert!((latency_ms - 10.0).abs() < 0.1);
     assert!((track_latency_and_pdc(&restored, clean).1 - latency_ms).abs() < 0.001);
 }
+
+
+#[test]
+fn macro_mapped_compressor_lookahead_updates_pdc_without_undo_entries() {
+    let _guard = crate::tests::native_engine_test_guard();
+    let core = crate::HirariCore::new_offline().expect("offline core must initialize");
+    assert!(core.apply_audio_config(48_000, 512));
+    let processed = core.add_audio_track();
+    let clean = core.add_audio_track();
+    assert!(core.add_plugin(processed, 1));
+    core.add_macro_mapping(crate::project_contracts::MacroMappingContract {
+        mapping_id: "lookahead".into(),
+        macro_index: 9,
+        target_instance_id: format!("track:{processed}:slot:0"),
+        target_parameter_id: "6".into(),
+        min: 0.0,
+        max: 1.0,
+        curve: 0.0,
+        invert: false,
+    })
+    .expect("macro mapping");
+    core.set_macro_value(9, 0.5);
+    let delayed = latency_report_tracks(&core);
+    let (latency_ms, _) = track_latency_and_pdc(&delayed, processed);
+    assert!(
+        (latency_ms - 10.0).abs() < 0.1,
+        "macro mapped lookahead must update latency, got {latency_ms}"
+    );
+    assert!((track_latency_and_pdc(&delayed, clean).1 - latency_ms).abs() < 0.001);
+    core.set_macro_value(9, 0.0);
+    let cleared = latency_report_tracks(&core);
+    assert!(track_latency_and_pdc(&cleared, processed).0 < 0.001);
+    assert!(track_latency_and_pdc(&cleared, clean).1 < 0.001);
+}
