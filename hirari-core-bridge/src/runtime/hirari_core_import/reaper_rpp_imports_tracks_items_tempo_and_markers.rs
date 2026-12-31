@@ -4,6 +4,22 @@
 mod reaper_import_tests {
     use super::*;
 
+    fn write_test_midi(path: &std::path::Path) {
+        let mut data = Vec::new();
+        data.extend_from_slice(b"MThd");
+        data.extend_from_slice(&6u32.to_be_bytes());
+        data.extend_from_slice(&0u16.to_be_bytes());
+        data.extend_from_slice(&1u16.to_be_bytes());
+        data.extend_from_slice(&480u16.to_be_bytes());
+        let track: [u8; 13] = [
+            0x00, 0x90, 60, 100, 0x83, 0x60, 0x80, 60, 0, 0x00, 0xFF, 0x2F, 0x00,
+        ];
+        data.extend_from_slice(b"MTrk");
+        data.extend_from_slice(&(track.len() as u32).to_be_bytes());
+        data.extend_from_slice(&track);
+        std::fs::write(path, data).expect("midi must write");
+    }
+
     fn write_test_wav(path: &std::path::Path, frames: u32) {
         let sample_rate = 48_000.0_f64;
         let mut wav = Vec::with_capacity(44 + frames as usize * 2);
@@ -43,6 +59,8 @@ mod reaper_import_tests {
         std::fs::create_dir_all(&base).expect("temp dir must create");
         let wav = base.join("kick.wav");
         write_test_wav(&wav, 24_000);
+        let midi = base.join("notes.mid");
+        write_test_midi(&midi);
         let rpp = base.join("session.RPP");
         let text = r#"<REAPER_PROJECT 0.1 "7.0/linux-x86_64" 123
   TEMPO 96
@@ -78,6 +96,14 @@ mod reaper_import_tests {
         FILE "notes.mid"
       >
     >
+    <ITEM
+      POSITION 4
+      LENGTH 1
+      NAME "Missing MIDI"
+      <SOURCE MIDI
+        FILE "missing.mid"
+      >
+    >
   >
 >
 "#;
@@ -92,8 +118,10 @@ mod reaper_import_tests {
         assert_eq!(report["regions"], 1);
         assert_eq!(report["markers"], 1);
         assert_eq!(report["skipped_items"], 1);
+        assert_eq!(report["midi_notes"], 1);
         assert_eq!(report["tempo_imported"], true);
         assert_eq!(report["missing_files"][0], "missing.wav");
+        assert_eq!(report["missing_files"][1], "missing.mid");
         let layout: serde_json::Value = serde_json::from_str(&core.get_project_layout_json())
             .expect("layout JSON");
         let tracks = layout.as_array().expect("track list");
@@ -102,6 +130,23 @@ mod reaper_import_tests {
         assert_eq!(tracks[1]["name"], "Bass Notes");
         let regions = tracks[0]["regions"].as_array().expect("regions");
         assert_eq!(regions.len(), 1);
+        let bass_id = tracks[1]["id"].as_u64().expect("bass id") as u64;
+        let notes: serde_json::Value =
+            serde_json::from_str(&core.midi_notes_json()).expect("notes JSON");
+        let note = notes
+            .as_array()
+            .expect("notes")
+            .iter()
+            .find(|note| note["track_id"].as_u64() == Some(bass_id))
+            .expect("imported REAPER MIDI item note");
+        assert_eq!(note["pitch"], 60);
+        assert_eq!(note["velocity"], 100);
+        assert_eq!(note["start_sample"], 0);
+        let length = note["length_samples"].as_u64().expect("length");
+        assert!(
+            length.abs_diff(30_000) <= 1,
+            "480 ticks at 96 BPM is one beat (30000 samples), got {length}"
+        );
 
         // A file that is not an RPP is refused with a stable code.
         let bogus = base.join("bogus.txt");
