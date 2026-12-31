@@ -1613,6 +1613,7 @@ dependencies = [
  "cc",
  "coreaudio-rs",
  "coreaudio-sys",
+ "flate2",
  "hirari-plugin-protocol",
  "libc",
  "libloading",
