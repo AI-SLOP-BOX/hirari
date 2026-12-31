@@ -370,6 +370,9 @@ enum RegionProcessOp {
     StereoWidth {
         width: f32,
     },
+    NormalizeLoudness {
+        target_lufs: f32,
+    },
 }
 
 impl RegionProcessOp {
@@ -421,6 +424,11 @@ impl RegionProcessOp {
             "stereo_width" | "stereowidth" | "stereo-width" | "width" => {
                 RegionProcessOp::StereoWidth { width: parameter }
             }
+            "normalize_loudness" | "normalize_lufs" | "loudness_normalize" | "lufs" => {
+                RegionProcessOp::NormalizeLoudness {
+                    target_lufs: parameter,
+                }
+            }
             _ => return None,
         };
         Some(op)
@@ -465,6 +473,11 @@ impl RegionProcessOp {
             {
                 Err("invalid_stereo_width")
             }
+            RegionProcessOp::NormalizeLoudness { target_lufs }
+                if !target_lufs.is_finite() || !(-40.0..=0.0).contains(&target_lufs) =>
+            {
+                Err("invalid_lufs_target")
+            }
             _ => Ok(()),
         }
     }
@@ -490,6 +503,7 @@ impl RegionProcessOp {
             RegionProcessOp::TimeStretch { .. } => "time-stretch",
             RegionProcessOp::MonoSum => "mono-sum",
             RegionProcessOp::StereoWidth { .. } => "stereo-width",
+            RegionProcessOp::NormalizeLoudness { .. } => "normalize-loudness",
         }
     }
 
@@ -516,6 +530,7 @@ impl RegionProcessOp {
             RegionProcessOp::TimeStretch { .. } => "Time Stretch Region",
             RegionProcessOp::MonoSum => "Mono Sum Region",
             RegionProcessOp::StereoWidth { .. } => "Stereo Width Region",
+            RegionProcessOp::NormalizeLoudness { .. } => "Normalize Region Loudness",
         }
     }
 }
@@ -748,4 +763,5 @@ mod region_process_tests {
     include!("processing_chain_time_stretch_resizes_region.rs");
     include!("processing_chain_mono_and_stereo_width.rs");
     include!("processing_step_parameter_adjust.rs");
+    include!("processing_chain_normalize_loudness.rs");
 }

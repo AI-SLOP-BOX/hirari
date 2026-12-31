@@ -417,6 +417,38 @@ impl HirariCore {
                         outcome.changed = true;
                     }
                 }
+                RegionProcessOp::NormalizeLoudness { target_lufs } => {
+                    let peak = interleaved
+                        .iter()
+                        .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+                    if peak == 0.0 || !peak.is_finite() {
+                        continue;
+                    }
+                    let Some(measured) = crate::export::integrated_lufs_for_export(
+                        &interleaved,
+                        channels as u16,
+                        rate_u32,
+                    ) else {
+                        return Err("region_too_short_for_loudness");
+                    };
+                    if !measured.is_finite() || measured <= -69.9 {
+                        return Err("region_silent");
+                    }
+                    let gain_db = (f64::from(target_lufs) - f64::from(measured)).clamp(-24.0, 24.0);
+                    let factor = 10f64.powf(gain_db / 20.0) as f32;
+                    if (factor - 1.0).abs() < 1.0e-6 {
+                        continue;
+                    }
+                    if outcome.applied == 0 {
+                        outcome.peak_before = peak;
+                    }
+                    outcome.gain_applied = factor;
+                    for sample in &mut interleaved {
+                        *sample = (*sample * factor).clamp(-1.0, 1.0);
+                    }
+                    outcome.applied += 1;
+                    outcome.changed = true;
+                }
                 RegionProcessOp::StereoWidth { width } => {
                     if !width.is_finite()
                         || (width - 1.0).abs() < 1.0e-6

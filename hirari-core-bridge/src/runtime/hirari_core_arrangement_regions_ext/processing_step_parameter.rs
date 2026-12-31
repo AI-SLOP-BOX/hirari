@@ -35,6 +35,9 @@ impl HirariCore {
             }
             "time_stretch" | "timestretch" | "time-stretch" | "stretch" => (0.05, 0.25, 4.0),
             "stereo_width" | "stereowidth" | "stereo-width" | "width" => (0.1, 0.0, 2.0),
+            "normalize_loudness" | "normalize_lufs" | "loudness_normalize" | "lufs" => {
+                (1.0, -40.0, 0.0)
+            }
             _ => return false,
         };
         let current = step.2;

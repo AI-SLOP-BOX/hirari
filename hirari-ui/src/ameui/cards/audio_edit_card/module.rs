@@ -10,4 +10,5 @@ mod tests {
     include!("dop_time_stretch_test.rs");
     include!("dop_mono_width_test.rs");
     include!("dop_parameter_adjust_test.rs");
+    include!("dop_loudness_button_test.rs");
 }

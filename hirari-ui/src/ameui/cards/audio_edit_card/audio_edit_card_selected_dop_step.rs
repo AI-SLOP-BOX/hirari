@@ -94,6 +94,9 @@
                     "time_stretch" => format!("TIME STRETCH x{:.2}", parameter),
                     "mono" | "mono_sum" => "MONO SUM".to_owned(),
                     "stereo_width" => format!("STEREO WIDTH x{:.2}", parameter),
+                    "normalize_loudness" | "normalize_lufs" | "loudness_normalize" | "lufs" => {
+                        format!("NORMALIZE {:.1} LUFS", parameter)
+                    }
                     other => format!("{} {:.2}", other.to_uppercase(), parameter),
                 };
                 let parameterizable = matches!(
@@ -130,6 +133,10 @@
                         | "stereowidth"
                         | "stereo-width"
                         | "width"
+                        | "normalize_loudness"
+                        | "normalize_lufs"
+                        | "loudness_normalize"
+                        | "lufs"
                 );
                 let mut row_children: Vec<View> = vec![
                     View::Caption(format!(
