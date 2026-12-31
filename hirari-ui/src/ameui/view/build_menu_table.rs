@@ -767,6 +767,7 @@ impl HirariAmeApp {
                 ],
             ),
             item("transport.loop_toggle", "Cycle").checked(snapshot.loop_enabled),
+            item("transport.midi_panic", "MIDI Panic (All Notes Off)"),
             Item::submenu(
                 "Punch & Cycle",
                 vec![

@@ -124,6 +124,15 @@
                 
         return;
     }
+    if matches!(action_id, "transport.midi_panic") {
+        let ok = self.core.as_ref().is_some_and(|core| core.midi_panic());
+        self.set_transport_feedback(if ok {
+            "MIDI PANIC · ALL NOTES OFF".to_owned()
+        } else {
+            "MIDI PANIC FAILED".to_owned()
+        });
+        return;
+    }
     if matches!(action_id, "help.about") { self.about_open.set(true); return; }
     if matches!(action_id, "track.freeze_all") { self.freeze_all_tracks(); return; }
     if matches!(action_id, "arrange.delete_clip") { self.delete_arrange_clip(); return; }

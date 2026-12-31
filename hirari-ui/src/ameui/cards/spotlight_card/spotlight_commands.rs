@@ -560,6 +560,7 @@ fn spotlight_menu_keywords(action_id: &str) -> Option<&'static str> {
         "project.undo" => Some("revert"),
         "project.redo" => Some("repeat"),
         "transport.loop_toggle" => Some("cycle repeat"),
+        "transport.midi_panic" => Some("all notes off midi panic"),
         "focus.toggle" => Some("zen distraction free"),
         "view.vertical_rail" => Some("sidebar spaces"),
         "help.shortcuts" => Some("cheatsheet keys"),

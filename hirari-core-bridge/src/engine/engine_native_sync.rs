@@ -146,6 +146,12 @@ impl HirariUnifiedEngine {
         }
     }
 
+    /// Requests an all-notes-off reconcile and preview-voice reset on the
+    /// next live block (MIDI Panic).
+    pub fn request_midi_panic(&self) {
+        crate::engine_block_host::request_live_midi_reconciliation(self.block());
+    }
+
     /// One ordered control walk owned by the project loader: identity to
     /// `sync_structural_changes`, named so an audit can find the load path.
     pub fn sync_structure_after_load(&self) {

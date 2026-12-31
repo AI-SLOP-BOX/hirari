@@ -652,6 +652,9 @@
         let table = HirariAmeApp::build_menu_table(&snapshot);
         assert!(find(&table, "View", "focus.toggle").checked);
         assert!(find(&table, "Arrange", "transport.loop_toggle").checked);
+        let pid_panic = find(&table, "Arrange", "transport.midi_panic");
+        assert_eq!(pid_panic.label, "MIDI Panic (All Notes Off)");
+        assert!(!pid_panic.disabled);
         assert!(find(&table, "View", "workspace.mixer").checked);
         assert!(!find(&table, "View", "workspace.arrange").checked);
         let freeze = find(&table, "Track", "inspector.freeze.7");

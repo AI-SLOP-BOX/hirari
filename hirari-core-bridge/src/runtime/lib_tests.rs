@@ -74,6 +74,7 @@ include!("lib_tests_engine_dsp_load.rs");
 include!("lib_tests_engine_performance.rs");
 include!("lib_tests_engine_latency.rs");
 include!("lib_tests_engine_pdc_update.rs");
+include!("lib_tests_midi_panic.rs");
 include!("lib_tests_measured_hrtf.rs");
 include!("lib_tests_broadcast_delivery.rs");
 include!("lib_tests_score_breaks.rs");

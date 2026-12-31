@@ -303,6 +303,18 @@ mod migration_ui_tests {
             Some("IMPORT ABLETON: ANOTHER FILE DIALOG IS OPEN")
         );
     }
+
+    #[test]
+    fn midi_panic_action_reports_all_notes_off() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        invoke(&mut app, "transport.midi_panic");
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("MIDI PANIC · ALL NOTES OFF")
+        );
+    }
 }
 
 #[cfg(test)]
