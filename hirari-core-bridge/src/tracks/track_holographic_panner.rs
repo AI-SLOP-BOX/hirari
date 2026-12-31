@@ -519,3 +519,73 @@ mod sample_rate_gate_tests {
         );
     }
 }
+
+
+#[cfg(test)]
+mod measured_hrtf_tests {
+    use super::*;
+
+    fn impulse_pair(frames: usize) -> (Vec<f32>, Vec<f32>) {
+        let mut left = vec![0.0_f32; frames];
+        let mut right = vec![0.0_f32; frames];
+        left[0] = 1.0;
+        right[0] = 1.0;
+        (left, right)
+    }
+
+    #[test]
+    fn measured_hrtf_kernel_convolves_an_impulse_with_its_samples() {
+        let panner = NativePanner::new();
+        panner.set_sample_rate(48_000.0);
+        let kernel_l = [0.75_f32, -0.125, 0.0, 0.25, 0.5];
+        let kernel_r = [0.5_f32, 0.0, 0.125, -0.25, -0.5];
+        assert!(panner.set_kernel(&kernel_l, &kernel_r));
+        let (mut left, mut right) = impulse_pair(16);
+        panner.process(&mut left, &mut right, 0.0, 0.0, 0.0);
+        for (index, (&sample, &expected)) in left[..5].iter().zip(&kernel_l).enumerate() {
+            assert!(
+                (sample - expected).abs() <= 1e-6,
+                "left tap {index}: got {sample}, expected {expected}"
+            );
+        }
+        for (index, (&sample, &expected)) in right[..5].iter().zip(&kernel_r).enumerate() {
+            assert!(
+                (sample - expected).abs() <= 1e-6,
+                "right tap {index}: got {sample}, expected {expected}"
+            );
+        }
+        assert!(left[5..].iter().chain(right[5..].iter()).all(|s| *s == 0.0));
+    }
+
+    #[test]
+    fn measured_hrtf_kernel_scales_by_distance_and_rejects_bad_kernels() {
+        let panner = NativePanner::new();
+        panner.set_sample_rate(48_000.0);
+        let kernel = [1.0_f32, 0.5, -0.25];
+        assert!(panner.set_kernel(&kernel, &kernel));
+        let (mut left, mut right) = impulse_pair(8);
+        panner.process(&mut left, &mut right, 0.0, 0.0, 1.0);
+        assert!((left[0] - 0.65).abs() <= 1e-6, "elevated left {}", left[0]);
+        assert!((right[1] - 0.325).abs() <= 1e-6, "elevated right {}", right[1]);
+
+        assert!(!panner.set_kernel(&[], &[]));
+        assert!(!panner.set_kernel(&[0.5, 0.25], &[0.25]));
+        assert!(!panner.set_kernel(&[f32::NAN], &[0.5]));
+        let too_long = [0.0_f32; HRTF_TAPS + 1];
+        assert!(!panner.set_kernel(&too_long, &too_long));
+        let (mut left, mut right) = impulse_pair(4);
+        panner.process(&mut left, &mut right, 0.0, 0.0, 0.0);
+        assert!(
+            (left[0] - 1.0).abs() <= 1e-6,
+            "a rejected kernel must keep the active one: {}",
+            left[0]
+        );
+
+        panner.clear_kernel();
+        let (mut left, mut right) = impulse_pair(64);
+        panner.process(&mut left, &mut right, 1.0, 0.0, 0.0);
+        assert!(left.iter().chain(right.iter()).all(|sample| sample.is_finite()));
+        assert!(left.iter().all(|sample| sample.abs() <= 1e-5));
+        assert!((right[33] - 1.0).abs() <= 1e-5, "pan delay right {}", right[33]);
+    }
+}

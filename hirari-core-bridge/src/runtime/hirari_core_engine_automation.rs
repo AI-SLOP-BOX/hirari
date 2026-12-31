@@ -248,7 +248,7 @@ impl HirariCore {
                 {"id":"export_queue","status":"implemented","verification":"engine_unit_contract","apis":["enqueue_export_job_json","export_queue_snapshot_json","execute_export_queue_json"]},
                 {"id":"async_waveform_decode","status":"implemented","verification":"engine_unit_contract","apis":["queue_region_waveform","poll_region_waveform","region_waveform_pending"]},
                 {"id":"midi_vibrato_rate","status":"implemented","verification":"engine_unit_contract","apis":["set_midi_note_vibrato_rate_without_undo","midi_notes_json"]},
-                {"id":"measured_hrtf_kernel","status":"integration_required","apis":["set_hrtf_kernel_json","set_hrtf_kernel","clear_hrtf_kernel"]},
+                {"id":"measured_hrtf_kernel","status":"implemented","verification":"engine_unit_contract","apis":["set_hrtf_kernel_json","set_hrtf_kernel","clear_hrtf_kernel"]},
                 {"id":"native_plugin_editor_host","status":"host_bind_required","apis":["plugin_editor_capability_diagnostic_json","open_plugin_native_editor_json","close_plugin_native_editor_json"]},
                 {"id":"vst3_clap_native_gui","status":"sdk_or_host_bind_required"},
                 {"id":"ara2_protocol_endpoint","status":"protocol_only","verification":"partner_host_not_verified","apis":["ara2_bind_document_json","ara2_request_analysis_json","ara2_set_analysis_state_json","ara2_set_note_segments_json","ara2_document_snapshot_json","ara2_read_region_audio_json","ara2_bind_region_document_json","ara2_publish_region_pitch_segments_json","ara2_apply_region_pitch_segments_json"]},
