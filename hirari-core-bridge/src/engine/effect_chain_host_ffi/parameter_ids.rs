@@ -103,12 +103,17 @@ unsafe fn restore_state(
         unsafe { std::slice::from_raw_parts(data, length) }
     };
     // A project load restores while the audio thread reads the same nodes.
+    let latency_before = node.latency_samples();
     unsafe { begin_mutation(host) };
     let restored = if gui {
         node.restore_gui_state(bytes)
     } else {
         node.restore_state(bytes)
     };
+    if restored && node.latency_samples() != latency_before {
+        let guard = inner_ref(host);
+        unsafe { publish(host, &guard) };
+    }
     unsafe { end_mutation(host) };
     restored
 }

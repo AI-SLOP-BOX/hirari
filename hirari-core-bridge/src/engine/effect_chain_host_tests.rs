@@ -125,6 +125,37 @@ fn parameters_and_state_round_trip_through_a_builtin_node() {
 }
 
 #[test]
+fn compressor_lookahead_republishes_chain_latency_on_edit_bypass_and_restore() {
+    let state = chain();
+    assert!(unsafe { hirari_effect_chain_add_builtin(state, 1, false, false) });
+    assert!(unsafe { hirari_effect_chain_set_sample_rate(state, 48_000.0, 256) });
+    let latency = || unsafe { hirari_effect_chain_total_latency_samples(state as *const _) };
+    assert_eq!(latency(), 0);
+    // 0.5 of the 20 ms lookahead range is 10 ms = 480 samples at 48 kHz.
+    assert!(unsafe { hirari_effect_chain_set_parameter(state, 0, 6, 0.5) });
+    assert_eq!(latency(), 480);
+    assert!(unsafe { hirari_effect_chain_set_parameter(state, 0, 6, 0.0) });
+    assert_eq!(latency(), 0);
+    assert!(unsafe { hirari_effect_chain_set_parameter(state, 0, 6, 0.5) });
+    assert!(unsafe { hirari_effect_chain_set_bypass(state, 0, true) });
+    assert_eq!(latency(), 0);
+    assert!(unsafe { hirari_effect_chain_set_bypass(state, 0, false) });
+    assert_eq!(latency(), 480);
+    let mut length = 0;
+    let bytes = unsafe { hirari_effect_chain_processor_state(state, 0, &mut length) };
+    assert!(!bytes.is_null());
+    let saved = unsafe { std::slice::from_raw_parts(bytes, length) }.to_vec();
+    unsafe { hirari_effect_chain_buffer_free(bytes, length) };
+    assert!(unsafe { hirari_effect_chain_set_parameter(state, 0, 6, 0.0) });
+    assert_eq!(latency(), 0);
+    assert!(unsafe {
+        hirari_effect_chain_processor_state_restore(state, 0, saved.as_ptr(), saved.len())
+    });
+    assert_eq!(latency(), 480);
+    unsafe { hirari_effect_chain_destroy(state) };
+}
+
+#[test]
 fn traversal_runs_the_published_nodes() {
     let state = chain();
     assert!(unsafe { hirari_effect_chain_add_builtin(state, 7, false, false) });

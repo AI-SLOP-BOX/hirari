@@ -8,6 +8,7 @@ use crate::effect_chain_host::{
     hirari_effect_chain_processor_gui_state_restore, hirari_effect_chain_processor_state,
     hirari_effect_chain_processor_state_restore, hirari_effect_chain_remove,
     hirari_effect_chain_restore, hirari_effect_chain_set_bypass, hirari_effect_chain_set_parameter,
+    hirari_effect_chain_total_latency_samples,
 };
 use crate::engine_session::{handle_of_host, H_UNDO};
 use crate::track_session::TrackSession;
@@ -293,10 +294,15 @@ pub unsafe extern "C" fn hirari_plugin_edit_set_bypass(
     plugin_index: u32,
     bypassed: bool,
 ) -> bool {
-    let Some((before, applied)) = chain_edit(host, track_id, |chain, _| {
+    let Some((before, applied, latency_changed)) = chain_edit(host, track_id, |chain, _| {
         let before = unsafe { hirari_effect_chain_bypass(chain as *const c_void, plugin_index) };
+        let latency_before =
+            unsafe { hirari_effect_chain_total_latency_samples(chain as *const c_void) };
         let applied = unsafe { hirari_effect_chain_set_bypass(chain, plugin_index, bypassed) };
-        (applied, (before, applied))
+        let latency_changed = applied
+            && latency_before
+                != unsafe { hirari_effect_chain_total_latency_samples(chain as *const c_void) };
+        (applied, (before, applied, latency_changed))
     }) else {
         return false;
     };
@@ -309,6 +315,9 @@ pub unsafe extern "C" fn hirari_plugin_edit_set_bypass(
         move || apply_bypass(host, track_id, plugin_index, before),
         move || apply_bypass(host, track_id, plugin_index, bypassed),
     );
+    if latency_changed {
+        sync_structural_changes(host);
+    }
     true
 }
 
@@ -362,13 +371,18 @@ pub unsafe extern "C" fn hirari_plugin_edit_set_parameter(
     if !value.is_finite() {
         return false;
     }
-    let Some((before, applied)) = chain_edit(host, track_id, |chain, _| {
+    let Some((before, applied, latency_changed)) = chain_edit(host, track_id, |chain, _| {
         let before = unsafe {
             hirari_effect_chain_parameter(chain as *const c_void, plugin_index, parameter_id)
         };
+        let latency_before =
+            unsafe { hirari_effect_chain_total_latency_samples(chain as *const c_void) };
         let applied =
             unsafe { hirari_effect_chain_set_parameter(chain, plugin_index, parameter_id, value) };
-        (applied, (before, applied))
+        let latency_changed = applied
+            && latency_before
+                != unsafe { hirari_effect_chain_total_latency_samples(chain as *const c_void) };
+        (applied, (before, applied, latency_changed))
     }) else {
         return false;
     };
@@ -381,6 +395,9 @@ pub unsafe extern "C" fn hirari_plugin_edit_set_parameter(
         move || apply_parameter(host, track_id, plugin_index, parameter_id, before),
         move || apply_parameter(host, track_id, plugin_index, parameter_id, value),
     );
+    if latency_changed {
+        sync_structural_changes(host);
+    }
     true
 }
 
@@ -451,12 +468,15 @@ pub unsafe extern "C" fn hirari_plugin_edit_load_preset(
     struct Step {
         before: Vec<u8>,
         applied: bool,
+        latency_changed: bool,
     }
     let step = chain_edit(host, track_id, |chain, _| {
         match read_chain_state(chain, plugin_index) {
             None => (false, Step::default()),
             Some((plugin_type, _)) if plugin_type != preset_type => (false, Step::default()),
             Some((_, before)) => {
+                let latency_before =
+                    unsafe { hirari_effect_chain_total_latency_samples(chain as *const c_void) };
                 let applied = unsafe {
                     hirari_effect_chain_processor_state_restore(
                         chain,
@@ -465,7 +485,19 @@ pub unsafe extern "C" fn hirari_plugin_edit_load_preset(
                         after.len(),
                     )
                 };
-                (applied, Step { before, applied })
+                let latency_changed = applied
+                    && latency_before
+                        != unsafe {
+                            hirari_effect_chain_total_latency_samples(chain as *const c_void)
+                        };
+                (
+                    applied,
+                    Step {
+                        before,
+                        applied,
+                        latency_changed,
+                    },
+                )
             }
         }
     });
@@ -479,12 +511,16 @@ pub unsafe extern "C" fn hirari_plugin_edit_load_preset(
     // another entry.
     let undo_state = step.before;
     let redo_state = after;
+    let latency_changed = step.latency_changed;
     record_applied(
         host,
         "Load Plugin Preset",
         move || apply_state(host, track_id, plugin_index, &undo_state),
         move || apply_state(host, track_id, plugin_index, &redo_state),
     );
+    if latency_changed {
+        sync_structural_changes(host);
+    }
     true
 }
 

@@ -69,8 +69,13 @@ pub unsafe extern "C" fn hirari_effect_chain_set_parameter(
     let Some(node) = entry_node(host, index) else {
         return false;
     };
+    let latency_before = node.latency_samples();
     unsafe { begin_mutation(host) };
     node.set_parameter(parameter_id, value.clamp(0.0, 1.0));
+    if node.latency_samples() != latency_before {
+        let guard = inner_ref(host);
+        unsafe { publish(host, &guard) };
+    }
     unsafe { end_mutation(host) };
     true
 }
