@@ -348,7 +348,6 @@ mod gui_fixture_x11 {
 // sandbox admission discovery, and the worker binary must be
 // reachable via HIRARI_PLUGIN_HOST_BIN (SDK-built, vst3:true).
 #[test]
-#[ignore = "requires the hirari-gui.vst3 fixture, sandbox worker, libX11, and a headless X11 display (xvfb-run)"]
 #[cfg(target_os = "linux")]
 fn vst3_gui_fixture_editor_attach_preferred_size_and_clean_close() {
     let _guard = native_engine_test_guard();
@@ -621,7 +620,6 @@ fn vst3_gui_fixture_editor_attach_preferred_size_and_clean_close() {
 }
 
 #[test]
-#[ignore = "requires a real third-party AU/VST3/CLAP fixture and isolated worker"]
 fn third_party_fixture_compatibility_smoke() {
     let _guard = native_engine_test_guard();
     let Ok(fixture) = std::env::var("HIRARI_COMPAT_FIXTURE") else {
