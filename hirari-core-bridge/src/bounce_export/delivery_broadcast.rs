@@ -255,3 +255,86 @@ pub fn embed_broadcast_metadata(
     }
     Ok(u64::from(new_data_len) + 8)
 }
+
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WavBroadcastMetadata {
+    pub bext: Option<BroadcastWaveChunk>,
+    pub ixml: Option<String>,
+}
+
+fn read_fixed_ascii(bytes: &[u8], offset: usize, len: usize) -> String {
+    let field = &bytes[offset..offset + len];
+    let end = field.iter().position(|byte| *byte == 0).unwrap_or(field.len());
+    String::from_utf8_lossy(&field[..end]).trim_end().to_owned()
+}
+
+fn find_wav_chunk(path: &Path, id: &[u8; 4]) -> Result<Option<Vec<u8>>, &'static str> {
+    let mut input = File::open(path).map_err(|_| "io_failed")?;
+    let file_len = input.metadata().map_err(|_| "io_failed")?.len();
+    if file_len < 12 {
+        return Err("invalid_wav");
+    }
+    let mut header = [0u8; 12];
+    input.read_exact(&mut header).map_err(|_| "io_failed")?;
+    if &header[0..4] != b"RIFF" || &header[8..12] != b"WAVE" {
+        return Err("invalid_wav");
+    }
+    let mut offset = 12u64;
+    while offset + 8 <= file_len {
+        input.seek(SeekFrom::Start(offset)).map_err(|_| "io_failed")?;
+        let mut chunk_header = [0u8; 8];
+        input.read_exact(&mut chunk_header).map_err(|_| "invalid_wav")?;
+        let size =
+            u32::from_le_bytes(chunk_header[4..8].try_into().unwrap_or([0; 4])) as u64;
+        if size > file_len - offset - 8 {
+            return Err("invalid_wav");
+        }
+        if &chunk_header[0..4] == id {
+            if size > MAX_WAV_METADATA_CHUNK_BYTES {
+                return Err("metadata_too_large");
+            }
+            let mut payload = vec![0u8; size as usize];
+            input.read_exact(&mut payload).map_err(|_| "invalid_wav")?;
+            return Ok(Some(payload));
+        }
+        offset += 8 + size + (size % 2);
+    }
+    Ok(None)
+}
+
+fn parse_bext(bytes: &[u8]) -> Result<BroadcastWaveChunk, &'static str> {
+    if bytes.len() < BEXT_FIXED_BYTES {
+        return Err("invalid_bext");
+    }
+    let low = u32::from_le_bytes(bytes[338..342].try_into().map_err(|_| "invalid_bext")?);
+    let high = u32::from_le_bytes(bytes[342..346].try_into().map_err(|_| "invalid_bext")?);
+    let chunk = BroadcastWaveChunk {
+        description: read_fixed_ascii(bytes, 0, 256),
+        originator: read_fixed_ascii(bytes, 256, 32),
+        originator_reference: read_fixed_ascii(bytes, 288, 32),
+        origination_date: read_fixed_ascii(bytes, 320, 10),
+        origination_time: read_fixed_ascii(bytes, 330, 8),
+        time_reference_samples: u64::from(low) | (u64::from(high) << 32),
+        coding_history: read_fixed_ascii(bytes, 602, bytes.len() - 602),
+    };
+    if !chunk.validate() {
+        return Err("invalid_bext");
+    }
+    Ok(chunk)
+}
+
+/// Reads the bext and iXML chunks back from a RIFF/WAVE file. A file without
+/// either chunk returns empty options; malformed chunks answer with stable
+/// codes instead of guessing.
+pub fn read_wav_broadcast_metadata(path: &Path) -> Result<WavBroadcastMetadata, &'static str> {
+    let bext = match find_wav_chunk(path, b"bext")? {
+        Some(bytes) => Some(parse_bext(&bytes)?),
+        None => None,
+    };
+    let ixml = match find_wav_chunk(path, b"iXML")? {
+        Some(bytes) => Some(String::from_utf8(bytes).map_err(|_| "invalid_ixml")?),
+        None => None,
+    };
+    Ok(WavBroadcastMetadata { bext, ixml })
+}

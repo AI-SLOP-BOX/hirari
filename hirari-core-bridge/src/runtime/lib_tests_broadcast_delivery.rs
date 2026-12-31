@@ -185,3 +185,75 @@ fn broadcast_wave_metadata_refuses_invalid_payloads_and_non_wav_files() {
     assert_eq!(missing["code"], "io_failed");
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
+
+
+#[test]
+fn broadcast_wave_metadata_round_trips_through_the_reader() {
+    let path = bwf_wav_fixture("read");
+    let core = crate::HirariCore::new_offline().expect("core");
+    let payload = serde_json::json!({
+        "bext": {
+            "description": "Final broadcast master",
+            "originator": "Hirari",
+            "originator_reference": "JP-HIRARI-20261231-001",
+            "origination_date": "2026-12-31",
+            "origination_time": "21:15:00",
+            "time_reference_samples": (2_u64 << 32) | 7,
+            "coding_history": "A=PCM,F=48000,W=24,M=stereo",
+        },
+        "ixml": {
+            "project": "Film <Mix>",
+            "author": "Mixer & Co",
+            "frame_rate": 23.976,
+            "tempo_bpm": 120.0,
+            "channel_roles": ["Left", "Right"],
+        }
+    });
+    let embedded: serde_json::Value = serde_json::from_str(
+        &core.embed_wav_broadcast_metadata_json(path.to_str().unwrap(), &payload.to_string()),
+    )
+    .expect("embed JSON");
+    assert_eq!(embedded["ok"], true, "{embedded}");
+    let read: serde_json::Value = serde_json::from_str(
+        &core.wav_broadcast_metadata_json(path.to_str().unwrap()),
+    )
+    .expect("read JSON");
+    assert_eq!(read["ok"], true, "{read}");
+    assert_eq!(read["bext"]["description"], "Final broadcast master");
+    assert_eq!(read["bext"]["originator"], "Hirari");
+    assert_eq!(read["bext"]["originator_reference"], "JP-HIRARI-20261231-001");
+    assert_eq!(read["bext"]["origination_date"], "2026-12-31");
+    assert_eq!(read["bext"]["origination_time"], "21:15:00");
+    assert_eq!(read["bext"]["time_reference_samples"], (2_u64 << 32) | 7);
+    assert_eq!(read["bext"]["coding_history"], "A=PCM,F=48000,W=24,M=stereo");
+    let ixml = read["ixml"].as_str().expect("iXML string");
+    assert!(ixml.contains("<PROJECT>Film &lt;Mix&gt;</PROJECT>"));
+    assert!(ixml.contains("<NOTE>Mixer &amp; Co</NOTE>"));
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+
+    let plain = bwf_wav_fixture("plainread");
+    let plain_read: serde_json::Value = serde_json::from_str(
+        &core.wav_broadcast_metadata_json(plain.to_str().unwrap()),
+    )
+    .expect("plain read JSON");
+    assert_eq!(plain_read["ok"], true, "{plain_read}");
+    assert!(plain_read["bext"].is_null());
+    assert!(plain_read["ixml"].is_null());
+
+    let bad = plain.parent().unwrap().join("not.wav");
+    std::fs::write(&bad, b"not a wave file").unwrap();
+    let bad_read: serde_json::Value = serde_json::from_str(
+        &core.wav_broadcast_metadata_json(bad.to_str().unwrap()),
+    )
+    .expect("bad read JSON");
+    assert_eq!(bad_read["ok"], false);
+    assert_eq!(bad_read["code"], "invalid_wav");
+    let missing: serde_json::Value = serde_json::from_str(
+        &core.wav_broadcast_metadata_json(
+            plain.parent().unwrap().join("missing.wav").to_str().unwrap(),
+        ),
+    )
+    .expect("missing read JSON");
+    assert_eq!(missing["code"], "io_failed");
+    let _ = std::fs::remove_dir_all(plain.parent().unwrap());
+}

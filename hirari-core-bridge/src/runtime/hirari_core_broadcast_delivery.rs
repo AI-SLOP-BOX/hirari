@@ -76,3 +76,31 @@ impl HirariCore {
         }
     }
 }
+
+
+impl HirariCore {
+    /// Reads BWF `bext` and iXML metadata embedded in a RIFF/WAVE file as
+    /// JSON: `{ok, bext: {...} | null, ixml: string | null}`.
+    pub fn wav_broadcast_metadata_json(&self, path: &str) -> String {
+        if path.trim().is_empty() || path.contains('\0') {
+            return serde_json::json!({"ok": false, "code": "invalid_path"}).to_string();
+        }
+        match crate::delivery::read_wav_broadcast_metadata(std::path::Path::new(path)) {
+            Ok(metadata) => {
+                let bext = match metadata.bext {
+                    Some(chunk) => serde_json::to_value(chunk).unwrap_or(serde_json::Value::Null),
+                    None => serde_json::Value::Null,
+                };
+                serde_json::json!({
+                    "ok": true,
+                    "operation": "wav_broadcast_metadata",
+                    "path": path,
+                    "bext": bext,
+                    "ixml": metadata.ixml,
+                })
+                .to_string()
+            }
+            Err(code) => serde_json::json!({"ok": false, "code": code}).to_string(),
+        }
+    }
+}
