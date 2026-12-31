@@ -303,6 +303,22 @@ impl HirariAmeApp {
             };
             let performance: serde_json::Value =
                 serde_json::from_str(&core.engine_performance_json()).unwrap_or_default();
+            let latency: serde_json::Value =
+                serde_json::from_str(&core.engine_latency_report_json()).unwrap_or_default();
+            let latency_rate = latency["sample_rate"].as_f64().unwrap_or(0.0);
+            let latency_buffer = latency["buffer_size"].as_u64().unwrap_or(0);
+            let block_ms = latency["block_ms"].as_f64().unwrap_or(0.0);
+            let master_latency_ms = latency["master_latency_ms"].as_f64().unwrap_or(0.0);
+            let pdc_max_ms = latency["tracks"]
+                .as_array()
+                .map(|tracks| {
+                    tracks
+                        .iter()
+                        .filter_map(|track| track["pdc_compensation_ms"].as_f64())
+                        .fold(0.0f64, f64::max)
+                })
+                .unwrap_or(0.0);
+            let low_latency = latency["low_latency_mode"].as_bool().unwrap_or(false);
             let load_peak = dsp_cpu_percent(
                 performance["dsp_load_peak"].as_f64().unwrap_or(0.0) as f32,
             );
@@ -347,6 +363,22 @@ impl HirariAmeApp {
                     View::Caption(format!("CALLBACKS {callbacks}")),
                     View::Caption(format!("BUDGET OVER {budget_overruns}")),
                     reset_metrics.into(),
+                ]),
+                View::HStack(vec![
+                    View::Caption(format!("RATE {latency_rate:.0} Hz")),
+                    View::Caption(format!("BLOCK {latency_buffer}")),
+                    View::Caption(format!("{block_ms:.1} ms")),
+                ]),
+                View::HStack(vec![
+                    View::Caption(format!("MASTER LAT {master_latency_ms:.1} ms")),
+                    View::Caption(format!("PDC MAX {pdc_max_ms:.1} ms")),
+                    View::Caption(
+                        if low_latency {
+                            "LOW LATENCY ON".to_owned()
+                        } else {
+                            "LOW LATENCY OFF".to_owned()
+                        },
+                    ),
                 ]),
             ];
             rows.push(View::HStack(vec![icon("audio"), View::Caption(ara_label)]));

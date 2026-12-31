@@ -478,3 +478,5 @@ fn generic_worker_fault_injection_quarantines_clap() {
     std::env::remove_var("HIRARI_PLUGIN_WORKER_CRASH_AFTER_BLOCKS");
     assert!(quarantined, "generic worker fault must end in quarantine");
 }
+
+include!("optimized_archive_vst3_fixture.rs");
