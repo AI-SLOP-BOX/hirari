@@ -97,6 +97,12 @@
                     "normalize_loudness" | "normalize_lufs" | "loudness_normalize" | "lufs" => {
                         format!("NORMALIZE {:.1} LUFS", parameter)
                     }
+                    "high_pass" | "highpass" | "hpf" => {
+                        format!("HIGH-PASS {:.0} Hz", parameter)
+                    }
+                    "low_pass" | "lowpass" | "lpf" => {
+                        format!("LOW-PASS {:.0} Hz", parameter)
+                    }
                     other => format!("{} {:.2}", other.to_uppercase(), parameter),
                 };
                 let parameterizable = matches!(
@@ -137,6 +143,12 @@
                         | "normalize_lufs"
                         | "loudness_normalize"
                         | "lufs"
+                        | "high_pass"
+                        | "highpass"
+                        | "hpf"
+                        | "low_pass"
+                        | "lowpass"
+                        | "lpf"
                 );
                 let mut row_children: Vec<View> = vec![
                     View::Caption(format!(

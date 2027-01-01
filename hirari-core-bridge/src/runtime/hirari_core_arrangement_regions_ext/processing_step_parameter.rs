@@ -38,6 +38,9 @@ impl HirariCore {
             "normalize_loudness" | "normalize_lufs" | "loudness_normalize" | "lufs" => {
                 (1.0, -40.0, 0.0)
             }
+            "high_pass" | "highpass" | "hpf" | "low_pass" | "lowpass" | "lpf" => {
+                (100.0, 20.0, 20_000.0)
+            }
             _ => return false,
         };
         let current = step.2;
@@ -54,6 +57,18 @@ impl HirariCore {
             return false;
         }
         step.2 = next;
+        self.write_region_processing_steps(tid, rid, &steps)
+    }
+
+    /// Removes one processing step from the chain.
+    pub fn remove_region_processing_step(&self, tid: u32, rid: u32, step_id: u32) -> bool {
+        let Some(mut steps) = self.read_region_processing_steps(tid, rid) else {
+            return false;
+        };
+        let Some(index) = steps.iter().position(|(id, ..)| *id == step_id) else {
+            return false;
+        };
+        steps.remove(index);
         self.write_region_processing_steps(tid, rid, &steps)
     }
 }

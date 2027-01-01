@@ -11,4 +11,5 @@ mod tests {
     include!("dop_mono_width_test.rs");
     include!("dop_parameter_adjust_test.rs");
     include!("dop_loudness_button_test.rs");
+    include!("dop_filter_button_test.rs");
 }

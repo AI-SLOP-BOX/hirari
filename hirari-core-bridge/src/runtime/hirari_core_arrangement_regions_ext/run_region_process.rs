@@ -417,6 +417,30 @@ impl HirariCore {
                         outcome.changed = true;
                     }
                 }
+                RegionProcessOp::HighPass { cutoff_hz } => {
+                    apply_filter_op(
+                        &mut interleaved,
+                        channels_usize,
+                        span_usize,
+                        source_rate,
+                        f64::from(cutoff_hz),
+                        true,
+                    )?;
+                    outcome.applied += 1;
+                    outcome.changed = true;
+                }
+                RegionProcessOp::LowPass { cutoff_hz } => {
+                    apply_filter_op(
+                        &mut interleaved,
+                        channels_usize,
+                        span_usize,
+                        source_rate,
+                        f64::from(cutoff_hz),
+                        false,
+                    )?;
+                    outcome.applied += 1;
+                    outcome.changed = true;
+                }
                 RegionProcessOp::NormalizeLoudness { target_lufs } => {
                     let peak = interleaved
                         .iter()
@@ -460,28 +484,14 @@ impl HirariCore {
                     outcome.changed = true;
                 }
                 RegionProcessOp::TimeStretch { ratio } => {
-                    let peak = interleaved
-                        .iter()
-                        .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
-                    if !ratio.is_finite() || !(0.25..=4.0).contains(&ratio) || peak == 0.0 {
-                        continue;
-                    }
-                    if (ratio - 1.0).abs() < 1.0e-6 {
-                        continue;
-                    }
-                    if outcome.applied == 0 {
-                        outcome.peak_before = peak;
-                    }
-                    time_stretch_interleaved(
+                    apply_time_stretch_op(
                         &mut interleaved,
                         channels_usize,
-                        span_usize,
+                        &mut span_usize,
                         source_rate,
                         ratio,
+                        &mut outcome,
                     )?;
-                    span_usize = interleaved.len() / channels_usize;
-                    outcome.applied += 1;
-                    outcome.changed = true;
                 }
                 RegionProcessOp::SwapChannels => {
                     if channels_usize < 2 {
@@ -781,18 +791,6 @@ impl HirariCore {
             return false;
         }
         steps.swap(index, target as usize);
-        self.write_region_processing_steps(tid, rid, &steps)
-    }
-
-    /// Removes one processing step from the chain.
-    pub fn remove_region_processing_step(&self, tid: u32, rid: u32, step_id: u32) -> bool {
-        let Some(mut steps) = self.read_region_processing_steps(tid, rid) else {
-            return false;
-        };
-        let Some(index) = steps.iter().position(|(id, ..)| *id == step_id) else {
-            return false;
-        };
-        steps.remove(index);
         self.write_region_processing_steps(tid, rid, &steps)
     }
 

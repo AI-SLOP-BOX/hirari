@@ -370,6 +370,12 @@ enum RegionProcessOp {
     StereoWidth {
         width: f32,
     },
+    HighPass {
+        cutoff_hz: f32,
+    },
+    LowPass {
+        cutoff_hz: f32,
+    },
     NormalizeLoudness {
         target_lufs: f32,
     },
@@ -424,6 +430,12 @@ impl RegionProcessOp {
             "stereo_width" | "stereowidth" | "stereo-width" | "width" => {
                 RegionProcessOp::StereoWidth { width: parameter }
             }
+            "high_pass" | "highpass" | "hpf" => RegionProcessOp::HighPass {
+                cutoff_hz: parameter,
+            },
+            "low_pass" | "lowpass" | "lpf" => RegionProcessOp::LowPass {
+                cutoff_hz: parameter,
+            },
             "normalize_loudness" | "normalize_lufs" | "loudness_normalize" | "lufs" => {
                 RegionProcessOp::NormalizeLoudness {
                     target_lufs: parameter,
@@ -478,6 +490,11 @@ impl RegionProcessOp {
             {
                 Err("invalid_lufs_target")
             }
+            RegionProcessOp::HighPass { cutoff_hz } | RegionProcessOp::LowPass { cutoff_hz }
+                if !cutoff_hz.is_finite() || !(20.0..=20_000.0).contains(&cutoff_hz) =>
+            {
+                Err("invalid_filter_cutoff")
+            }
             _ => Ok(()),
         }
     }
@@ -504,6 +521,8 @@ impl RegionProcessOp {
             RegionProcessOp::MonoSum => "mono-sum",
             RegionProcessOp::StereoWidth { .. } => "stereo-width",
             RegionProcessOp::NormalizeLoudness { .. } => "normalize-loudness",
+            RegionProcessOp::HighPass { .. } => "high-pass",
+            RegionProcessOp::LowPass { .. } => "low-pass",
         }
     }
 
@@ -531,6 +550,8 @@ impl RegionProcessOp {
             RegionProcessOp::MonoSum => "Mono Sum Region",
             RegionProcessOp::StereoWidth { .. } => "Stereo Width Region",
             RegionProcessOp::NormalizeLoudness { .. } => "Normalize Region Loudness",
+            RegionProcessOp::HighPass { .. } => "High-Pass Region",
+            RegionProcessOp::LowPass { .. } => "Low-Pass Region",
         }
     }
 }
@@ -754,6 +775,7 @@ fn time_stretch_interleaved(
 }
 
 include!("region_process_stereo_ops.rs");
+include!("region_process_filter_ops.rs");
 include!("processing_step_parameter.rs");
 
 #[cfg(test)]
@@ -764,4 +786,5 @@ mod region_process_tests {
     include!("processing_chain_mono_and_stereo_width.rs");
     include!("processing_step_parameter_adjust.rs");
     include!("processing_chain_normalize_loudness.rs");
+    include!("processing_chain_highpass_lowpass.rs");
 }
