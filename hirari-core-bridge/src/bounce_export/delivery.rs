@@ -631,6 +631,8 @@ mod cue;
 mod cd_image;
 #[path = "delivery_ddp.rs"]
 mod ddp;
+#[path = "delivery_ddp_package.rs"]
+mod ddp_package;
 #[path = "delivery_loudness.rs"]
 mod loudness;
 pub use adm::*;
@@ -638,6 +640,7 @@ pub use broadcast::*;
 pub use cue::*;
 pub use cd_image::*;
 pub use ddp::*;
+pub use ddp_package::*;
 pub use loudness::*;
 
 #[cfg(test)]
