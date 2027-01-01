@@ -511,6 +511,7 @@ pub fn create_app(
         pending_daw_import: new_dialog_slot(),
         pending_ableton_import: new_dialog_slot(),
         pending_cd_delivery: new_dialog_slot(),
+        bwf_metadata: context.state(crate::ameui::cards::export_card::BwfMetadataForm::default()),
         migration_report: context.state(String::new()),
         pending_archive: new_dialog_slot(),
         audio_export_request: RefCell::new(None),

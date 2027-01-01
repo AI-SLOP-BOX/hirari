@@ -45,6 +45,14 @@ impl HirariAmeApp {
                             format!("DDP MANIFEST SAVED: {}", path.display()),
                             "DDP MANIFEST",
                         )
+                    } else if extension == "wav" {
+                        let payload = self.bwf_metadata.get().payload_json();
+                        (
+                            core.embed_wav_broadcast_metadata_json(&path_text, &payload),
+                            "BWF METADATA EMBEDDED",
+                            format!("BWF METADATA SAVED: {}", path.display()),
+                            "BWF METADATA",
+                        )
                     } else {
                         (
                             "{\"ok\":false,\"code\":\"unsupported_extension\"}".to_owned(),

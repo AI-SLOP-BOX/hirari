@@ -304,6 +304,10 @@ mod tests {
                 "export.ddp_manifest",
                 "DDP EXPORT: ANOTHER FILE DIALOG IS OPEN",
             ),
+            (
+                "export.bwf_embed",
+                "BWF EXPORT: ANOTHER FILE DIALOG IS OPEN",
+            ),
         ] {
             let context = ame_ui::app::StateContext::default();
             let mut app = crate::ameui::create_app(&context, None, None);
@@ -335,7 +339,7 @@ mod tests {
                 "export.musicxml" => harness.app().pending_musicxml.borrow().is_empty(),
                 "export.midi" => harness.app().pending_midi.borrow().is_empty(),
                 "export.markers" => harness.app().pending_marker_export.borrow().is_empty(),
-                "export.cd_cue" | "export.ddp_manifest" => {
+                "export.cd_cue" | "export.ddp_manifest" | "export.bwf_embed" => {
                     harness.app().pending_cd_delivery.borrow().is_empty()
                 }
                 _ => harness.app().pending_export_queue.borrow().is_empty(),

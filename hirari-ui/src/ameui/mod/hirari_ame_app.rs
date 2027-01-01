@@ -641,6 +641,8 @@ pub struct HirariAmeApp {
     pending_ableton_import: DialogSlot,
     ///CD disc-delivery save destination (.cue or .ddp-manifest.json) from the export card.
     pending_cd_delivery: DialogSlot,
+    ///BWF broadcast metadata draft edited in the export card.
+    bwf_metadata: State<crate::ameui::cards::export_card::BwfMetadataForm>,
     ///JSON report of the latest migration import shown in the completion overlay (empty when no report is open).
     migration_report: State<String>,
     ///Archive destination folder; a folder-pick dialog drops its path here and the poll runs the engine project archive into it.
@@ -739,9 +741,7 @@ pub struct HirariAmeApp {
     autosave_due: Cell<std::time::Instant>,
     ///Persisted timed-autosave interval in seconds (0 = off), mirrored from preferences at startup.
     autosave_interval_secs: State<u64>,
-    ///Persisted undo history depth (entries), mirrored from `ui_shared::preferences` at startup and moved only by the settings card after a
-    ///successful persist-first store plus live engine apply (round-15 P3-12). The engine also reads the same key at creation, so the mirror
-    ///and a fresh engine agree.
+    ///Persisted undo history depth (entries), mirrored from preferences at startup and applied live.
     undo_max_depth: State<usize>,
     ///Path surfaced once when a previous session's autosave was preserved.
     recovery_notice: Option<std::path::PathBuf>,

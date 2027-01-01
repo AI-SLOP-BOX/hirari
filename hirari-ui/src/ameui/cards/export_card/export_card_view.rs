@@ -1,4 +1,22 @@
 use crate::ameui::*;
+
+fn bwf_text_field(
+    placeholder: &'static str,
+    action_id: &'static str,
+    value: String,
+    state: State<crate::ameui::cards::export_card::BwfMetadataForm>,
+    apply: fn(&mut crate::ameui::cards::export_card::BwfMetadataForm, String),
+) -> View {
+    let field = TextFieldView::new(value, placeholder)
+        .change_action_id(action_id)
+        .on_change(move |value| {
+            let mut next = state.get();
+            apply(&mut next, value);
+            state.set(next);
+        });
+    View::from(field).frame(Some(170), Some(32))
+}
+
 impl HirariAmeApp {
     pub(crate) fn export_card_view(&self) -> View {
         let busy = self.audio_export_busy();
@@ -214,6 +232,24 @@ impl HirariAmeApp {
                     .add_filter("DDP manifest", &["json"]);
                 store_dialog_handle(&ddp_pending, dialog.save_file_handle());
             });
+        let bwf_button = {
+            let pending = self.pending_cd_delivery.clone();
+            let save_open = self.save_dialog_open.clone();
+            let status = self.status.clone();
+            ButtonView::new("EMBED BWF")
+                .action_id("export.bwf_embed")
+                .secondary()
+                .tooltip("Embed the BWF bext metadata below into an existing WAV file")
+                .on_press(move |_| {
+                    if save_open.get() || dialog_slot_pending(&pending) {
+                        status.set("BWF EXPORT: ANOTHER FILE DIALOG IS OPEN".to_owned());
+                        return;
+                    }
+                    let dialog = ame_ui::platform::NativeFileDialog::new()
+                        .add_filter("WAV audio", &["wav"]);
+                    store_dialog_handle(&pending, dialog.pick_file_handle());
+                })
+        };
         // Export queue: QUEUE MIX enqueues one mixdown job in the
         // selected format's codec (WAV variants today, plus FLAC /
         // AIFF / MP3 / AAC; lossy jobs carry the bitrate selector's
@@ -481,6 +517,7 @@ impl HirariAmeApp {
             musicxml_button.into(),
             cue_button.into(),
             ddp_button.into(),
+            bwf_button.into(),
             View::Spacer,
             queue_button.into(),
             queue_run_button.into(),
@@ -492,6 +529,58 @@ impl HirariAmeApp {
             resume_button.into(),
             cancel_button.into(),
         ]));
+        let bwf_state = self.bwf_metadata.clone();
+        let bwf_form = bwf_state.get();
+        let bwf_fields_a = View::HStack(vec![
+            View::Caption("BWF META".to_owned()),
+            bwf_text_field(
+                "BWF description",
+                "export.bwf_description",
+                bwf_form.description.clone(),
+                bwf_state.clone(),
+                |form, value| form.description = value,
+            ),
+            bwf_text_field(
+                "BWF originator",
+                "export.bwf_originator",
+                bwf_form.originator.clone(),
+                bwf_state.clone(),
+                |form, value| form.originator = value,
+            ),
+            bwf_text_field(
+                "BWF reference",
+                "export.bwf_reference",
+                bwf_form.originator_reference.clone(),
+                bwf_state.clone(),
+                |form, value| form.originator_reference = value,
+            ),
+        ]);
+        let bwf_fields_b = View::HStack(vec![
+            View::Caption("BWF INFO".to_owned()),
+            bwf_text_field(
+                "BWF origination date",
+                "export.bwf_date",
+                bwf_form.origination_date.clone(),
+                bwf_state.clone(),
+                |form, value| form.origination_date = value,
+            ),
+            bwf_text_field(
+                "BWF origination time",
+                "export.bwf_time",
+                bwf_form.origination_time.clone(),
+                bwf_state.clone(),
+                |form, value| form.origination_time = value,
+            ),
+            bwf_text_field(
+                "BWF coding history",
+                "export.bwf_history",
+                bwf_form.coding_history.clone(),
+                bwf_state,
+                |form, value| form.coding_history = value,
+            ),
+        ]);
+        rows.push(bwf_fields_a);
+        rows.push(bwf_fields_b);
         // Idle state has neither a render caption nor a destination:
         // omit both rows instead of spending two caption heights (and
         // their stack spacing) on empty text.
