@@ -417,30 +417,6 @@ impl HirariCore {
                         outcome.changed = true;
                     }
                 }
-                RegionProcessOp::HighPass { cutoff_hz } => {
-                    apply_filter_op(
-                        &mut interleaved,
-                        channels_usize,
-                        span_usize,
-                        source_rate,
-                        f64::from(cutoff_hz),
-                        true,
-                    )?;
-                    outcome.applied += 1;
-                    outcome.changed = true;
-                }
-                RegionProcessOp::LowPass { cutoff_hz } => {
-                    apply_filter_op(
-                        &mut interleaved,
-                        channels_usize,
-                        span_usize,
-                        source_rate,
-                        f64::from(cutoff_hz),
-                        false,
-                    )?;
-                    outcome.applied += 1;
-                    outcome.changed = true;
-                }
                 RegionProcessOp::NormalizeLoudness { target_lufs } => {
                     let peak = interleaved
                         .iter()
@@ -525,6 +501,20 @@ impl HirariCore {
                             }
                         }
                     }
+                    outcome.applied += 1;
+                    outcome.changed = true;
+                }
+                other => {
+                    let (cutoff_hz, mode) =
+                        other.filter_params().ok_or("invalid_filter_cutoff")?;
+                    apply_filter_op(
+                        &mut interleaved,
+                        channels_usize,
+                        span_usize,
+                        source_rate,
+                        cutoff_hz,
+                        mode,
+                    )?;
                     outcome.applied += 1;
                     outcome.changed = true;
                 }

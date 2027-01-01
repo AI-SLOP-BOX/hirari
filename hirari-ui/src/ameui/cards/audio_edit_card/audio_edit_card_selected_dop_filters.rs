@@ -11,5 +11,17 @@
         "low_pass",
         1000.0,
     );
-    (hpf, lpf)
+    let bpf = add_dop_step(
+        "DOP +BPF 1k",
+        "audioedit.dop.add_bandpass",
+        "band_pass",
+        1000.0,
+    );
+    let notch = add_dop_step(
+        "DOP +NOTCH 1k",
+        "audioedit.dop.add_notch",
+        "notch",
+        1000.0,
+    );
+    (hpf, lpf, bpf, notch)
 }

@@ -103,6 +103,12 @@
                     "low_pass" | "lowpass" | "lpf" => {
                         format!("LOW-PASS {:.0} Hz", parameter)
                     }
+                    "band_pass" | "bandpass" | "bpf" => {
+                        format!("BAND-PASS {:.0} Hz", parameter)
+                    }
+                    "notch" | "band_stop" | "bandstop" => {
+                        format!("NOTCH {:.0} Hz", parameter)
+                    }
                     other => format!("{} {:.2}", other.to_uppercase(), parameter),
                 };
                 let parameterizable = matches!(
@@ -149,6 +155,12 @@
                         | "low_pass"
                         | "lowpass"
                         | "lpf"
+                        | "band_pass"
+                        | "bandpass"
+                        | "bpf"
+                        | "notch"
+                        | "band_stop"
+                        | "bandstop"
                 );
                 let mut row_children: Vec<View> = vec![
                     View::Caption(format!(

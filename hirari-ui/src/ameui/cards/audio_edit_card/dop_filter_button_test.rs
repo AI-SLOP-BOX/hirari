@@ -74,5 +74,25 @@
             .expect("steps")
             .iter()
             .any(|step| step["operation"] == "low_pass"));
+        let bpf = harness
+            .find_button_by_action("audioedit.dop.add_bandpass")
+            .expect("DOP +BPF button must paint");
+        assert!(harness.click_button(bpf).unwrap());
+        harness.refresh().unwrap();
+        let notch = harness
+            .find_button_by_action("audioedit.dop.add_notch")
+            .expect("DOP +NOTCH button must paint");
+        assert!(harness.click_button(notch).unwrap());
+        harness.refresh().unwrap();
+        let history: serde_json::Value =
+            serde_json::from_str(&core.region_processing_history_json(track, clip_id as u32))
+                .expect("history JSON");
+        let steps = history["steps"].as_array().expect("steps");
+        let bpf_step = steps
+            .iter()
+            .find(|step| step["operation"] == "band_pass")
+            .expect("band-pass step");
+        assert!((bpf_step["parameter"].as_f64().unwrap() - 1000.0).abs() < 1.0e-4);
+        assert!(steps.iter().any(|step| step["operation"] == "notch"));
         let _ = std::fs::remove_file(&wav);
     }

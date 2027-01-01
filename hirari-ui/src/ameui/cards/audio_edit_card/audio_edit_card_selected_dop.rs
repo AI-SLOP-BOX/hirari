@@ -687,7 +687,7 @@
             );
             let (dop_add_stretch_half, dop_add_stretch_double) = include!("audio_edit_card_selected_dop_stretch.rs");
             let (dop_add_mono, dop_add_width_half, dop_add_width_wide) = include!("audio_edit_card_selected_dop_stereo.rs");
-            let dop_add_loudness = include!("audio_edit_card_selected_dop_loudness.rs"); let (dop_add_hpf, dop_add_lpf) = include!("audio_edit_card_selected_dop_filters.rs");
+            let dop_add_loudness = include!("audio_edit_card_selected_dop_loudness.rs"); let (dop_add_hpf, dop_add_lpf, dop_add_bpf, dop_add_notch) = include!("audio_edit_card_selected_dop_filters.rs");
             let dop_apply_core = self.core.clone();
             let dop_apply_feedback = self.transport_feedback.clone();
             let dop_apply_refresh = self.tracks.clone();
@@ -779,7 +779,7 @@
                     dop_apply.into(),
                     dop_clear.into(),
                 ]),
-                View::HStack(vec![
+                View::wrap(6, 6, vec![
                     View::Caption("DOP PROCESS".to_owned()),
                     dop_add_phase,
                     dop_add_swap,
@@ -788,7 +788,7 @@
                     dop_add_mono,
                     dop_add_width_half,
                     dop_add_width_wide,
-                    dop_add_loudness, dop_add_hpf.into(), dop_add_lpf.into(),
+                    dop_add_loudness, dop_add_hpf.into(), dop_add_lpf.into(), dop_add_bpf.into(), dop_add_notch.into(),
                 ]),
                 View::HStack(vec![
                     View::Caption("DOP PREVIEW".to_owned()),

@@ -5,7 +5,7 @@ fn biquad_filter_interleaved(
     span: usize,
     sample_rate: f64,
     cutoff_hz: f64,
-    high_pass: bool,
+    mode: RegionFilterMode,
 ) -> Result<(), &'static str> {
     if channels == 0 || span == 0 {
         return Ok(());
@@ -24,10 +24,11 @@ fn biquad_filter_interleaved(
     let w0 = 2.0 * std::f64::consts::PI * cutoff_hz / sample_rate;
     let (sin, cos) = w0.sin_cos();
     let alpha = sin / (2.0 * q);
-    let (b0, b1, b2) = if high_pass {
-        ((1.0 + cos) * 0.5, -(1.0 + cos), (1.0 + cos) * 0.5)
-    } else {
-        ((1.0 - cos) * 0.5, 1.0 - cos, (1.0 - cos) * 0.5)
+    let (b0, b1, b2) = match mode {
+        RegionFilterMode::HighPass => ((1.0 + cos) * 0.5, -(1.0 + cos), (1.0 + cos) * 0.5),
+        RegionFilterMode::LowPass => ((1.0 - cos) * 0.5, 1.0 - cos, (1.0 - cos) * 0.5),
+        RegionFilterMode::BandPass => (alpha, 0.0, -alpha),
+        RegionFilterMode::Notch => (1.0, -2.0 * cos, 1.0),
     };
     let a0 = 1.0 + alpha;
     let a1 = -2.0 * cos;
@@ -62,9 +63,9 @@ fn apply_filter_op(
     span: usize,
     sample_rate: f64,
     cutoff_hz: f64,
-    high_pass: bool,
+    mode: RegionFilterMode,
 ) -> Result<(), &'static str> {
-    biquad_filter_interleaved(interleaved, channels, span, sample_rate, cutoff_hz, high_pass)
+    biquad_filter_interleaved(interleaved, channels, span, sample_rate, cutoff_hz, mode)
 }
 
 

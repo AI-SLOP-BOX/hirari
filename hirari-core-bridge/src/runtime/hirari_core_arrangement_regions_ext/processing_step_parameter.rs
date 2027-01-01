@@ -38,7 +38,8 @@ impl HirariCore {
             "normalize_loudness" | "normalize_lufs" | "loudness_normalize" | "lufs" => {
                 (1.0, -40.0, 0.0)
             }
-            "high_pass" | "highpass" | "hpf" | "low_pass" | "lowpass" | "lpf" => {
+            "high_pass" | "highpass" | "hpf" | "low_pass" | "lowpass" | "lpf"
+            | "band_pass" | "bandpass" | "bpf" | "notch" | "band_stop" | "bandstop" => {
                 (100.0, 20.0, 20_000.0)
             }
             _ => return false,
