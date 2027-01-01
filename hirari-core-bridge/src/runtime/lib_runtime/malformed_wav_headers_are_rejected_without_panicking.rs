@@ -240,6 +240,7 @@ include!("../hirari_core_score_publication.rs");
 include!("../hirari_core_broadcast_delivery.rs");
 include!("../hirari_core_midi_panic.rs");
 include!("../hirari_core_cd_cue.rs");
+include!("../hirari_core_ddp_export.rs");
 include!("../hirari_core_workspace_layouts.rs");
 include!("../hirari_core_midi_track_key_detection.rs");
 include!("../hirari_core_region_key_detection.rs");

@@ -627,11 +627,14 @@ mod adm;
 mod broadcast;
 #[path = "delivery_cue.rs"]
 mod cue;
+#[path = "delivery_ddp.rs"]
+mod ddp;
 #[path = "delivery_loudness.rs"]
 mod loudness;
 pub use adm::*;
 pub use broadcast::*;
 pub use cue::*;
+pub use ddp::*;
 pub use loudness::*;
 
 #[cfg(test)]
