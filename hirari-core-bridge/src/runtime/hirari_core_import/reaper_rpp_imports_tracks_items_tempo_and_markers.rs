@@ -86,6 +86,8 @@ mod reaper_import_tests {
       LENGTH 0.25
       SOFFS 0.125
       VOLPAN 0.5 0
+      FADEIN 1 0.05 0 1 0 0 0
+      FADEOUT 1 0.025 0 1 0 0 0
       NAME "Kick"
       <SOURCE WAVE
         FILE "kick.wav"
@@ -153,6 +155,9 @@ mod reaper_import_tests {
         assert_eq!(region["len"].as_f64(), Some(12_000.0));
         assert_eq!(region["source_offset"].as_f64(), Some(6_000.0));
         assert_eq!(region["clip_gain"].as_f64(), Some(0.5));
+        // 0.05 s fade-in and 0.025 s fade-out over the 0.25 s item.
+        assert_eq!(region["fade_in_samples"].as_u64(), Some(2_400));
+        assert_eq!(region["fade_out_samples"].as_u64(), Some(1_200));
         let volume_envelope = tracks[0]["volume_automation"]
             .as_array()
             .expect("volume automation");

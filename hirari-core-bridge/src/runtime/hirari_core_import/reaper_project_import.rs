@@ -7,6 +7,8 @@ struct ReaperRppItem {
     length: Option<f64>,
     source_offset: f64,
     volume: f32,
+    fade_in: f64,
+    fade_out: f64,
     file: Option<String>,
     midi_file: Option<String>,
     inline_midi: Option<ReaperInlineMidi>,
@@ -19,6 +21,8 @@ impl Default for ReaperRppItem {
             length: None,
             source_offset: 0.0,
             volume: 1.0,
+            fade_in: 0.0,
+            fade_out: 0.0,
             file: None,
             midi_file: None,
             inline_midi: None,
@@ -274,6 +278,20 @@ fn parse_reaper_project_text(text: &str) -> Result<ParsedReaperProject, (&'stati
                         .inline_midi
                         .get_or_insert_with(ReaperInlineMidi::default);
                     rpp_inline_midi_event(inline, &tokens);
+                }
+            }
+            "FADEIN" | "FADEOUT" if context == Some("ITEM") && tokens.len() >= 3 => {
+                if let Some(item) = current_item.as_mut() {
+                    if let Some(seconds) = tokens.get(2).and_then(|value| value.parse::<f64>().ok())
+                    {
+                        if seconds.is_finite() && seconds >= 0.0 {
+                            if keyword == "FADEIN" {
+                                item.fade_in = seconds.min(3600.0);
+                            } else {
+                                item.fade_out = seconds.min(3600.0);
+                            }
+                        }
+                    }
                 }
             }
             "LENGTH" if context == Some("ITEM") => {
@@ -652,7 +670,9 @@ impl HirariCore {
                     imported_regions += 1;
                     let wants_edit = item.source_offset > 0.0
                         || item.length.is_some()
-                        || (item.volume - 1.0).abs() > 0.0001;
+                        || (item.volume - 1.0).abs() > 0.0001
+                        || item.fade_in > 0.0
+                        || item.fade_out > 0.0;
                     if wants_edit {
                         if let Some(region_id) = self.rpp_latest_region_id(track_id) {
                             let mut edited = false;
@@ -689,6 +709,23 @@ impl HirariCore {
                                 && self.set_region_gain(track_id, region_id, item.volume)
                             {
                                 edited = true;
+                            }
+                            if item.fade_in > 0.0 || item.fade_out > 0.0 {
+                                let visible_seconds = item.length.map_or_else(
+                                    || (source_frames / sample_rate - item.source_offset).max(0.0),
+                                    |length| length.max(0.0),
+                                );
+                                if visible_seconds > 0.0 {
+                                    let fade_in =
+                                        (item.fade_in / visible_seconds).clamp(0.0, 1.0) as f32;
+                                    let fade_out =
+                                        (item.fade_out / visible_seconds).clamp(0.0, 1.0) as f32;
+                                    if self.set_region_fades(
+                                        track_id, region_id, fade_in, fade_out,
+                                    ) {
+                                        edited = true;
+                                    }
+                                }
                             }
                             if edited {
                                 imported_item_edits += 1;
