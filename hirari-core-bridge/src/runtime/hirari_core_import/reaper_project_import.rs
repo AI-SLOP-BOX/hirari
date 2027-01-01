@@ -9,6 +9,7 @@ struct ReaperRppItem {
     volume: f32,
     file: Option<String>,
     midi_file: Option<String>,
+    inline_midi: Option<ReaperInlineMidi>,
 }
 
 impl Default for ReaperRppItem {
@@ -20,6 +21,7 @@ impl Default for ReaperRppItem {
             volume: 1.0,
             file: None,
             midi_file: None,
+            inline_midi: None,
         }
     }
 }
@@ -258,6 +260,22 @@ fn parse_reaper_project_text(text: &str) -> Result<ParsedReaperProject, (&'stati
                     }
                 }
             }
+            "HASDATA" if context == Some("SOURCE_MIDI") => {
+                if let Some(item) = current_item.as_mut() {
+                    let inline = item
+                        .inline_midi
+                        .get_or_insert_with(ReaperInlineMidi::default);
+                    rpp_inline_midi_hasdata(inline, &tokens);
+                }
+            }
+            "E" if context == Some("SOURCE_MIDI") => {
+                if let Some(item) = current_item.as_mut() {
+                    let inline = item
+                        .inline_midi
+                        .get_or_insert_with(ReaperInlineMidi::default);
+                    rpp_inline_midi_event(inline, &tokens);
+                }
+            }
             "LENGTH" if context == Some("ITEM") => {
                 if let Some(item) = current_item.as_mut() {
                     if let Some(length) = tokens.get(1).and_then(|value| value.parse::<f64>().ok()) {
@@ -469,7 +487,14 @@ impl HirariCore {
                 .items
                 .iter()
                 .any(|item| item.file.as_deref().is_some_and(|file| !file.is_empty()));
-            let track_id = if has_audio_item || track.items.is_empty() {
+            let has_midi_item = track.items.iter().any(|item| {
+                item.inline_midi.is_some()
+                    || item
+                        .midi_file
+                        .as_deref()
+                        .is_some_and(|file| !file.is_empty())
+            });
+            let track_id = if has_audio_item || !has_midi_item {
                 self.add_audio_track()
             } else {
                 self.add_midi_track()
@@ -512,6 +537,22 @@ impl HirariCore {
                 }
             }
             for item in &track.items {
+                if let Some(inline) = item.inline_midi.as_ref() {
+                    let item_start_beat =
+                        self.samples_to_beats((item.position.max(0.0) * sample_rate) as u64);
+                    let item_length_beats = item.length.map(|length| {
+                        self.samples_to_beats((length.max(0.0) * sample_rate) as u64)
+                    });
+                    let contracts = rpp_inline_midi_contracts(
+                        self,
+                        track_id,
+                        inline,
+                        item_start_beat,
+                        item_length_beats,
+                    );
+                    midi_notes.extend(contracts);
+                    continue;
+                }
                 if let Some(midi_file) = item
                     .midi_file
                     .as_deref()

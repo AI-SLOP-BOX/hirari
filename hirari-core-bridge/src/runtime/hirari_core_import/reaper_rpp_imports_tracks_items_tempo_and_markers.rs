@@ -201,4 +201,86 @@ mod reaper_import_tests {
         assert_eq!(missing["code"], "read_failed");
         let _ = std::fs::remove_dir_all(&base);
     }
+    #[test]
+    fn reaper_rpp_imports_inline_midi_source_notes() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        assert!(core.apply_audio_config(48_000, 512));
+        let base = std::env::temp_dir().join(format!(
+            "hirari-rpp-inline-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).expect("temp dir must create");
+        let rpp = base.join("inline.RPP");
+        let text = r#"<REAPER_PROJECT 0.1 "7.0/linux-x86_64" 456
+  TEMPO 120
+  <TRACK {GUID-INLINE}
+    NAME "Inline Synth"
+    <ITEM
+      POSITION 0
+      LENGTH 2
+      <SOURCE MIDI
+        HASDATA 1 960 QN
+        CCINTERP 32
+        E 0 90 3c 64
+        E 960 80 3c 00
+        E 960 90 3e 50
+        E 1920 90 3e 00
+        E 1920 90 40 7f
+        E 2880 90 40 00
+        E 2880 90 41 60
+      >
+    >
+  >
+>
+"#;
+        std::fs::write(&rpp, text).expect("rpp must write");
+        let report: serde_json::Value =
+            serde_json::from_str(&core.import_reaper_project_diagnostic_json(
+                rpp.to_str().expect("path"),
+            ))
+            .expect("import JSON");
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(report["tracks"], 1);
+        assert_eq!(report["midi_notes"], 4);
+        assert_eq!(report["regions"], 0);
+        assert_eq!(report["missing_files"].as_array().map(Vec::len), Some(0));
+        let layout: serde_json::Value = serde_json::from_str(&core.get_project_layout_json())
+            .expect("layout JSON");
+        let tracks = layout.as_array().expect("track list");
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0]["name"], "Inline Synth");
+        let track_id = tracks[0]["id"].as_u64().expect("track id");
+        let notes: serde_json::Value =
+            serde_json::from_str(&core.midi_notes_json()).expect("notes JSON");
+        let mut imported: Vec<(u64, u64, u64, u64)> = notes
+            .as_array()
+            .expect("notes")
+            .iter()
+            .filter(|note| note["track_id"].as_u64() == Some(track_id))
+            .map(|note| {
+                (
+                    note["pitch"].as_u64().unwrap_or(0),
+                    note["velocity"].as_u64().unwrap_or(0),
+                    note["start_sample"].as_u64().unwrap_or(0),
+                    note["length_samples"].as_u64().unwrap_or(0),
+                )
+            })
+            .collect();
+        imported.sort_by_key(|note| note.2);
+        assert_eq!(
+            imported,
+            vec![
+                (60, 100, 0, 24_000),
+                (62, 80, 24_000, 24_000),
+                (64, 127, 48_000, 24_000),
+                (65, 96, 72_000, 24_000),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
