@@ -176,6 +176,44 @@ impl HirariAmeApp {
                     .add_filter("MIDI file", &["mid", "midi"]);
                 store_dialog_handle(&midi_pending, dialog.save_file_handle());
             });
+        let cue_pending = self.pending_cd_delivery.clone();
+        let cue_busy = dialog_slot_pending(&cue_pending);
+        let cue_save_dialog_open = self.save_dialog_open.clone();
+        let cue_status = self.status.clone();
+        let cue_button = ButtonView::new("CUE")
+            .action_id("export.cd_cue")
+            .secondary()
+            .disabled(cue_busy)
+            .tooltip("Write a Red Book CUE sheet for ranged markers")
+            .on_press(move |_| {
+                if cue_save_dialog_open.get() || dialog_slot_pending(&cue_pending) {
+                    cue_status.set("CUE EXPORT: ANOTHER FILE DIALOG IS OPEN".to_owned());
+                    return;
+                }
+                let dialog = ame_ui::platform::NativeFileDialog::new()
+                    .set_file_name("master.cue")
+                    .add_filter("CUE sheet", &["cue"]);
+                store_dialog_handle(&cue_pending, dialog.save_file_handle());
+            });
+        let ddp_pending = self.pending_cd_delivery.clone();
+        let ddp_busy = dialog_slot_pending(&ddp_pending);
+        let ddp_save_dialog_open = self.save_dialog_open.clone();
+        let ddp_status = self.status.clone();
+        let ddp_button = ButtonView::new("DDP")
+            .action_id("export.ddp_manifest")
+            .secondary()
+            .disabled(ddp_busy)
+            .tooltip("Write a DDP image manifest JSON for ranged markers")
+            .on_press(move |_| {
+                if ddp_save_dialog_open.get() || dialog_slot_pending(&ddp_pending) {
+                    ddp_status.set("DDP EXPORT: ANOTHER FILE DIALOG IS OPEN".to_owned());
+                    return;
+                }
+                let dialog = ame_ui::platform::NativeFileDialog::new()
+                    .set_file_name("master.ddp-manifest.json")
+                    .add_filter("DDP manifest", &["json"]);
+                store_dialog_handle(&ddp_pending, dialog.save_file_handle());
+            });
         // Export queue: QUEUE MIX enqueues one mixdown job in the
         // selected format's codec (WAV variants today, plus FLAC /
         // AIFF / MP3 / AAC; lossy jobs carry the bitrate selector's
@@ -441,6 +479,8 @@ impl HirariAmeApp {
             View::Caption("DELIVER".to_owned()),
             midi_button.into(),
             musicxml_button.into(),
+            cue_button.into(),
+            ddp_button.into(),
             View::Spacer,
             queue_button.into(),
             queue_run_button.into(),

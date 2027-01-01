@@ -639,6 +639,8 @@ pub struct HirariAmeApp {
     ///REAPER/Ableton migration import paths; pick dialogs drop paths here and the poll runs the import + report overlay.
     pending_daw_import: DialogSlot,
     pending_ableton_import: DialogSlot,
+    ///CD disc-delivery save destination (.cue or .ddp-manifest.json) from the export card.
+    pending_cd_delivery: DialogSlot,
     ///JSON report of the latest migration import shown in the completion overlay (empty when no report is open).
     migration_report: State<String>,
     ///Archive destination folder; a folder-pick dialog drops its path here and the poll runs the engine project archive into it.
@@ -735,9 +737,7 @@ pub struct HirariAmeApp {
     tick: u64,
     ///Next wall-clock instant the poll should write the session autosave.
     autosave_due: Cell<std::time::Instant>,
-    ///Persisted timed-autosave interval in seconds (0 = off), mirrored from `ui_shared::preferences` at startup like `focus_mode` /
-    ///`mixer_show_hidden` and moved only by the settings card after a successful persist-first store (round-15 P3-12). The poll reads this
-    ///mirror instead of touching the settings file per tick.
+    ///Persisted timed-autosave interval in seconds (0 = off), mirrored from preferences at startup.
     autosave_interval_secs: State<u64>,
     ///Persisted undo history depth (entries), mirrored from `ui_shared::preferences` at startup and moved only by the settings card after a
     ///successful persist-first store plus live engine apply (round-15 P3-12). The engine also reads the same key at creation, so the mirror

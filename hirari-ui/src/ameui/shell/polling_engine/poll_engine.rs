@@ -720,6 +720,7 @@ impl HirariAmeApp {
                 Err(error) => self.set_transport_feedback(format!("MIDI export failed: {error}")),
             }
         }
+        self.poll_cd_delivery(&core);
         // MIDI monitor CSV export dialog result: write the captured log.
         for outcome in drain_dialog_outcomes(&self.pending_midi_monitor_export) {
             match dialog_picked_path(outcome) {

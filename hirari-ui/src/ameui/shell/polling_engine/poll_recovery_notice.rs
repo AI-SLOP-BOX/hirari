@@ -1,6 +1,7 @@
 use crate::ameui::*;
 use crate::ui_shared::arrange_model::try_parse_comping_takes;include!("auto_scroll_playhead.rs");
 include!("poll_engine.rs");
+include!("poll_cd_delivery.rs");
 include!("refresh_canvas_scene_revisions.rs");
 
 
