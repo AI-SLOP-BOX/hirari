@@ -627,6 +627,8 @@ mod adm;
 mod broadcast;
 #[path = "delivery_cue.rs"]
 mod cue;
+#[path = "delivery_cd_image.rs"]
+mod cd_image;
 #[path = "delivery_ddp.rs"]
 mod ddp;
 #[path = "delivery_loudness.rs"]
@@ -634,6 +636,7 @@ mod loudness;
 pub use adm::*;
 pub use broadcast::*;
 pub use cue::*;
+pub use cd_image::*;
 pub use ddp::*;
 pub use loudness::*;
 
