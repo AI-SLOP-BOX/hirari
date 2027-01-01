@@ -4,6 +4,9 @@
 
 struct ReaperRppItem {
     position: f64,
+    length: Option<f64>,
+    source_offset: f64,
+    volume: f32,
     file: Option<String>,
     midi_file: Option<String>,
 }
@@ -12,6 +15,9 @@ impl Default for ReaperRppItem {
     fn default() -> Self {
         Self {
             position: 0.0,
+            length: None,
+            source_offset: 0.0,
+            volume: 1.0,
             file: None,
             midi_file: None,
         }
@@ -252,6 +258,33 @@ fn parse_reaper_project_text(text: &str) -> Result<ParsedReaperProject, (&'stati
                     }
                 }
             }
+            "LENGTH" if context == Some("ITEM") => {
+                if let Some(item) = current_item.as_mut() {
+                    if let Some(length) = tokens.get(1).and_then(|value| value.parse::<f64>().ok()) {
+                        if length.is_finite() && length > 0.0 {
+                            item.length = Some(length);
+                        }
+                    }
+                }
+            }
+            "SOFFS" if context == Some("ITEM") => {
+                if let Some(item) = current_item.as_mut() {
+                    if let Some(offset) = tokens.get(1).and_then(|value| value.parse::<f64>().ok()) {
+                        if offset.is_finite() && offset >= 0.0 {
+                            item.source_offset = offset;
+                        }
+                    }
+                }
+            }
+            "VOLPAN" if context == Some("ITEM") && tokens.len() >= 2 => {
+                if let Some(item) = current_item.as_mut() {
+                    if let Ok(volume) = tokens[1].parse::<f32>() {
+                        if volume.is_finite() {
+                            item.volume = volume.clamp(0.0, 2.0);
+                        }
+                    }
+                }
+            }
             "POSITION" if context == Some("ITEM") => {
                 if let Some(item) = current_item.as_mut() {
                     if let Some(position) = tokens.get(1).and_then(|value| value.parse::<f64>().ok())
@@ -284,6 +317,23 @@ fn parse_reaper_project_text(text: &str) -> Result<ParsedReaperProject, (&'stati
         return Err(("not_reaper_project", "the file is not a REAPER project".to_owned()));
     }
     Ok(project)
+}
+
+impl HirariCore {
+    fn rpp_latest_region_id(&self, track_id: u32) -> Option<u32> {
+        let layout: serde_json::Value =
+            serde_json::from_str(&self.get_project_layout_json()).ok()?;
+        layout
+            .as_array()?
+            .iter()
+            .find(|track| track["id"].as_u64() == Some(u64::from(track_id)))?
+            .get("regions")?
+            .as_array()?
+            .iter()
+            .filter_map(|region| region["id"].as_u64())
+            .filter_map(|id| u32::try_from(id).ok())
+            .max()
+    }
 }
 
 fn rpp_automation_points(
@@ -410,6 +460,7 @@ impl HirariCore {
         let mut imported_regions = 0usize;
         let mut imported_automation_envelopes = 0usize;
         let mut imported_automation_points = 0usize;
+        let mut imported_item_edits = 0usize;
         let mut skipped_items = 0usize;
         let mut missing_files: Vec<String> = Vec::new();
         let mut midi_notes: Vec<crate::project_contracts::MidiNoteContract> = Vec::new();
@@ -558,6 +609,51 @@ impl HirariCore {
                 let beat = self.samples_to_beats((item.position.max(0.0) * sample_rate) as u64);
                 if self.add_region_at_beat(track_id, audio_str, beat) {
                     imported_regions += 1;
+                    let wants_edit = item.source_offset > 0.0
+                        || item.length.is_some()
+                        || (item.volume - 1.0).abs() > 0.0001;
+                    if wants_edit {
+                        if let Some(region_id) = self.rpp_latest_region_id(track_id) {
+                            let mut edited = false;
+                            let source_frames = self
+                                .engine_opt()
+                                .map_or(0, |engine| {
+                                    engine.get_region_source_frame_count(track_id, region_id)
+                                }) as f64;
+                            if source_frames > 0.0
+                                && (item.source_offset > 0.0 || item.length.is_some())
+                            {
+                                let start_seconds = item.source_offset.max(0.0);
+                                let end_seconds = item
+                                    .length
+                                    .map_or(f64::INFINITY, |length| start_seconds + length);
+                                let start_norm =
+                                    (start_seconds * sample_rate / source_frames).clamp(0.0, 1.0);
+                                let end_norm =
+                                    (end_seconds * sample_rate / source_frames).clamp(0.0, 1.0);
+                                if start_norm > 0.0001 || end_norm < 0.9999 {
+                                    if end_norm > start_norm
+                                        && self.set_region_trim(
+                                            track_id,
+                                            region_id,
+                                            start_norm as f32,
+                                            end_norm as f32,
+                                        )
+                                    {
+                                        edited = true;
+                                    }
+                                }
+                            }
+                            if (item.volume - 1.0).abs() > 0.0001
+                                && self.set_region_gain(track_id, region_id, item.volume)
+                            {
+                                edited = true;
+                            }
+                            if edited {
+                                imported_item_edits += 1;
+                            }
+                        }
+                    }
                 } else {
                     missing_files.push(file.to_owned());
                 }
@@ -599,6 +695,7 @@ impl HirariCore {
             "midi_notes": imported_midi_notes,
             "automation_envelopes": imported_automation_envelopes,
             "automation_points": imported_automation_points,
+            "item_edits": imported_item_edits,
             "tempo_imported": tempo_imported,
         }))
     }

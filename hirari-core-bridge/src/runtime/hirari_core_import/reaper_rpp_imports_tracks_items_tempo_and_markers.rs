@@ -83,7 +83,9 @@ mod reaper_import_tests {
     >
     <ITEM
       POSITION 2
-      LENGTH 1
+      LENGTH 0.25
+      SOFFS 0.125
+      VOLPAN 0.5 0
       NAME "Kick"
       <SOURCE WAVE
         FILE "kick.wav"
@@ -133,6 +135,7 @@ mod reaper_import_tests {
         assert_eq!(report["midi_notes"], 1);
         assert_eq!(report["automation_envelopes"], 2);
         assert_eq!(report["automation_points"], 4);
+        assert_eq!(report["item_edits"], 1);
         assert_eq!(report["tempo_imported"], true);
         assert_eq!(report["missing_files"][0], "missing.wav");
         assert_eq!(report["missing_files"][1], "missing.mid");
@@ -144,6 +147,12 @@ mod reaper_import_tests {
         assert_eq!(tracks[1]["name"], "Bass Notes");
         let regions = tracks[0]["regions"].as_array().expect("regions");
         assert_eq!(regions.len(), 1);
+        let region = &regions[0];
+        // kick.wav is 24,000 frames at 48 kHz (0.5 s); SOFFS 0.125 s and
+        // LENGTH 0.25 s trim to [0.25, 0.75] and VOLPAN 0.5 sets clip gain.
+        assert_eq!(region["len"].as_f64(), Some(12_000.0));
+        assert_eq!(region["source_offset"].as_f64(), Some(6_000.0));
+        assert_eq!(region["clip_gain"].as_f64(), Some(0.5));
         let volume_envelope = tracks[0]["volume_automation"]
             .as_array()
             .expect("volume automation");
