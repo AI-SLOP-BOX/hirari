@@ -625,8 +625,7 @@ pub struct HirariAmeApp {
     ///Ranged-marker export folder; a pick-folder dialog drops its path here and the poll renders one WAV per ranged marker.
     pending_marker_export: DialogSlot,
     marker_export_dialog_open: State<bool>,
-    ///Template snapshot destination; the Save-as-Template save dialog drops its path here and the poll writes an independent snapshot of
-    ///the live project without changing the current project path.
+    ///Template snapshot destination; the Save-as-Template dialog drops its path here and the poll writes an independent snapshot.
     pending_template: DialogSlot,
     ///MIDI export path; a .mid save dialog drops its path here and the poll executes the engine export.
     pending_midi: DialogSlot,
@@ -641,6 +640,7 @@ pub struct HirariAmeApp {
     pending_ableton_import: DialogSlot,
     ///CD disc-delivery save destination (.cue or .ddp-manifest.json) from the export card.
     pending_cd_delivery: DialogSlot,
+    pending_ddp_package: DialogSlot,
     ///BWF broadcast metadata draft edited in the export card.
     bwf_metadata: State<crate::ameui::cards::export_card::BwfMetadataForm>,
     ///JSON report of the latest migration import shown in the completion overlay (empty when no report is open).

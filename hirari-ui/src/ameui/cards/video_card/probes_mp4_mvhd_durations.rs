@@ -193,7 +193,7 @@ mod tests {
             app,
             ame_ui::app::Viewport {
                 width: 1240,
-                height: 1400,
+                height: 1800,
             },
         )
         .unwrap();
@@ -252,7 +252,7 @@ mod tests {
             app,
             ame_ui::app::Viewport {
                 width: 1240,
-                height: 1400,
+                height: 1800,
             },
         )
         .unwrap();
@@ -282,7 +282,7 @@ mod tests {
             app,
             ame_ui::app::Viewport {
                 width: 1240,
-                height: 1400,
+                height: 1800,
             },
         )
         .unwrap();

@@ -66,6 +66,9 @@ mod tests {
         assert!(harness
             .find_button_by_action("export.ddp_manifest")
             .is_some());
+        assert!(harness
+            .find_button_by_action("export.ddp_package")
+            .is_some());
     }
 
     #[test]
@@ -305,6 +308,10 @@ mod tests {
                 "DDP EXPORT: ANOTHER FILE DIALOG IS OPEN",
             ),
             (
+                "export.ddp_package",
+                "DDP PACKAGE: ANOTHER FILE DIALOG IS OPEN",
+            ),
+            (
                 "export.bwf_embed",
                 "BWF EXPORT: ANOTHER FILE DIALOG IS OPEN",
             ),
@@ -342,6 +349,7 @@ mod tests {
                 "export.cd_cue" | "export.ddp_manifest" | "export.bwf_embed" => {
                     harness.app().pending_cd_delivery.borrow().is_empty()
                 }
+                "export.ddp_package" => harness.app().pending_ddp_package.borrow().is_empty(),
                 _ => harness.app().pending_export_queue.borrow().is_empty(),
             };
             assert!(
@@ -404,5 +412,67 @@ mod tests {
             Err("No ranged markers to export".to_owned())
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn ddp_package_dialog_packages_master_wav_and_reports_failure() {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = crate::ameui::create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must initialize");
+        assert!(core.apply_audio_config(44_100, 512));
+        assert!(core.upsert_marker_with_end_beat(1, "Intro", 0.0, "#646496", Some(4.0)));
+        let root = std::env::temp_dir().join(format!(
+            "hirari-ui-ddp-package-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos())
+        ));
+        std::fs::create_dir_all(&root).expect("temp dir");
+        let wav = root.join("master.wav");
+        let frames = 88_200u32;
+        let data_len = frames * 4;
+        let mut bytes = Vec::with_capacity(44 + data_len as usize);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&44_100u32.to_le_bytes());
+        bytes.extend_from_slice(&176_400u32.to_le_bytes());
+        bytes.extend_from_slice(&4u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_len.to_le_bytes());
+        bytes.resize(44 + data_len as usize, 0);
+        std::fs::write(&wav, bytes).expect("wav must write");
+        let handle = ame_ui::platform::FileDialogHandle::new();
+        handle.push(ame_ui::platform::DialogOutcome::Picked(wav.clone()));
+        app.pending_ddp_package.borrow_mut().push_back(handle);
+        app.poll_ddp_package(&core);
+        assert_eq!(app.status.get(), "DDP PACKAGE EXPORTED");
+        let feedback = app.transport_feedback.get().unwrap_or_default();
+        assert!(
+            feedback.contains("DDP PACKAGE SAVED") && feedback.contains("1 TRACKS")
+                && feedback.contains("150 SECTORS"),
+            "feedback: {feedback}"
+        );
+        let package = root.join("master-ddp-package");
+        for file in ["manifest.json", "tracks.cue", "image.bin", "master.wav"] {
+            assert!(package.join(file).is_file(), "{file} must exist");
+        }
+        let missing = root.join("missing.wav");
+        let handle = ame_ui::platform::FileDialogHandle::new();
+        handle.push(ame_ui::platform::DialogOutcome::Picked(missing));
+        app.pending_ddp_package.borrow_mut().push_back(handle);
+        app.status.set(String::new());
+        app.poll_ddp_package(&core);
+        assert_eq!(app.status.get(), "DDP PACKAGE FAILED");
+        let feedback = app.transport_feedback.get().unwrap_or_default();
+        assert!(
+            feedback.contains("DDP PACKAGE FAILED: io_failed"),
+            "feedback: {feedback}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

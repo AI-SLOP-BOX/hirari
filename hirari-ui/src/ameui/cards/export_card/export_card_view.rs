@@ -14,7 +14,7 @@ fn bwf_text_field(
             apply(&mut next, value);
             state.set(next);
         });
-    View::from(field).frame(Some(170), Some(32))
+    View::from(field).frame(Some(170), None)
 }
 
 impl HirariAmeApp {
@@ -243,6 +243,24 @@ impl HirariAmeApp {
                 .on_press(move |_| {
                     if save_open.get() || dialog_slot_pending(&pending) {
                         status.set("BWF EXPORT: ANOTHER FILE DIALOG IS OPEN".to_owned());
+                        return;
+                    }
+                    let dialog = ame_ui::platform::NativeFileDialog::new()
+                        .add_filter("WAV audio", &["wav"]);
+                    store_dialog_handle(&pending, dialog.pick_file_handle());
+                })
+        };
+        let package_button = {
+            let pending = self.pending_ddp_package.clone();
+            let save_open = self.save_dialog_open.clone();
+            let status = self.status.clone();
+            ButtonView::new("DDP PKG")
+                .action_id("export.ddp_package")
+                .secondary()
+                .tooltip("Package a master WAV into a DDP folder beside it (manifest, CUE, image, copy)")
+                .on_press(move |_| {
+                    if save_open.get() || dialog_slot_pending(&pending) {
+                        status.set("DDP PACKAGE: ANOTHER FILE DIALOG IS OPEN".to_owned());
                         return;
                     }
                     let dialog = ame_ui::platform::NativeFileDialog::new()
@@ -511,18 +529,22 @@ impl HirariAmeApp {
                 auto_button.into(),
             ],
         ));
-        rows.push(View::HStack(vec![
-            View::Caption("DELIVER".to_owned()),
-            midi_button.into(),
-            musicxml_button.into(),
-            cue_button.into(),
-            ddp_button.into(),
-            bwf_button.into(),
-            View::Spacer,
-            queue_button.into(),
-            queue_run_button.into(),
-            View::Caption(self.export_queue_readout.get()),
-        ]));
+        rows.push(View::wrap(
+            6,
+            6,
+            vec![
+                View::Caption("DELIVER".to_owned()),
+                midi_button.into(),
+                musicxml_button.into(),
+                cue_button.into(),
+                ddp_button.into(),
+                package_button.into(),
+                bwf_button.into(),
+                queue_button.into(),
+                queue_run_button.into(),
+                View::Caption(self.export_queue_readout.get()),
+            ],
+        ));
         rows.push(View::HStack(vec![
             View::Caption("PLAYBACK".to_owned()),
             pause_button.into(),

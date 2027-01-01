@@ -81,5 +81,6 @@ impl HirariAmeApp {
                 }
             }
         }
+        self.poll_ddp_package(core);
     }
 }
