@@ -38,7 +38,7 @@ mod spatial_card;
 mod spotlight_card;
 mod stacks_card;
 mod step_seq_card;
-mod synth_card;
+pub(in crate::ameui) mod synth_card;
 pub(in crate::ameui) mod tempo_card;
 mod timeline;
 pub(crate) mod track_presets_card;

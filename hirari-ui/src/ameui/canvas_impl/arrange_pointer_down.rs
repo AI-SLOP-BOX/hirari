@@ -551,6 +551,10 @@ impl HirariAmeApp {
             self.draw_master_meter(scene, bounds, context);
             return;
         }
+        if canvas_id == "synth_visual" {
+            self.draw_synth_visual(scene, bounds, context);
+            return;
+        }
         if canvas_id == "arrange_overview" {
             self.draw_arrange_overview(scene, bounds);
             return;

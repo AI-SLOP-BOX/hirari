@@ -31,8 +31,7 @@ pub struct HirariAmeApp {
     metronome_enabled: State<bool>,
     ///Bars of metronome count-in before a record start (0 disables it).
     precount_bars: State<u32>,
-    ///Input quantize for transport MIDI recording: when on, the record commit quantizes captured note starts to the snap grid at the
-    ///`quantize_strength` cycler's fraction, inside the same single undo step as the take itself.
+    ///Input quantize for transport MIDI recording: quantizes captured note starts to the snap grid at the quantize_strength fraction in the same undo step.
     input_quantize_midi: State<bool>,
     tempo: State<f32>,
     playhead_beats: State<f64>,
@@ -226,6 +225,7 @@ pub struct HirariAmeApp {
     ///Local echo of the 8 engine macro values (no engine getter exists).
     synth_macros: State<[f32; 8]>,
     synth_preset: State<u32>,
+    synth_patch: State<[f32; 25]>,
     ///Focus mode toggle; spotlight palette toggles with Cmd/Ctrl+K or the project-bar button.
     show_spotlight: State<bool>,
     spotlight_query: State<String>,

@@ -116,6 +116,8 @@ pub fn create_app(
     let initial_autosave_interval_secs =
         crate::ui_shared::preferences::load_autosave_interval_secs();
     let initial_undo_max_depth = crate::ui_shared::preferences::load_undo_max_depth();
+    let initial_synth_patch =
+        crate::ameui::cards::synth_card::synth_patch_from_core(core.as_deref());
     let app = HirariAmeApp {
         core,
         plots: PlotFrameStore::default(),
@@ -288,6 +290,7 @@ pub fn create_app(
         synth_engine: context.state(1u32),
         synth_macros: context.state([0.5f32; 8]),
         synth_preset: context.state(0u32),
+        synth_patch: context.state(initial_synth_patch),
         show_diagnostics: context.state(false),
         watchdog_trips: context.state(0u32),
         moufu_address: context.state(load_moufu_address().unwrap_or_default()),

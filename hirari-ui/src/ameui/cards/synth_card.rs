@@ -10,6 +10,7 @@ fn diagnostic_ok(response: &str) -> bool {
         .and_then(|value| value.get("ok").and_then(serde_json::Value::as_bool))
         .unwrap_or(false)
 }
+
 fn engine_label(engine: u32) -> &'static str {
     match engine {
         0 => "SINE",
@@ -21,7 +22,112 @@ fn engine_label(engine: u32) -> &'static str {
     }
 }
 
-fn synth_preset_names(core: Option<&HirariCore>) -> Vec<String> {
+fn wave_name(wave: u32) -> &'static str {
+    match wave {
+        0 => "SAW",
+        1 => "SQR",
+        2 => "PUL",
+        3 => "TRI",
+        4 => "SIN",
+        _ => "---",
+    }
+}
+
+fn synth_parameter_label(id: u32) -> &'static str {
+    match id {
+        0 => "OSC A",
+        1 => "OSC B",
+        2 => "MIX",
+        3 => "DETUNE",
+        4 => "SUB",
+        5 => "NOISE",
+        6 => "FM RATIO",
+        7 => "FM INDEX",
+        8 => "ATTACK",
+        9 => "DECAY",
+        10 => "SUSTAIN",
+        11 => "RELEASE",
+        12 => "F.ATTACK",
+        13 => "F.DECAY",
+        14 => "F.SUSTAIN",
+        15 => "CUTOFF",
+        16 => "RESONANCE",
+        17 => "ENV AMOUNT",
+        18 => "KEY TRACK",
+        19 => "LFO RATE",
+        20 => "LFO DEPTH",
+        21 => "LFO FILTER",
+        22 => "SPREAD",
+        23 => "DRIVE",
+        24 => "OUTPUT",
+        _ => "PARAM",
+    }
+}
+
+fn synth_parameter_display(id: u32, value: f32) -> String {
+    match id {
+        0 | 1 => wave_name(value.round() as u32).to_owned(),
+        2 | 4 | 5 | 16 | 18 | 21 | 22 => format!("{:.0}%", value * 100.0),
+        3 => format!("{:+.0} c", value),
+        6 | 23 | 24 => format!("{:.2}", value),
+        7 => format!("{:.2}", value),
+        8 | 9 | 11 | 12 | 13 => {
+            if value < 1.0 {
+                format!("{:.0} ms", value * 1000.0)
+            } else {
+                format!("{:.2} s", value)
+            }
+        }
+        10 | 14 => format!("{:.2}", value),
+        15 => {
+            if value >= 1000.0 {
+                format!("{:.2} kHz", value / 1000.0)
+            } else {
+                format!("{:.0} Hz", value)
+            }
+        }
+        17 => format!("{:+.1} oct", value),
+        19 => format!("{:.2} Hz", value),
+        20 => format!("{:.0} c", value),
+        _ => format!("{:.2}", value),
+    }
+}
+
+fn parse_synth_snapshot(value: &serde_json::Value) -> Option<[f32; 25]> {
+    let params = value.get("params")?;
+    let list = value.get("parameters")?.as_array()?;
+    let mut patch = [0.0_f32; 25];
+    let mut seen = false;
+    for item in list {
+        let id = item.get("id")?.as_u64()? as usize;
+        let name = item.get("name")?.as_str()?;
+        if id >= patch.len() {
+            continue;
+        }
+        patch[id] = params.get(name)?.as_f64()? as f32;
+        seen = true;
+    }
+    seen.then_some(patch)
+}
+
+/// Loads the current built-in synth patch snapshot from Core for the editor.
+pub(in crate::ameui) fn synth_patch_from_core(core: Option<&HirariCore>) -> [f32; 25] {
+    let Some(core) = core else {
+        return [0.0; 25];
+    };
+    let Ok(value) =
+        serde_json::from_str::<serde_json::Value>(&core.preview_synth_parameters_json())
+    else {
+        return [0.0; 25];
+    };
+    parse_synth_snapshot(&value).unwrap_or([0.0; 25])
+}
+
+fn sync_patch_from_core(core: &HirariCore, state: &State<[f32; 25]>) {
+    state.set(synth_patch_from_core(Some(core)));
+}
+
+fn preset_entries(core: Option<&HirariCore>) -> Vec<(u32, String, u32)> {
     let Some(core) = core else {
         return Vec::new();
     };
@@ -36,9 +142,37 @@ fn synth_preset_names(core: Option<&HirariCore>) -> Vec<String> {
             items
                 .iter()
                 .filter_map(|item| {
-                    item.get("name")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_owned)
+                    Some((
+                        item.get("id")?.as_u64()? as u32,
+                        item.get("name")?.as_str()?.to_owned(),
+                        item.get("engine")?.as_u64()? as u32,
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parameter_metadata(core: Option<&HirariCore>) -> Vec<(u32, f32, f32)> {
+    let Some(core) = core else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&core.preview_synth_presets_json())
+    else {
+        return Vec::new();
+    };
+    value
+        .get("parameters")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    Some((
+                        item.get("id")?.as_u64()? as u32,
+                        item.get("min")?.as_f64()? as f32,
+                        item.get("max")?.as_f64()? as f32,
+                    ))
                 })
                 .collect()
         })
@@ -47,20 +181,19 @@ fn synth_preset_names(core: Option<&HirariCore>) -> Vec<String> {
 
 impl HirariAmeApp {
     pub(crate) fn synth_card_view(&self) -> View {
-        // SYNTH card (synth panel parity): engine picker, built-in
-        // poly/FM preset picker, and the eight engine macros via
-        // set_macro_value. Local echo mirrors what was sent.
+        // SYNTH EDITOR card: engine/preset/reset header, live visualizer,
+        // preset bank, oscillator wave selectors, parameter grid and the
+        // eight engine macro sliders.
         let synth_engine_state = self.synth_engine.clone();
         let synth_preset_state = self.synth_preset.clone();
+        let patch_state = self.synth_patch.clone();
         let label = engine_label(self.synth_engine.get());
         let synth_engine_core = self.core.clone();
         let synth_engine_preset_state = self.synth_preset.clone();
+        let synth_engine_patch_state = self.synth_patch.clone();
         let synth_engine_feedback = self.transport_feedback.clone();
         let synth_engine_button = ButtonView::new(format!("ENGINE: {label}"))
-            .content(View::HStack(vec![
-                icon("synth"),
-                View::Text(format!("ENGINE · {label}")),
-            ]))
+            .content(View::Text(format!("ENGINE · {label}")))
             .tooltip("Choose instrument engine")
             .action_id("synth.engine_cycle")
             .secondary()
@@ -84,12 +217,17 @@ impl HirariAmeApp {
                         if next >= 3 {
                             synth_engine_preset_state.set(if next == 4 { 8 } else { 0 });
                         }
+                        sync_patch_from_core(core, &synth_engine_patch_state);
+                        synth_engine_feedback
+                            .set(Some(format!("SYNTH ENGINE: {}", engine_label(next))));
                     }
                 } else {
                     synth_engine_feedback.set(Some("Set synth engine FAILED".to_owned()));
                 }
             });
-        let preset_names = synth_preset_names(self.core.as_deref());
+
+        let entries = preset_entries(self.core.as_deref());
+        let preset_names: Vec<String> = entries.iter().map(|(_, name, _)| name.clone()).collect();
         let preset_count = if preset_names.is_empty() {
             14u32
         } else {
@@ -103,11 +241,9 @@ impl HirariAmeApp {
         let preset_core = self.core.clone();
         let preset_feedback = self.transport_feedback.clone();
         let preset_engine_state = self.synth_engine.clone();
+        let preset_patch_state = self.synth_patch.clone();
         let preset_button = ButtonView::new(format!("PRESET: {preset_name}"))
-            .content(View::HStack(vec![
-                icon("synth_filter"),
-                View::Text(format!("PRESET · {}", preset_name.to_uppercase())),
-            ]))
+            .content(View::Text(format!("PRESET · {}", preset_name.to_uppercase())))
             .tooltip("Cycle the built-in Poly/FM synth presets")
             .action_id("synth.preset_cycle")
             .secondary()
@@ -121,17 +257,187 @@ impl HirariAmeApp {
                 if diagnostic_ok(&response) {
                     synth_preset_state.set(next);
                     if let Ok(value) = serde_json::from_str::<serde_json::Value>(&response) {
-                        if let Some(engine) = value.get("engine").and_then(serde_json::Value::as_u64) {
+                        if let Some(engine) = value.get("engine").and_then(serde_json::Value::as_u64)
+                        {
                             preset_engine_state.set(engine as u32);
                         }
                         if let Some(name) = value.get("name").and_then(serde_json::Value::as_str) {
                             preset_feedback.set(Some(format!("SYNTH PRESET: {name}")));
                         }
                     }
+                    sync_patch_from_core(core, &preset_patch_state);
                 } else {
                     preset_feedback.set(Some("Set synth preset FAILED".to_owned()));
                 }
             });
+
+        let reset_core = self.core.clone();
+        let reset_feedback = self.transport_feedback.clone();
+        let reset_patch_state = self.synth_patch.clone();
+        let reset_button = ButtonView::new("RESET PATCH")
+            .content(View::Text("RESET PATCH".to_owned()).font_size(11))
+            .action_id("synth.params_reset")
+            .secondary()
+            .tooltip("Clear parameter edits and restore the selected preset")
+            .on_press(move |_| {
+                let Some(core) = &reset_core else {
+                    reset_feedback.set(Some("Reset synth parameters FAILED".to_owned()));
+                    return;
+                };
+                let response = core.reset_preview_synth_parameters_json();
+                if diagnostic_ok(&response) {
+                    sync_patch_from_core(core, &reset_patch_state);
+                    reset_feedback.set(Some("SYNTH PARAMETERS RESET".to_owned()));
+                } else {
+                    reset_feedback.set(Some("Reset synth parameters FAILED".to_owned()));
+                }
+            });
+
+        let mut preset_buttons: Vec<View> = Vec::with_capacity(entries.len());
+        for (id, name, engine) in &entries {
+            let preset_core = self.core.clone();
+            let preset_state = self.synth_preset.clone();
+            let preset_engine_state = self.synth_engine.clone();
+            let preset_feedback = self.transport_feedback.clone();
+            let preset_patch_state = self.synth_patch.clone();
+            let id = *id;
+            let engine = *engine;
+            let name_owned = name.clone();
+            let mut button = ButtonView::new(name.clone())
+                .action_id(format!("synth.preset.{id}"))
+                .tooltip(format!("Load preset {name}"));
+            button = if id == current_preset {
+                button.primary()
+            } else {
+                button.secondary()
+            };
+            button = button.on_press(move |_| {
+                let Some(core) = &preset_core else {
+                    preset_feedback.set(Some("Set synth preset FAILED".to_owned()));
+                    return;
+                };
+                let response = core.set_preview_synth_preset_json(id);
+                if diagnostic_ok(&response) {
+                    preset_state.set(id);
+                    preset_engine_state.set(engine);
+                    sync_patch_from_core(core, &preset_patch_state);
+                    preset_feedback.set(Some(format!("SYNTH PRESET: {name_owned}")));
+                } else {
+                    preset_feedback.set(Some("Set synth preset FAILED".to_owned()));
+                }
+            });
+            preset_buttons.push(button.into());
+        }
+
+        let patch = self.synth_patch.get();
+        let is_fm = self.synth_engine.get() == 4;
+        let mut wave_rows: Vec<View> = Vec::with_capacity(2);
+        for osc in 0..2u32 {
+            let current_wave = patch.get(osc as usize).copied().unwrap_or(0.0).round() as u32;
+            let mut buttons: Vec<View> = Vec::with_capacity(5);
+            for wave in 0..5u32 {
+                let wave_core = self.core.clone();
+                let wave_patch = self.synth_patch.clone();
+                let wave_feedback = self.transport_feedback.clone();
+                let mut button = ButtonView::new(wave_name(wave))
+                    .action_id(format!("synth.wave.{osc}.{wave}"))
+                    .tooltip(format!(
+                        "Set OSC {} waveform to {}",
+                        if osc == 0 { "A" } else { "B" },
+                        wave_name(wave)
+                    ));
+                button = if wave == current_wave {
+                    button.primary()
+                } else {
+                    button.secondary()
+                };
+                button = button.on_press(move |_| {
+                    let Some(core) = &wave_core else {
+                        wave_feedback.set(Some("Set synth parameter FAILED".to_owned()));
+                        return;
+                    };
+                    let response = core.set_preview_synth_parameter_json(osc, wave as f32);
+                    if diagnostic_ok(&response) {
+                        let mut next = wave_patch.get();
+                        if (osc as usize) < next.len() {
+                            next[osc as usize] = wave as f32;
+                        }
+                        wave_patch.set(next);
+                        wave_feedback.set(Some(format!(
+                            "OSC {} · {}",
+                            if osc == 0 { "A" } else { "B" },
+                            wave_name(wave)
+                        )));
+                    } else {
+                        wave_feedback.set(Some("Set synth parameter FAILED".to_owned()));
+                    }
+                });
+                buttons.push(button.into());
+            }
+            wave_rows.push(View::VStack(vec![
+                View::Caption(format!(
+                    "OSC {} · {}",
+                    if osc == 0 { "A" } else { "B" },
+                    wave_name(current_wave)
+                ))
+                .font_size(11),
+                View::wrap(6, 6, buttons),
+            ]));
+        }
+
+        let mut param_controls: Vec<View> = Vec::new();
+        for (id, min, max) in parameter_metadata(self.core.as_deref()) {
+            if id <= 1 {
+                continue;
+            }
+            if (id == 6 || id == 7) && !is_fm {
+                continue;
+            }
+            let current = patch
+                .get(id as usize)
+                .copied()
+                .unwrap_or(min)
+                .clamp(min, max);
+            let param_core = self.core.clone();
+            let param_patch = self.synth_patch.clone();
+            let param_feedback = self.transport_feedback.clone();
+            let slider = SliderView::new(current, min, max)
+                .action_id(format!("synth.param.{id}"))
+                .on_change(move |value| {
+                    let value = if value.is_finite() {
+                        value.clamp(min, max)
+                    } else {
+                        return;
+                    };
+                    let Some(core) = &param_core else {
+                        param_feedback.set(Some("Set synth parameter FAILED".to_owned()));
+                        return;
+                    };
+                    let response = core.set_preview_synth_parameter_json(id, value);
+                    if diagnostic_ok(&response) {
+                        let mut next = param_patch.get();
+                        if (id as usize) < next.len() {
+                            next[id as usize] = value;
+                        }
+                        param_patch.set(next);
+                    } else {
+                        param_feedback.set(Some("Set synth parameter FAILED".to_owned()));
+                    }
+                });
+            param_controls.push(View::VStack(vec![
+                View::Caption(format!(
+                    "{} {}",
+                    synth_parameter_label(id),
+                    synth_parameter_display(id, current)
+                ))
+                .font_size(10),
+                View::from(slider).with_accessibility_name(format!(
+                    "Synth parameter {}",
+                    synth_parameter_label(id)
+                )),
+            ]));
+        }
+
         let mut macro_controls: Vec<View> = Vec::with_capacity(8);
         for index in 0..8u32 {
             let macros_state = self.synth_macros.clone();
@@ -172,12 +478,47 @@ impl HirariAmeApp {
                 View::from(slider).with_accessibility_name(format!("Synth macro {}", index + 1)),
             ]));
         }
-        let synth_card = View::Card(vec![View::VStack(vec![
-            View::wrap(6, 6, vec![synth_engine_button.into(), preset_button.into()]),
-            View::grid(4, 10, macro_controls),
-        ])]);
 
-        synth_card
+        let viewport = self.viewport_width.get();
+        let canvas_width = viewport.saturating_sub(190).clamp(360, 700);
+        let mut rows = vec![
+            View::HStack(vec![
+                icon("synth"),
+                View::Text("SYNTH EDITOR".to_owned())
+                    .font_size(13)
+                    .weight(ame_ui::view::TextWeight::Bold),
+                View::Caption(format!("{} · {}", label, preset_name.to_uppercase())),
+            ]),
+            View::wrap(
+                6,
+                6,
+                vec![
+                    synth_engine_button.into(),
+                    preset_button.into(),
+                    reset_button.into(),
+                ],
+            ),
+            View::HStack(vec![View::canvas("synth_visual")
+                .frame(Some(canvas_width), Some(236))]),
+        ];
+        if !preset_buttons.is_empty() {
+            rows.push(View::VStack(vec![
+                View::Caption("PRESET BANK".to_owned()).font_size(11),
+                View::wrap(6, 6, preset_buttons),
+            ]));
+        }
+        rows.push(View::wrap(10, 10, wave_rows));
+        if !param_controls.is_empty() {
+            rows.push(View::VStack(vec![
+                View::Caption("PARAMETERS".to_owned()).font_size(11),
+                View::grid(4, 8, param_controls),
+            ]));
+        }
+        rows.push(View::VStack(vec![
+            View::Caption("MACROS".to_owned()).font_size(11),
+            View::grid(4, 10, macro_controls),
+        ]));
+        View::Card(vec![View::VStack(rows)])
     }
 }
 
@@ -208,9 +549,6 @@ mod tests {
             .spawn(|| {
                 let context = ame_ui::app::StateContext::default();
                 let mut app = create_app(&context, None, None);
-                // Engine-init-failed run mode: the synth controls
-                // still paint, so a missing core must report like a
-                // core refusal instead of dead-clicking silently.
                 app.core = None;
                 app.workspace_screen.set("PLUGINS".to_owned());
                 app.show_genesis.set(false);
@@ -244,8 +582,6 @@ mod tests {
                 let _ = harness.refresh();
                 let slider = find_slider_by_action(harness.tree(), "synth.macro.0")
                     .expect("synth macro slider must paint on the PLUGINS page");
-                // Macros default to 0.5, so dragging to 0.75 is a
-                // real move that must reach the handler.
                 assert!(harness.drag_slider_to(slider, 0.75).unwrap());
                 assert_eq!(
                     harness.app().transport_feedback.get().as_deref(),
@@ -271,6 +607,7 @@ mod tests {
             .join()
             .unwrap();
     }
+
     #[test]
     fn synth_preset_button_cycles_and_updates_engine_echo() {
         let context = ame_ui::app::StateContext::default();
@@ -308,4 +645,62 @@ mod tests {
         );
     }
 
+    #[test]
+    fn synth_editor_preset_bank_wave_buttons_and_parameters_edit_patch() {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("PLUGINS".to_owned());
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1600,
+                height: 2400,
+            },
+        )
+        .unwrap();
+        harness.app().transport_feedback.set(None);
+        let preset_button = harness
+            .find_button_by_action("synth.preset.4")
+            .expect("preset bank button for Acid Bass must paint");
+        assert!(harness.click_button(preset_button).unwrap());
+        harness.refresh().unwrap();
+        assert_eq!(harness.app().synth_preset.get(), 4);
+        assert_eq!(
+            harness.app().transport_feedback.get().as_deref(),
+            Some("SYNTH PRESET: Acid Bass")
+        );
+        let patch = harness.app().synth_patch.get();
+        assert!(
+            (patch[15] - 280.0).abs() < 1.0e-3,
+            "Acid Bass cutoff must load into the patch: {}",
+            patch[15]
+        );
+        let wave_button = harness
+            .find_button_by_action("synth.wave.0.1")
+            .expect("OSC A SQR wave button must paint");
+        assert!(harness.click_button(wave_button).unwrap());
+        harness.refresh().unwrap();
+        assert_eq!(harness.app().synth_patch.get()[0], 1.0);
+        assert_eq!(
+            harness.app().transport_feedback.get().as_deref(),
+            Some("OSC A · SQR")
+        );
+        let slider = find_slider_by_action(harness.tree(), "synth.param.15")
+            .expect("cutoff parameter slider must paint");
+        assert!(harness.drag_slider_to(slider, 0.5).unwrap());
+        harness.refresh().unwrap();
+        assert_ne!(harness.app().synth_patch.get()[15], patch[15]);
+        let reset_button = harness
+            .find_button_by_action("synth.params_reset")
+            .expect("reset patch button must paint");
+        assert!(harness.click_button(reset_button).unwrap());
+        harness.refresh().unwrap();
+        assert_eq!(
+            harness.app().transport_feedback.get().as_deref(),
+            Some("SYNTH PARAMETERS RESET")
+        );
+        assert!((harness.app().synth_patch.get()[15] - 280.0).abs() < 1.0e-3);
+        assert_eq!(harness.app().synth_patch.get()[0], 0.0);
+    }
 }

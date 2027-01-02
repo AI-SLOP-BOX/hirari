@@ -321,11 +321,7 @@ else if matches!(active_screen.as_str(), "AUDIO") {
                 page_views.push(openutau_card);
             }
 else if matches!(active_screen.as_str(), "PLUGINS") {
-                if let Some(plugin_strip) = plugin_strip {
-                    page_views.push(View::HStack(vec![synth_card.grow(1), plugin_strip.grow(1)]));
-                } else {
-                    page_views.push(synth_card);
-                }
+                include!("describe_plugins_page.rs");
                 page_views.push(plugin_manager_card);
                 page_views.push(track_presets_card);
             }
