@@ -18,6 +18,7 @@ fn engine_label(engine: u32) -> &'static str {
         2 => "TRI MIX",
         3 => "POLY",
         4 => "FM",
+        5 => "WT",
         _ => "POLY",
     }
 }
@@ -60,6 +61,8 @@ fn synth_parameter_label(id: u32) -> &'static str {
         22 => "SPREAD",
         23 => "DRIVE",
         24 => "OUTPUT",
+        25 => "WT POSITION",
+        26 => "WT LFO",
         _ => "PARAM",
     }
 }
@@ -67,7 +70,7 @@ fn synth_parameter_label(id: u32) -> &'static str {
 fn synth_parameter_display(id: u32, value: f32) -> String {
     match id {
         0 | 1 => wave_name(value.round() as u32).to_owned(),
-        2 | 4 | 5 | 16 | 18 | 21 | 22 => format!("{:.0}%", value * 100.0),
+        2 | 4 | 5 | 16 | 18 | 21 | 22 | 25 | 26 => format!("{:.0}%", value * 100.0),
         3 => format!("{:+.0} c", value),
         6 | 23 | 24 => format!("{:.2}", value),
         7 => format!("{:.2}", value),
@@ -93,10 +96,10 @@ fn synth_parameter_display(id: u32, value: f32) -> String {
     }
 }
 
-fn parse_synth_snapshot(value: &serde_json::Value) -> Option<[f32; 25]> {
+fn parse_synth_snapshot(value: &serde_json::Value) -> Option<[f32; 27]> {
     let params = value.get("params")?;
     let list = value.get("parameters")?.as_array()?;
-    let mut patch = [0.0_f32; 25];
+    let mut patch = [0.0_f32; 27];
     let mut seen = false;
     for item in list {
         let id = item.get("id")?.as_u64()? as usize;
@@ -111,19 +114,19 @@ fn parse_synth_snapshot(value: &serde_json::Value) -> Option<[f32; 25]> {
 }
 
 /// Loads the current built-in synth patch snapshot from Core for the editor.
-pub(in crate::ameui) fn synth_patch_from_core(core: Option<&HirariCore>) -> [f32; 25] {
+pub(in crate::ameui) fn synth_patch_from_core(core: Option<&HirariCore>) -> [f32; 27] {
     let Some(core) = core else {
-        return [0.0; 25];
+        return [0.0; 27];
     };
     let Ok(value) =
         serde_json::from_str::<serde_json::Value>(&core.preview_synth_parameters_json())
     else {
-        return [0.0; 25];
+        return [0.0; 27];
     };
-    parse_synth_snapshot(&value).unwrap_or([0.0; 25])
+    parse_synth_snapshot(&value).unwrap_or([0.0; 27])
 }
 
-fn sync_patch_from_core(core: &HirariCore, state: &State<[f32; 25]>) {
+fn sync_patch_from_core(core: &HirariCore, state: &State<[f32; 27]>) {
     state.set(synth_patch_from_core(Some(core)));
 }
 
@@ -198,14 +201,14 @@ impl HirariAmeApp {
             .action_id("synth.engine_cycle")
             .secondary()
             .on_press(move |_| {
-                let next = (synth_engine_state.get() + 1) % 5;
+                let next = (synth_engine_state.get() + 1) % 6;
                 // Missing engine (init-failed run): report like a
                 // core refusal instead of a silent dead click; the
                 // local engine selection does not advance either way.
                 if let Some(core) = &synth_engine_core {
                     let report = synth_engine_feedback.clone();
                     let response = if next >= 3 {
-                        let preset = if next == 4 { 8 } else { 0 };
+                        let preset = if next == 5 { 14 } else if next == 4 { 8 } else { 0 };
                         core.set_preview_synth_preset_json(preset)
                     } else {
                         core.set_preview_synth_engine_diagnostic_json(next)
@@ -215,7 +218,7 @@ impl HirariAmeApp {
                     }) {
                         synth_engine_state.set(next);
                         if next >= 3 {
-                            synth_engine_preset_state.set(if next == 4 { 8 } else { 0 });
+                            synth_engine_preset_state.set(if next == 5 { 14 } else if next == 4 { 8 } else { 0 });
                         }
                         sync_patch_from_core(core, &synth_engine_patch_state);
                         synth_engine_feedback
@@ -331,6 +334,7 @@ impl HirariAmeApp {
 
         let patch = self.synth_patch.get();
         let is_fm = self.synth_engine.get() == 4;
+        let is_wave = self.synth_engine.get() == 5;
         let mut wave_rows: Vec<View> = Vec::with_capacity(2);
         for osc in 0..2u32 {
             let current_wave = patch.get(osc as usize).copied().unwrap_or(0.0).round() as u32;
@@ -391,6 +395,9 @@ impl HirariAmeApp {
                 continue;
             }
             if (id == 6 || id == 7) && !is_fm {
+                continue;
+            }
+            if (id == 25 || id == 26) && !is_wave {
                 continue;
             }
             let current = patch
@@ -702,5 +709,44 @@ mod tests {
         );
         assert!((harness.app().synth_patch.get()[15] - 280.0).abs() < 1.0e-3);
         assert_eq!(harness.app().synth_patch.get()[0], 0.0);
+    }
+    #[test]
+    fn synth_editor_wave_preset_loads_morph_controls_and_engine() {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("PLUGINS".to_owned());
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1600,
+                height: 2600,
+            },
+        )
+        .unwrap();
+        harness.app().transport_feedback.set(None);
+        let preset_button = harness
+            .find_button_by_action("synth.preset.14")
+            .expect("wave preset button for WT Glass must paint");
+        assert!(harness.click_button(preset_button).unwrap());
+        harness.refresh().unwrap();
+        assert_eq!(harness.app().synth_preset.get(), 14);
+        assert_eq!(harness.app().synth_engine.get(), 5);
+        assert_eq!(
+            harness.app().transport_feedback.get().as_deref(),
+            Some("SYNTH PRESET: WT Glass")
+        );
+        let patch = harness.app().synth_patch.get();
+        assert!((patch[25] - 0.25).abs() < 1.0e-3);
+        assert!((patch[26] - 0.15).abs() < 1.0e-3);
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text.contains("WT POSITION")),
+            "wave morph controls must paint for a wave preset: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text.contains("WT GLASS")),
+            "wave preset caption must paint: {texts:?}"
+        );
     }
 }

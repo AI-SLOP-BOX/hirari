@@ -415,6 +415,26 @@ impl PreviewPolySynth {
                         voice.sub_phase = (voice.sub_phase + inc_sub).fract();
                         (l, r)
                     }
+                    SynthModel::Wave => {
+                        let pos = (params.wt_position
+                            + params.wt_lfo_depth * lfo * 0.5)
+                            .clamp(0.0, 1.0);
+                        let detune = 2.0_f32.powf(params.detune_cents / 1200.0);
+                        let inc1 = freq / sr;
+                        let inc2 = freq * detune / sr;
+                        let inc_sub = freq * 0.5 / sr;
+                        let wave1 = wavetable_morph_wave(pos, voice.phase1, inc1);
+                        let wave2 = wavetable_morph_wave(1.0 - pos, voice.phase2, inc2);
+                        let sub = (voice.sub_phase * TWO_PI).sin();
+                        let mix = params.osc_mix.clamp(0.0, 1.0);
+                        let center = sub * params.sub_level + noise * params.noise_level;
+                        let l = wave1 * (1.0 - mix) * l1 + wave2 * mix * l2 + center * lc;
+                        let r = wave1 * (1.0 - mix) * r1 + wave2 * mix * r2 + center * rc;
+                        voice.phase1 = (voice.phase1 + inc1).fract();
+                        voice.phase2 = (voice.phase2 + inc2).fract();
+                        voice.sub_phase = (voice.sub_phase + inc_sub).fract();
+                        (l, r)
+                    }
                     SynthModel::Fm => {
                         let inc_c = freq / sr;
                         let inc_m = freq * params.fm_ratio / sr;
@@ -476,6 +496,16 @@ fn poly_blep(phase: f32, inc: f32) -> f32 {
     } else {
         0.0
     }
+}
+
+fn wavetable_morph_wave(position: f32, phase: f32, inc: f32) -> f32 {
+    const SHAPES: [u8; 5] = [3, 4, 0, 1, 2];
+    let pos = position.clamp(0.0, 1.0) * (SHAPES.len() - 1) as f32;
+    let index = (pos.floor() as usize).min(SHAPES.len() - 1);
+    let frac = pos - index as f32;
+    let first = oscillator_wave(SHAPES[index], phase, inc);
+    let second = oscillator_wave(SHAPES[(index + 1).min(SHAPES.len() - 1)], phase, inc);
+    first + (second - first) * frac
 }
 
 fn oscillator_wave(wave: u8, phase: f32, inc: f32) -> f32 {

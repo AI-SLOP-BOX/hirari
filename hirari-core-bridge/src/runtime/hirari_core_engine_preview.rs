@@ -11,15 +11,15 @@ impl MixerSendDrag {
 impl HirariCore {
     pub fn set_preview_synth_engine(&self, engine: u32) {
         if let Some(audio) = self.engine_opt() {
-            audio.set_preview_synth_engine(engine.min(4));
+            audio.set_preview_synth_engine(engine.min(5));
         }
     }
 
     pub fn set_preview_synth_engine_diagnostic_json(&self, engine: u32) -> String {
-        if engine > 4 {
+        if engine > 5 {
             let error = crate::bridge_error::BridgeError::new(
                 "unsupported_preview_synth",
-                "preview synth engine must be 0 to 4",
+                "preview synth engine must be 0 to 5",
             );
             return serde_json::to_string(&error)
                 .unwrap_or_else(|_| "{\"code\":\"diagnostic_serialization_failed\"}".to_owned());
@@ -35,7 +35,7 @@ impl HirariCore {
     pub fn preview_synth_presets_json(&self) -> String {
         serde_json::json!({
             "ok": true,
-            "engines": ["SINE", "SAW MIX", "TRI MIX", "POLY", "FM"],
+            "engines": ["SINE", "SAW MIX", "TRI MIX", "POLY", "FM", "WAVE"],
             "presets": crate::preview_poly_presets::descriptors_json(),
             "parameters": crate::preview_poly_presets::parameters_list_json(),
         })
@@ -63,7 +63,8 @@ impl HirariCore {
             "engine": engine,
             "model": match params.model {
                 crate::preview_poly_presets::SynthModel::Fm => "fm",
-                _ => "analog",
+                crate::preview_poly_presets::SynthModel::Wave => "wave",
+                crate::preview_poly_presets::SynthModel::Analog => "analog",
             },
             "cutoff_hz": params.cutoff_hz,
             "resonance": params.resonance,
@@ -94,7 +95,8 @@ impl HirariCore {
             "engine": crate::preview_poly_presets::preset_engine(preset),
             "model": match params.model {
                 crate::preview_poly_presets::SynthModel::Fm => "fm",
-                _ => "analog",
+                crate::preview_poly_presets::SynthModel::Wave => "wave",
+                crate::preview_poly_presets::SynthModel::Analog => "analog",
             },
             "params": crate::preview_poly_presets::params_json(&params),
             "parameters": crate::preview_poly_presets::parameters_list_json(),

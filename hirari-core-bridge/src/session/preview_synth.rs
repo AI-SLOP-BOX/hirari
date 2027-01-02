@@ -106,7 +106,7 @@ struct PreviewSynth {
     engine: AtomicU32,
     poly: PreviewPolySynth,
     poly_preset: AtomicU32,
-    poly_overrides: [f32; 25],
+    poly_overrides: [f32; 27],
     macro_values: [f32; 8],
 }
 
@@ -118,7 +118,7 @@ impl PreviewSynth {
             engine: AtomicU32::new(0),
             poly: PreviewPolySynth::new(),
             poly_preset: AtomicU32::new(0),
-            poly_overrides: [f32::NAN; 25],
+            poly_overrides: [f32::NAN; 27],
             macro_values: [0.5; 8],
         }
     }
@@ -283,11 +283,16 @@ pub unsafe extern "C" fn hirari_preview_synth_set_engine(state: *mut c_void, eng
     let Some(state) = (unsafe { state.cast::<PreviewSynth>().as_mut() }) else {
         return;
     };
-    let engine = engine.min(4);
+    let engine = engine.min(5);
     let previous_engine = state.engine.load(Ordering::Acquire);
     let mut preset = state.poly_preset.load(Ordering::Acquire);
-    if engine == crate::preview_poly_presets::FM_ENGINE
-        && preset < crate::preview_poly_presets::FM_PRESET_START
+    if engine == crate::preview_poly_presets::WAVE_ENGINE
+        && preset < crate::preview_poly_presets::WAVE_PRESET_START
+    {
+        preset = crate::preview_poly_presets::WAVE_PRESET_START;
+    } else if engine == crate::preview_poly_presets::FM_ENGINE
+        && (preset < crate::preview_poly_presets::FM_PRESET_START
+            || preset >= crate::preview_poly_presets::WAVE_PRESET_START)
     {
         preset = crate::preview_poly_presets::FM_PRESET_START;
     } else if engine == crate::preview_poly_presets::POLY_ENGINE

@@ -5,9 +5,9 @@ fn builtin_poly_and_fm_synth_presets_are_exposed_and_selectable() {
     let catalog: serde_json::Value =
         serde_json::from_str(&core.preview_synth_presets_json()).expect("preset catalog JSON");
     assert_eq!(catalog["ok"], true, "{catalog}");
-    assert_eq!(catalog["engines"].as_array().map(Vec::len), Some(5));
+    assert_eq!(catalog["engines"].as_array().map(Vec::len), Some(6));
     let presets = catalog["presets"].as_array().expect("presets");
-    assert_eq!(presets.len(), 14);
+    assert_eq!(presets.len(), 20);
     assert_eq!(presets[0]["id"], 0);
     assert_eq!(presets[0]["name"], "Poly Saw");
     assert_eq!(presets[0]["engine"], 3);
@@ -17,6 +17,11 @@ fn builtin_poly_and_fm_synth_presets_are_exposed_and_selectable() {
     assert_eq!(presets[8]["name"], "FM Electric Piano");
     assert_eq!(presets[8]["engine"], 4);
     assert_eq!(presets[8]["model"], "fm");
+    assert_eq!(presets[14]["id"], 14);
+    assert_eq!(presets[14]["name"], "WT Glass");
+    assert_eq!(presets[14]["engine"], 5);
+    assert_eq!(presets[14]["model"], "wave");
+    assert_eq!(presets[19]["name"], "WT Sweep");
 
     let selected: serde_json::Value =
         serde_json::from_str(&core.set_preview_synth_preset_json(4)).expect("select JSON");
@@ -45,8 +50,13 @@ fn builtin_poly_and_fm_synth_presets_are_exposed_and_selectable() {
             .expect("fm engine JSON");
     assert_eq!(fm_engine["ok"], true, "{fm_engine}");
     assert_eq!(fm_engine["preview_synth_engine"], 4);
-    let rejected: serde_json::Value =
+    let wave_engine: serde_json::Value =
         serde_json::from_str(&core.set_preview_synth_engine_diagnostic_json(5))
+            .expect("wave engine JSON");
+    assert_eq!(wave_engine["ok"], true, "{wave_engine}");
+    assert_eq!(wave_engine["preview_synth_engine"], 5);
+    let rejected: serde_json::Value =
+        serde_json::from_str(&core.set_preview_synth_engine_diagnostic_json(6))
             .expect("rejected engine JSON");
     assert_eq!(rejected["code"], "unsupported_preview_synth");
 }
@@ -69,7 +79,7 @@ fn builtin_poly_parameters_snapshot_edit_and_reset() {
     assert!((base_cutoff - 500.0).abs() < 1.0e-3, "preset cutoff {base_cutoff}");
     assert_eq!(
         snapshot["parameters"].as_array().map(Vec::len),
-        Some(25),
+        Some(27),
         "parameter descriptors must list every editable parameter"
     );
 

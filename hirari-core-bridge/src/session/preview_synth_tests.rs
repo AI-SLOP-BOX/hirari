@@ -235,7 +235,7 @@ fn poly_midi(sample_offset: u64, data: [u8; 3]) -> MidiEventView {
 
 #[test]
 fn poly_and_fm_engines_render_audible_stereo_and_release_to_silence() {
-    for (engine, preset) in [(3u32, 0u32), (3, 4), (4, 8), (4, 9)] {
+    for (engine, preset) in [(3u32, 0u32), (3, 4), (4, 8), (4, 9), (5, 14), (5, 19)] {
         let mut synth = PreviewSynth::new();
         unsafe {
             hirari_preview_synth_set_engine(&mut synth as *mut _ as *mut c_void, engine);
@@ -435,7 +435,7 @@ fn poly_parameters_can_be_overridden_and_reset() {
         },
         1
     );
-    let mut snapshot = [0.0_f32; 25];
+    let mut snapshot = [0.0_f32; 27];
     assert_eq!(
         unsafe {
             hirari_preview_synth_snapshot_params(
@@ -444,7 +444,7 @@ fn poly_parameters_can_be_overridden_and_reset() {
                 snapshot.len(),
             )
         },
-        25
+        27
     );
     assert!((snapshot[15] - 2400.0).abs() < 1.0e-4);
     assert_eq!(

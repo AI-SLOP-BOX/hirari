@@ -225,7 +225,7 @@ pub struct HirariAmeApp {
     ///Local echo of the 8 engine macro values (no engine getter exists).
     synth_macros: State<[f32; 8]>,
     synth_preset: State<u32>,
-    synth_patch: State<[f32; 25]>,
+    synth_patch: State<[f32; 27]>,
     ///Focus mode toggle; spotlight palette toggles with Cmd/Ctrl+K or the project-bar button.
     show_spotlight: State<bool>,
     spotlight_query: State<String>,

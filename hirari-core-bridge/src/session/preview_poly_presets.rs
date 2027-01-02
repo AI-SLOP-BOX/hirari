@@ -4,6 +4,7 @@
 pub enum SynthModel {
     Analog,
     Fm,
+    Wave,
 }
 
 #[derive(Clone, Copy)]
@@ -17,6 +18,8 @@ pub struct PolySynthParams {
     pub noise_level: f32,
     pub fm_ratio: f32,
     pub fm_index: f32,
+    pub wt_position: f32,
+    pub wt_lfo_depth: f32,
     pub attack: f32,
     pub decay: f32,
     pub sustain: f32,
@@ -38,8 +41,10 @@ pub struct PolySynthParams {
 
 pub const POLY_ENGINE: u32 = 3;
 pub const FM_ENGINE: u32 = 4;
+pub const WAVE_ENGINE: u32 = 5;
 pub const FM_PRESET_START: u32 = 8;
-pub const PRESET_COUNT: u32 = 14;
+pub const WAVE_PRESET_START: u32 = 14;
+pub const PRESET_COUNT: u32 = 20;
 
 const fn analog_base() -> PolySynthParams {
     PolySynthParams {
@@ -52,6 +57,8 @@ const fn analog_base() -> PolySynthParams {
         noise_level: 0.0,
         fm_ratio: 1.0,
         fm_index: 0.0,
+        wt_position: 0.0,
+        wt_lfo_depth: 0.0,
         attack: 0.01,
         decay: 0.25,
         sustain: 0.7,
@@ -83,6 +90,8 @@ const fn fm_base() -> PolySynthParams {
         noise_level: 0.0,
         fm_ratio: 1.0,
         fm_index: 2.0,
+        wt_position: 0.0,
+        wt_lfo_depth: 0.0,
         attack: 0.002,
         decay: 0.9,
         sustain: 0.25,
@@ -104,7 +113,9 @@ const fn fm_base() -> PolySynthParams {
 }
 
 pub fn preset_engine(id: u32) -> u32 {
-    if id >= FM_PRESET_START && id < PRESET_COUNT {
+    if id >= WAVE_PRESET_START && id < PRESET_COUNT {
+        WAVE_ENGINE
+    } else if id >= FM_PRESET_START && id < PRESET_COUNT {
         FM_ENGINE
     } else {
         POLY_ENGINE
@@ -127,6 +138,12 @@ pub fn preset_name(id: u32) -> &'static str {
         11 => "FM Brass",
         12 => "FM Marimba",
         13 => "FM Pad",
+        14 => "WT Glass",
+        15 => "WT Bass",
+        16 => "WT Pad",
+        17 => "WT Lead",
+        18 => "WT Pluck",
+        19 => "WT Sweep",
         _ => "Unknown",
     }
 }
@@ -147,12 +164,20 @@ pub fn preset_description(id: u32) -> &'static str {
         11 => "FM brass with rising brightness",
         12 => "Short FM marimba",
         13 => "Slow FM pad",
+        14 => "Morphing glass pluck with wavetable LFO movement",
+        15 => "Wavetable bass with sub and drive",
+        16 => "Slow wide wavetable pad with morph sweep",
+        17 => "Bright wavetable lead",
+        18 => "Short rhythmic wavetable pluck",
+        19 => "Deep slow wavetable sweep pad",
         _ => "Unknown preset",
     }
 }
 
 pub fn default_preset_for_engine(engine: u32) -> u32 {
-    if engine == FM_ENGINE {
+    if engine == WAVE_ENGINE {
+        WAVE_PRESET_START
+    } else if engine == FM_ENGINE {
         FM_PRESET_START
     } else {
         0
@@ -384,8 +409,115 @@ pub fn preset_params(id: u32) -> PolySynthParams {
             stereo_spread: 0.8,
             ..fm_base()
         },
+        14 => PolySynthParams {
+            model: SynthModel::Wave,
+            wt_position: 0.25,
+            wt_lfo_depth: 0.15,
+            attack: 0.01,
+            decay: 0.3,
+            sustain: 0.5,
+            release: 0.4,
+            cutoff_hz: 3200.0,
+            resonance: 0.3,
+            filter_env_amount: 1.8,
+            stereo_spread: 0.55,
+            drive: 1.2,
+            ..analog_base()
+        },
+        15 => PolySynthParams {
+            model: SynthModel::Wave,
+            wt_position: 0.55,
+            wt_lfo_depth: 0.1,
+            sub_level: 0.35,
+            attack: 0.002,
+            decay: 0.25,
+            sustain: 0.55,
+            release: 0.15,
+            cutoff_hz: 420.0,
+            resonance: 0.55,
+            filter_env_amount: 3.2,
+            stereo_spread: 0.25,
+            drive: 1.8,
+            output_gain: 0.55,
+            ..analog_base()
+        },
+        16 => PolySynthParams {
+            model: SynthModel::Wave,
+            wt_position: 0.35,
+            wt_lfo_depth: 0.45,
+            detune_cents: 12.0,
+            attack: 0.8,
+            decay: 1.4,
+            sustain: 0.85,
+            release: 1.8,
+            cutoff_hz: 1100.0,
+            resonance: 0.15,
+            filter_env_amount: 1.2,
+            lfo_rate_hz: 0.25,
+            lfo_depth_cents: 5.0,
+            stereo_spread: 0.85,
+            output_gain: 0.5,
+            ..analog_base()
+        },
+        17 => PolySynthParams {
+            model: SynthModel::Wave,
+            wt_position: 0.68,
+            wt_lfo_depth: 0.25,
+            detune_cents: 7.0,
+            attack: 0.005,
+            decay: 0.2,
+            sustain: 0.8,
+            release: 0.22,
+            cutoff_hz: 2400.0,
+            resonance: 0.35,
+            filter_env_amount: 2.2,
+            lfo_rate_hz: 5.5,
+            lfo_depth_cents: 10.0,
+            stereo_spread: 0.2,
+            drive: 1.4,
+            ..analog_base()
+        },
+        18 => PolySynthParams {
+            model: SynthModel::Wave,
+            wt_position: 0.42,
+            wt_lfo_depth: 0.5,
+            attack: 0.001,
+            decay: 0.22,
+            sustain: 0.0,
+            release: 0.18,
+            filter_attack: 0.001,
+            filter_decay: 0.16,
+            filter_sustain: 0.0,
+            cutoff_hz: 900.0,
+            resonance: 0.4,
+            filter_env_amount: 3.2,
+            stereo_spread: 0.35,
+            ..analog_base()
+        },
+        19 => PolySynthParams {
+            model: SynthModel::Wave,
+            wt_position: 0.12,
+            wt_lfo_depth: 0.85,
+            attack: 0.05,
+            decay: 0.6,
+            sustain: 0.7,
+            release: 0.7,
+            cutoff_hz: 1400.0,
+            resonance: 0.3,
+            filter_env_amount: 2.4,
+            lfo_rate_hz: 0.15,
+            lfo_depth_cents: 3.0,
+            lfo_filter_depth: 0.4,
+            stereo_spread: 0.7,
+            ..analog_base()
+        },
         _ => {
-            if preset_engine(id) == FM_ENGINE {
+            if preset_engine(id) == WAVE_ENGINE {
+                PolySynthParams {
+                    model: SynthModel::Wave,
+                    ..analog_base()
+                }
+            } else if preset_engine(id) == FM_ENGINE {
                 fm_base()
             } else {
                 analog_base()
@@ -419,7 +551,7 @@ pub fn descriptors_json() -> serde_json::Value {
     serde_json::Value::Array(entries)
 }
 
-pub const PARAMETER_COUNT: u32 = 25;
+pub const PARAMETER_COUNT: u32 = 27;
 
 pub fn parameter_name(id: u32) -> Option<&'static str> {
     match id {
@@ -448,6 +580,8 @@ pub fn parameter_name(id: u32) -> Option<&'static str> {
         22 => Some("stereo_spread"),
         23 => Some("drive"),
         24 => Some("output_gain"),
+        25 => Some("wt_position"),
+        26 => Some("wt_lfo_depth"),
         _ => None,
     }
 }
@@ -477,6 +611,7 @@ pub fn parameter_range(id: u32) -> Option<(f32, f32)> {
         22 => Some((0.0, 1.0)),
         23 => Some((0.2, 6.0)),
         24 => Some((0.05, 2.0)),
+        25 | 26 => Some((0.0, 1.0)),
         _ => None,
     }
 }
@@ -508,6 +643,8 @@ pub fn parameter_value(params: &PolySynthParams, id: u32) -> Option<f32> {
         22 => params.stereo_spread,
         23 => params.drive,
         24 => params.output_gain,
+        25 => params.wt_position,
+        26 => params.wt_lfo_depth,
         _ => return None,
     })
 }
@@ -548,6 +685,8 @@ pub fn set_parameter_value(params: &mut PolySynthParams, id: u32, value: f32) ->
         22 => params.stereo_spread = value,
         23 => params.drive = value,
         24 => params.output_gain = value,
+        25 => params.wt_position = value,
+        26 => params.wt_lfo_depth = value,
         _ => return false,
     }
     true
@@ -558,10 +697,10 @@ pub fn params_json(params: &PolySynthParams) -> serde_json::Value {
     map.insert(
         "model".to_owned(),
         serde_json::Value::String(
-            if params.model == SynthModel::Fm {
-                "fm"
-            } else {
-                "analog"
+            match params.model {
+                SynthModel::Fm => "fm",
+                SynthModel::Wave => "wave",
+                SynthModel::Analog => "analog",
             }
             .to_owned(),
         ),
@@ -595,7 +734,11 @@ pub fn descriptor_with_parameters(params: &PolySynthParams, id: u32) -> serde_js
         "id": id,
         "name": preset_name(id),
         "engine": preset_engine(id),
-        "model": if params.model == SynthModel::Fm { "fm" } else { "analog" },
+        "model": match params.model {
+            SynthModel::Fm => "fm",
+            SynthModel::Wave => "wave",
+            SynthModel::Analog => "analog",
+        },
         "description": preset_description(id),
         "cutoff_hz": params.cutoff_hz,
         "resonance": params.resonance,

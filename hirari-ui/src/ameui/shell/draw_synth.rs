@@ -39,6 +39,16 @@ fn synth_wave_name(wave: u8) -> &'static str {
     }
 }
 
+fn synth_wave_morph(position: f32, phase: f64) -> f64 {
+    const SHAPES: [u8; 5] = [3, 4, 0, 1, 2];
+    let pos = position.clamp(0.0, 1.0) * (SHAPES.len() - 1) as f32;
+    let index = (pos.floor() as usize).min(SHAPES.len() - 1);
+    let frac = f64::from(pos - index as f32);
+    let first = synth_wave_sample(SHAPES[index], phase);
+    let second = synth_wave_sample(SHAPES[(index + 1).min(SHAPES.len() - 1)], phase);
+    first + (second - first) * frac
+}
+
 fn synth_panel(scene: &mut vello::Scene, x0: f64, y0: f64, x1: f64, y1: f64) {
     let panel = RoundedRect::new(x0, y0, x1, y1, 8.0);
     scene.fill(
@@ -170,8 +180,15 @@ impl HirariAmeApp {
 
         let patch = self.synth_patch.get();
         let is_fm = self.synth_engine.get() == 4;
+        let is_wave = self.synth_engine.get() == 5;
         let p = |id: usize| patch.get(id).copied().unwrap_or(0.0);
-        let model = if is_fm { "FM" } else { "ANALOG POLY" };
+        let model = if is_fm {
+            "FM"
+        } else if is_wave {
+            "WAVETABLE"
+        } else {
+            "ANALOG POLY"
+        };
         context.draw_text_glyphs_in_rect(
             scene,
             &bounds,
@@ -203,6 +220,14 @@ impl HirariAmeApp {
                     + index_amount * (t * cycles * ratio * std::f64::consts::TAU).sin())
                 .sin();
                 carrier * 0.9
+            } else if is_wave {
+                let position = p(25).clamp(0.0, 1.0);
+                let detune = 2.0_f64.powf(f64::from(p(3)) / 1200.0);
+                let mix = f64::from(p(2).clamp(0.0, 1.0));
+                let w1 = synth_wave_morph(position, t * cycles);
+                let w2 = synth_wave_morph(1.0 - position, t * cycles * detune);
+                let sub = (t * cycles * 0.5 * std::f64::consts::TAU).sin() * f64::from(p(4));
+                (w1 * (1.0 - mix) + w2 * mix + sub) * 0.62
             } else {
                 let detune = 2.0_f64.powf(f64::from(p(3)) / 1200.0);
                 let mix = f64::from(p(2).clamp(0.0, 1.0));
@@ -222,6 +247,8 @@ impl HirariAmeApp {
         }
         let scope_color = if is_fm {
             Color::from_rgb8(255, 146, 224)
+        } else if is_wave {
+            Color::from_rgb8(176, 150, 255)
         } else {
             Color::from_rgb8(110, 196, 255)
         };
@@ -232,6 +259,14 @@ impl HirariAmeApp {
                 p(6),
                 p(7),
                 p(22) * 100.0
+            )
+        } else if is_wave {
+            format!(
+                "WAVE MORPH  POS {:.0}%  LFO {:.0}%  MIX {:.0}%  DETUNE {:+.0}c",
+                p(25) * 100.0,
+                p(26) * 100.0,
+                p(2) * 100.0,
+                p(3)
             )
         } else {
             format!(
