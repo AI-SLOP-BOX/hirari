@@ -10,43 +10,126 @@ fn diagnostic_ok(response: &str) -> bool {
         .and_then(|value| value.get("ok").and_then(serde_json::Value::as_bool))
         .unwrap_or(false)
 }
+fn engine_label(engine: u32) -> &'static str {
+    match engine {
+        0 => "SINE",
+        1 => "SAW MIX",
+        2 => "TRI MIX",
+        3 => "POLY",
+        4 => "FM",
+        _ => "POLY",
+    }
+}
+
+fn synth_preset_names(core: Option<&HirariCore>) -> Vec<String> {
+    let Some(core) = core else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&core.preview_synth_presets_json())
+    else {
+        return Vec::new();
+    };
+    value
+        .get("presets")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    item.get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 impl HirariAmeApp {
     pub(crate) fn synth_card_view(&self) -> View {
-        // SYNTH card (synth panel parity): engine picker and the
-        // eight engine macros via set_macro_value. Local echo mirrors what
-        // was sent; no engine getter exists for these values yet.
+        // SYNTH card (synth panel parity): engine picker, built-in
+        // poly/FM preset picker, and the eight engine macros via
+        // set_macro_value. Local echo mirrors what was sent.
         let synth_engine_state = self.synth_engine.clone();
-        let engine_label = match self.synth_engine.get() {
-            0 => "SYNTH",
-            2 => "SAMPLER",
-            _ => "WAVETABLE",
-        };
+        let synth_preset_state = self.synth_preset.clone();
+        let label = engine_label(self.synth_engine.get());
         let synth_engine_core = self.core.clone();
+        let synth_engine_preset_state = self.synth_preset.clone();
         let synth_engine_feedback = self.transport_feedback.clone();
-        let synth_engine_button = ButtonView::new(format!("ENGINE: {engine_label}"))
+        let synth_engine_button = ButtonView::new(format!("ENGINE: {label}"))
             .content(View::HStack(vec![
                 icon("synth"),
-                View::Text(format!("ENGINE · {engine_label}")),
+                View::Text(format!("ENGINE · {label}")),
             ]))
             .tooltip("Choose instrument engine")
             .action_id("synth.engine_cycle")
             .secondary()
             .on_press(move |_| {
-                let next = (synth_engine_state.get() + 1) % 3;
+                let next = (synth_engine_state.get() + 1) % 5;
                 // Missing engine (init-failed run): report like a
                 // core refusal instead of a silent dead click; the
                 // local engine selection does not advance either way.
                 if let Some(core) = &synth_engine_core {
                     let report = synth_engine_feedback.clone();
-                    if engine_checked(
-                        diagnostic_ok(&core.set_preview_synth_engine_diagnostic_json(next)),
-                        "Set synth engine",
-                        move |msg| report.set(Some(msg)),
-                    ) {
+                    let response = if next >= 3 {
+                        let preset = if next == 4 { 8 } else { 0 };
+                        core.set_preview_synth_preset_json(preset)
+                    } else {
+                        core.set_preview_synth_engine_diagnostic_json(next)
+                    };
+                    if engine_checked(diagnostic_ok(&response), "Set synth engine", move |msg| {
+                        report.set(Some(msg))
+                    }) {
                         synth_engine_state.set(next);
+                        if next >= 3 {
+                            synth_engine_preset_state.set(if next == 4 { 8 } else { 0 });
+                        }
                     }
                 } else {
                     synth_engine_feedback.set(Some("Set synth engine FAILED".to_owned()));
+                }
+            });
+        let preset_names = synth_preset_names(self.core.as_deref());
+        let preset_count = if preset_names.is_empty() {
+            14u32
+        } else {
+            preset_names.len() as u32
+        };
+        let current_preset = self.synth_preset.get().min(preset_count - 1);
+        let preset_name = preset_names
+            .get(current_preset as usize)
+            .cloned()
+            .unwrap_or_else(|| format!("PRESET {}", current_preset + 1));
+        let preset_core = self.core.clone();
+        let preset_feedback = self.transport_feedback.clone();
+        let preset_engine_state = self.synth_engine.clone();
+        let preset_button = ButtonView::new(format!("PRESET: {preset_name}"))
+            .content(View::HStack(vec![
+                icon("synth_filter"),
+                View::Text(format!("PRESET · {}", preset_name.to_uppercase())),
+            ]))
+            .tooltip("Cycle the built-in Poly/FM synth presets")
+            .action_id("synth.preset_cycle")
+            .secondary()
+            .on_press(move |_| {
+                let next = (synth_preset_state.get() + 1) % preset_count;
+                let Some(core) = &preset_core else {
+                    preset_feedback.set(Some("Set synth preset FAILED".to_owned()));
+                    return;
+                };
+                let response = core.set_preview_synth_preset_json(next);
+                if diagnostic_ok(&response) {
+                    synth_preset_state.set(next);
+                    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&response) {
+                        if let Some(engine) = value.get("engine").and_then(serde_json::Value::as_u64) {
+                            preset_engine_state.set(engine as u32);
+                        }
+                        if let Some(name) = value.get("name").and_then(serde_json::Value::as_str) {
+                            preset_feedback.set(Some(format!("SYNTH PRESET: {name}")));
+                        }
+                    }
+                } else {
+                    preset_feedback.set(Some("Set synth preset FAILED".to_owned()));
                 }
             });
         let mut macro_controls: Vec<View> = Vec::with_capacity(8);
@@ -90,7 +173,7 @@ impl HirariAmeApp {
             ]));
         }
         let synth_card = View::Card(vec![View::VStack(vec![
-            View::HStack(vec![synth_engine_button.into()]),
+            View::wrap(6, 6, vec![synth_engine_button.into(), preset_button.into()]),
             View::grid(4, 10, macro_controls),
         ])]);
 
@@ -173,9 +256,56 @@ mod tests {
                     macros_before,
                     "a missing engine must not move the local macro echo"
                 );
+                harness.app().transport_feedback.set(None);
+                let _ = harness.refresh();
+                let preset_button = harness
+                    .find_button_by_action("synth.preset_cycle")
+                    .expect("synth preset button must paint on the PLUGINS page");
+                assert!(harness.click_button(preset_button).unwrap());
+                assert_eq!(
+                    harness.app().transport_feedback.get().as_deref(),
+                    Some("Set synth preset FAILED")
+                );
             })
             .unwrap()
             .join()
             .unwrap();
     }
+    #[test]
+    fn synth_preset_button_cycles_and_updates_engine_echo() {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("PLUGINS".to_owned());
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1600,
+                height: 1600,
+            },
+        )
+        .unwrap();
+        harness.app().transport_feedback.set(None);
+        let preset_button = harness
+            .find_button_by_action("synth.preset_cycle")
+            .expect("synth preset button must paint");
+        assert!(harness.click_button(preset_button).unwrap());
+        harness.refresh().unwrap();
+        assert_eq!(harness.app().synth_preset.get(), 1);
+        assert_eq!(
+            harness.app().transport_feedback.get().as_deref(),
+            Some("SYNTH PRESET: Warm Pad")
+        );
+        assert_eq!(
+            harness.app().synth_engine.get(),
+            3,
+            "selecting an analog preset must switch the engine echo to POLY"
+        );
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text.contains("WARM PAD")),
+            "preset button must paint the selected preset: {texts:?}"
+        );
+    }
+
 }

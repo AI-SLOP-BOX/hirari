@@ -287,6 +287,7 @@ pub fn create_app(
         step_seq_scale: context.state(0u32),
         synth_engine: context.state(1u32),
         synth_macros: context.state([0.5f32; 8]),
+        synth_preset: context.state(0u32),
         show_diagnostics: context.state(false),
         watchdog_trips: context.state(0u32),
         moufu_address: context.state(load_moufu_address().unwrap_or_default()),

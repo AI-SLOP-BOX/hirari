@@ -225,8 +225,8 @@ pub struct HirariAmeApp {
     synth_engine: State<u32>,
     ///Local echo of the 8 engine macro values (no engine getter exists).
     synth_macros: State<[f32; 8]>,
-    ///Focus mode toggle: hide the editor dock and utilities, keeping the arrange surface. Mirrors the focus setting exactly. Spotlight
-    ///palette: toggled with Cmd/Ctrl+K or the project-bar button.
+    synth_preset: State<u32>,
+    ///Focus mode toggle; spotlight palette toggles with Cmd/Ctrl+K or the project-bar button.
     show_spotlight: State<bool>,
     spotlight_query: State<String>,
     spotlight_recent: State<Vec<String>>,
