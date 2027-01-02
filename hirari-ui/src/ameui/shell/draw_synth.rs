@@ -1,8 +1,8 @@
 //! SYNTH editor visualizer canvas: oscillator scope, filter response and
 //! amplitude/filter envelope curves drawn from the live patch snapshot.
 use crate::ameui::*;
-use vello::kurbo::{Affine, BezPath, Line, Rect, RoundedRect, Stroke};
-use vello::peniko::{Color, Fill};
+use vello::kurbo::{Affine, BezPath, Circle, Line, Rect, RoundedRect, Stroke};
+use vello::peniko::{Color, Fill, Gradient};
 
 fn synth_wave_sample(wave: u8, phase: f64) -> f64 {
     let p = phase - phase.floor();
@@ -50,20 +50,39 @@ fn synth_wave_morph(position: f32, phase: f64) -> f64 {
 }
 
 fn synth_panel(scene: &mut vello::Scene, x0: f64, y0: f64, x1: f64, y1: f64) {
-    let panel = RoundedRect::new(x0, y0, x1, y1, 8.0);
+    let panel = RoundedRect::new(x0, y0, x1, y1, 11.0);
+    let fill = Gradient::new_linear((x0, y0), (x0, y1)).with_stops([
+        (0.0, Color::from_rgba8(27, 36, 56, 246)),
+        (0.45, Color::from_rgba8(16, 22, 35, 246)),
+        (1.0, Color::from_rgba8(10, 14, 23, 246)),
+    ]);
     scene.fill(
         Fill::NonZero,
         Affine::IDENTITY,
-        Color::from_rgba8(14, 18, 27, 235),
+        &fill,
+        None,
+        &panel,
+    );
+    scene.stroke(
+        &Stroke::new(3.0),
+        Affine::IDENTITY,
+        Color::from_rgba8(70, 120, 230, 20),
         None,
         &panel,
     );
     scene.stroke(
         &Stroke::new(1.0),
         Affine::IDENTITY,
-        Color::from_rgba8(52, 63, 86, 230),
+        Color::from_rgba8(132, 164, 232, 84),
         None,
         &panel,
+    );
+    scene.stroke(
+        &Stroke::new(0.8),
+        Affine::IDENTITY,
+        Color::from_rgba8(190, 214, 255, 46),
+        None,
+        &Line::new((x0 + 14.0, y0 + 1.0), (x1 - 14.0, y0 + 1.0)),
     );
 }
 
@@ -90,10 +109,42 @@ fn synth_grid(scene: &mut vello::Scene, x0: f64, y0: f64, x1: f64, y1: f64) {
     }
 }
 
+fn synth_fill_area(
+    scene: &mut vello::Scene,
+    points: &[(f64, f64)],
+    baseline: f64,
+    top: Color,
+    bottom: Color,
+) {
+    if points.len() < 2 {
+        return;
+    }
+    let mut path = BezPath::new();
+    path.move_to((points[0].0, baseline));
+    for &point in points {
+        path.line_to(point);
+    }
+    path.line_to((points[points.len() - 1].0, baseline));
+    path.close_path();
+    let min_y = points
+        .iter()
+        .map(|point| point.1)
+        .fold(baseline, f64::min);
+    let max_y = points
+        .iter()
+        .map(|point| point.1)
+        .fold(baseline, f64::max)
+        .max(min_y + 1.0);
+    let gradient =
+        Gradient::new_linear((0.0, min_y), (0.0, max_y)).with_stops([(0.0, top), (1.0, bottom)]);
+    scene.fill(Fill::NonZero, Affine::IDENTITY, &gradient, None, &path);
+}
+
 fn synth_stroke_curve(
     scene: &mut vello::Scene,
     points: &[(f64, f64)],
     color: Color,
+    glow: Color,
     width: f64,
 ) {
     if points.len() < 2 {
@@ -105,9 +156,9 @@ fn synth_stroke_curve(
         path.line_to(point);
     }
     scene.stroke(
-        &Stroke::new(width * 3.0),
+        &Stroke::new(width * 4.0),
         Affine::IDENTITY,
-        Color::from_rgba8(90, 170, 255, 28),
+        glow,
         None,
         &path,
     );
@@ -134,10 +185,31 @@ impl HirariAmeApp {
         if width <= 80.0 || height <= 80.0 {
             return;
         }
+        let bg = Gradient::new_linear((ox, oy), (ox + width * 0.7, oy + height)).with_stops([
+            (0.0, Color::from_rgba8(18, 24, 40, 255)),
+            (0.55, Color::from_rgba8(10, 13, 22, 255)),
+            (1.0, Color::from_rgba8(14, 14, 28, 255)),
+        ]);
         scene.fill(
             Fill::NonZero,
             Affine::IDENTITY,
-            Color::from_rgba8(9, 11, 16, 255),
+            &bg,
+            None,
+            &Rect::new(ox, oy, ox + width, oy + height),
+        );
+        let aura = Gradient::new_radial(
+            (ox + width * 0.22, oy + height * 0.08),
+            (width * 0.6).max(180.0) as f32,
+        )
+        .with_stops([
+            (0.0, Color::from_rgba8(62, 142, 255, 48)),
+            (0.5, Color::from_rgba8(54, 96, 220, 18)),
+            (1.0, Color::from_rgba8(0, 0, 0, 0)),
+        ]);
+        scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            &aura,
             None,
             &Rect::new(ox, oy, ox + width, oy + height),
         );
@@ -245,14 +317,28 @@ impl HirariAmeApp {
             let y = (wave_mid - sample.clamp(-1.2, 1.2) * wave_amp).clamp(wave_y0 + 18.0, wave_y1 - 8.0);
             scope.push((x, y));
         }
-        let scope_color = if is_fm {
-            Color::from_rgb8(255, 146, 224)
+        let (scope_r, scope_g, scope_b) = if is_fm {
+            (255, 146, 224)
         } else if is_wave {
-            Color::from_rgb8(176, 150, 255)
+            (176, 150, 255)
         } else {
-            Color::from_rgb8(110, 196, 255)
+            (110, 196, 255)
         };
-        synth_stroke_curve(scene, &scope, scope_color, 1.8);
+        let scope_color = Color::from_rgb8(scope_r, scope_g, scope_b);
+        synth_fill_area(
+            scene,
+            &scope,
+            wave_mid,
+            Color::from_rgba8(scope_r, scope_g, scope_b, 92),
+            Color::from_rgba8(scope_r, scope_g, scope_b, 0),
+        );
+        synth_stroke_curve(
+            scene,
+            &scope,
+            scope_color,
+            Color::from_rgba8(scope_r, scope_g, scope_b, 46),
+            2.0,
+        );
         let osc_label = if is_fm {
             format!(
                 "FM  RATIO {:.2}  INDEX {:.2}  SPREAD {:.0}%",
@@ -326,15 +412,72 @@ impl HirariAmeApp {
             let y = response_bottom - norm * (response_bottom - response_top);
             curve.push((x, y));
         }
-        synth_stroke_curve(scene, &curve, Color::from_rgb8(112, 234, 182), 1.8);
+        for (freq, label) in [(100.0_f64, "100"), (1_000.0, "1k"), (10_000.0, "10k")] {
+            let t = (freq / 20.0).log(1000.0);
+            let x = response_left + (response_right - response_left) * t;
+            scene.stroke(
+                &Stroke::new(0.7),
+                Affine::IDENTITY,
+                Color::from_rgba8(92, 130, 170, 70),
+                None,
+                &Line::new((x, response_top), (x, response_bottom)),
+            );
+            context.draw_text_glyphs_in_rect(
+                scene,
+                &bounds,
+                label,
+                x + 3.0,
+                response_bottom - 2.0,
+                28.0,
+                11.0,
+                8.5,
+                Color::from_rgba8(120, 154, 166, 170),
+                None,
+                CanvasTextVAlign::Center,
+            );
+        }
+        synth_fill_area(
+            scene,
+            &curve,
+            response_bottom,
+            Color::from_rgba8(78, 224, 176, 88),
+            Color::from_rgba8(78, 224, 176, 0),
+        );
+        synth_stroke_curve(
+            scene,
+            &curve,
+            Color::from_rgb8(120, 242, 190),
+            Color::from_rgba8(90, 240, 190, 48),
+            2.0,
+        );
         let cutoff_t = ((cutoff / 20.0).log(1000.0)).clamp(0.0, 1.0);
         let marker_x = response_left + (response_right - response_left) * cutoff_t;
+        let marker_y = {
+            let r = cutoff / cutoff;
+            let magnitude = 1.0 / ((1.0 - r * r).powi(2) + (r / q).powi(2)).sqrt();
+            let norm = ((20.0 * magnitude.max(1.0e-4).log10() + 36.0) / 54.0).clamp(0.0, 1.0);
+            response_bottom - norm * (response_bottom - response_top)
+        };
         scene.stroke(
-            &Stroke::new(0.8),
+            &Stroke::new(4.0),
             Affine::IDENTITY,
-            Color::from_rgba8(255, 214, 120, 130),
+            Color::from_rgba8(255, 214, 120, 22),
             None,
             &Line::new((marker_x, response_top), (marker_x, response_bottom)),
+        );
+        scene.stroke(
+            &Stroke::new(1.1),
+            Affine::IDENTITY,
+            Color::from_rgba8(255, 220, 132, 190),
+            None,
+            &Line::new((marker_x, response_top), (marker_x, response_bottom)),
+        );
+        scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::from_rgb8(255, 226, 150),
+            None,
+            &Circle::new((marker_x, marker_y), 4.0),
         );
         let cutoff_label = if cutoff >= 1000.0 {
             format!("{:.2} kHz", cutoff / 1000.0)
@@ -391,27 +534,27 @@ impl HirariAmeApp {
             for &point in &points[1..] {
                 path.line_to(point);
             }
-            scene.stroke(
-                &Stroke::new(4.5),
-                Affine::IDENTITY,
-                Color::from_rgba8(255, 190, 90, 30),
-                None,
-                &path,
+            let fill_top = Color::from_rgba8(
+                color.components[0].mul_add(255.0, 0.0) as u8,
+                color.components[1].mul_add(255.0, 0.0) as u8,
+                color.components[2].mul_add(255.0, 0.0) as u8,
+                86,
             );
-            scene.stroke(
-                &Stroke::new(1.8),
-                Affine::IDENTITY,
-                color,
-                None,
-                &path,
+            let fill_bottom = Color::from_rgba8(
+                color.components[0].mul_add(255.0, 0.0) as u8,
+                color.components[1].mul_add(255.0, 0.0) as u8,
+                color.components[2].mul_add(255.0, 0.0) as u8,
+                0,
             );
+            synth_fill_area(scene, &points, y1, fill_top, fill_bottom);
+            synth_stroke_curve(scene, &points, color, Color::from_rgba8(255, 190, 90, 35), 2.0);
             for point in points {
                 scene.fill(
                     Fill::NonZero,
                     Affine::IDENTITY,
-                    color,
+                    Color::from_rgb8(255, 252, 244),
                     None,
-                    &vello::kurbo::Circle::new(point, 2.2),
+                    &Circle::new(point, 2.0),
                 );
             }
         };

@@ -486,8 +486,6 @@ impl HirariAmeApp {
             ]));
         }
 
-        let viewport = self.viewport_width.get();
-        let canvas_width = viewport.saturating_sub(190).clamp(360, 700);
         let mut rows = vec![
             View::HStack(vec![
                 icon("synth"),
@@ -505,8 +503,7 @@ impl HirariAmeApp {
                     reset_button.into(),
                 ],
             ),
-            View::HStack(vec![View::canvas("synth_visual")
-                .frame(Some(canvas_width), Some(236))]),
+            View::canvas("synth_visual").frame(None, Some(268)),
         ];
         if !preset_buttons.is_empty() {
             rows.push(View::VStack(vec![

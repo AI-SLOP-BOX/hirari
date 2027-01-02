@@ -44,25 +44,36 @@ impl HirariAmeApp {
         // panels, crisp ink, electric azure accent. Larger radii and
         // generous panel insets give the console a modern studio-hardware
         // feel instead of flat grey controls.
-        let mut theme = Theme::dark().with_accent(Color::from_rgb8(76, 141, 255));
-        theme.background = Color::from_rgb8(9, 11, 16);
-        theme.surface = Color::from_rgb8(20, 24, 33);
-        theme.surface_border = Color::from_rgba8(255, 255, 255, 26);
-        theme.text = Color::from_rgb8(241, 244, 249);
-        theme.secondary_text = Color::from_rgb8(157, 166, 184);
-        theme.placeholder_text = Color::from_rgb8(101, 110, 127);
+        let mut theme = Theme::dark().with_accent(Color::from_rgb8(70, 150, 255));
+        theme.background = Color::from_rgb8(8, 10, 16);
+        theme.surface = Color::from_rgba8(19, 24, 38, 226);
+        theme.surface_border = Color::from_rgba8(150, 185, 255, 50);
+        theme.text = Color::from_rgb8(244, 247, 252);
+        theme.secondary_text = Color::from_rgb8(162, 172, 192);
+        theme.placeholder_text = Color::from_rgb8(106, 116, 136);
         theme.body_font_size = 13.0;
         theme.title_font_size = 20.0;
         theme.caption_font_size = 11.5;
-        theme.secondary_button = Color::from_rgb8(30, 36, 49);
-        theme.secondary_button_hover = Color::from_rgb8(42, 50, 68);
-        theme.secondary_button_pressed = Color::from_rgb8(55, 66, 90);
-        theme.secondary_button_text = Color::from_rgb8(228, 234, 245);
-        theme.input_background = Color::from_rgb8(13, 16, 23);
-        theme.input_border = Color::from_rgba8(255, 255, 255, 38);
-        theme.panel_radius = 14.0;
-        theme.control_radius = 8.0;
-        theme.input_radius = 8.0;
+        theme.accent_hover = Color::from_rgb8(98, 172, 255);
+        theme.accent_pressed = Color::from_rgb8(50, 124, 230);
+        theme.accent_text = Color::from_rgb8(255, 255, 255);
+        theme.secondary_button = Color::from_rgb8(27, 34, 48);
+        theme.secondary_button_hover = Color::from_rgb8(40, 51, 72);
+        theme.secondary_button_pressed = Color::from_rgb8(54, 69, 98);
+        theme.secondary_button_text = Color::from_rgb8(232, 238, 248);
+        theme.destructive_button = Color::from_rgb8(255, 92, 110);
+        theme.destructive_button_hover = Color::from_rgb8(255, 116, 130);
+        theme.destructive_button_pressed = Color::from_rgb8(225, 72, 92);
+        theme.destructive_text = Color::from_rgb8(255, 255, 255);
+        theme.disabled_button = Color::from_rgb8(24, 29, 41);
+        theme.disabled_text = Color::from_rgb8(95, 104, 122);
+        theme.input_background = Color::from_rgba8(11, 14, 21, 236);
+        theme.input_border = Color::from_rgba8(150, 178, 235, 44);
+        theme.selection = Color::from_rgba8(70, 150, 255, 76);
+        theme.focus_ring = Color::from_rgba8(120, 190, 255, 200);
+        theme.panel_radius = 16.0;
+        theme.control_radius = 10.0;
+        theme.input_radius = 9.0;
         theme.panel_padding_x = 22.0;
         theme.panel_padding_y = 18.0;
         theme

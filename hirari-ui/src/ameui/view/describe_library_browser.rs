@@ -554,14 +554,18 @@
         } else {
             format!("hirari.workspace.{active_screen}")
         };
-        let page = View::Opacity {
-            opacity: self.screen_fade.get(),
-            animation: Some(ame_ui::view::AnimationSpec::new(
-                160,
-                ame_ui::view::Easing::EaseOutCubic,
-            )),
-            child: Box::new(page),
-        };
+        let backdrop = View::canvas("studio_backdrop").frame(None, Some(page_height));
+        let page = View::ZStack(vec![
+            backdrop,
+            View::Opacity {
+                opacity: self.screen_fade.get(),
+                animation: Some(ame_ui::view::AnimationSpec::new(
+                    160,
+                    ame_ui::view::Easing::EaseOutCubic,
+                )),
+                child: Box::new(page),
+            },
+        ]);
         let page_panel = View::keyed_zstack(vec![(ame_ui::view::StableKey::from(page_key), page)]);
         if vertical_rail {
             shell_views.push(

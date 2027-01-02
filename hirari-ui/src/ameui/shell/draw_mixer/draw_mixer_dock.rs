@@ -39,17 +39,46 @@ impl HirariAmeApp {
         let strip_eqs = compute_strip_eqs(&self.tracks.get(), self.core.as_ref());
         let sample_rate = self.effective_sample_rate();
         let theme = context.theme();
-        let panel = Color::from_rgb8(23, 22, 34);
-        let border = Color::from_rgb8(47, 44, 66);
+        let panel = Color::from_rgb8(25, 31, 46);
+        let border = Color::from_rgb8(68, 84, 116);
         // Full-width desk surface behind the strips: with only a few
         // channels the Mix page used to show a narrow strip panel and a
         // large blank page to its right. Painting the desk across the
         // whole canvas makes the empty area read as mixer space.
         let desk = RoundedRect::new(x0 + 2.0, y0 + 1.0, x0 + width - 2.0, y0 + height - 2.0, 9.0);
+        let desk_fill = vello::peniko::Gradient::new_linear((x0, y0), (x0, y0 + height))
+            .with_stops([
+                (0.0, Color::from_rgba8(25, 32, 50, 255)),
+                (0.45, Color::from_rgba8(16, 21, 34, 255)),
+                (1.0, Color::from_rgba8(10, 13, 22, 255)),
+            ]);
         scene.fill(
             Fill::NonZero,
             Affine::IDENTITY,
-            Color::from_rgb8(19, 18, 30),
+            &desk_fill,
+            None,
+            &desk,
+        );
+        let desk_glow = vello::peniko::Gradient::new_radial(
+            (x0 + width * 0.22, y0 + height * 0.04),
+            (width * 0.55).max(180.0) as f32,
+        )
+        .with_stops([
+            (0.0, Color::from_rgba8(54, 126, 255, 38)),
+            (0.55, Color::from_rgba8(42, 86, 210, 14)),
+            (1.0, Color::from_rgba8(0, 0, 0, 0)),
+        ]);
+        scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            &desk_glow,
+            None,
+            &desk,
+        );
+        scene.stroke(
+            &Stroke::new(1.0),
+            Affine::IDENTITY,
+            Color::from_rgba8(120, 154, 232, 48),
             None,
             &desk,
         );

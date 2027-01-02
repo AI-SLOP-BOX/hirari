@@ -84,12 +84,8 @@ impl HirariAmeApp {
         let grid = Stroke::new(1.0);
         let x_for_beat = |beat: f32| x0 + f64::from(geometry.x_for_beat(beat));
 
-        scene.fill(
-            Fill::NonZero,
-            Affine::IDENTITY,
-            themed(context.theme().background, 255),
-            None,
-            &Rect::new(x0, y0, x0 + width, y0 + height),
+        crate::ameui::shell::draw_studio_backdrop::paint_stage_backdrop(
+            scene, x0, y0, width, height,
         );
         let step = arrange_canvas_geometry(bounds.width, bounds.height, timeline_end, 1, 1.0, 0.0)
             .beat_step;

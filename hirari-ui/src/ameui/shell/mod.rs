@@ -8,6 +8,7 @@ pub(in crate::ameui) mod draw_notation;
 pub(in crate::ameui) mod draw_piano;
 pub(in crate::ameui) mod draw_tempo;
 pub(in crate::ameui) mod draw_synth;
+pub(in crate::ameui) mod draw_studio_backdrop;
 mod file_dropped_zoom;
 pub(in crate::ameui) mod mixer_pointer;
 mod piano_pointer;
