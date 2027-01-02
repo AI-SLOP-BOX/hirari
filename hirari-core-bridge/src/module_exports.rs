@@ -377,6 +377,10 @@ pub mod preview_sample;
 pub mod preview_sampler;
 #[path = "session/preview_synth.rs"]
 pub mod preview_synth;
+#[path = "session/preview_poly_presets.rs"]
+pub mod preview_poly_presets;
+#[path = "session/preview_poly_synth.rs"]
+pub mod preview_poly_synth;
 #[path = "engine/process_graph.rs"]
 pub mod process_graph;
 #[path = "engine/processor_state.rs"]

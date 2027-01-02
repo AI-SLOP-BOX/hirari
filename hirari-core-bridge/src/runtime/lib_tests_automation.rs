@@ -45,7 +45,7 @@ fn tempo_diagnostics_reject_invalid_control_values() {
     assert_eq!(macro_value["code"], "invalid_macro_value");
 
     let synth: serde_json::Value =
-        serde_json::from_str(&core.set_preview_synth_engine_diagnostic_json(3))
+        serde_json::from_str(&core.set_preview_synth_engine_diagnostic_json(5))
             .expect("preview synth diagnostic must be JSON");
     assert_eq!(synth["code"], "unsupported_preview_synth");
 

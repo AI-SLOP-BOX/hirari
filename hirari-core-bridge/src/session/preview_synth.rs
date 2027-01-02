@@ -1,5 +1,6 @@
 //! Realtime fallback synth for MIDI notes that have no target track.
 
+use crate::preview_poly_synth::PreviewPolySynth;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -9,11 +10,11 @@ const MAX_EVENTS: usize = 1024;
 const TWO_PI: f64 = std::f64::consts::TAU;
 
 #[repr(C)]
-struct MidiEventView {
-    sample_offset: u64,
-    size: u32,
-    data: [u8; 256],
-    articulation_id: u8,
+pub(crate) struct MidiEventView {
+    pub(crate) sample_offset: u64,
+    pub(crate) size: u32,
+    pub(crate) data: [u8; 256],
+    pub(crate) articulation_id: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -45,6 +46,9 @@ struct PreviewSynth {
     voices: [Voice; VOICE_COUNT],
     filter_state: f32,
     engine: AtomicU32,
+    poly: PreviewPolySynth,
+    poly_preset: AtomicU32,
+    macro_values: [f32; 8],
 }
 
 impl PreviewSynth {
@@ -53,12 +57,16 @@ impl PreviewSynth {
             voices: [Voice::default(); VOICE_COUNT],
             filter_state: 0.0,
             engine: AtomicU32::new(0),
+            poly: PreviewPolySynth::new(),
+            poly_preset: AtomicU32::new(0),
+            macro_values: [0.5; 8],
         }
     }
 
     fn reset(&mut self) {
         self.voices.fill(Voice::default());
         self.filter_state = 0.0;
+        self.poly.reset();
     }
 
     unsafe fn process(
@@ -95,6 +103,17 @@ impl PreviewSynth {
         let left = unsafe { std::slice::from_raw_parts_mut(left, frames) };
         let right = unsafe { std::slice::from_raw_parts_mut(right, frames) };
         let engine = self.engine.load(Ordering::Acquire);
+        if engine >= 3 {
+            let macros = self.macro_values;
+            let preset = self.poly_preset.load(Ordering::Acquire);
+            let params = crate::preview_poly_presets::effective_params(
+                crate::preview_poly_presets::preset_params(preset),
+                |index| macros[index as usize],
+            );
+            self.poly
+                .process(events, left, right, frames, sample_rate, &params);
+            return;
+        }
         let mut event_index = 0;
         for frame in 0..frames {
             let absolute_sample = playhead.saturating_add(frame as u64);
@@ -194,10 +213,39 @@ pub unsafe extern "C" fn hirari_preview_synth_destroy(state: *mut c_void) {
 
 #[no_mangle]
 pub unsafe extern "C" fn hirari_preview_synth_set_engine(state: *mut c_void, engine: u32) {
-    let Some(state) = (unsafe { state.cast::<PreviewSynth>().as_ref() }) else {
+    let Some(state) = (unsafe { state.cast::<PreviewSynth>().as_mut() }) else {
         return;
     };
-    state.engine.store(engine.min(2), Ordering::Release);
+    let engine = engine.min(4);
+    let mut preset = state.poly_preset.load(Ordering::Acquire);
+    if engine == crate::preview_poly_presets::FM_ENGINE
+        && preset < crate::preview_poly_presets::FM_PRESET_START
+    {
+        preset = crate::preview_poly_presets::FM_PRESET_START;
+    } else if engine == crate::preview_poly_presets::POLY_ENGINE
+        && preset >= crate::preview_poly_presets::FM_PRESET_START
+    {
+        preset = 0;
+    }
+    state.poly_preset.store(preset, Ordering::Release);
+    state.engine.store(engine, Ordering::Release);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hirari_preview_synth_set_poly_preset(state: *mut c_void, preset: u32) {
+    let Some(state) = (unsafe { state.cast::<PreviewSynth>().as_mut() }) else {
+        return;
+    };
+    let preset = preset.min(crate::preview_poly_presets::PRESET_COUNT - 1);
+    state.poly_preset.store(preset, Ordering::Release);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hirari_preview_synth_poly_preset(state: *const c_void) -> u32 {
+    let Some(state) = (unsafe { state.cast::<PreviewSynth>().as_ref() }) else {
+        return 0;
+    };
+    state.poly_preset.load(Ordering::Acquire)
 }
 
 #[no_mangle]
@@ -248,6 +296,13 @@ pub unsafe extern "C" fn hirari_preview_synth_process(
     let params = preview_voice_params(|index| unsafe {
         crate::macro_mapping::hirari_macro_control_get_value(macros, index)
     });
+    if state.engine.load(Ordering::Acquire) >= 3 {
+        for index in 0..8 {
+            state.macro_values[index] = unsafe {
+                crate::macro_mapping::hirari_macro_control_get_value(macros, index as u32)
+            };
+        }
+    }
     unsafe {
         state.process(
             events.cast(),
@@ -493,4 +548,200 @@ mod tests {
             articulation_id: 0,
         }
     }
+    fn poly_midi(sample_offset: u64, data: [u8; 3]) -> MidiEventView {
+        let mut bytes = [0; 256];
+        bytes[..3].copy_from_slice(&data);
+        MidiEventView {
+            sample_offset,
+            size: 3,
+            data: bytes,
+            articulation_id: 0,
+        }
+    }
+
+    #[test]
+    fn poly_and_fm_engines_render_audible_stereo_and_release_to_silence() {
+        for (engine, preset) in [(3u32, 0u32), (3, 4), (4, 8), (4, 9)] {
+            let mut synth = PreviewSynth::new();
+            unsafe {
+                hirari_preview_synth_set_engine(&mut synth as *mut _ as *mut c_void, engine);
+                hirari_preview_synth_set_poly_preset(&mut synth as *mut _ as *mut c_void, preset);
+                assert_eq!(
+                    hirari_preview_synth_poly_preset(&synth as *const _ as *const c_void),
+                    preset
+                );
+            }
+            let events = [
+                poly_midi(0, [0x90, 60, 110]),
+                poly_midi(2400, [0x80, 60, 0]),
+            ];
+            let mut left = vec![0.0_f32; 4800];
+            let mut right = vec![0.0_f32; 4800];
+            unsafe {
+                synth.process(
+                    events.as_ptr(),
+                    events.len(),
+                    left.as_mut_ptr(),
+                    right.as_mut_ptr(),
+                    4800,
+                    0,
+                    48_000.0,
+                    0.5,
+                    1.0,
+                    1.0,
+                    0.1,
+                    0.0,
+                    1.0,
+                );
+            }
+            assert!(
+                left.iter().chain(right.iter()).all(|v| v.is_finite()),
+                "engine {engine} preset {preset} must stay finite"
+            );
+            let peak = left
+                .iter()
+                .chain(right.iter())
+                .fold(0.0_f32, |peak, value| peak.max(value.abs()));
+            assert!(
+                peak > 0.005,
+                "engine {engine} preset {preset} peak {peak}"
+            );
+            let stereo: f32 = left
+                .iter()
+                .zip(&right)
+                .map(|(l, r)| (l - r) * (l - r))
+                .sum::<f32>();
+            assert!(
+                stereo > 1.0e-6,
+                "engine {engine} preset {preset} must carry stereo spread"
+            );
+            let mut tail_l = vec![0.0_f32; 72_000];
+            let mut tail_r = vec![0.0_f32; 72_000];
+            unsafe {
+                synth.process(
+                    std::ptr::null(),
+                    0,
+                    tail_l.as_mut_ptr(),
+                    tail_r.as_mut_ptr(),
+                    72_000,
+                    4800,
+                    48_000.0,
+                    0.5,
+                    1.0,
+                    1.0,
+                    0.1,
+                    0.0,
+                    1.0,
+                );
+            }
+            let tail_end_rms = (tail_l[71_000..]
+                .iter()
+                .map(|v| v * v)
+                .sum::<f32>()
+                / 1000.0)
+                .sqrt();
+            assert!(
+                tail_end_rms < 1.0e-3,
+                "engine {engine} preset {preset} release tail must decay, rms {tail_end_rms}"
+            );
+        }
+    }
+
+    #[test]
+    fn poly_synth_sustain_pedal_holds_notes_until_lifted() {
+        let mut synth = PreviewSynth::new();
+        unsafe {
+            hirari_preview_synth_set_engine(&mut synth as *mut _ as *mut c_void, 3);
+        }
+        let held_events = [
+            poly_midi(0, [0x90, 60, 110]),
+            poly_midi(10, [0xb0, 64, 127]),
+            poly_midi(100, [0x80, 60, 0]),
+        ];
+        let mut left = vec![0.0_f32; 2400];
+        let mut right = vec![0.0_f32; 2400];
+        unsafe {
+            synth.process(
+                held_events.as_ptr(),
+                held_events.len(),
+                left.as_mut_ptr(),
+                right.as_mut_ptr(),
+                2400,
+                0,
+                48_000.0,
+                0.5,
+                1.0,
+                1.0,
+                0.1,
+                0.0,
+                1.0,
+            );
+        }
+        let mut held_l = vec![0.0_f32; 2400];
+        let mut held_r = vec![0.0_f32; 2400];
+        unsafe {
+            synth.process(
+                std::ptr::null(),
+                0,
+                held_l.as_mut_ptr(),
+                held_r.as_mut_ptr(),
+                2400,
+                2400,
+                48_000.0,
+                0.5,
+                1.0,
+                1.0,
+                0.1,
+                0.0,
+                1.0,
+            );
+        }
+        let held_rms = (held_l.iter().map(|v| v * v).sum::<f32>() / 2400.0).sqrt();
+        assert!(held_rms > 0.002, "sustained note must keep sounding: {held_rms}");
+        let lift = [poly_midi(0, [0xb0, 64, 0])];
+        let mut lift_l = vec![0.0_f32; 2400];
+        let mut lift_r = vec![0.0_f32; 2400];
+        unsafe {
+            synth.process(
+                lift.as_ptr(),
+                lift.len(),
+                lift_l.as_mut_ptr(),
+                lift_r.as_mut_ptr(),
+                2400,
+                4800,
+                48_000.0,
+                0.5,
+                1.0,
+                1.0,
+                0.1,
+                0.0,
+                1.0,
+            );
+        }
+        let mut tail_l = vec![0.0_f32; 24_000];
+        let mut tail_r = vec![0.0_f32; 24_000];
+        unsafe {
+            synth.process(
+                std::ptr::null(),
+                0,
+                tail_l.as_mut_ptr(),
+                tail_r.as_mut_ptr(),
+                24_000,
+                7200,
+                48_000.0,
+                0.5,
+                1.0,
+                1.0,
+                0.1,
+                0.0,
+                1.0,
+            );
+        }
+        let tail_end_rms = (tail_l[23_000..].iter().map(|v| v * v).sum::<f32>() / 1000.0).sqrt();
+        assert!(
+            tail_end_rms < 1.0e-3,
+            "released sustain tail must decay: {tail_end_rms}"
+        );
+    }
+
 }

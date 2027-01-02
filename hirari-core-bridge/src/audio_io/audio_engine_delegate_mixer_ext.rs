@@ -227,6 +227,15 @@ impl crate::AudioEngine {
         };
     }
 
+    pub fn set_preview_synth_poly_preset(&self, preset: u32) {
+        unsafe {
+            crate::preview_synth::hirari_preview_synth_set_poly_preset(
+                preview_state(self),
+                preset,
+            )
+        };
+    }
+
     pub fn set_sidechain_link(
         &self,
         source_id: u32,

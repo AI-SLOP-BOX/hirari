@@ -40,6 +40,7 @@ include!("lib_tests_rendering.rs");
 include!("lib_tests_render_assertions.rs");
 include!("lib_tests_render_verification.rs");
 include!("lib_tests_automation.rs");
+include!("lib_tests_preview_synth.rs");
 include!("lib_tests_automation_edit.rs");
 include!("lib_tests_note_edits.rs");
 include!("lib_tests_plugin_edit.rs");

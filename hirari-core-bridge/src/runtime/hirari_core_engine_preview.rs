@@ -11,15 +11,15 @@ impl MixerSendDrag {
 impl HirariCore {
     pub fn set_preview_synth_engine(&self, engine: u32) {
         if let Some(audio) = self.engine_opt() {
-            audio.set_preview_synth_engine(engine.min(2));
+            audio.set_preview_synth_engine(engine.min(4));
         }
     }
 
     pub fn set_preview_synth_engine_diagnostic_json(&self, engine: u32) -> String {
-        if engine > 2 {
+        if engine > 4 {
             let error = crate::bridge_error::BridgeError::new(
                 "unsupported_preview_synth",
-                "preview synth engine must be 0, 1, or 2",
+                "preview synth engine must be 0 to 4",
             );
             return serde_json::to_string(&error)
                 .unwrap_or_else(|_| "{\"code\":\"diagnostic_serialization_failed\"}".to_owned());
@@ -29,6 +29,45 @@ impl HirariCore {
         };
         audio.set_preview_synth_engine(engine);
         format!("{{\"ok\":true,\"preview_synth_engine\":{engine}}}")
+    }
+
+    /// Catalog of built-in synth engines and selectable poly/FM presets.
+    pub fn preview_synth_presets_json(&self) -> String {
+        serde_json::json!({
+            "ok": true,
+            "engines": ["SINE", "SAW MIX", "TRI MIX", "POLY", "FM"],
+            "presets": crate::preview_poly_presets::descriptors_json(),
+        })
+        .to_string()
+    }
+
+    /// Selects one built-in poly/FM preset and switches the preview synth to
+    /// that preset's engine. Returns the preset name, engine and key parameters.
+    pub fn set_preview_synth_preset_json(&self, preset: u32) -> String {
+        if preset >= crate::preview_poly_presets::PRESET_COUNT {
+            return serde_json::json!({"ok": false, "code": "invalid_preset"}).to_string();
+        }
+        let Some(audio) = self.engine_opt() else {
+            return "{\"code\":\"engine_unavailable\",\"retryable\":true}".to_owned();
+        };
+        let engine = crate::preview_poly_presets::preset_engine(preset);
+        audio.set_preview_synth_poly_preset(preset);
+        audio.set_preview_synth_engine(engine);
+        let params = crate::preview_poly_presets::preset_params(preset);
+        serde_json::json!({
+            "ok": true,
+            "operation": "set_preview_synth_preset",
+            "preset": preset,
+            "name": crate::preview_poly_presets::preset_name(preset),
+            "engine": engine,
+            "model": match params.model {
+                crate::preview_poly_presets::SynthModel::Fm => "fm",
+                _ => "analog",
+            },
+            "cutoff_hz": params.cutoff_hz,
+            "resonance": params.resonance,
+        })
+        .to_string()
     }
 
     pub fn set_route(&self, source_id: u32, dest_id: u32, enabled: bool) -> bool {
