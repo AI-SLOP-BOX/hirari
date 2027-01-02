@@ -243,6 +243,7 @@ include!("../hirari_core_cd_cue.rs");
 include!("../hirari_core_ddp_export.rs");
 include!("../hirari_core_cd_image.rs");
 include!("../hirari_core_ddp_package.rs");
+include!("../hirari_core_wav_cue.rs");
 include!("../hirari_core_workspace_layouts.rs");
 include!("../hirari_core_midi_track_key_detection.rs");
 include!("../hirari_core_region_key_detection.rs");

@@ -631,6 +631,8 @@ mod cue;
 mod cd_image;
 #[path = "delivery_ddp.rs"]
 mod ddp;
+#[path = "delivery_wav_cue.rs"]
+mod wav_cue;
 #[path = "delivery_ddp_package.rs"]
 mod ddp_package;
 #[path = "delivery_loudness.rs"]
@@ -640,6 +642,7 @@ pub use broadcast::*;
 pub use cue::*;
 pub use cd_image::*;
 pub use ddp::*;
+pub use wav_cue::*;
 pub use ddp_package::*;
 pub use loudness::*;
 

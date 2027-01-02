@@ -79,6 +79,7 @@ include!("lib_tests_cd_cue.rs");
 include!("lib_tests_ddp_export.rs");
 include!("lib_tests_cd_image.rs");
 include!("lib_tests_ddp_package.rs");
+include!("lib_tests_wav_cue.rs");
 include!("lib_tests_measured_hrtf.rs");
 include!("lib_tests_broadcast_delivery.rs");
 include!("lib_tests_score_breaks.rs");
