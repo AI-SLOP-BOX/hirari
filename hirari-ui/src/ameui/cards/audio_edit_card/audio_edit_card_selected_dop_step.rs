@@ -222,24 +222,24 @@
                     row_children.push(param_up.into());
                 }
                 row_children.push(remove.into());
-                dop_rows.push(View::HStack(row_children));
+                dop_rows.push(View::wrap(6, 6, row_children));
             }
-            // Below ~1315px the single top row crushes the fade
-            // sliders to 0px (measured at 900x600); wrap the fade
-            // cluster onto its own row there, keep one row wide.
-            let compact_top = self.viewport_width.get() < 1315;
+            // Dedicated width so the fade sliders read as real controls
+            // and never collapse to their 48px minimum beside the buttons.
+            let fade_in_slider = View::from(fade_in_slider).frame(Some(132), None);
+            let fade_out_slider = View::from(fade_out_slider).frame(Some(132), None);
             let fade_cluster = vec![
                 View::Caption("FADE IN".to_owned()),
-                fade_in_slider.into(),
+                fade_in_slider,
                 View::Caption("FADE OUT".to_owned()),
-                fade_out_slider.into(),
+                fade_out_slider,
                 fade_in_shape_button.into(),
                 fade_out_shape_button.into(),
                 loop_button.into(),
                 duplicate_button.into(),
                 delete_button.into(),
             ];
-            let main_cluster = vec![
+            let edit_cluster = vec![
                 icon("audio"),
                 View::Text("AUDIO EDIT".to_owned()).font_size(13).weight(ame_ui::view::TextWeight::Bold),
                 View::Caption(pitch_label),
@@ -254,22 +254,22 @@
                 gain_down_button.into(),
                 process_silence_button.into(),
                 norm_to_button.into(),
+            ];
+            let variaudio_cluster = vec![
                 View::Caption(format!("VARIAUDIO · {va_status_label}")),
                 va_analyze.into(),
                 va_formants.into(),
                 va_reset.into(),
                 va_clear.into(),
             ];
-            let top_area = if compact_top {
-                View::VStack(vec![View::HStack(main_cluster), View::HStack(fade_cluster)])
-            } else {
-                let mut all = main_cluster;
-                all.extend(fade_cluster);
-                View::HStack(all)
-            };
+            let top_area = View::VStack(vec![
+                View::wrap(6, 6, edit_cluster),
+                View::wrap(6, 6, fade_cluster),
+                View::wrap(6, 6, variaudio_cluster),
+            ]);
             View::Card(vec![View::VStack(vec![
                 top_area,
-                View::HStack(vec![
+                View::wrap(6, 6, vec![
                     View::Caption(format!("HITPOINTS · {hitpoint_count}")),
                     detect_hitpoints_button.into(),
                     slice_hitpoints_button.into(),

@@ -3,7 +3,7 @@
             let va_formant_row = if va_disabled {
                 View::Caption(String::new())
             } else {
-                View::HStack(va_formant_children)
+                View::wrap(6, 6, va_formant_children)
             };
             // Extraction + deviation scaling: render the analyzed
             // segments as MIDI notes, and scale anchor pitch deviations.
@@ -71,7 +71,7 @@
             let va_extract_row = if va_disabled {
                 View::Caption(String::new())
             } else {
-                View::HStack(va_extract_children)
+                View::wrap(6, 6, va_extract_children)
             };
             // Pitch/formant targets: cyclers for the target values plus
             // SET buttons applying them to the selected segments.
@@ -196,7 +196,7 @@
             let va_target_row = if va_disabled {
                 View::Caption(String::new())
             } else {
-                View::HStack(va_target_children)
+                View::wrap(6, 6, va_target_children)
             };
             // Remaining pilots on the same selection: per-segment reset,
             // formant-deviation scaling, and formant anchor time moves.
@@ -379,7 +379,7 @@
             let va_more_row = if va_disabled {
                 View::Caption(String::new())
             } else {
-                View::HStack(va_more_children)
+                View::wrap(6, 6, va_more_children)
             };
             // Fades: one slider each for fade-in and fade-out, applied against
             // the layout-tracked current value on every change.
@@ -765,7 +765,7 @@
                     ));
                 });
             let mut dop_rows: Vec<View> = vec![
-                View::HStack(vec![
+                View::wrap(6, 6, vec![
                     View::Caption(format!("DOP · {} STEP(S)", dop_steps.len())),
                     dop_add_gain,
                     dop_add_normalize,
@@ -790,7 +790,7 @@
                     dop_add_width_wide,
                     dop_add_loudness, dop_add_hpf.into(), dop_add_lpf.into(), dop_add_bpf.into(), dop_add_notch.into(),
                 ]),
-                View::HStack(vec![
+                View::wrap(6, 6, vec![
                     View::Caption("DOP PREVIEW".to_owned()),
                     dop_audition.into(),
                     dop_dry.into(),

@@ -116,11 +116,11 @@ fn stereo_output_meter(width: u32, left: f32, right: f32) -> View {
         [width, 25],
         [left, right],
         ame_kit::StereoMeterPalette {
-            background: "#171522",
-            unlit: "#262539",
-            signal: "#6bd9af",
-            high: "#e9c66a",
-            peak: "#ef8774",
+            background: "#0D1424",
+            unlit: "#1E2A42",
+            signal: "#5CD6B4",
+            high: "#F0C66A",
+            peak: "#F07B6E",
         },
     )
 }

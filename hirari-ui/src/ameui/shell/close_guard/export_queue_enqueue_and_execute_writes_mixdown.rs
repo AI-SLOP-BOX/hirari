@@ -314,11 +314,13 @@
             core.region_audio_note_analysis_status(track, clip_id as u32),
             0
         );
+        // The wrapped AUDIO EDIT card now uses real rows for fades and
+        // VariAudio; the taller viewport keeps its lower rows clickable.
         let mut harness = ame_ui::testing::UiTestHarness::new(
             app,
             ame_ui::app::Viewport {
                 width: 1586,
-                height: 984,
+                height: 1120,
             },
         )
         .unwrap();

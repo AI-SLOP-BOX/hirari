@@ -5,7 +5,7 @@
             scene.fill(
                 Fill::NonZero,
                 Affine::IDENTITY,
-                Color::from_rgb8(37, 34, 52),
+                Color::from_rgb8(22, 32, 56),
                 None,
                 &Rect::new(x0 + 3.0, top + 1.0, x0 + header, top + lane_height - 1.0),
             );
@@ -13,7 +13,7 @@
             scene.fill(
                 Fill::NonZero,
                 Affine::IDENTITY,
-                Color::from_rgb8(44, 40, 61),
+                Color::from_rgb8(19, 27, 48),
                 None,
                 &Rect::new(x0 + 3.0, top + 1.0, x0 + header, top + lane_height - 1.0),
             );

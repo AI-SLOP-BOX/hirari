@@ -284,6 +284,14 @@ mod tests {
                             true,
                         ));
                         app.selected_clip.set(Some((tid, cid)));
+                        let deadline = std::time::Instant::now()
+                            + std::time::Duration::from_secs(5);
+                        while app.clip_peaks.get().is_empty()
+                            && std::time::Instant::now() < deadline
+                        {
+                            app.poll_waveforms(&core);
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
                         app.workspace_screen.set("AUDIO".to_owned());
                     }
                 }

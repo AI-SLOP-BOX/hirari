@@ -644,12 +644,14 @@ mod tests {
                     (reference_track, reference_clip),
                     (target_track, target_clip),
                 ]);
-                app.viewport_height.set(1400);
+                // The AUDIO page's wrapped edit card is taller; give the
+                // harness room for the Flex card below it.
+                app.viewport_height.set(1760);
                 let mut harness = ame_ui::testing::UiTestHarness::new(
                     app,
                     ame_ui::app::Viewport {
                         width: 1600,
-                        height: 1400,
+                        height: 1760,
                     },
                 )
                 .unwrap();

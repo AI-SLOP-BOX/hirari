@@ -416,8 +416,8 @@ impl HirariAmeApp {
                 spacing: 4,
                 children: tabs,
             }],
-            "#191624E8",
-            "#45405D",
+            "#121828EE",
+            "#3B4A6B",
             14.0,
             0,
             0,
@@ -473,7 +473,7 @@ impl HirariAmeApp {
         })
         .frame(None, Some(58));
         let project_frame =
-            frosted_frame(vec![project_bar], "#1B1728E8", "#45405D", 14.0, 2, 8, 18)
+            frosted_frame(vec![project_bar], "#111726EE", "#344464", 14.0, 2, 8, 18)
                 .frame(None, Some(40));
         let mut shell_views = vec![
             project_frame,
@@ -715,10 +715,10 @@ impl HirariAmeApp {
                 })
             });
         let waveform_view = if waveform_has_audio_clip {
-            View::canvas("waveform").frame(None, Some(100))
+            View::canvas("waveform").frame(None, Some(132))
         } else {
             View::ZStack(vec![
-                View::canvas("waveform").frame(None, Some(100)),
+                View::canvas("waveform").frame(None, Some(132)),
                 View::Center(vec![View::VStack(vec![
                     icons::sized_icon("waveform", 22),
                     View::Caption("No audio clip selected".to_owned()).font_size(12),

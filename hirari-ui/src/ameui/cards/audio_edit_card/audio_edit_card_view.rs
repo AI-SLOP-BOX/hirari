@@ -624,7 +624,7 @@ impl HirariAmeApp {
             let seg_row = if va_disabled {
                 View::Caption(String::new())
             } else {
-                View::HStack(vec![
+                View::wrap(6, 6, vec![
                     View::Caption(format!("SEGMENTS {} · {}", va_segments.len(), va_seg_text)),
                     seg_prev.into(),
                     seg_next.into(),

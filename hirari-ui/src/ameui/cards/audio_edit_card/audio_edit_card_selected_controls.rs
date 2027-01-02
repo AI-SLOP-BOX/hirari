@@ -90,7 +90,7 @@
             let va_ops_row = if va_disabled {
                 View::Caption(String::new())
             } else {
-                View::HStack(va_ops_children)
+                View::wrap(6, 6, va_ops_children)
             };
             // Timing pilots on the same selection: trim (fixed snap-step
             // end adjustment), warp (proportional duration scaling),
@@ -294,7 +294,7 @@
             let va_edit_row = if va_disabled {
                 View::Caption(String::new())
             } else {
-                View::HStack(va_edit_children)
+                View::wrap(6, 6, va_edit_children)
             };
             // Anchor cursor row: cycle the cycler segment anchors, add
             // one at its midpoint, remove/shift the current anchor, and
@@ -493,7 +493,7 @@
             let va_anchor_row = if va_disabled {
                 View::Caption(String::new())
             } else {
-                View::HStack(vec![
+                View::wrap(6, 6, vec![
                     View::Caption(format!("ANCHORS {} · {}", va_anchors.len(), va_anchor_text)),
                     anch_prev.into(),
                     anch_next.into(),
@@ -590,7 +590,7 @@
             let va_anchor_time_row = if va_disabled {
                 View::Caption(String::new())
             } else {
-                View::HStack(anch_time_children)
+                View::wrap(6, 6, anch_time_children)
             };
             // Formant ops: current-anchor formant deviation shifts plus
             // whole-selection smooth/flatten/shift pilots.

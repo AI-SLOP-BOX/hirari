@@ -87,6 +87,24 @@ impl HirariAmeApp {
         crate::ameui::shell::draw_studio_backdrop::paint_stage_backdrop(
             scene, x0, y0, width, height,
         );
+        // Black-key rows drop slightly darker so pitch lanes read at a
+        // glance even before a note is placed, the way a hardware keybed
+        // groups its octaves.
+        if !drum {
+            let row_height = f64::from(geometry.px_per_pitch);
+            for pitch in geometry.bottom_pitch..=geometry.top_pitch {
+                if matches!(pitch % 12, 1 | 3 | 6 | 8 | 10) {
+                    let y = y0 + f64::from(geometry.y_for_pitch(pitch));
+                    scene.fill(
+                        Fill::NonZero,
+                        Affine::IDENTITY,
+                        Color::from_rgba8(6, 10, 20, 92),
+                        None,
+                        &Rect::new(x0, y, x0 + width, y + row_height),
+                    );
+                }
+            }
+        }
         let step = arrange_canvas_geometry(bounds.width, bounds.height, timeline_end, 1, 1.0, 0.0)
             .beat_step;
         let step = f64::from(step);
@@ -195,7 +213,8 @@ impl HirariAmeApp {
                 }
                 let y = y0 + f64::from(geometry.y_for_pitch(pitch));
                 let row_height = f64::from(geometry.px_per_pitch);
-                let mut alpha = 90.0 + f64::from(velocity) * 80.0 / 127.0;
+                let velocity_ratio = f64::from(velocity) / 127.0;
+                let mut alpha = 150.0 + velocity_ratio * 90.0;
                 // The engine's own pitch-class matcher owns the theory; the
                 // display never re-implements scales.
                 let ghost = scale_mode.as_ref().is_some_and(|in_scale| !in_scale(pitch));
@@ -208,18 +227,50 @@ impl HirariAmeApp {
                 if hovered {
                     alpha = (alpha + 18.0).min(255.0);
                 }
-                let note_color = if muted {
-                    context.theme().secondary_text
-                } else {
-                    context.theme().accent
-                };
-                scene.fill(
-                    Fill::NonZero,
-                    Affine::IDENTITY,
-                    themed(note_color, alpha as u8),
-                    None,
-                    &RoundedRect::new(x, y + 1.0, x + note_width, y + row_height - 1.0, 2.0),
+                let alpha = alpha.clamp(0.0, 255.0) as u8;
+                let note_rect = RoundedRect::new(
+                    x,
+                    y + 1.0,
+                    x + note_width,
+                    y + row_height - 1.0,
+                    (row_height * 0.22).clamp(1.5, 3.5),
                 );
+                let accent = if muted {
+                    context.theme().secondary_text.to_rgba8().to_u8_array()
+                } else {
+                    context.theme().accent.to_rgba8().to_u8_array()
+                };
+                // Velocity lifts the glass highlight and deepens the lower
+                // shade, so loud notes read brighter without changing hue.
+                let lift = 0.10 + velocity_ratio * 0.20;
+                let shade = 0.62 + velocity_ratio * 0.22;
+                let top_color = Color::from_rgba8(
+                    (f64::from(accent[0]) * (1.0 - lift) + 255.0 * lift).min(255.0) as u8,
+                    (f64::from(accent[1]) * (1.0 - lift) + 255.0 * lift).min(255.0) as u8,
+                    (f64::from(accent[2]) * (1.0 - lift) + 255.0 * lift).min(255.0) as u8,
+                    alpha,
+                );
+                let bottom_color = Color::from_rgba8(
+                    (f64::from(accent[0]) * shade).min(255.0) as u8,
+                    (f64::from(accent[1]) * shade).min(255.0) as u8,
+                    (f64::from(accent[2]) * shade).min(255.0) as u8,
+                    alpha,
+                );
+                let note_fill = vello::peniko::Gradient::new_linear(
+                    (x, y + 1.0),
+                    (x, y + row_height - 1.0),
+                )
+                .with_stops([(0.0, top_color), (1.0, bottom_color)]);
+                scene.fill(Fill::NonZero, Affine::IDENTITY, &note_fill, None, &note_rect);
+                if row_height >= 7.0 && note_width >= 5.0 {
+                    scene.fill(
+                        Fill::NonZero,
+                        Affine::IDENTITY,
+                        Color::from_rgba8(255, 255, 255, ((f32::from(alpha)) * 0.30) as u8),
+                        None,
+                        &Rect::new(x + 1.5, y + 2.0, x + note_width - 1.5, y + 2.8),
+                    );
+                }
                 if muted {
                     scene.stroke(
                         &Stroke::new(0.8).with_dashes(0.0, [2.0, 2.0]),

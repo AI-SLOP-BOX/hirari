@@ -9,28 +9,97 @@ pub const WIDTH: u32 = 960;
 pub const HEIGHT: u32 = 168;
 
 pub fn waveform_rgba(frame: &PlotFrame) -> Vec<u8> {
-    let mut pixels = vec![0u8; (WIDTH * HEIGHT * 4) as usize];
-    for y in 0..HEIGHT {
-        for x in 0..WIDTH {
-            let index = ((y * WIDTH + x) * 4) as usize;
-            let grid = if x % 96 == 0 || y % 42 == 0 { 18 } else { 9 };
-            pixels[index] = 8;
-            pixels[index + 1] = 13;
-            pixels[index + 2] = grid;
+    let width = WIDTH as usize;
+    let height = HEIGHT as usize;
+    let mut pixels = vec![0u8; width * height * 4];
+    let mid = (height as f32 - 1.0) * 0.5;
+    let mid_row = mid.round() as i32;
+    for y in 0..height {
+        let t = y as f32 / (height - 1) as f32;
+        // Deep obsidian vertical gradient matching the studio backdrop.
+        let base_r = 11.0 - 4.0 * t;
+        let base_g = 17.0 - 6.0 * t;
+        let base_b = 32.0 - 12.0 * t;
+        for x in 0..width {
+            let index = (y * width + x) * 4;
+            let mut r = base_r;
+            let mut g = base_g;
+            let mut b = base_b;
+            // Fine beat lattice, brighter on the major divisions.
+            if x % 24 == 0 {
+                r += 4.0;
+                g += 7.0;
+                b += 12.0;
+            }
+            if x % 96 == 0 {
+                r += 6.0;
+                g += 10.0;
+                b += 18.0;
+            }
+            let row_offset = (y as i32 - mid_row).abs();
+            if row_offset == 0 {
+                r += 10.0;
+                g += 22.0;
+                b += 36.0;
+            } else if row_offset % 42 == 0 {
+                r += 3.0;
+                g += 5.0;
+                b += 9.0;
+            }
+            pixels[index] = r.min(255.0) as u8;
+            pixels[index + 1] = g.min(255.0) as u8;
+            pixels[index + 2] = b.min(255.0) as u8;
             pixels[index + 3] = 255;
         }
     }
-    let samples = frame.waveform_min_max.len().max(1) as u32;
-    for (bucket, pair) in frame.waveform_min_max.iter().enumerate() {
-        let x = (bucket as u32 * WIDTH / samples).min(WIDTH - 1);
-        let min_y = ((1.0 - pair[1].clamp(-1.0, 1.0)) * 0.5 * (HEIGHT - 1) as f32) as u32;
-        let max_y = ((1.0 - pair[0].clamp(-1.0, 1.0)) * 0.5 * (HEIGHT - 1) as f32) as u32;
-        for y in min_y.min(max_y)..=min_y.max(max_y).min(HEIGHT - 1) {
-            let index = ((y * WIDTH + x) * 4) as usize;
-            pixels[index] = 139;
-            pixels[index + 1] = 124;
-            pixels[index + 2] = 255;
-            pixels[index + 3] = 235;
+    let samples = frame.waveform_min_max.len();
+    if samples > 0 {
+        // Every pixel column maps to a span of source buckets so short
+        // peak sets span the full width and long sets stay min/max true.
+        let bucket_pixel = |x: usize| -> (f32, f32) {
+            let start = x * samples / width;
+            let end = ((x + 1) * samples / width).max(start + 1).min(samples);
+            let mut low = f32::INFINITY;
+            let mut high = f32::NEG_INFINITY;
+            for pair in &frame.waveform_min_max[start..end] {
+                low = low.min(pair[0]);
+                high = high.max(pair[1]);
+            }
+            (low.clamp(-1.0, 1.0), high.clamp(-1.0, 1.0))
+        };
+        // Soft outer glow behind the core envelope.
+        for x in 0..width {
+            let (low, high) = bucket_pixel(x);
+            let mut y0 = ((1.0 - high) * 0.5 * (height as f32 - 1.0)).floor() as i32;
+            let mut y1 = ((1.0 - low) * 0.5 * (height as f32 - 1.0)).ceil() as i32;
+            y0 = y0.saturating_sub(2).clamp(0, height as i32 - 1);
+            y1 = y1.saturating_add(2).clamp(0, height as i32 - 1);
+            for gx in [x.saturating_sub(1), x, (x + 1).min(width - 1)] {
+                for y in y0.min(y1)..=y0.max(y1) {
+                    let index = (y as usize * width + gx) * 4;
+                    let glow = [62.0f32, 132.0, 255.0];
+                    for (channel, glow_value) in glow.iter().enumerate() {
+                        let value = f32::from(pixels[index + channel]) + glow_value * 0.34;
+                        pixels[index + channel] = value.min(255.0) as u8;
+                    }
+                }
+            }
+        }
+        // Bright azure-to-violet core envelope column by column.
+        for x in 0..width {
+            let (low, high) = bucket_pixel(x);
+            let mut y0 = ((1.0 - high) * 0.5 * (height as f32 - 1.0)).floor() as i32;
+            let mut y1 = ((1.0 - low) * 0.5 * (height as f32 - 1.0)).ceil() as i32;
+            y0 = y0.clamp(0, height as i32 - 1);
+            y1 = y1.clamp(0, height as i32 - 1);
+            for y in y0.min(y1)..=y0.max(y1) {
+                let index = (y as usize * width + x) * 4;
+                let distance = ((y as f32 - mid).abs() / mid.max(1.0)).clamp(0.0, 1.0);
+                pixels[index] = (108.0 + distance * 76.0) as u8;
+                pixels[index + 1] = (188.0 - distance * 62.0) as u8;
+                pixels[index + 2] = 255;
+                pixels[index + 3] = 240;
+            }
         }
     }
     pixels
@@ -112,6 +181,26 @@ mod tests {
             piano_notes: vec![],
         };
         assert_eq!(waveform_rgba(&frame).len(), (WIDTH * HEIGHT * 4) as usize);
+    }
+
+    #[test]
+    fn waveform_spans_every_column_for_a_short_peak_set() {
+        let empty = waveform_rgba(&PlotFrame::default());
+        let frame = PlotFrame {
+            revision: 3,
+            waveform_min_max: vec![[-1.0, 1.0]],
+            spectrum: vec![],
+            meters: vec![],
+            piano_notes: vec![],
+        };
+        let pixels = waveform_rgba(&frame);
+        assert_ne!(pixels, empty);
+        let middle_row = (HEIGHT / 2) as usize;
+        for x in [0usize, (WIDTH / 2) as usize, WIDTH as usize - 1] {
+            let index = (middle_row * WIDTH as usize + x) * 4;
+            assert!(pixels[index + 2] > 200, "column {x} must be lit");
+            assert!(pixels[index + 3] == 240);
+        }
     }
 
     #[test]

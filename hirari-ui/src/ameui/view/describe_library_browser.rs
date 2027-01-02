@@ -446,7 +446,7 @@
             let browser = if focus {
                 View::Spacer
             } else {
-                frosted_frame(vec![browser_layout], "#1B1828E6", "#49435F", 16.0, 6, 4, 22)
+                frosted_frame(vec![browser_layout], "#111726E6", "#354666", 16.0, 6, 4, 22)
                     .frame(Some(browser_width), Some(arrange_page_height))
                     .into()
             };
@@ -456,7 +456,7 @@
                 let panel = inspector
                     .take()
                     .unwrap_or_else(|| self.arrange_track_inspector_view(upper_height));
-                frosted_frame(vec![panel], "#151522E8", "#45405D", 16.0, 7, 4, 18)
+                frosted_frame(vec![panel], "#0D1322E8", "#303F5E", 16.0, 7, 4, 18)
                     .frame(Some(inspector_width), Some(upper_height))
                     .into()
             };
@@ -471,8 +471,8 @@
                     spacing: 0,
                     children: vec![self.arrange_toolbar_view(center_width), arrange_workspace],
                 }],
-                "#171522EE",
-                "#49435F",
+                "#111827EE",
+                "#3A4A6B",
                 12.0,
                 4,
                 0,
@@ -510,7 +510,7 @@
                 ],
             };
             let mixer_dock =
-                frosted_frame(vec![mixer_body], "#211D30EE", "#49415F", 12.0, 6, 0, 12)
+                frosted_frame(vec![mixer_body], "#141B2DEE", "#3A4A6C", 12.0, 6, 0, 12)
                     .frame(Some(mixer_width), Some(mixer_dock_height));
             let right_desk = View::Stack {
                 axis: ame_ui::view::StackAxis::Vertical,

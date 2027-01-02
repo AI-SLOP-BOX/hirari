@@ -28,10 +28,23 @@
                     150_u8
                 };
                 let bar_half = if is_hovered { 2.0 } else { 1.5 };
+                let bar_top = themed(context.theme().accent, bar_alpha);
+                let accent_rgb = context.theme().accent.to_rgba8().to_u8_array();
+                let bar_bottom = Color::from_rgba8(
+                    (f32::from(accent_rgb[0]) * 0.55) as u8,
+                    (f32::from(accent_rgb[1]) * 0.55) as u8,
+                    (f32::from(accent_rgb[2]) * 0.55) as u8,
+                    (f32::from(bar_alpha) * 0.35) as u8,
+                );
+                let bar_gradient = vello::peniko::Gradient::new_linear(
+                    (0.0, top_y),
+                    (0.0, y0 + height - 2.0),
+                )
+                .with_stops([(0.0, bar_top), (1.0, bar_bottom)]);
                 scene.fill(
                     Fill::NonZero,
                     Affine::IDENTITY,
-                    themed(context.theme().accent, bar_alpha),
+                    &bar_gradient,
                     None,
                     &RoundedRect::new(x - bar_half, top_y, x + bar_half, y0 + height - 2.0, 1.0),
                 );
