@@ -236,6 +236,39 @@ impl crate::AudioEngine {
         };
     }
 
+    pub fn set_preview_synth_poly_parameter(&self, id: u32, value: f32) -> bool {
+        unsafe {
+            crate::preview_synth::hirari_preview_synth_set_poly_parameter(
+                preview_state(self),
+                id,
+                value,
+            ) != 0
+        }
+    }
+
+    pub fn reset_preview_synth_poly_parameters(&self) {
+        unsafe {
+            crate::preview_synth::hirari_preview_synth_reset_poly_parameters(preview_state(self))
+        };
+    }
+
+    pub fn preview_synth_poly_snapshot(&self) -> Vec<f32> {
+        let mut values =
+            vec![0.0_f32; crate::preview_poly_presets::PARAMETER_COUNT as usize];
+        unsafe {
+            crate::preview_synth::hirari_preview_synth_snapshot_params(
+                preview_state(self),
+                values.as_mut_ptr(),
+                values.len(),
+            )
+        };
+        values
+    }
+
+    pub fn preview_synth_poly_preset(&self) -> u32 {
+        unsafe { crate::preview_synth::hirari_preview_synth_poly_preset(preview_state(self)) }
+    }
+
     pub fn set_sidechain_link(
         &self,
         source_id: u32,

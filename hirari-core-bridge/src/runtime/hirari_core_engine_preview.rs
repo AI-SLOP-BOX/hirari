@@ -37,6 +37,7 @@ impl HirariCore {
             "ok": true,
             "engines": ["SINE", "SAW MIX", "TRI MIX", "POLY", "FM"],
             "presets": crate::preview_poly_presets::descriptors_json(),
+            "parameters": crate::preview_poly_presets::parameters_list_json(),
         })
         .to_string()
     }
@@ -66,6 +67,83 @@ impl HirariCore {
             },
             "cutoff_hz": params.cutoff_hz,
             "resonance": params.resonance,
+            "parameters": crate::preview_poly_presets::params_json(&params),
+        })
+        .to_string()
+    }
+
+    /// Current built-in poly/FM parameter snapshot plus the editable parameter
+    /// metadata table (name, range) for editor controls.
+    pub fn preview_synth_parameters_json(&self) -> String {
+        let Some(audio) = self.engine_opt() else {
+            return "{\"code\":\"engine_unavailable\",\"retryable\":true}".to_owned();
+        };
+        let preset = audio.preview_synth_poly_preset();
+        let mut params = crate::preview_poly_presets::preset_params(preset);
+        for (id, value) in audio
+            .preview_synth_poly_snapshot()
+            .into_iter()
+            .enumerate()
+        {
+            crate::preview_poly_presets::set_parameter_value(&mut params, id as u32, value);
+        }
+        serde_json::json!({
+            "ok": true,
+            "preset": preset,
+            "name": crate::preview_poly_presets::preset_name(preset),
+            "engine": crate::preview_poly_presets::preset_engine(preset),
+            "model": match params.model {
+                crate::preview_poly_presets::SynthModel::Fm => "fm",
+                _ => "analog",
+            },
+            "params": crate::preview_poly_presets::params_json(&params),
+            "parameters": crate::preview_poly_presets::parameters_list_json(),
+        })
+        .to_string()
+    }
+
+    /// Sets one built-in poly/FM parameter by numeric id with range validation.
+    pub fn set_preview_synth_parameter_json(&self, id: u32, value: f32) -> String {
+        let Some(name) = crate::preview_poly_presets::parameter_name(id) else {
+            return serde_json::json!({"ok": false, "code": "invalid_parameter"}).to_string();
+        };
+        let Some((min, max)) = crate::preview_poly_presets::parameter_range(id) else {
+            return serde_json::json!({"ok": false, "code": "invalid_parameter"}).to_string();
+        };
+        if !value.is_finite() || !(min..=max).contains(&value) {
+            return serde_json::json!({"ok": false, "code": "invalid_parameter_value"})
+                .to_string();
+        }
+        let Some(audio) = self.engine_opt() else {
+            return "{\"code\":\"engine_unavailable\",\"retryable\":true}".to_owned();
+        };
+        if !audio.set_preview_synth_poly_parameter(id, value) {
+            return serde_json::json!({"ok": false, "code": "invalid_parameter_value"})
+                .to_string();
+        }
+        serde_json::json!({
+            "ok": true,
+            "operation": "set_preview_synth_parameter",
+            "parameter": id,
+            "name": name,
+            "value": value,
+        })
+        .to_string()
+    }
+
+    /// Clears all per-parameter overrides on the active built-in synth preset.
+    pub fn reset_preview_synth_parameters_json(&self) -> String {
+        let Some(audio) = self.engine_opt() else {
+            return "{\"code\":\"engine_unavailable\",\"retryable\":true}".to_owned();
+        };
+        audio.reset_preview_synth_poly_parameters();
+        let preset = audio.preview_synth_poly_preset();
+        let params = crate::preview_poly_presets::preset_params(preset);
+        serde_json::json!({
+            "ok": true,
+            "operation": "reset_preview_synth_parameters",
+            "preset": preset,
+            "parameters": crate::preview_poly_presets::params_json(&params),
         })
         .to_string()
     }
